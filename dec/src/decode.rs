@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::ffi::{c_int, c_uint};
 use std::ops::Range;
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
@@ -2056,9 +2057,9 @@ fn start_tiles<'a>(
 ///    Intra prediction takes the unfiltered pixels above from `f.ipred_edge`,
 ///    and a frame that uses intra block copy has no filters, so this
 ///    does not wait for them.
-/// 2. The thread that decodes the last of these filters the vertical edges,
-///    once the superblock row above is decoded too:
-///    see [`ScheduleState::decoded_by_a_tile`].
+/// 2. One thread filters the vertical edges once the superblock row above is decoded too:
+///    see [`ScheduleState::decoded_by_a_tile`]. That is the thread that decodes the last
+///    of these, unless there is one that has nothing to do.
 /// 3. One thread filters the horizontal edges, after those of the superblock row above.
 /// 4. One thread runs the other filters. Several do it at the same time, each for a
 ///    superblock row of its own: see [`Rav1dFrameContextLf::filter_sbrows`].
@@ -2083,6 +2084,8 @@ struct ScheduleState {
     cols_done: Vec<bool>,
     /// A thread is at step 3.
     deblocking: bool,
+    /// The superblock rows that no thread has taken for step 2 yet though they are ready.
+    cols_ready: VecDeque<c_int>,
     /// How many superblock rows are through step 3.
     deblocked: c_int,
     /// The first superblock row that no thread has taken for step 4.
@@ -2159,12 +2162,17 @@ impl Schedule {
         try_resize_with(&mut decoded, sbh, || 0)?;
         try_resize_with(&mut cols_done, sbh, || false)?;
         try_resize_with(&mut filter_done, sbh, || false)?;
+        let mut cols_ready = VecDeque::new();
+        cols_ready
+            .try_reserve_exact(sbh)
+            .map_err(|_| Rav1dError::OutOfMemory)?;
         Ok(Self {
             state: Mutex::new(ScheduleState {
                 next_tile: 0,
                 decoded,
                 cols_done,
                 deblocking: false,
+                cols_ready,
                 deblocked: 0,
                 next_filter: 0,
                 filter_done,
@@ -2276,6 +2284,16 @@ impl Schedule {
                 self.changed.notify_all();
                 continue;
             }
+            if may_filter {
+                if let Some(sby) = state.cols_ready.pop_front() {
+                    drop(state);
+                    (bd_fn.deblock_cols)(f, sby);
+                    state = self.lock();
+                    state.cols_done[sby as usize] = true;
+                    self.changed.notify_all();
+                    continue;
+                }
+            }
 
             if let (Some(sby), Some(rows)) = (next_row, &mut tile) {
                 drop(state);
@@ -2290,11 +2308,9 @@ impl Schedule {
                     tile = None;
                 }
                 state = self.lock();
-                for sby in state.decoded_by_a_tile(sby, cols) {
-                    drop(state);
-                    (bd_fn.deblock_cols)(f, sby);
-                    state = self.lock();
-                    state.cols_done[sby as usize] = true;
+                let ready = state.decoded_by_a_tile(sby, cols);
+                if !ready.is_empty() {
+                    state.cols_ready.extend(ready);
                     self.changed.notify_all();
                 }
                 continue;
