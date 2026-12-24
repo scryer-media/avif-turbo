@@ -961,8 +961,13 @@ mod tests {
         // Those with other counts of symbols have the count of uses in another place.
         let mut twos = vec![[20_000, 0], [100, 0], [32_700, 0]];
         let mut read_twos = twos.clone();
-        let mut threes = vec![[30_000, 9_000, 0, 0], [200, 100, 0, 0]];
-        let mut read_threes = threes.clone();
+        // The fourth entry is not part of a CDF of 3 symbols. Assembly that works on whole
+        // vectors changes it, and what is in it must not matter, so it starts out different.
+        let mut threes = vec![[30_000, 9_000, 0, 0], [200, 100, 0, 0xffff]];
+        let mut read_threes = vec![[30_000, 9_000, 0, 0x5555], [200, 100, 0, 0]];
+        let defined = |cdfs: &[[u16; 4]]| -> Vec<[u16; 3]> {
+            cdfs.iter().map(|&[a, b, count, _]| [a, b, count]).collect()
+        };
 
         let mut calls = 0;
         while calls < len * 8 {
@@ -1028,7 +1033,7 @@ mod tests {
             read.resume(end);
             assert_eq!(expected.rng, read.rng);
             assert_eq!((&cdfs, &twos), (&read_cdfs, &read_twos));
-            assert_eq!(threes, read_threes);
+            assert_eq!(defined(&threes), defined(&read_threes));
             // And back: the two kinds of calls take turns.
             assert_eq!(
                 rav1d_msac_decode_bool_equi(&mut expected),
