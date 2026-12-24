@@ -9,6 +9,7 @@
 
 #[cfg(test)]
 pub mod test {
+  use crate::asm::shared::dist::planes::*;
   use crate::config::CpuFeatureLevel;
   use crate::dist::*;
   use crate::frame::*;
@@ -16,50 +17,8 @@ pub mod test {
   use crate::rdo::DistortionScale;
   use crate::tiling::Area;
   use crate::util::*;
-  use rand::{rng, Rng};
-
-  fn random_planes<T: Pixel>(bd: usize) -> (Plane<T>, Plane<T>) {
-    let mut rng = rng();
-
-    // Two planes with different strides
-    let mut input_plane = Plane::new(640, 480, 0, 0, 128 + 8, 128 + 8);
-    let mut rec_plane = Plane::new(640, 480, 0, 0, 2 * 128 + 8, 2 * 128 + 8);
-
-    for rows in input_plane.as_region_mut().rows_iter_mut() {
-      for c in rows {
-        *c = T::cast_from(rng.random_range(0u16..(1 << bd)));
-      }
-    }
-
-    for rows in rec_plane.as_region_mut().rows_iter_mut() {
-      for c in rows {
-        *c = T::cast_from(rng.random_range(0u16..(1 << bd)));
-      }
-    }
-
-    (input_plane, rec_plane)
-  }
-
-  // Create planes with the max difference between the two values.
-  fn max_diff_planes<T: Pixel>(bd: usize) -> (Plane<T>, Plane<T>) {
-    // Two planes with different strides
-    let mut input_plane = Plane::new(640, 480, 0, 0, 128 + 8, 128 + 8);
-    let mut rec_plane = Plane::new(640, 480, 0, 0, 2 * 128 + 8, 2 * 128 + 8);
-
-    for rows in input_plane.as_region_mut().rows_iter_mut() {
-      for c in rows {
-        *c = T::cast_from(0);
-      }
-    }
-
-    for rows in rec_plane.as_region_mut().rows_iter_mut() {
-      for c in rows {
-        *c = T::cast_from((1 << bd) - 1);
-      }
-    }
-
-    (input_plane, rec_plane)
-  }
+  use rand::{Rng, SeedableRng};
+  use rand_chacha::ChaChaRng;
 
   /// Fill data for scaling of one (i.e. no scaling between blocks)
   fn scaling_one(scales: &mut [u32]) {
@@ -70,7 +29,7 @@ pub mod test {
 
   /// Fill data for scaling of one
   fn scaling_random(scales: &mut [u32]) {
-    let mut rng = rng();
+    let mut rng = ChaChaRng::seed_from_u64(7);
     for a in scales.iter_mut() {
       *a = rng.random_range(
         DistortionScale::from(0.5).0..DistortionScale::from(1.5).0,
@@ -108,6 +67,7 @@ pub mod test {
 
   #[test]
   fn weighted_sse_hbd_simd_random() {
+    weighted_sse_simd_tester(10, scaling_random, random_planes::<u16>);
     weighted_sse_simd_tester(12, scaling_random, random_planes::<u16>);
   }
 
@@ -171,24 +131,21 @@ pub mod test {
         CpuFeatureLevel::default(),
       );
 
-      let simd = get_weighted_sse(
-        &input_region,
-        &rec_region,
-        scaling,
-        SCALE_STRIDE,
-        block.width(),
-        block.height(),
-        bd,
-        CpuFeatureLevel::default(),
-      );
-
-      assert!(
-        simd == rust,
-        "Weighted SSE {}: Assembly doesn't match reference code. {} (asm) != {} (ref)",
-        block,
-        simd,
-        rust,
-      );
+      for &cpu in
+        &CpuFeatureLevel::all()[1..=CpuFeatureLevel::default().as_index()]
+      {
+        let simd = get_weighted_sse(
+          &input_region,
+          &rec_region,
+          scaling,
+          SCALE_STRIDE,
+          block.width(),
+          block.height(),
+          bd,
+          cpu,
+        );
+        assert_eq!(simd, rust, "Weighted SSE {block} {cpu:?}");
+      }
     }
   }
 }

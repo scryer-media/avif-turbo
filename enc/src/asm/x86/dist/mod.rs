@@ -14,8 +14,10 @@ use crate::dist::*;
 use crate::partition::BlockSize;
 use crate::tiling::*;
 use crate::util::*;
+use satd_sse4::{satd_hbd_sse4, satd_sse4};
 
 mod cdef_dist;
+mod satd_sse4;
 mod sse;
 
 type SatdFn = unsafe extern fn(
@@ -188,6 +190,26 @@ static SATD_FNS_SSE4_1: [Option<SatdFn>; DIST_FNS_LENGTH] = {
 
   out[BLOCK_4X4 as usize] = Some(rav1e_satd_4x4_sse4);
   out[BLOCK_8X8 as usize] = Some(rav1e_satd_8x8_ssse3);
+  out[BLOCK_16X16 as usize] = Some(satd_sse4::<16, 16>);
+  out[BLOCK_32X32 as usize] = Some(satd_sse4::<32, 32>);
+  out[BLOCK_64X64 as usize] = Some(satd_sse4::<64, 64>);
+  out[BLOCK_128X128 as usize] = Some(satd_sse4::<128, 128>);
+  out[BLOCK_4X8 as usize] = Some(satd_sse4::<4, 8>);
+  out[BLOCK_8X4 as usize] = Some(satd_sse4::<8, 4>);
+  out[BLOCK_8X16 as usize] = Some(satd_sse4::<8, 16>);
+  out[BLOCK_16X8 as usize] = Some(satd_sse4::<16, 8>);
+  out[BLOCK_16X32 as usize] = Some(satd_sse4::<16, 32>);
+  out[BLOCK_32X16 as usize] = Some(satd_sse4::<32, 16>);
+  out[BLOCK_32X64 as usize] = Some(satd_sse4::<32, 64>);
+  out[BLOCK_64X32 as usize] = Some(satd_sse4::<64, 32>);
+  out[BLOCK_64X128 as usize] = Some(satd_sse4::<64, 128>);
+  out[BLOCK_128X64 as usize] = Some(satd_sse4::<128, 64>);
+  out[BLOCK_4X16 as usize] = Some(satd_sse4::<4, 16>);
+  out[BLOCK_16X4 as usize] = Some(satd_sse4::<16, 4>);
+  out[BLOCK_8X32 as usize] = Some(satd_sse4::<8, 32>);
+  out[BLOCK_32X8 as usize] = Some(satd_sse4::<32, 8>);
+  out[BLOCK_16X64 as usize] = Some(satd_sse4::<16, 64>);
+  out[BLOCK_64X16 as usize] = Some(satd_sse4::<64, 16>);
 
   out
 };
@@ -231,6 +253,37 @@ cpu_function_lookup_table!(
   [SSSE3, SSE4_1, AVX2]
 );
 
+static SATD_HBD_FNS_SSE4_1: [Option<SatdHBDFn>; DIST_FNS_LENGTH] = {
+  let mut out: [Option<SatdHBDFn>; DIST_FNS_LENGTH] = [None; DIST_FNS_LENGTH];
+
+  use BlockSize::*;
+
+  out[BLOCK_4X4 as usize] = Some(satd_hbd_sse4::<4, 4>);
+  out[BLOCK_8X8 as usize] = Some(satd_hbd_sse4::<8, 8>);
+  out[BLOCK_16X16 as usize] = Some(satd_hbd_sse4::<16, 16>);
+  out[BLOCK_32X32 as usize] = Some(satd_hbd_sse4::<32, 32>);
+  out[BLOCK_64X64 as usize] = Some(satd_hbd_sse4::<64, 64>);
+  out[BLOCK_128X128 as usize] = Some(satd_hbd_sse4::<128, 128>);
+  out[BLOCK_4X8 as usize] = Some(satd_hbd_sse4::<4, 8>);
+  out[BLOCK_8X4 as usize] = Some(satd_hbd_sse4::<8, 4>);
+  out[BLOCK_8X16 as usize] = Some(satd_hbd_sse4::<8, 16>);
+  out[BLOCK_16X8 as usize] = Some(satd_hbd_sse4::<16, 8>);
+  out[BLOCK_16X32 as usize] = Some(satd_hbd_sse4::<16, 32>);
+  out[BLOCK_32X16 as usize] = Some(satd_hbd_sse4::<32, 16>);
+  out[BLOCK_32X64 as usize] = Some(satd_hbd_sse4::<32, 64>);
+  out[BLOCK_64X32 as usize] = Some(satd_hbd_sse4::<64, 32>);
+  out[BLOCK_64X128 as usize] = Some(satd_hbd_sse4::<64, 128>);
+  out[BLOCK_128X64 as usize] = Some(satd_hbd_sse4::<128, 64>);
+  out[BLOCK_4X16 as usize] = Some(satd_hbd_sse4::<4, 16>);
+  out[BLOCK_16X4 as usize] = Some(satd_hbd_sse4::<16, 4>);
+  out[BLOCK_8X32 as usize] = Some(satd_hbd_sse4::<8, 32>);
+  out[BLOCK_32X8 as usize] = Some(satd_hbd_sse4::<32, 8>);
+  out[BLOCK_16X64 as usize] = Some(satd_hbd_sse4::<16, 64>);
+  out[BLOCK_64X16 as usize] = Some(satd_hbd_sse4::<64, 16>);
+
+  out
+};
+
 static SATD_HBD_FNS_AVX2: [Option<SatdHBDFn>; DIST_FNS_LENGTH] = {
   let mut out: [Option<SatdHBDFn>; DIST_FNS_LENGTH] = [None; DIST_FNS_LENGTH];
 
@@ -267,148 +320,5 @@ static SATD_HBD_FNS_AVX2: [Option<SatdHBDFn>; DIST_FNS_LENGTH] = {
 cpu_function_lookup_table!(
   SATD_HBD_FNS: [[Option<SatdHBDFn>; DIST_FNS_LENGTH]],
   default: [None; DIST_FNS_LENGTH],
-  [AVX2]
+  [SSE4_1, AVX2]
 );
-
-#[cfg(test)]
-mod test {
-  use super::*;
-  use crate::frame::{AsRegion, Plane};
-  use rand::random;
-  use std::str::FromStr;
-
-  macro_rules! test_dist_fns {
-    ($(($W:expr, $H:expr)),*, $DIST_TY:ident, $BD:expr, $OPT:ident, $OPTLIT:tt) => {
-      $(
-        paste::item! {
-          #[test]
-          fn [<get_ $DIST_TY _ $W x $H _bd_ $BD _ $OPT>]() {
-            if CpuFeatureLevel::default() < CpuFeatureLevel::from_str($OPTLIT).unwrap() {
-              eprintln!("Ignoring {} test, not supported on this machine!", $OPTLIT);
-              return;
-            }
-
-            if $BD > 8 {
-              // dynamic allocation: test
-              let mut src = Plane::from_slice(&[0u16; $W * $H], $W);
-              // dynamic allocation: test
-              let mut dst = Plane::from_slice(&[0u16; $W * $H], $W);
-              for (s, d) in src.data.iter_mut().zip(dst.data.iter_mut()) {
-                *s = random::<u8>() as u16 * $BD / 8;
-                *d = random::<u8>() as u16 * $BD / 8;
-              }
-              let result = [<get_ $DIST_TY>](&src.as_region(), &dst.as_region(), $W, $H, $BD, CpuFeatureLevel::from_str($OPTLIT).unwrap());
-              let rust_result = [<get_ $DIST_TY>](&src.as_region(), &dst.as_region(), $W, $H, $BD, CpuFeatureLevel::RUST);
-
-              assert_eq!(rust_result, result);
-            } else {
-              // dynamic allocation: test
-              let mut src = Plane::from_slice(&[0u8; $W * $H], $W);
-              // dynamic allocation: test
-              let mut dst = Plane::from_slice(&[0u8; $W * $H], $W);
-              for (s, d) in src.data.iter_mut().zip(dst.data.iter_mut()) {
-                *s = random::<u8>();
-                *d = random::<u8>();
-              }
-              let result = [<get_ $DIST_TY>](&src.as_region(), &dst.as_region(), $W, $H, $BD, CpuFeatureLevel::from_str($OPTLIT).unwrap());
-              let rust_result = [<get_ $DIST_TY>](&src.as_region(), &dst.as_region(), $W, $H, $BD, CpuFeatureLevel::RUST);
-
-              assert_eq!(rust_result, result);
-            }
-          }
-        }
-      )*
-    }
-  }
-
-  test_dist_fns!((8, 8), satd, 8, ssse3, "ssse3");
-
-  test_dist_fns!((4, 4), satd, 8, sse4, "sse4.1");
-
-  test_dist_fns!(
-    (4, 4),
-    (8, 8),
-    (16, 16),
-    (32, 32),
-    (64, 64),
-    (128, 128),
-    (4, 8),
-    (8, 4),
-    (8, 16),
-    (16, 8),
-    (16, 32),
-    (32, 16),
-    (32, 64),
-    (64, 32),
-    (64, 128),
-    (128, 64),
-    (4, 16),
-    (16, 4),
-    (8, 32),
-    (32, 8),
-    (16, 64),
-    (64, 16),
-    satd,
-    8,
-    avx2,
-    "avx2"
-  );
-
-  test_dist_fns!(
-    (4, 4),
-    (8, 8),
-    (16, 16),
-    (32, 32),
-    (64, 64),
-    (128, 128),
-    (4, 8),
-    (8, 4),
-    (8, 16),
-    (16, 8),
-    (16, 32),
-    (32, 16),
-    (32, 64),
-    (64, 32),
-    (64, 128),
-    (128, 64),
-    (4, 16),
-    (16, 4),
-    (8, 32),
-    (32, 8),
-    (16, 64),
-    (64, 16),
-    satd,
-    10,
-    avx2,
-    "avx2"
-  );
-
-  test_dist_fns!(
-    (4, 4),
-    (8, 8),
-    (16, 16),
-    (32, 32),
-    (64, 64),
-    (128, 128),
-    (4, 8),
-    (8, 4),
-    (8, 16),
-    (16, 8),
-    (16, 32),
-    (32, 16),
-    (32, 64),
-    (64, 32),
-    (64, 128),
-    (128, 64),
-    (4, 16),
-    (16, 4),
-    (8, 32),
-    (32, 8),
-    (16, 64),
-    (64, 16),
-    satd,
-    12,
-    avx2,
-    "avx2"
-  );
-}
