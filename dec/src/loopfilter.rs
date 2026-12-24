@@ -97,14 +97,15 @@ fn loop_filter<BD: BitDepth>(
 
     for idx in 0..4 {
         let dst = dst + (idx * stridea);
-        let dst = |stride_index: isize| (dst + (strideb * stride_index)).index_mut::<BD>();
+        let dst = |stride_index: isize| dst + (strideb * stride_index);
 
-        let get_dst = |stride_index| (*dst(stride_index)).as_::<i32>();
+        // Other threads may read the samples that are only read here.
+        let get_dst = |stride_index| (*dst(stride_index).index::<BD>()).as_::<i32>();
         let set_dst = |stride_index, pixel: i32| {
-            *dst(stride_index) = pixel.as_::<BD::Pixel>();
+            *dst(stride_index).index_mut::<BD>() = pixel.as_::<BD::Pixel>();
         };
         let set_dst_clipped = |stride_index, pixel: i32| {
-            *dst(stride_index) = bd.iclip_pixel(pixel);
+            *dst(stride_index).index_mut::<BD>() = bd.iclip_pixel(pixel);
         };
 
         let mut p6 = 0;
@@ -466,5 +467,36 @@ impl Rav1dLoopFilterDSPContext {
 
     pub const fn new<BD: BitDepth>(flags: CpuFlags) -> Self {
         Self::default::<BD>().init::<BD>(flags)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::align::Align64;
+    use crate::bitdepth::BitDepth16;
+    use crate::picture::Rav1dPictureDataComponent;
+
+    /// The widest filter changes 6 samples on each side of the edge and reads a 7th,
+    /// which another thread may be reading.
+    #[test]
+    fn the_portable_filter_only_borrows_the_7th_sample_to_read_it() {
+        const STRIDE: usize = 64;
+        const EDGE: usize = 8;
+        let mut pixels = Align64([0u16; STRIDE * 16]);
+        for (y, row) in pixels.0.chunks_mut(STRIDE).enumerate() {
+            row.fill(if y < EDGE { 512 } else { 515 });
+        }
+        let picture = Rav1dPictureDataComponent::wrap_buf::<BitDepth16>(&mut pixels.0, STRIDE);
+        let row = |y: usize| picture.with_offset::<BitDepth16>() + y * STRIDE;
+        let above = row(EDGE - 7).slice::<BitDepth16>(STRIDE);
+        let below = row(EDGE + 6).slice::<BitDepth16>(STRIDE);
+        let bd = BitDepth16::new(0x3ff);
+        loop_filter(row(EDGE), 40, 10, 2, 1, STRIDE as isize, 16, bd);
+        assert_eq!((above[0], below[0]), (512, 515));
+        drop((above, below));
+        let column: [u16; 16] = std::array::from_fn(|y| *row(y).index::<BitDepth16>());
+        assert!(column[EDGE - 6..EDGE + 6].is_sorted());
+        assert!(column[EDGE - 1] > 512 && column[EDGE] < 515);
     }
 }
