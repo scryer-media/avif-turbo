@@ -183,7 +183,7 @@ impl Still<'_> {
         self.cicp
     }
 
-    /// The ICC profile, when the file has one.
+    /// The ICC profile, when the file has one that is not empty.
     pub fn icc_profile(&self) -> Option<&[u8]> {
         self.file.icc
     }
@@ -193,7 +193,8 @@ impl Still<'_> {
         self.file.exif.as_deref().and_then(exif_tiff)
     }
 
-    /// The XMP metadata, when the file has any that can be read.
+    /// The XMP metadata, when the file has any that can be read and is not
+    /// empty.
     pub fn xmp(&self) -> Option<&[u8]> {
         self.file.xmp.as_deref()
     }

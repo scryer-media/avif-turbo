@@ -106,6 +106,10 @@ changes that lower its memory use on still pictures), under `enc/`, and
   8x8 block takes two bytes.
 - `EncoderConfig::serial` codes the tiles of a picture on the calling thread
   without Rayon, and `StreamedEncoder::encode` takes the pool to code them on.
+- `EncodeOptions::with_exif` leaves an empty payload out. ravif 0.13.0, whose
+  `Encoder::with_exif` it stands in for, hands any payload it is given to its
+  container writer, an empty one too. The container writer here is not
+  ravif's.
 - The licence is `BSD-2-Clause AND BSD-3-Clause`. The still-picture encoder
   settings come from the ravif crate, whose `LICENSE-BSD-3-Clause` ships
   beside the BSD 2-Clause text.
@@ -172,6 +176,10 @@ changes that lower its memory use on still pictures), under `enc/`, and
 - `to_rgba` and `to_rgba16` on `Still` and `Picture` return the pixels in a
   buffer of their own. `layout` on both gives the chroma layout.
 - `Cicp::SRGB`, `Cicp::DISPLAY_P3`, `Cicp::BT2100_PQ` and `Cicp::BT2100_HLG`.
+- An empty Exif payload is left out of the file, as an empty ICC profile and
+  an empty XMP packet are. Files made with an empty Exif change: they had an
+  Exif item with nothing but its four-byte offset. When a file is read, an
+  empty ICC profile gives `None`, as Exif and XMP without a payload do.
 - `Malformed`, `Unsupported` and `Av1Error` implement `std::error::Error`,
   `PlanarFormat` has getters, `SamplesMut` has `len` and `is_empty`, slices
   convert to `Samples`, and the small value types implement `Hash`.

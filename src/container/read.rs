@@ -524,7 +524,7 @@ impl<'a> Meta<'a> {
             .iter()
             .any(|r| r.kind == PREM && r.from == primary && alpha.is_some());
 
-        // Metadata that is missing or damaged does not stop the picture.
+        // Metadata that is missing, empty or damaged does not stop the picture.
         let metadata = |wanted: &dyn Fn(&ItemInfo<'a>) -> bool| {
             self.references
                 .iter()
@@ -539,7 +539,7 @@ impl<'a> Meta<'a> {
             alpha,
             premultiplied,
             cicp: described.cicp,
-            icc: described.icc,
+            icc: described.icc.filter(|icc| !icc.is_empty()),
             transforms: described.transforms,
             exif,
             xmp,
@@ -724,7 +724,8 @@ impl<'a> Meta<'a> {
                     .and_then(|start| usize::try_from(start).ok())
                     .ok_or_else(out_of_bounds)?;
                 let from_start = source.get(start..).ok_or_else(out_of_bounds)?;
-                // A single extent without a length runs to the end.
+                // A single extent without a length, or with one of 0, runs to
+                // the end, whatever the item is (ISO/IEC 14496-12, 8.11.3).
                 let piece = if single && length == 0 {
                     from_start
                 } else {

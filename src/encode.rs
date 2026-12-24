@@ -124,9 +124,9 @@ impl<'a> EncodeOptions<'a> {
     }
 
     /// Attaches Exif metadata: a TIFF block, or an already framed HEIF Exif
-    /// item.
+    /// item. An empty one is left out.
     pub fn with_exif(mut self, exif: &'a [u8]) -> Self {
-        self.exif = Some(exif);
+        self.exif = Some(exif).filter(|exif| !exif.is_empty());
         self
     }
 

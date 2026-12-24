@@ -116,18 +116,20 @@ impl Picture {
         self.cicp
     }
 
-    /// The ICC profile, when the file has one.
+    /// The ICC profile, when the file has one that is not empty.
     pub fn icc_profile(&self) -> Option<&[u8]> {
         self.icc.as_deref()
     }
 
     /// The Exif metadata as a TIFF block, when the file has any that can be
-    /// read. Its orientation tag is not applied; the file's own rotation is.
+    /// read: `None` when it is empty or has no TIFF header. Its orientation tag
+    /// is not applied; the file's own rotation is.
     pub fn exif(&self) -> Option<&[u8]> {
         self.exif.as_deref()
     }
 
-    /// The XMP metadata, when the file has any that can be read.
+    /// The XMP metadata, when the file has any that can be read and is not
+    /// empty.
     pub fn xmp(&self) -> Option<&[u8]> {
         self.xmp.as_deref()
     }
