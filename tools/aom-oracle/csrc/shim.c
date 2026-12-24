@@ -24,7 +24,7 @@ typedef struct {
     uint32_t width;
     uint32_t height;
     uint32_t bit_depth;
-    /* 0: 4:0:0, 1: 4:2:0, 2: 4:4:4 */
+    /* 0: 4:0:0, 1: 4:2:0, 2: 4:4:4, 3: 4:2:2 */
     uint32_t layout;
     int32_t primaries;
     int32_t transfer;
@@ -35,6 +35,35 @@ typedef struct {
     int32_t cpu_used;
     uint32_t tile_columns_log2;
     uint32_t tile_rows_log2;
+    /* -1 keeps what libaom does by itself; 0 and up are the control's own
+     * numbers. */
+    int32_t lossless;
+    int32_t content;
+    int32_t palette;
+    int32_t intrabc;
+    int32_t filter_intra;
+    int32_t cfl;
+    int32_t cdef;
+    int32_t restoration;
+    int32_t superblock_size;
+    int32_t aq_mode;
+    int32_t deltaq_mode;
+    int32_t deltalf_mode;
+    int32_t chroma_deltaq;
+    int32_t qm;
+    int32_t cdf_update_mode;
+    int32_t tile_groups;
+    int32_t film_grain_test_vector;
+    /* 0 for none, else 9 to 16. */
+    uint32_t superres_denominator;
+    uint32_t full_header;
+    /* Encodes as a video, whose first pass looks at the picture. */
+    uint32_t two_passes;
+    /* In superblocks, at most 64 of each; none for tiles of one size. */
+    const int32_t *tile_widths;
+    const int32_t *tile_heights;
+    uint32_t tile_width_count;
+    uint32_t tile_height_count;
 } OracleInput;
 
 const char *aom_oracle_shim_version(void);
@@ -58,21 +87,27 @@ static int status_of(const aom_codec_err_t error) {
     }
 }
 
-/* Appends every packet the encoder has. */
-static int take_packets(aom_codec_ctx_t *const codec, uint8_t **const data,
-                        size_t *const size, int *const packets) {
+/* Appends every packet of a kind the encoder has. */
+static int take_packets(aom_codec_ctx_t *const codec,
+                        const enum aom_codec_cx_pkt_kind kind,
+                        uint8_t **const data, size_t *const size,
+                        int *const packets) {
     aom_codec_iter_t iter = NULL;
     const aom_codec_cx_pkt_t *packet;
     *packets = 0;
     while ((packet = aom_codec_get_cx_data(codec, &iter))) {
         *packets += 1;
-        if (packet->kind != AOM_CODEC_CX_FRAME_PKT || !packet->data.frame.sz)
-            continue;
-        const size_t length = packet->data.frame.sz;
+        if (packet->kind != kind) continue;
+        const int frame = kind == AOM_CODEC_CX_FRAME_PKT;
+        const void *const bytes =
+            frame ? packet->data.frame.buf : packet->data.twopass_stats.buf;
+        const size_t length =
+            frame ? packet->data.frame.sz : packet->data.twopass_stats.sz;
+        if (!length) continue;
         if (length > SIZE_MAX - *size) return ORACLE_NO_MEMORY;
         uint8_t *const grown = realloc(*data, *size + length);
         if (!grown) return ORACLE_NO_MEMORY;
-        memcpy(grown + *size, packet->data.frame.buf, length);
+        memcpy(grown + *size, bytes, length);
         *data = grown;
         *size += length;
     }
@@ -96,8 +131,68 @@ static int configure(aom_codec_ctx_t *const codec, const OracleInput *const in) 
     SET(AV1E_SET_MATRIX_COEFFICIENTS, in->matrix);
     SET(AV1E_SET_COLOR_RANGE,
         (int) (in->full_range ? AOM_CR_FULL_RANGE : AOM_CR_STUDIO_RANGE));
+#define SET_IF(control, type, value)                               \
+    do {                                                           \
+        if ((value) >= 0) SET(control, (type) (value));            \
+    } while (0)
+    SET_IF(AV1E_SET_LOSSLESS, unsigned, in->lossless);
+    SET_IF(AV1E_SET_TUNE_CONTENT, int, in->content);
+    SET_IF(AV1E_SET_ENABLE_PALETTE, int, in->palette);
+    SET_IF(AV1E_SET_ENABLE_INTRABC, int, in->intrabc);
+    SET_IF(AV1E_SET_ENABLE_FILTER_INTRA, int, in->filter_intra);
+    SET_IF(AV1E_SET_ENABLE_CFL_INTRA, int, in->cfl);
+    SET_IF(AV1E_SET_ENABLE_CDEF, unsigned, in->cdef);
+    SET_IF(AV1E_SET_ENABLE_RESTORATION, unsigned, in->restoration);
+    SET_IF(AV1E_SET_SUPERBLOCK_SIZE, unsigned, in->superblock_size);
+    SET_IF(AV1E_SET_AQ_MODE, unsigned, in->aq_mode);
+    SET_IF(AV1E_SET_DELTAQ_MODE, unsigned, in->deltaq_mode);
+    SET_IF(AV1E_SET_DELTALF_MODE, unsigned, in->deltalf_mode);
+    SET_IF(AV1E_SET_ENABLE_CHROMA_DELTAQ, unsigned, in->chroma_deltaq);
+    SET_IF(AV1E_SET_ENABLE_QM, unsigned, in->qm);
+    SET_IF(AV1E_SET_CDF_UPDATE_MODE, unsigned, in->cdf_update_mode);
+    SET_IF(AV1E_SET_NUM_TG, unsigned, in->tile_groups);
+    SET_IF(AV1E_SET_FILM_GRAIN_TEST_VECTOR, int, in->film_grain_test_vector);
+#undef SET_IF
 #undef SET
     return ORACLE_OK;
+}
+
+/* Encodes the picture and gives the packets of one kind. Unless it succeeds,
+ * `*data` is NULL. */
+static int run(const OracleInput *const in, const aom_codec_enc_cfg_t *config,
+               const aom_image_t *const image,
+               const enum aom_codec_cx_pkt_kind kind, uint8_t **const data,
+               size_t *const size) {
+    *data = NULL;
+    *size = 0;
+    aom_codec_ctx_t codec;
+    const aom_codec_err_t error =
+        aom_codec_enc_init(&codec, aom_codec_av1_cx(), config,
+                           in->bit_depth > 8 ? AOM_CODEC_USE_HIGHBITDEPTH : 0);
+    if (error != AOM_CODEC_OK) return status_of(error);
+
+    int packets = 0;
+    int status = configure(&codec, in);
+    if (status == ORACLE_OK)
+        status = status_of(aom_codec_encode(&codec, image, 0, 1, 0));
+    if (status == ORACLE_OK)
+        status = take_packets(&codec, kind, data, size, &packets);
+    /* Without a picture: that was the last one. */
+    do {
+        if (status == ORACLE_OK)
+            status = status_of(aom_codec_encode(&codec, NULL, 0, 1, 0));
+        if (status == ORACLE_OK)
+            status = take_packets(&codec, kind, data, size, &packets);
+    } while (status == ORACLE_OK && packets);
+    aom_codec_destroy(&codec);
+
+    if (status == ORACLE_OK && !*size) status = ORACLE_FAILED;
+    if (status != ORACLE_OK) {
+        free(*data);
+        *data = NULL;
+        *size = 0;
+    }
+    return status;
 }
 
 /* On success the caller frees `*data` with aom_oracle_shim_free(). Otherwise
@@ -109,24 +204,43 @@ int aom_oracle_shim_encode(const OracleInput *const in, uint8_t **const data,
 
     aom_codec_iface_t *const iface = aom_codec_av1_cx();
     aom_codec_enc_cfg_t config;
-    aom_codec_err_t error =
-        aom_codec_enc_config_default(iface, &config, AOM_USAGE_ALL_INTRA);
+    const aom_codec_err_t error = aom_codec_enc_config_default(
+        iface, &config,
+        in->two_passes ? AOM_USAGE_GOOD_QUALITY : AOM_USAGE_ALL_INTRA);
     if (error != AOM_CODEC_OK) return status_of(error);
 
     const int deep = in->bit_depth > 8;
     const int full_chroma = in->layout == 2;
+    const int wide_chroma = in->layout == 3;
     config.g_w = in->width;
     config.g_h = in->height;
     config.g_limit = 1; /* writes the still-picture sequence header */
     config.g_threads = in->threads;
-    config.g_profile = full_chroma;
+    config.g_profile = wide_chroma ? 2 : full_chroma;
     config.g_bit_depth = (aom_bit_depth_t) in->bit_depth;
     config.g_input_bit_depth = in->bit_depth;
     config.monochrome = in->layout == 0;
     config.rc_end_usage = AOM_Q;
+    config.full_still_picture_hdr = in->full_header;
+    if (in->superres_denominator) {
+        config.rc_superres_mode = AOM_SUPERRES_FIXED;
+        config.rc_superres_denominator = in->superres_denominator;
+        config.rc_superres_kf_denominator = in->superres_denominator;
+    }
+    if (in->tile_width_count > MAX_TILE_WIDTHS ||
+        in->tile_height_count > MAX_TILE_HEIGHTS)
+        return ORACLE_REFUSED;
+    config.tile_width_count = (int) in->tile_width_count;
+    config.tile_height_count = (int) in->tile_height_count;
+    for (uint32_t i = 0; i < in->tile_width_count; i++)
+        config.tile_widths[i] = in->tile_widths[i];
+    for (uint32_t i = 0; i < in->tile_height_count; i++)
+        config.tile_heights[i] = in->tile_heights[i];
 
     aom_image_t image;
-    aom_img_fmt_t format = full_chroma ? AOM_IMG_FMT_I444 : AOM_IMG_FMT_I420;
+    aom_img_fmt_t format = full_chroma   ? AOM_IMG_FMT_I444
+                           : wide_chroma ? AOM_IMG_FMT_I422
+                                         : AOM_IMG_FMT_I420;
     if (deep) format |= AOM_IMG_FMT_HIGHBITDEPTH;
     /* As aom_image.h describes, the address of a buffer that is given later;
      * nothing reads it before the planes are set. */
@@ -149,31 +263,19 @@ int aom_oracle_shim_encode(const OracleInput *const in, uint8_t **const data,
             (plane ? chroma_width : (int) in->width) * (deep ? 2 : 1);
     }
 
-    aom_codec_ctx_t codec;
-    error = aom_codec_enc_init(&codec, iface, &config,
-                               deep ? AOM_CODEC_USE_HIGHBITDEPTH : 0);
-    if (error != AOM_CODEC_OK) return status_of(error);
+    if (!in->two_passes)
+        return run(in, &config, &image, AOM_CODEC_CX_FRAME_PKT, data, size);
 
-    int packets = 0;
-    int status = configure(&codec, in);
-    if (status == ORACLE_OK)
-        status = status_of(aom_codec_encode(&codec, &image, 0, 1, 0));
-    if (status == ORACLE_OK)
-        status = take_packets(&codec, data, size, &packets);
-    /* Without a picture: that was the last one. */
-    do {
-        if (status == ORACLE_OK)
-            status = status_of(aom_codec_encode(&codec, NULL, 0, 1, 0));
-        if (status == ORACLE_OK)
-            status = take_packets(&codec, data, size, &packets);
-    } while (status == ORACLE_OK && packets);
-    aom_codec_destroy(&codec);
-
-    if (status == ORACLE_OK && !*size) status = ORACLE_FAILED;
-    if (status != ORACLE_OK) {
-        free(*data);
-        *data = NULL;
-        *size = 0;
-    }
+    uint8_t *stats;
+    size_t stats_size;
+    config.g_pass = AOM_RC_FIRST_PASS;
+    int status =
+        run(in, &config, &image, AOM_CODEC_STATS_PKT, &stats, &stats_size);
+    if (status != ORACLE_OK) return status;
+    config.g_pass = AOM_RC_LAST_PASS;
+    config.rc_twopass_stats_in.buf = stats;
+    config.rc_twopass_stats_in.sz = stats_size;
+    status = run(in, &config, &image, AOM_CODEC_CX_FRAME_PKT, data, size);
+    free(stats);
     return status;
 }

@@ -36,13 +36,18 @@ fn main() {
     }
     let checkout = PathBuf::from(checkout);
     check_commit(&checkout, commit);
-    let library = build_library(&checkout);
+    let inspect = env::var_os("CARGO_FEATURE_INSPECT").is_some();
+    let (build, library) = build_library(&checkout, inspect);
 
-    cc::Build::new()
-        .file("csrc/shim.c")
-        .include(&checkout)
-        .warnings(true)
-        .compile("aom_oracle_shim");
+    let mut shim = cc::Build::new();
+    shim.file("csrc/shim.c").include(&checkout).warnings(true);
+    if inspect {
+        // It reads the decoder's own structures, whose headers need the ones
+        // the build generates.
+        shim.file("csrc/inspect.c").include(&build);
+        println!("cargo::rustc-cfg=libaom_inspect");
+    }
+    shim.compile("aom_oracle_shim");
     // After the shim, which calls it.
     println!("cargo::rustc-link-search=native={}", library.display());
     println!("cargo::rustc-link-lib=static=aom");
@@ -93,8 +98,9 @@ fn check_commit(checkout: &Path, commit: &str) {
     );
 }
 
-/// Builds the static library and gives the directory it is in.
-fn build_library(checkout: &Path) -> PathBuf {
+/// Builds the static library, with the decoder and its inspection when
+/// `inspect` is set. Gives the build directory and the one the library is in.
+fn build_library(checkout: &Path, inspect: bool) -> (PathBuf, PathBuf) {
     let build = PathBuf::from(env::var_os("OUT_DIR").expect("set by cargo")).join("libaom");
     let mut configure = Command::new("cmake");
     configure.arg("-S").arg(checkout).arg("-B").arg(&build);
@@ -107,7 +113,6 @@ fn build_library(checkout: &Path) -> PathBuf {
         "-DBUILD_SHARED_LIBS=0",
         "-DCONFIG_PIC=1",
         "-DCONFIG_AV1_ENCODER=1",
-        "-DCONFIG_AV1_DECODER=0",
         // Only the resizing of video uses libyuv, and it needs a C++ runtime.
         "-DCONFIG_LIBYUV=0",
         "-DCONFIG_WEBM_IO=0",
@@ -119,6 +124,9 @@ fn build_library(checkout: &Path) -> PathBuf {
         "-DENABLE_TESTS=0",
         "-DENABLE_TOOLS=0",
     ]);
+    let inspect = u8::from(inspect);
+    configure.arg(format!("-DCONFIG_AV1_DECODER={inspect}"));
+    configure.arg(format!("-DCONFIG_INSPECTION={inspect}"));
     if env::var("CARGO_CFG_TARGET_OS").is_ok_and(|target| target == "macos") {
         // What rustc links for; the default is the version of the SDK.
         let version = env::var("MACOSX_DEPLOYMENT_TARGET").unwrap_or("11.0".into());
@@ -138,7 +146,12 @@ fn build_library(checkout: &Path) -> PathBuf {
 
     // Visual Studio puts the library in a directory of its own.
     let release = build.join("Release");
-    if release.is_dir() { release } else { build }
+    let library = if release.is_dir() {
+        release
+    } else {
+        build.clone()
+    };
+    (build, library)
 }
 
 fn run(command: &mut Command) {

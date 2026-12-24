@@ -1,8 +1,8 @@
 //! What the encoder writes, read back with dav1d.
 
 use aom_oracle::{
-    BUILT, COMMIT, Color, Error, Layout, Options, Picture, Samples, VERSION, encode,
-    library_version,
+    BUILT, COMMIT, Color, Error, Layout, Options, Picture, Samples, Tools, VERSION, encode,
+    encode_with, library_version,
 };
 
 const WIDTH: u32 = 75;
@@ -13,6 +13,7 @@ fn planes(layout: Layout, max: u32) -> Vec<Vec<u16>> {
     let chroma = match layout {
         Layout::I400 => vec![],
         Layout::I420 => vec![(WIDTH.div_ceil(2), HEIGHT.div_ceil(2)); 2],
+        Layout::I422 => vec![(WIDTH.div_ceil(2), HEIGHT); 2],
         Layout::I444 => vec![(WIDTH, HEIGHT); 2],
     };
     [(WIDTH, HEIGHT)]
@@ -63,6 +64,7 @@ fn writes_stills_dav1d_reads_back() {
     let layouts = [
         (Layout::I400, dav1d_oracle::Layout::I400),
         (Layout::I420, dav1d_oracle::Layout::I420),
+        (Layout::I422, dav1d_oracle::Layout::I422),
         (Layout::I444, dav1d_oracle::Layout::I444),
     ];
     for bit_depth in [8, 10] {
@@ -202,5 +204,46 @@ fn names_the_libaom_it_builds() {
     assert_eq!(library_version().is_some(), BUILT);
     if let Some(version) = library_version() {
         assert!(version.contains(VERSION), "the library says {version}");
+    }
+}
+
+#[test]
+fn refuses_tools_out_of_range() {
+    let grey: [&[u8]; 1] = [&[0; 6]];
+    let picture = Picture {
+        width: 3,
+        height: 2,
+        layout: Layout::I400,
+        samples: Samples::Eight(&grey),
+        color: Color::default(),
+    };
+    for tools in [
+        Tools {
+            superres_denominator: Some(8),
+            ..Tools::default()
+        },
+        Tools {
+            superres_denominator: Some(17),
+            ..Tools::default()
+        },
+        Tools {
+            film_grain: Some(17),
+            ..Tools::default()
+        },
+        Tools {
+            tile_groups: Some(0),
+            ..Tools::default()
+        },
+        Tools {
+            tile_widths: &[1, 0],
+            ..Tools::default()
+        },
+        Tools {
+            tile_heights: &[1; 65],
+            ..Tools::default()
+        },
+    ] {
+        let refused = encode_with(&picture, &Options::default(), &tools);
+        assert_eq!(refused, Err(Error::Options), "{tools:?}");
     }
 }
