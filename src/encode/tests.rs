@@ -535,7 +535,7 @@ fn sequence_headers_describe_the_picture() {
 }
 
 /// Each speed's filter choices show in the sequence header: above quality
-/// 55, CDEF runs up to speed 9 and loop restoration up to speed 8; at 55
+/// 55, CDEF runs up to speed 9 and loop restoration up to speed 6; at 55
 /// or below neither runs. A side under 32 pixels turns both off.
 #[test]
 fn speed_and_quality_choose_the_loop_filters() {
@@ -543,7 +543,8 @@ fn speed_and_quality_choose_the_loop_filters() {
     let rgba = test_card(w, h, 2);
     let cases = [
         // (speed, quality, CDEF, loop restoration)
-        (8, 85, true, true),
+        (6, 85, true, true),
+        (7, 85, true, false),
         (9, 85, true, false),
         (10, 85, false, false),
         (4, 40, false, false),
@@ -559,7 +560,7 @@ fn speed_and_quality_choose_the_loop_filters() {
         );
     }
     let small = test_card(31, 48, 2);
-    let file = pool(1).install(|| encode(&small, 31, 48, 8, 85, None).unwrap());
+    let file = pool(1).install(|| encode(&small, 31, 48, 6, 85, None).unwrap());
     let seq = sequence(&item_bytes(&file, COLOR_ID));
     assert_eq!((seq.cdef, seq.restoration), (false, false));
 }
@@ -757,7 +758,7 @@ fn speeds_use_these_settings() {
             [
                 "true",
                 "true",
-                "true",
+                "false",
                 "false",
                 "Reduced",
                 "Simple",
