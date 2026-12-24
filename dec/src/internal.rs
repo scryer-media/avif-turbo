@@ -338,6 +338,8 @@ pub(crate) struct Rav1dFrameData<'a> {
     pub resize_step: [c_int; 2],  /* y, uv */
     pub resize_start: [c_int; 2], /* y, uv */
 
+    /// The tiles that are being decoded: all of the frame,
+    /// or those of one tile row when one thread decodes them.
     pub ts: Vec<Rav1dTileState<'a>>,
     pub dsp: &'static Rav1dBitDepthDSPContext,
 

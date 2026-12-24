@@ -23,7 +23,8 @@ use crate::headers::{
 };
 use crate::internal::{
     Rav1dBitDepthDSPContext, Rav1dContext, Rav1dFrameContextLf, Rav1dFrameData, Rav1dState,
-    Rav1dTaskContext, Rav1dTileState, Rav1dTileStateContext, ScratchPal, TileStateRef,
+    Rav1dTaskContext, Rav1dTileGroup, Rav1dTileState, Rav1dTileStateContext, ScratchPal,
+    TileStateRef,
 };
 use crate::intops::{clip, clip_u8};
 use crate::intra_edge::{EdgeFlags, EdgeIndex, IntraEdges};
@@ -1466,6 +1467,10 @@ fn setup_tile<'a>(
     ts_c.cdf = in_cdf.clone();
     ts.last_qidx = frame_hdr.quant.yac.into();
     ts.last_delta_lf = Default::default();
+    // The state may have been that of another tile.
+    ts.dq = TileStateRef::Frame.into();
+    ts.lflvl = TileStateRef::Frame.into();
+    *ts.lr_ref.get_mut().unwrap() = Default::default();
 
     ts_c.msac = MsacContext::new(data, frame_hdr.disable_cdf_update, &c.dsp.msac);
 
@@ -1800,8 +1805,14 @@ fn rav1d_decode_frame_init(c: &Rav1dContext, f: &mut Rav1dFrameData) -> Rav1dRes
         }
     }
 
-    let n_ts = frame_hdr.tiling.cols as c_int * frame_hdr.tiling.rows as c_int;
-    try_resize_with(&mut f.ts, n_ts as usize, Default::default)?;
+    // One thread takes the tiles of a tile row in turn, one superblock row after the
+    // other, and starts the next tile row when they are done.
+    let n_ts = if n_tile_threads(c, &frame_hdr.tiling) == 1 {
+        frame_hdr.tiling.cols.into()
+    } else {
+        frame_hdr.tiling.cols as usize * frame_hdr.tiling.rows as usize
+    };
+    try_resize_with(&mut f.ts, n_ts, Default::default)?;
 
     let a_sz = f.sb128w * frame_hdr.tiling.rows as c_int;
     try_resize_with(&mut f.a, a_sz as usize, Default::default)?;
@@ -1908,24 +1919,23 @@ fn rav1d_decode_frame_init(c: &Rav1dContext, f: &mut Rav1dFrameData) -> Rav1dRes
     Ok(())
 }
 
-fn rav1d_decode_frame_init_cdf(c: &Rav1dContext, f: &mut Rav1dFrameData) -> Rav1dResult {
-    let frame_hdr = &**f.frame_hdr.as_ref().unwrap();
-    let in_cdf = &CdfContext::new(frame_hdr.quant.yac);
-
-    let tiling = &frame_hdr.tiling;
-
+/// The data of each tile of a frame.
+fn split_tiles<'a>(
+    tiling: &Rav1dFrameHeaderTiling,
+    groups: &[Rav1dTileGroup<'a>],
+) -> Rav1dResult<Vec<Data<'a>>> {
     let n_bytes = tiling.n_bytes.try_into().unwrap();
-    let cols = tiling.cols.try_into().unwrap();
+    let n_tiles = tiling.cols as usize * tiling.rows as usize;
+    let mut tiles = Vec::new();
+    tiles.try_reserve_exact(n_tiles)?;
 
     // parse individual tiles per tile group
-    let mut tile_row = 0;
-    let mut tile_col = 0;
-    for tile in &f.tiles {
-        let start = tile.hdr.start.try_into().unwrap();
-        let end: usize = tile.hdr.end.try_into().unwrap();
+    for group in groups {
+        let start: usize = group.hdr.start.try_into().unwrap();
+        let end = group.hdr.end.try_into().unwrap();
 
-        let mut data = tile.data.clone();
-        for (j, ts) in f.ts[..end + 1].iter_mut().enumerate().skip(start) {
+        let mut data = group.data.clone();
+        for j in start..=end {
             let tile_sz = if j == end {
                 data.len()
             } else {
@@ -1947,34 +1957,47 @@ fn rav1d_decode_frame_init_cdf(c: &Rav1dContext, f: &mut Rav1dFrameData) -> Rav1
             };
 
             let (cur_data, rest_data) = data.split_at(tile_sz);
-            setup_tile(
-                c,
-                ts,
-                &**f.seq_hdr.as_ref().unwrap(),
-                frame_hdr,
-                f.sb_shift,
-                &f.cur,
-                f.bw,
-                f.bh,
-                f.sr_sb128w,
-                f.sb128w,
-                &mut f.lf,
-                in_cdf,
-                cur_data,
-                tile_row,
-                tile_col,
-            );
-            tile_col += 1;
-
-            if tile_col == cols {
-                tile_col = 0;
-                tile_row += 1;
-            }
+            tiles.push(cur_data);
             data = rest_data;
         }
     }
 
-    Ok(())
+    if tiles.len() != n_tiles {
+        return Err(Rav1dError::InvalidArgument);
+    }
+    Ok(tiles)
+}
+
+/// Makes [`Rav1dFrameData::ts`] the state before the first block of `tiles`,
+/// which are in order and start with the first tile of row `tile_row`.
+fn start_tiles<'a>(
+    c: &Rav1dContext,
+    f: &mut Rav1dFrameData<'a>,
+    in_cdf: &CdfContext,
+    tiles: &[Data<'a>],
+    tile_row: usize,
+) {
+    let frame_hdr = &**f.frame_hdr.as_ref().unwrap();
+    let cols = frame_hdr.tiling.cols as usize;
+    for (i, (ts, data)) in f.ts.iter_mut().zip(tiles).enumerate() {
+        setup_tile(
+            c,
+            ts,
+            f.seq_hdr.as_ref().unwrap(),
+            frame_hdr,
+            f.sb_shift,
+            &f.cur,
+            f.bw,
+            f.bh,
+            f.sr_sb128w,
+            f.sb128w,
+            &mut f.lf,
+            in_cdf,
+            data.clone(),
+            tile_row + i / cols,
+            i % cols,
+        );
+    }
 }
 
 /// Decodes one tile after the other until none is left or one is broken.
@@ -2046,6 +2069,9 @@ fn rav1d_decode_frame_main(
     f: &mut Rav1dFrameData,
     mut sink: Option<&mut RowSink<'_>>,
 ) -> Rav1dResult {
+    let tiles = split_tiles(&f.frame_hdr().tiling, &f.tiles)?;
+    let in_cdf = &CdfContext::new(f.frame_hdr().quant.yac);
+
     for ctx in &mut f.a {
         reset_context(ctx);
     }
@@ -2061,6 +2087,7 @@ fn rav1d_decode_frame_main(
         // The tiles do not need the filtered samples:
         // `f.ipred_edge` holds the unfiltered ones that intra prediction reads,
         // and a frame that uses intra block copy has no filters.
+        start_tiles(c, f, in_cdf, &tiles, 0);
         decode_tiles_on_threads(c, t, f, n_threads)?;
         for sby in 0..f.sbh {
             (bd_fn.filter_sbrow)(f, t, sby);
@@ -2071,14 +2098,15 @@ fn rav1d_decode_frame_main(
     // no threading - we explicitly interleave tile/sbrow decoding
     // and post-filtering, so that the full process runs in-line
     let [rows, cols] = [tiling.rows, tiling.cols].map(usize::from);
-    for tile_row in 0..rows {
+    for (tile_row, tiles) in tiles.chunks_exact(cols).enumerate().take(rows) {
+        start_tiles(c, f, in_cdf, tiles, tile_row);
         let sby_start = tiling.row_start_sb[tile_row] as c_int;
         let sby_end = cmp::min(tiling.row_start_sb[tile_row + 1] as c_int, f.sbh);
         for sby in sby_start..sby_end {
             f.begin_sbrow(sby);
             t.b.y = sby << f.sb_shift;
             for col in 0..cols {
-                t.ts = tile_row * cols + col;
+                t.ts = col;
                 rav1d_decode_tile_sbrow(c, t, f).map_err(|()| Rav1dError::InvalidArgument)?;
             }
             // loopfilter + cdef + restoration
@@ -2108,7 +2136,6 @@ fn rav1d_decode_frame(
     sink: Option<&mut RowSink<'_>>,
 ) -> Rav1dResult {
     rav1d_decode_frame_init(c, f)?;
-    rav1d_decode_frame_init_cdf(c, f)?;
     rav1d_decode_frame_main(c, t, f, sink)
 }
 
