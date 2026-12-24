@@ -133,8 +133,7 @@ impl Feed {
     }
 }
 
-/// How to encode. Decoding has no settings: `dav1fe` decodes on one thread, and
-/// so does its reference here.
+/// How to encode. Of these, decoding takes only the threads.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Settings {
     pub threads: u16,
@@ -337,9 +336,11 @@ pub fn run(
                 .map(done)
                 .map_err(Error::Libaom)
         }
-        (Implementation::Dav1fe, Operation::Decode) => decode(&input.bytes).map(Done::Decoded),
+        (Implementation::Dav1fe, Operation::Decode) => {
+            decode(&input.bytes, settings.threads).map(Done::Decoded)
+        }
         (Implementation::Dav1d, Operation::Decode) => {
-            decode_with_dav1d(&input.bytes).map(Done::Decoded)
+            decode_with_dav1d(&input.bytes, settings.threads).map(Done::Decoded)
         }
         (Implementation::Dav1d, Operation::Encode)
         | (Implementation::Libaom, Operation::Decode) => {
@@ -385,8 +386,10 @@ fn pool(settings: &Settings) -> Result<rayon::ThreadPool, Error> {
         .map_err(|_| Error::Threads)
 }
 
-fn decode(file: &[u8]) -> Result<Input, Error> {
-    let picture = dav1fe::read(file, dav1fe::MAX_PIXELS).map_err(Error::Decode)?;
+fn decode(file: &[u8], threads: u16) -> Result<Input, Error> {
+    let picture = dav1fe::read(file, dav1fe::MAX_PIXELS)
+        .map_err(Error::Decode)?
+        .with_threads(threads);
     let mut bytes = vec![0; picture.rgba_len()];
     picture
         .write_rgba(&mut bytes, AlphaOutput::Straight)
@@ -398,18 +401,18 @@ fn decode(file: &[u8]) -> Result<Input, Error> {
     })
 }
 
-fn decode_with_dav1d(file: &[u8]) -> Result<Input, Error> {
+fn decode_with_dav1d(file: &[u8], threads: u16) -> Result<Input, Error> {
     let av1 = avif::read(file).map_err(Error::Container)?;
-    render_av1(&av1).map(|rendered| rendered.image)
+    render_av1(&av1, threads).map(|rendered| rendered.image)
 }
 
 /// Decodes what an encoder wrote to RGBA, always with dav1d.
 pub fn render(encoded: &Encoded) -> Result<Rendered, Error> {
-    render_av1(encoded.av1()?.as_ref())
+    render_av1(encoded.av1()?.as_ref(), 1)
 }
 
-fn render_av1(av1: &Av1) -> Result<Rendered, Error> {
-    let (picture, bytes) = color::decode(av1)?;
+fn render_av1(av1: &Av1, threads: u16) -> Result<Rendered, Error> {
+    let (picture, bytes) = color::decode(av1, threads)?;
     Ok(Rendered {
         image: Input {
             // An AV1 frame has at most 65,536 pixels on a side.
@@ -421,22 +424,25 @@ fn render_av1(av1: &Av1) -> Result<Rendered, Error> {
     })
 }
 
-/// Decodes a file with both decoders and compares every pixel.
+/// Decodes a file with both decoders and compares every pixel, for `dav1fe` on
+/// one thread and on several.
 pub fn verify(file: &[u8]) -> Result<(), Error> {
-    let expected = decode_with_dav1d(file)?;
-    let image = decode(file)?;
-    if (image.width, image.height) != (expected.width, expected.height) {
-        return Err(Error::DifferentSize);
+    let expected = decode_with_dav1d(file, 1)?;
+    for threads in [1, 2, 4, 8] {
+        let image = decode(file, threads)?;
+        if (image.width, image.height) != (expected.width, expected.height) {
+            return Err(Error::DifferentSize);
+        }
+        if image.bytes != expected.bytes {
+            let row_bytes = image.width as usize * 4;
+            let rows = image.bytes.chunks(row_bytes);
+            let row = rows
+                .zip(expected.bytes.chunks(row_bytes))
+                .position(|(row, expected)| row != expected);
+            return Err(row.map_or(Error::DifferentSize, |row| Error::DifferentPixels { row }));
+        }
     }
-    if image.bytes == expected.bytes {
-        return Ok(());
-    }
-    let row_bytes = image.width as usize * 4;
-    let rows = image.bytes.chunks(row_bytes);
-    let row = rows
-        .zip(expected.bytes.chunks(row_bytes))
-        .position(|(row, expected)| row != expected);
-    Err(row.map_or(Error::DifferentSize, |row| Error::DifferentPixels { row }))
+    Ok(())
 }
 
 #[cfg(test)]
@@ -574,6 +580,6 @@ mod tests {
             verify(&file),
             Err(Error::Dav1d(dav1d_oracle::Error::Invalid))
         );
-        assert!(decode(&file).is_err());
+        assert!(decode(&file, 1).is_err());
     }
 }

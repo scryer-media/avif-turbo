@@ -43,8 +43,8 @@
 //! ratio is what the reference takes divided by what this repository's codec
 //! takes: above 1, this codec is better.
 //!
-//! `compare decode` also decodes each file with both and fails when a pixel
-//! differs. Its reference is `dav1d-c`, dav1d built without assembly, whose times
+//! `compare decode` also decodes each file with both, this repository's decoder
+//! on 1, 2, 4 and 8 threads, and fails when a pixel differs. Its reference is `dav1d-c`, dav1d built without assembly, whose times
 //! say nothing about dav1d as shipped. Built with `--features dav1d-asm` it is
 //! `dav1d-asm`, with assembly. The conversion of its planes to RGBA is this
 //! program's. It takes files of the format this repository's encoder writes.

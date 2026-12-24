@@ -18,12 +18,12 @@ avif-bench curve-compare A.json B.json
                (default 5)
   --json PATH  also write the figures of every run to PATH, which has to be
                outside this repository
-
-encode; decoding takes one thread:
-
   --threads A,B,...
-               threads each encoder may use, 1 to 256 (default 1); each number
+               threads each codec may use, 1 to 256 (default 1); each number
                gives a table of its own
+
+encode:
+
   --speed S    encoder speed, 1 (slowest) to 10 (default 6)
   --quality Q  encoder quality, 1 to 100 (default 80)
   --feed NAME  how this repository's encoder gets the picture: owned (default),
@@ -117,7 +117,7 @@ impl Options {
             // The bounds make the narrowing conversions exact.
             match arg.as_str() {
                 "--runs" => options.runs = number(1, 10_000)?,
-                "--threads" if encode => {
+                "--threads" => {
                     let list = args.next().ok_or("--threads takes a value")?;
                     options.threads = threads(&list)?;
                     options.settings.threads = options.threads[0];
@@ -228,7 +228,11 @@ mod tests {
             let line = format!("encode --threads {wrong} a.png");
             assert!(threads(&line).is_err());
         }
-        assert!(threads("decode --threads 2 a.avif").is_err());
+        assert_eq!(threads("decode --threads 2 a.avif"), Ok((vec![2], 2)));
+        assert_eq!(
+            threads("compare decode --threads 1,8 a.avif"),
+            Ok((vec![1, 8], 1))
+        );
     }
 
     #[test]

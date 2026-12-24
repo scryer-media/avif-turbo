@@ -68,14 +68,17 @@ fn row(picture: &Picture, plane: usize, y: usize) -> Result<&[u8], Error> {
     plane.row(y).ok_or(Error::NotConverted)
 }
 
-/// On one thread, as `dav1fe` decodes.
-fn decode_av1(obus: &[u8]) -> Result<Picture, Error> {
-    dav1d_oracle::decode(obus, &Options::default()).map_err(Error::Dav1d)
+fn decode_av1(obus: &[u8], threads: u16) -> Result<Picture, Error> {
+    let options = Options {
+        threads,
+        ..Options::default()
+    };
+    dav1d_oracle::decode(obus, &options).map_err(Error::Dav1d)
 }
 
 /// An encoded image as RGBA with 8 bits a channel, and the picture it is from.
-pub fn decode(encoded: &Av1) -> Result<(Picture, Vec<u8>), Error> {
-    let color = decode_av1(&encoded.color)?;
+pub fn decode(encoded: &Av1, threads: u16) -> Result<(Picture, Vec<u8>), Error> {
+    let color = decode_av1(&encoded.color, threads)?;
     let description = color.color();
     if color.layout() != Layout::I444
         || !description.full_range
@@ -84,7 +87,11 @@ pub fn decode(encoded: &Av1) -> Result<(Picture, Vec<u8>), Error> {
     {
         return Err(Error::NotConverted);
     }
-    let alpha = encoded.alpha.as_deref().map(decode_av1).transpose()?;
+    let alpha = encoded
+        .alpha
+        .as_deref()
+        .map(|alpha| decode_av1(alpha, threads))
+        .transpose()?;
     if let Some(alpha) = &alpha
         && ((alpha.width(), alpha.height()) != (color.width(), color.height())
             || !alpha.color().full_range)
