@@ -131,6 +131,29 @@ fn alpha_error(source: &[u8], decoded: &[u8]) -> (u8, f64) {
     )
 }
 
+/// Strokes with soft edges over a transparent field, as a logo has.
+fn strokes(width: u32, height: u32) -> Vec<u8> {
+    let mut rgba = test_card(width, height, 7);
+    for (at, pixel) in (0..).zip(rgba.as_chunks_mut::<4>().0) {
+        let (x, y) = (at % width, at / width);
+        let upright = ((x % 40) as f32 - 20. + (y as f32 / 9.).sin() * 6.).abs();
+        let level = ((y % 56) as f32 - 28.).abs();
+        pixel[3] = ((5. - upright.min(level)) * 110.).clamp(0., 255.) as u8;
+    }
+    rgba
+}
+
+#[test]
+fn a_mask_is_never_far_off_at_any_speed() {
+    let (w, h) = (500, 300);
+    let rgba = strokes(w, h);
+    for speed in 3..=10 {
+        let file = pool(1).install(|| encode(&rgba, w, h, speed, 85, None).unwrap());
+        let (most, _) = alpha_error(&rgba, &decode(&file).rgba);
+        assert!(most <= 24, "alpha off by up to {most} at speed {speed}");
+    }
+}
+
 /// Reads bits most significant first, as AV1 headers are written.
 struct Bits<'a> {
     data: &'a [u8],

@@ -4,7 +4,7 @@ use rav1e::prelude::*;
 
 use super::{
     screening::{SPLIT_PIXELS, screening},
-    still::Format,
+    still::{Format, StillRole},
 };
 
 /// The most pixels of a thumbnail, which speed 8 searches as speed 7 searches
@@ -41,7 +41,13 @@ pub(super) fn settings(speed: u8) -> Option<DirectSettings> {
 
 /// `settings`, which are those of `speed` for any size, for a picture of so
 /// many pixels.
+///
+/// A mask is decided at speed 10 as at speed 9: a large block across the edge
+/// of a shape leaves single samples far off, however fine its quantizer.
 pub(super) fn for_size(settings: &mut SpeedSettings, speed: u8, pixels: usize, format: Format) {
+    if speed == 10 && matches!(format.role, StillRole::AlphaPlane) {
+        settings.direct = self::settings(9);
+    }
     if speed != 8 || pixels > THUMBNAIL_PIXELS {
         return;
     }

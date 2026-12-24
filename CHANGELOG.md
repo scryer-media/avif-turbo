@@ -137,6 +137,8 @@ changes that lower its memory use on still pictures), under `enc/`, and
 - Every speed weights the quantizer with quantization matrices and fits it to
   the texture of the picture, so that a quality number gives about the same
   SSIMULACRA 2 score as before in a smaller file. Alpha is not weighted.
+- A mask has a finer quantizer than its picture at speeds 3 to 10, which
+  bounds the error at the edges of a logo.
 - `Still::with_threads`: decode on several threads. `Still::write_rgba` and
   `Still::write_rgba16` decode the stills of a grid at the same time.
 - Fixed: 10 and 12-bit pictures that use intra block copy with subsampled
