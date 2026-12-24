@@ -63,6 +63,8 @@
 compile_error!("No bitdepths enabled. Enable one or more of the following features: `bitdepth_8`, `bitdepth_16`");
 
 mod align;
+#[cfg(debug_assertions)]
+mod asm_borrows;
 mod attributes;
 mod bitdepth;
 mod cdef;

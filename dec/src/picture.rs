@@ -193,6 +193,12 @@ impl Rav1dPictureDataComponent {
         dst.clone_from_slice(src);
     }
 
+    /// For borrows that give no access.
+    #[cfg(debug_assertions)]
+    pub(crate) fn samples(&self) -> &DisjointMut<Rav1dPictureDataComponentInner> {
+        &self.0
+    }
+
     #[inline] // Inline to see bounds checks in order to potentially elide them.
     #[cfg_attr(debug_assertions, track_caller)]
     pub fn index<'a, BD: BitDepth>(

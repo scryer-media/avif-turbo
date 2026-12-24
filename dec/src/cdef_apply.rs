@@ -297,7 +297,8 @@ pub(crate) fn rav1d_cdef_brow<'a, BD: BitDepth>(
                         if y_pri_lvl != 0 {
                             let adj_y_pri_lvl = adjust_strength(y_pri_lvl, variance);
                             if adj_y_pri_lvl != 0 || y_sec_lvl != 0 {
-                                f.dsp.cdef.fb[0].call::<BD>(
+                                f.dsp.cdef.filter::<BD>(
+                                    0,
                                     bptrs[0],
                                     &lr_bak[bit as usize][0],
                                     top,
@@ -311,7 +312,8 @@ pub(crate) fn rav1d_cdef_brow<'a, BD: BitDepth>(
                                 );
                             }
                         } else if y_sec_lvl != 0 {
-                            f.dsp.cdef.fb[0].call::<BD>(
+                            f.dsp.cdef.filter::<BD>(
+                                0,
                                 bptrs[0],
                                 &lr_bak[bit as usize][0],
                                 top,
@@ -340,7 +342,8 @@ pub(crate) fn rav1d_cdef_brow<'a, BD: BitDepth>(
                                 } + (bx * 4 >> ss_hor) as isize;
                                 let bot = bottom(pl, bx as usize * 4 >> ss_hor, bptrs[pl]);
 
-                                f.dsp.cdef.fb[uv_idx as usize].call::<BD>(
+                                f.dsp.cdef.filter::<BD>(
+                                    uv_idx as usize,
                                     bptrs[pl],
                                     &lr_bak[bit as usize][pl],
                                     top,

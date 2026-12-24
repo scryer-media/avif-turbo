@@ -6,6 +6,8 @@ use std::ffi::c_int;
 use strum::FromRepr;
 
 use crate::align::{Align16, AlignedVec2};
+#[cfg(debug_assertions)]
+use crate::asm_borrows::AsmBorrows;
 #[cfg(feature = "asm")]
 use crate::bitdepth::bd_fn;
 use crate::bitdepth::{AsPrimitive, BitDepth, DynPixel};
@@ -34,7 +36,7 @@ wrap_fn_ptr!(pub unsafe extern "C" fn loopfilter_sb(
 ) -> ());
 
 impl loopfilter_sb::Fn {
-    pub fn call<BD: BitDepth>(
+    pub fn call<BD: BitDepth, const HV: usize, const YUV: usize>(
         &self,
         f: &Rav1dFrameData,
         dst: Rav1dPictureDataComponentOffset,
@@ -42,6 +44,10 @@ impl loopfilter_sb::Fn {
         lvl: WithOffset<&DisjointMut<AlignedVec2<u8>>>,
         w: usize,
     ) {
+        #[cfg(debug_assertions)]
+        let _borrows = self
+            .is_assembly()
+            .then(|| borrows::<BD, { HV }, { YUV }>(dst, mask));
         let dst_ptr = dst.as_mut_ptr::<BD>().cast();
         let stride = dst.stride();
         assert!(lvl.offset <= lvl.data.len());
@@ -64,6 +70,39 @@ impl loopfilter_sb::Fn {
 
     const fn default<BD: BitDepth, const HV: usize, const YUV: usize>() -> Self {
         Self::new(loop_filter_sb128_c_erased::<BD, { HV }, { YUV }>)
+    }
+}
+
+/// What the filters of the edge at `dst` that `mask` selects read and change.
+///
+/// A row of the picture that is only read may be read by another thread too:
+/// CDEF and the rows kept for loop restoration go as far as the 7th luma row above
+/// a superblock row while the edge at its top is filtered.
+#[cfg(debug_assertions)]
+fn borrows<'a, BD: BitDepth, const HV: usize, const YUV: usize>(
+    dst: Rav1dPictureDataComponentOffset<'a>,
+    mask: &[u32; 3],
+) -> AsmBorrows<'a> {
+    // How many samples on each side of the edge the widest filter reads and changes.
+    let (read, changed) = match YUV::from_repr(YUV).unwrap() {
+        YUV::Y if mask[2] != 0 => (7, 6),
+        YUV::Y if mask[1] != 0 => (4, 3),
+        YUV::UV if mask[1] != 0 => (3, 2),
+        _ => (2, 2),
+    };
+    let only_read = read - changed;
+    let end = 4 * (u32::BITS - (mask[0] | mask[1] | mask[2]).leading_zeros()) as usize;
+    let stride = dst.pixel_stride::<BD>();
+    let borrows = AsmBorrows::default();
+    match HV::from_repr(HV).unwrap() {
+        HV::H => borrows
+            .read::<BD>(dst - read, only_read, end)
+            .write::<BD>(dst - changed, 2 * changed, end)
+            .read::<BD>(dst + changed, only_read, end),
+        HV::V => borrows
+            .read::<BD>(dst - read as isize * stride, end, only_read)
+            .write::<BD>(dst - changed as isize * stride, end, 2 * changed)
+            .read::<BD>(dst + changed as isize * stride, end, only_read),
     }
 }
 
@@ -272,13 +311,13 @@ fn loop_filter<BD: BitDepth>(
 }
 
 #[derive(FromRepr)]
-enum HV {
+pub(crate) enum HV {
     H,
     V,
 }
 
 #[derive(FromRepr)]
-enum YUV {
+pub(crate) enum YUV {
     Y,
     UV,
 }
@@ -472,6 +511,9 @@ impl Rav1dLoopFilterDSPContext {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(debug_assertions)]
+    use std::panic::{self, AssertUnwindSafe};
+
     use super::*;
     use crate::align::Align64;
     use crate::bitdepth::BitDepth16;
@@ -498,5 +540,58 @@ mod tests {
         let column: [u16; 16] = std::array::from_fn(|y| *row(y).index::<BitDepth16>());
         assert!(column[EDGE - 6..EDGE + 6].is_sorted());
         assert!(column[EDGE - 1] > 512 && column[EDGE] < 515);
+    }
+
+    /// What is taken for assembly is what the portable filter takes: the rows next to
+    /// those it changes can be read elsewhere, and the last of those it changes cannot.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn assembly_is_held_to_the_same_rows() {
+        const STRIDE: usize = 64;
+        const EDGE: usize = 8;
+        const H: usize = HV::H as usize;
+        const V: usize = HV::V as usize;
+        const Y: usize = YUV::Y as usize;
+        const UV: usize = YUV::UV as usize;
+        let mut pixels = Align64([0u16; STRIDE * 16]);
+        let picture = Rav1dPictureDataComponent::wrap_buf::<BitDepth16>(&mut pixels.0, STRIDE);
+        let at = |y: usize, x: usize| picture.with_offset::<BitDepth16>() + y * STRIDE + x;
+        let overlaps = |read: Rav1dPictureDataComponentOffset, len, uv: bool, mask: [u32; 3]| {
+            let held = read.slice::<BitDepth16>(len);
+            let result = panic::catch_unwind(AssertUnwindSafe(|| {
+                if len == 1 {
+                    drop(borrows::<BitDepth16, H, Y>(at(0, EDGE), &mask));
+                } else if uv {
+                    drop(borrows::<BitDepth16, V, UV>(at(EDGE, 0), &mask));
+                } else {
+                    drop(borrows::<BitDepth16, V, Y>(at(EDGE, 0), &mask));
+                }
+            }));
+            drop(held);
+            result.is_err()
+        };
+        // How many samples each width changes on both sides of the edge.
+        for (uv, mask, changed) in [
+            (false, [1, 0, 0], 2),
+            (false, [0, 1, 0], 3),
+            (false, [0, 0, 1], 6),
+            (true, [1, 0, 0], 2),
+            (true, [0, 1, 0], 2),
+        ] {
+            for row in 0..16 {
+                let changes = (EDGE - changed..EDGE + changed).contains(&row);
+                assert_eq!(
+                    overlaps(at(row, 0), 4, uv, mask),
+                    changes,
+                    "{mask:?}, {row}"
+                );
+                // The filter of 4 rows does not reach the columns after them.
+                assert!(!overlaps(at(row, 4), 4, uv, mask));
+                if !uv {
+                    assert_eq!(overlaps(at(3, row), 1, uv, mask), changes);
+                    assert!(!overlaps(at(4, row), 1, uv, mask));
+                }
+            }
+        }
     }
 }

@@ -6,6 +6,8 @@ use std::{cmp, slice};
 use strum::FromRepr;
 use zerocopy::{AsBytes, FromBytes};
 
+#[cfg(debug_assertions)]
+use crate::asm_borrows::AsmBorrows;
 #[cfg(feature = "asm")]
 use crate::bitdepth::bd_fn;
 #[cfg(all(feature = "asm", target_arch = "x86_64"))]
@@ -55,6 +57,10 @@ impl angular_ipred::Fn {
         max_height: c_int,
         bd: BD,
     ) {
+        #[cfg(debug_assertions)]
+        let _borrows = self
+            .is_assembly()
+            .then(|| AsmBorrows::default().write::<BD>(dst, width as usize, height as usize));
         let dst_ptr = dst.as_mut_ptr::<BD>().cast();
         let stride = dst.stride();
         let topleft = topleft[topleft_off..].as_ptr().cast();
@@ -2178,11 +2184,11 @@ impl Rav1dIntraPredDSPContext {
             use self::neon::ipred_z_neon_erased;
 
             self.intra_pred[Z1_PRED as usize] =
-                angular_ipred::Fn::new(ipred_z_neon_erased::<BD, 1>);
+                angular_ipred::Fn::assembly(ipred_z_neon_erased::<BD, 1>);
             self.intra_pred[Z2_PRED as usize] =
-                angular_ipred::Fn::new(ipred_z_neon_erased::<BD, 2>);
+                angular_ipred::Fn::assembly(ipred_z_neon_erased::<BD, 2>);
             self.intra_pred[Z3_PRED as usize] =
-                angular_ipred::Fn::new(ipred_z_neon_erased::<BD, 3>);
+                angular_ipred::Fn::assembly(ipred_z_neon_erased::<BD, 3>);
         }
         self.intra_pred[FILTER_PRED as usize] =
             bd_fn!(angular_ipred::decl_fn, BD, ipred_filter, neon);

@@ -11,6 +11,10 @@
 ///     It defines `const fn new(FnPtr) -> Self` to construct it
 ///     and `const fn get(&self) -> &FnPtr` to read the `FnPtr`.
 ///
+///     `const fn assembly(FnPtr) -> Self` does the same for a `fn` that takes
+///     no checked borrows, and `fn is_assembly(&self) -> bool`, in debug builds only,
+///     tells the two apart, so that `call` can take them (see `asm_borrows`).
+///
 ///     These methods are marked `pub(super)`
 ///     as they are meant to be used in the module calling [`wrap_fn_ptr!`].
 ///
@@ -54,16 +58,39 @@ macro_rules! wrap_fn_ptr {
             /// (type-safe for sure, and increasingly fully safe)
             /// interface for calling a `fn` ptr.
             #[derive(Clone, Copy)]
-            #[repr(transparent)]
-            pub struct Fn(FnPtr);
+            #[cfg_attr(not(debug_assertions), repr(transparent))]
+            pub struct Fn {
+                fn_ptr: FnPtr,
+                #[cfg(debug_assertions)]
+                assembly: bool,
+            }
 
             impl Fn {
                 pub(super) const fn new(fn_ptr: FnPtr) -> Self {
-                    Self(fn_ptr)
+                    Self {
+                        fn_ptr,
+                        #[cfg(debug_assertions)]
+                        assembly: false,
+                    }
+                }
+
+                #[allow(dead_code, reason = "not every function has assembly")]
+                pub(super) const fn assembly(fn_ptr: FnPtr) -> Self {
+                    Self {
+                        fn_ptr,
+                        #[cfg(debug_assertions)]
+                        assembly: true,
+                    }
+                }
+
+                #[cfg(debug_assertions)]
+                #[allow(dead_code, reason = "not every function shares samples")]
+                pub(super) const fn is_assembly(&self) -> bool {
+                    self.assembly
                 }
 
                 pub(super) const fn get(&self) -> &FnPtr {
-                    &self.0
+                    &self.fn_ptr
                 }
             }
 
@@ -87,7 +114,7 @@ macro_rules! wrap_fn_ptr {
                         fn $fn_name($($arg_name: $arg_ty,)*) -> $return_ty;
                     }
 
-                    self::$name::Fn::new($fn_name)
+                    self::$name::Fn::assembly($fn_name)
                 }};
             }
 

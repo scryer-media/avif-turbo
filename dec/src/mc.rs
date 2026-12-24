@@ -4,6 +4,8 @@ use std::ffi::c_int;
 use std::mem;
 
 use crate::align::AlignedVec64;
+#[cfg(debug_assertions)]
+use crate::asm_borrows::AsmBorrows;
 #[cfg(feature = "asm")]
 use crate::bitdepth::bd_fn;
 use crate::bitdepth::{BitDepth, DynPixel};
@@ -367,6 +369,12 @@ impl resize::Fn {
         mx: i32,
         bd: BD,
     ) {
+        #[cfg(debug_assertions)]
+        let _borrows = self.is_assembly().then(|| {
+            AsmBorrows::default()
+                .read::<BD>(src, src_w, h)
+                .either::<BD>(dst, dst_w, h, true)
+        });
         let dst_ptr = dst.as_mut_ptr::<BD>().cast();
         let dst_stride = dst.stride();
         let src_ptr = src.as_ptr::<BD>().cast();

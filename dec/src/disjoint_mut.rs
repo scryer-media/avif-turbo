@@ -361,6 +361,30 @@ impl<T: ?Sized + AsMutPtr> DisjointMut<T> {
     }
 }
 
+#[cfg(debug_assertions)]
+impl<T: AsMutPtr> DisjointMut<T> {
+    /// Like [`Self::index_mut`], for elements that something else writes:
+    /// the borrow is checked against all others, and gives no access to them.
+    #[track_caller]
+    pub fn reserve_mut(
+        &self,
+        range: Range<usize>,
+    ) -> DisjointMutGuard<'_, T, [<T as AsMutPtr>::Target]> {
+        assert!(range.start <= range.end && range.end <= self.len());
+        DisjointMutGuard::new(self, &mut [], range.into())
+    }
+
+    /// Like [`Self::index`], for elements that something else reads.
+    #[track_caller]
+    pub fn reserve(
+        &self,
+        range: Range<usize>,
+    ) -> DisjointImmutGuard<'_, T, [<T as AsMutPtr>::Target]> {
+        assert!(range.start <= range.end && range.end <= self.len());
+        DisjointImmutGuard::new(self, &[], range.into())
+    }
+}
+
 impl<T: AsMutPtr<Target = u8>> DisjointMut<T> {
     /// When we slice with [`Self::index`] or [`Self::index_mut`]
     /// on a scaled/translated range, the multiplication can overflow,
