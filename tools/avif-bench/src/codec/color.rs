@@ -1,105 +1,161 @@
-//! Full-range BT.601, the colour every encoder here is given, and the way back
-//! that every encoder's output takes.
+//! The way back from an encoder's output to RGBA, with dav1d.
+//!
+//! The arithmetic is that of the `dav1fe` crate (`src/decode/convert.rs`), so
+//! that what differs between two decoders is a difference in the samples.
 
-use super::{Encoded, Error};
-use crate::source::Input;
+use dav1d_oracle::{Layout, Options, Picture};
 
-/// The luma and chroma of a pixel; alpha is ignored.
-pub fn ycbcr(&[red, green, blue, _]: &[u8; 4]) -> [u8; 3] {
-    let [red, green, blue] = [red, green, blue].map(f32::from);
-    let luma = 0.299 * red + 0.587 * green + 0.114 * blue;
-    [
-        luma,
-        (blue - luma) / 1.772 + 128.0,
-        (red - luma) / 1.402 + 128.0,
-    ]
-    // The conversion saturates.
-    .map(|value| value.round() as u8)
+use super::{Av1, Error};
+
+/// The fractional bits of a [`Conversion`].
+const FRACTION_BITS: u32 = 16;
+
+/// Full-range BT.601 to RGB in fixed point, scaled to 8 bits.
+struct Conversion {
+    middle: i32,
+    luma: i32,
+    red: i32,
+    green: [i32; 2],
+    blue: i32,
 }
 
-/// The inverse of [`ycbcr`], for samples up to `max`.
-fn rgb([luma, blue, red]: [u16; 3], max: f32) -> [u8; 3] {
-    let middle = ((max + 1.0) / 2.0).floor();
-    let luma = f32::from(luma);
-    let [blue, red] = [blue, red].map(|value| f32::from(value) - middle);
-    let green = (0.114 * 1.772 * blue + 0.299 * 1.402 * red) / 0.587;
-    [luma + 1.402 * red, luma - green, luma + 1.772 * blue]
-        .map(|value| (value * 255.0 / max).round() as u8)
+impl Conversion {
+    fn new(bit_depth: i32) -> Self {
+        let max = f64::from((1_u32 << bit_depth) - 1);
+        let (red, green, blue) = (0.299, 1.0 - 0.299 - 0.114, 0.114);
+        let fixed =
+            |value: f64| (value * 255.0 / max * f64::from(1_u32 << FRACTION_BITS)).round() as i32;
+        Self {
+            middle: 1 << (bit_depth - 1),
+            luma: fixed(1.0),
+            red: fixed(2.0 * (1.0 - red)),
+            green: [
+                fixed(2.0 * blue * (1.0 - blue) / green),
+                fixed(2.0 * red * (1.0 - red) / green),
+            ],
+            blue: fixed(2.0 * (1.0 - blue)),
+        }
+    }
+
+    #[inline(always)]
+    fn rgba(&self, [luma, blue, red]: [i32; 3]) -> [u8; 4] {
+        let round = |value: i32| {
+            ((value + (1 << (FRACTION_BITS - 1))) >> FRACTION_BITS).clamp(0, 255) as u8
+        };
+        let luma = luma * self.luma;
+        let [blue, red] = [blue - self.middle, red - self.middle];
+        [
+            round(luma + self.red * red),
+            round(luma - self.green[0] * blue - self.green[1] * red),
+            round(luma + self.blue * blue),
+            255,
+        ]
+    }
 }
 
-fn max(picture: &dav1d_oracle::Picture) -> f32 {
-    ((1_u32 << picture.bit_depth()) - 1) as f32
+/// A row as numbers: one byte is an 8-bit sample, two are a deeper one.
+#[inline(always)]
+fn samples<const BYTES: usize>(row: &[u8]) -> impl Iterator<Item = i32> {
+    let (samples, _) = row.as_chunks::<BYTES>();
+    samples.iter().map(|sample| match sample[..] {
+        [low, high] => i32::from(u16::from_ne_bytes([low, high])),
+        _ => i32::from(sample[0]),
+    })
 }
 
-/// Decodes an encoded image with dav1d, whichever encoder wrote it, into 8-bit
-/// RGBA.
-pub fn decode(encoded: &Encoded) -> Result<Input, Error> {
-    let decode = |obus: &[u8]| {
-        dav1d_oracle::decode(obus, &dav1d_oracle::Options::default()).map_err(Error::Dav1d)
-    };
-    let plane = |picture: &dav1d_oracle::Picture, index| {
-        let plane = picture.plane(index).ok_or(Error::NotAsEncoded)?;
-        Ok(plane.samples())
-    };
+fn row(picture: &Picture, plane: usize, y: usize) -> Result<&[u8], Error> {
+    let plane = picture.plane(plane).ok_or(Error::NotConverted)?;
+    plane.row(y).ok_or(Error::NotConverted)
+}
 
-    let color = decode(&encoded.color)?;
+/// On one thread, as `dav1fe` decodes.
+fn decode_av1(obus: &[u8]) -> Result<Picture, Error> {
+    dav1d_oracle::decode(obus, &Options::default()).map_err(Error::Dav1d)
+}
+
+/// An encoded image as RGBA with 8 bits a channel, and the picture it is from.
+pub fn decode(encoded: &Av1) -> Result<(Picture, Vec<u8>), Error> {
+    let color = decode_av1(&encoded.color)?;
     let description = color.color();
-    if color.layout() != dav1d_oracle::Layout::I444
+    if color.layout() != Layout::I444
         || !description.full_range
         // Two numbers for the same matrix.
         || !matches!(description.matrix, 5 | 6)
     {
-        return Err(Error::NotAsEncoded);
+        return Err(Error::NotConverted);
     }
-    let [luma, blue, red] = [plane(&color, 0)?, plane(&color, 1)?, plane(&color, 2)?];
-    let color_max = max(&color);
-    let pixels = luma.into_iter().zip(blue).zip(red);
-    let mut bytes: Vec<u8> = pixels
-        .flat_map(|((luma, blue), red)| {
-            let [red, green, blue] = rgb([luma, blue, red], color_max);
-            [red, green, blue, 255]
-        })
-        .collect();
+    let alpha = encoded.alpha.as_deref().map(decode_av1).transpose()?;
+    if let Some(alpha) = &alpha
+        && ((alpha.width(), alpha.height()) != (color.width(), color.height())
+            || !alpha.color().full_range)
+    {
+        return Err(Error::NotConverted);
+    }
 
-    if let Some(alpha) = &encoded.alpha {
-        let alpha = decode(alpha)?;
-        if (alpha.width(), alpha.height()) != (color.width(), color.height())
-            || !alpha.color().full_range
-        {
-            return Err(Error::NotAsEncoded);
+    let conversion = Conversion::new(color.bit_depth());
+    let mut bytes = vec![0; color.width() * color.height() * 4];
+    for (y, out) in bytes.chunks_exact_mut(color.width() * 4).enumerate() {
+        let (out, _) = out.as_chunks_mut::<4>();
+        let planes = [row(&color, 0, y)?, row(&color, 1, y)?, row(&color, 2, y)?];
+        if color.bit_depth() == 8 {
+            color_row::<1>(&conversion, planes, out);
+        } else {
+            color_row::<2>(&conversion, planes, out);
         }
-        let alpha_max = max(&alpha);
-        let (pixels, _) = bytes.as_chunks_mut::<4>();
-        for (pixel, alpha) in pixels.iter_mut().zip(plane(&alpha, 0)?) {
-            pixel[3] = (f32::from(alpha) * 255.0 / alpha_max).round() as u8;
+        if let Some(alpha) = &alpha {
+            let max = (1 << alpha.bit_depth()) - 1;
+            let row = row(alpha, 0, y)?;
+            if alpha.bit_depth() == 8 {
+                alpha_row::<1>(max, row, out);
+            } else {
+                alpha_row::<2>(max, row, out);
+            }
         }
     }
-    Ok(Input {
-        // An AV1 frame has at most 65,536 pixels on a side.
-        width: color.width() as u32,
-        height: color.height() as u32,
-        bytes,
-    })
+    Ok((color, bytes))
+}
+
+fn color_row<const BYTES: usize>(conversion: &Conversion, planes: [&[u8]; 3], out: &mut [[u8; 4]]) {
+    let [luma, blue, red] = planes.map(samples::<BYTES>);
+    for (((pixel, luma), blue), red) in out.iter_mut().zip(luma).zip(blue).zip(red) {
+        *pixel = conversion.rgba([luma, blue, red]);
+    }
+}
+
+fn alpha_row<const BYTES: usize>(max: i32, row: &[u8], out: &mut [[u8; 4]]) {
+    for (pixel, sample) in out.iter_mut().zip(samples::<BYTES>(row)) {
+        pixel[3] = ((sample * 255 + max / 2) / max) as u8;
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::codec::bt601::ycbcr;
 
     #[test]
     fn comes_back_to_the_same_colour() {
+        let conversion = Conversion::new(8);
         let steps = [0_u8, 1, 60, 128, 200, 254, 255];
         for red in steps {
             for green in steps {
                 for blue in steps {
-                    let back = rgb(ycbcr(&[red, green, blue, 7]).map(u16::from), 255.0);
-                    for (back, value) in back.into_iter().zip([red, green, blue]) {
+                    let back = conversion.rgba(ycbcr(&[red, green, blue, 7]).map(i32::from));
+                    for (back, value) in back.into_iter().zip([red, green, blue, 255]) {
                         assert!(back.abs_diff(value) <= 2, "{red} {green} {blue}");
                     }
                 }
             }
         }
-        assert_eq!(rgb([1023, 512, 512], 1023.0), [255; 3]);
-        assert_eq!(rgb([0, 512, 512], 1023.0), [0; 3]);
+        let conversion = Conversion::new(10);
+        assert_eq!(conversion.rgba([1023, 512, 512]), [255; 4]);
+        assert_eq!(conversion.rgba([0, 512, 512]), [0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn reads_samples_of_both_sizes() {
+        assert_eq!(samples::<1>(&[3, 255]).collect::<Vec<_>>(), [3, 255]);
+        let deep = [3_u16, 1023].map(u16::to_ne_bytes).concat();
+        assert_eq!(samples::<2>(&deep).collect::<Vec<_>>(), [3, 1023]);
     }
 }

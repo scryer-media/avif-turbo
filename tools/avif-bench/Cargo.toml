@@ -4,15 +4,16 @@ description = "Measures what encoding and decoding AVIF stills costs, beside a r
 version = "0.0.0"
 edition = "2024"
 rust-version = "1.97.1"
-license = "BSD-2-Clause"
+# BSD-3-Clause is for src/codec/bt601.rs alone, which says where it is from.
+license = "BSD-2-Clause AND BSD-3-Clause"
 publish = false
 
 [dependencies]
 aom-oracle = { path = "../aom-oracle" }
 dav1d-oracle = { path = "../dav1d-oracle" }
-# The two codecs, until the `dav1fe` crate has its API; see src/codec/dav1fe.rs.
-rav1d = { path = "../../dec" }
-rav1e = { path = "../../enc", default-features = false, features = ["asm", "threading"] }
+dav1fe = { path = "../.." }
+# The pool that bounds the threads dav1fe encodes with.
+rayon = "1.12"
 
 # Readers of the source images; PNG is also what the scoring program reads.
 png = "0.17.16"

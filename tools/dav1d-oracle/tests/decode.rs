@@ -1,7 +1,7 @@
 //! The oracle against rav1e: what rav1e says it reconstructed is what dav1d
 //! has to decode, for every bit depth and chroma layout.
 
-use dav1d_oracle::{COMMIT, Error, Layout, Options, VERSION, decode, library_version};
+use dav1d_oracle::{COMMIT, Error, Layout, Options, Tiles, VERSION, decode, library_version};
 use rav1e::prelude::*;
 
 const WIDTH: usize = 75;
@@ -14,7 +14,11 @@ struct Still {
 }
 
 /// Encodes a picture with gradients, edges and texture in every plane.
-fn still<T: Pixel>(bit_depth: usize, chroma_sampling: ChromaSampling) -> Still {
+fn still<T: Pixel>(
+    bit_depth: usize,
+    chroma_sampling: ChromaSampling,
+    tile_columns: usize,
+) -> Still {
     let mut encoder = EncoderConfig::with_speed_preset(8);
     encoder.width = WIDTH;
     encoder.height = HEIGHT;
@@ -23,6 +27,7 @@ fn still<T: Pixel>(bit_depth: usize, chroma_sampling: ChromaSampling) -> Still {
     encoder.pixel_range = PixelRange::Full;
     encoder.still_picture = true;
     encoder.quantizer = 60;
+    encoder.tile_cols = tile_columns;
     let mut context: Context<T> = Config::new()
         .with_encoder_config(encoder)
         .with_threads(1)
@@ -79,8 +84,8 @@ fn check(bit_depth: usize) {
         (ChromaSampling::Cs444, Layout::I444),
     ] {
         let still = match bit_depth {
-            8 => still::<u8>(bit_depth, sampling),
-            _ => still::<u16>(bit_depth, sampling),
+            8 => still::<u8>(bit_depth, sampling, 1),
+            _ => still::<u16>(bit_depth, sampling, 1),
         };
         let picture = decode(&still.obus, &Options::default()).expect("dav1d decodes the still");
         assert_eq!((picture.width(), picture.height()), (WIDTH, HEIGHT));
@@ -114,9 +119,25 @@ fn decodes_12_bit_stills_of_every_layout() {
     check(12);
 }
 
+/// The picture is two superblocks wide and one high.
+#[test]
+fn tells_how_many_tiles_there_are() {
+    for (columns, columns_log2) in [(1, 0), (2, 1)] {
+        let still = still::<u8>(8, ChromaSampling::Cs444, columns as usize);
+        let picture = decode(&still.obus, &Options::default()).expect("dav1d decodes the still");
+        let expected = Tiles {
+            columns,
+            rows: 1,
+            columns_log2,
+            rows_log2: 0,
+        };
+        assert_eq!(picture.tiles(), expected);
+    }
+}
+
 #[test]
 fn refuses_what_is_not_a_still() {
-    let still = still::<u8>(8, ChromaSampling::Cs420);
+    let still = still::<u8>(8, ChromaSampling::Cs420, 1);
     let refused = |obus: &[u8], options| decode(obus, &options).expect_err("no picture");
     let options = Options::default();
     assert_eq!(refused(&[], options), Error::NoPicture);

@@ -1,26 +1,21 @@
-//! libaom, given the picture `dav1fe.rs` gives this repository's encoder.
-//!
-//! It writes one tile: tiles cost bytes, and libaom needs none to use its
-//! threads.
+//! libaom, given the samples the `dav1fe` crate encodes. For an image that is
+//! not opaque that is not quite so: the crate first smooths the colour under
+//! transparent pixels.
 
 use aom_oracle::{Color, Error, Layout, Options, Picture, Samples};
 
-use super::{Encoded, Settings, color::ycbcr};
+use super::{Av1, Settings, bt601::ycbcr};
 
 /// Encodes RGBA with 8 bits a channel. Alpha is encoded, at the same level,
 /// when a pixel is not opaque.
-pub fn encode(
-    rgba: Vec<u8>,
-    width: u32,
-    height: u32,
-    settings: &Settings,
-) -> Result<Encoded, Error> {
+pub fn encode(rgba: Vec<u8>, width: u32, height: u32, settings: &Settings) -> Result<Av1, Error> {
     let options = Options {
         // More threads than fit are more than libaom takes, which it says.
         threads: u8::try_from(settings.threads).unwrap_or(u8::MAX),
         cq_level: settings.cq_level,
         cpu_used: settings.cpu_used,
-        ..Options::default()
+        tile_columns_log2: settings.tiles_log2[0],
+        tile_rows_log2: settings.tiles_log2[1],
     };
     let encode = |layout, planes: &[&[u8]], color| {
         let picture = Picture {
@@ -60,5 +55,5 @@ pub fn encode(
     let alpha = alpha
         .map(|alpha| encode(Layout::I400, &[&alpha], Color::default()))
         .transpose()?;
-    Ok(Encoded { color, alpha })
+    Ok(Av1 { color, alpha })
 }

@@ -33,6 +33,9 @@ typedef struct {
     int32_t transfer;
     int32_t matrix;
     int32_t full_range;
+    /* Columns and rows: how many, and as the powers of two coded. */
+    int32_t tiles[2];
+    int32_t tiles_log2[2];
 } OraclePicture;
 
 int dav1d_shim_decode(const uint8_t *data, size_t size, int threads,
@@ -133,6 +136,10 @@ int dav1d_shim_decode(const uint8_t *const data, const size_t size,
     out->transfer = picture->seq_hdr->trc;
     out->matrix = picture->seq_hdr->mtrx;
     out->full_range = picture->seq_hdr->color_range;
+    out->tiles[0] = picture->frame_hdr->tiling.cols;
+    out->tiles[1] = picture->frame_hdr->tiling.rows;
+    out->tiles_log2[0] = picture->frame_hdr->tiling.log2_cols;
+    out->tiles_log2[1] = picture->frame_hdr->tiling.log2_rows;
     return ORACLE_OK;
 }
 

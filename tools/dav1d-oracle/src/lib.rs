@@ -75,6 +75,8 @@ struct RawPicture {
     transfer: i32,
     matrix: i32,
     full_range: i32,
+    tiles: [i32; 2],
+    tiles_log2: [i32; 2],
 }
 
 unsafe extern "C" {
@@ -188,6 +190,18 @@ pub struct Color {
     pub full_range: bool,
 }
 
+/// How the frame is divided into tiles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tiles {
+    /// Columns and rows of tiles.
+    pub columns: i32,
+    pub rows: i32,
+    /// The powers of two an encoder has to ask for to get as many. A picture
+    /// whose size is no multiple of the tiles' has fewer than their value.
+    pub columns_log2: i32,
+    pub rows_log2: i32,
+}
+
 /// A decoded picture, in the memory dav1d decoded it to.
 pub struct Picture {
     raw: RawPicture,
@@ -232,6 +246,8 @@ pub fn decode(obus: &[u8], options: &Options) -> Result<Picture, Error> {
         transfer: 0,
         matrix: 0,
         full_range: 0,
+        tiles: [0; 2],
+        tiles_log2: [0; 2],
     };
     // SAFETY: the pointer and size are those of `obus`, which is borrowed for
     // the whole call and which the decoder no longer refers to when the call
@@ -307,6 +323,16 @@ impl Picture {
             transfer: self.raw.transfer,
             matrix: self.raw.matrix,
             full_range: self.raw.full_range != 0,
+        }
+    }
+
+    pub fn tiles(&self) -> Tiles {
+        let ([columns, rows], [columns_log2, rows_log2]) = (self.raw.tiles, self.raw.tiles_log2);
+        Tiles {
+            columns,
+            rows,
+            columns_log2,
+            rows_log2,
         }
     }
 

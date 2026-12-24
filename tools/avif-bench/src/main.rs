@@ -21,9 +21,10 @@
 //! is the most memory the child held at any time, its input included; "added
 //! MB" is how far that is above what it held just before the operation.
 //!
-//! Encoding takes 8-bit RGBA and ends with the AV1 data in memory. Decoding
-//! takes an AVIF file and ends with the YUV planes in memory; only the primary
-//! image is decoded, not its alpha.
+//! Encoding is `dav1fe::encode_rgba8`: it takes 8-bit RGBA and ends with an
+//! AVIF file in memory. Decoding is `dav1fe::decode` and `write_rgba`: it takes
+//! an AVIF file and ends with 8-bit RGBA in memory. "AV1 kB" is the AV1 data of
+//! the picture and its alpha; "file kB" is that and the container.
 //!
 //! # Comparing
 //!
@@ -31,14 +32,22 @@
 //! ratio is what the reference takes divided by what this repository's codec
 //! takes: above 1, this codec is better.
 //!
-//! `compare decode` also decodes each file with both and fails when a sample
+//! `compare decode` also decodes each file with both and fails when a pixel
 //! differs. Its reference is dav1d built without assembly, so its times say
-//! nothing about dav1d as shipped.
+//! nothing about dav1d as shipped; the conversion of its planes to RGBA is this
+//! program's. It takes files of the format this repository's encoder writes.
 //!
 //! The reference of `compare encode` is libaom in its all-intra configuration,
 //! built with its assembly; `tools/aom-oracle` says how to build with it. Both
-//! encoders get the same YCbCr samples. The table ends with the SSIMULACRA 2
-//! score of what each wrote and the `cq-level` libaom ran at. The two quality
+//! encoders start from the same RGBA and encode the same YCbCr samples. For an
+//! image with transparent pixels the samples are not quite the same, because
+//! `dav1fe` smooths the colour there first. libaom writes no container, so the
+//! sizes to compare are those of the AV1 data. libaom is asked for as many
+//! tiles as this repository's encoder chose for the image, because tiles cost
+//! bytes; `--tiles` sets another number.
+//!
+//! The table ends with the SSIMULACRA 2 score of what each wrote, the
+//! `cq-level` libaom ran at, and the tiles each wrote. The two quality
 //! scales differ, and so do the speeds: a size says little beside another
 //! score. `--match-quality` therefore searches, for each image, the level
 //! whose score is closest to that of this repository's encoder. What the
@@ -56,9 +65,9 @@ mod usage;
 use std::{env, path::Path, process::ExitCode};
 
 use child::{Request, Sample};
-use codec::{Encoded, Implementation, Operation, Settings};
+use codec::{Encoded, Implementation, Operation, Rendered, Settings};
 use options::Options;
-use report::{Entry, Measurement};
+use report::{Entry, Measurement, Written};
 use score::Scorer;
 
 fn main() -> ExitCode {
@@ -147,9 +156,14 @@ fn measure(
         child::verify(&input)?;
     }
     let source = scorer.map(|scorer| scorer.source(&input)).transpose()?;
-    let score = |encoded: Option<Encoded>| match (&source, encoded) {
-        (Some(source), Some(encoded)) => source.score(&encoded).map(Some),
-        _ => Ok(None),
+    let render = |encoded: Option<&Encoded>| -> Result<Rendered, String> {
+        codec::render(encoded.ok_or("no encoded image")?).map_err(|error| error.to_string())
+    };
+    let score = |rendered: &Rendered| {
+        let source = source.as_ref();
+        source
+            .map(|source| source.score(&rendered.image))
+            .transpose()
     };
     let mut settings = options.settings;
     let run = |implementation: Implementation, settings| {
@@ -162,8 +176,9 @@ fn measure(
     };
 
     let mut samples: Vec<Vec<Sample>> = vec![Vec::new(); implementations.len()];
-    // An encoder writes the same bytes every time, so its first run is scored.
-    let mut scores = vec![None; implementations.len()];
+    // An encoder writes the same bytes every time, so its first run is looked
+    // at.
+    let mut written = vec![Written::default(); implementations.len()];
     // The implementations take turns, so that a machine that slows down slows
     // all of them.
     for round in 0..options.runs {
@@ -173,10 +188,28 @@ fn measure(
             if round > 0 {
                 continue;
             }
-            scores[index] = score(encoded)?;
+            if let (Some(directory), Some(Encoded::File(encoded))) = (&options.save, &encoded) {
+                report::save(directory, file, encoded)?;
+            }
+            if !options.compare || options.operation != Operation::Encode {
+                continue;
+            }
+            let rendered = render(encoded.as_ref())?;
+            let (own_score, tiles) = (score(&rendered)?, rendered.tiles);
+            drop(rendered);
+            written[index] = Written {
+                score: own_score,
+                tiles: Some([tiles.columns, tiles.rows]),
+            };
+            if implementation != Implementation::Dav1fe {
+                continue;
+            }
+            if options.match_tiles {
+                settings.tiles_log2 =
+                    [tiles.columns_log2, tiles.rows_log2].map(|log2| log2.clamp(0, 6) as u8);
+            }
             if options.match_quality
-                && implementation == Implementation::Dav1fe
-                && let Some(target) = scores[index]
+                && let Some(target) = own_score
             {
                 settings.cq_level = matching::closest_level(target, |cq_level| {
                     let settings = Settings {
@@ -184,7 +217,7 @@ fn measure(
                         ..settings
                     };
                     let (_, encoded) = run(Implementation::Libaom, settings)?;
-                    score(encoded)?.ok_or_else(|| "no score".to_owned())
+                    score(&render(encoded.as_ref())?)?.ok_or_else(|| "no score".to_owned())
                 })?;
             }
         }
@@ -192,8 +225,10 @@ fn measure(
     let measurements = implementations
         .iter()
         .zip(samples)
-        .zip(scores)
-        .map(|((&implementation, samples), score)| Measurement::new(implementation, samples, score))
+        .zip(written)
+        .map(|((&implementation, samples), written)| {
+            Measurement::new(implementation, samples, written)
+        })
         .collect::<Option<Vec<_>>>()
         .ok_or("no runs")?;
     Ok(Entry {

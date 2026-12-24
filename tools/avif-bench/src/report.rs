@@ -1,6 +1,6 @@
 //! The table on the standard output and the JSON file.
 
-use std::{fs, path::Path};
+use std::{fs, io::Write, path::Path};
 
 use serde::Serialize;
 
@@ -26,8 +26,17 @@ pub struct Measurement {
     pub implementation: Implementation,
     /// SSIMULACRA 2 of what an encoder wrote against the source.
     pub score: Option<f64>,
+    /// Columns and rows of tiles an encoder wrote.
+    pub tiles: Option<[i32; 2]>,
     pub median: Sample,
     pub runs: Vec<Sample>,
+}
+
+/// What is known of an encoder's output besides its size.
+#[derive(Clone, Copy, Default)]
+pub struct Written {
+    pub score: Option<f64>,
+    pub tiles: Option<[i32; 2]>,
 }
 
 impl Measurement {
@@ -35,13 +44,14 @@ impl Measurement {
     pub fn new(
         implementation: Implementation,
         runs: Vec<Sample>,
-        score: Option<f64>,
+        written: Written,
     ) -> Option<Self> {
         let first = runs.first()?;
         let median = Sample {
             width: first.width,
             height: first.height,
-            encoded_bytes: median(&runs, |run| run.encoded_bytes),
+            av1_bytes: median(&runs, |run| run.av1_bytes),
+            file_bytes: median(&runs, |run| run.file_bytes),
             wall_ns: median(&runs, |run| Some(run.wall_ns))?,
             cpu_ns: median(&runs, |run| run.cpu_ns),
             peak_bytes: median(&runs, |run| run.peak_bytes),
@@ -49,7 +59,8 @@ impl Measurement {
         };
         Some(Self {
             implementation,
-            score,
+            score: written.score,
+            tiles: written.tiles,
             median,
             runs,
         })
@@ -72,7 +83,8 @@ struct Figures {
     cpu_ns: Option<u64>,
     peak_bytes: Option<u64>,
     added_bytes: Option<u64>,
-    encoded_bytes: Option<u64>,
+    av1_bytes: Option<u64>,
+    file_bytes: Option<u64>,
 }
 
 impl Figures {
@@ -83,7 +95,8 @@ impl Figures {
             cpu_ns: sample.cpu_ns,
             peak_bytes: sample.peak_bytes,
             added_bytes: sample.added_bytes,
-            encoded_bytes: sample.encoded_bytes,
+            av1_bytes: sample.av1_bytes,
+            file_bytes: sample.file_bytes,
         }
     }
 
@@ -96,34 +109,40 @@ impl Figures {
             cpu_ns: sum(self.cpu_ns, other.cpu_ns),
             peak_bytes: self.peak_bytes.max(other.peak_bytes),
             added_bytes: self.added_bytes.max(other.added_bytes),
-            encoded_bytes: sum(self.encoded_bytes, other.encoded_bytes),
+            av1_bytes: sum(self.av1_bytes, other.av1_bytes),
+            file_bytes: sum(self.file_bytes, other.file_bytes),
         }
     }
 
     /// The columns after the size of the image, in the order of [`COLUMNS`].
-    fn columns(&self) -> [Option<f64>; 5] {
+    fn columns(&self) -> [Option<f64>; 6] {
         let scaled = |value: Option<u64>, scale: f64| value.map(|value| value as f64 / scale);
         [
             scaled(Some(self.wall_ns), 1e6),
             scaled(self.cpu_ns, 1e6),
             scaled(self.peak_bytes, 1e6),
             scaled(self.added_bytes, 1e6),
-            scaled(self.encoded_bytes, 1e3),
+            scaled(self.av1_bytes, 1e3),
+            scaled(self.file_bytes, 1e3),
         ]
     }
 }
 
-const COLUMNS: [&str; 5] = ["wall ms", "CPU ms", "peak MB", "added MB", "AV1 kB"];
+const COLUMNS: [&str; 6] = [
+    "wall ms", "CPU ms", "peak MB", "added MB", "AV1 kB", "file kB",
+];
 
 fn cell(value: Option<f64>) -> String {
     value.map_or("-".into(), |value| format!("{value:.2}"))
 }
 
-/// The scores of an image or the means of several, and the level libaom ran at.
+/// The scores of an image or the means of several, the level libaom ran at,
+/// and the tiles of each encoder.
 #[derive(Clone, PartialEq, Debug)]
 struct Quality {
     scores: Vec<Option<f64>>,
     cq_level: Option<u8>,
+    tiles: Vec<Option<[i32; 2]>>,
 }
 
 impl Quality {
@@ -131,10 +150,12 @@ impl Quality {
         Self {
             scores: entry.measurements.iter().map(|one| one.score).collect(),
             cq_level: entry.cq_level,
+            tiles: entry.measurements.iter().map(|one| one.tiles).collect(),
         }
     }
 
-    /// The means over the images; the level is kept where all have the same.
+    /// The means over the images; the level and the tiles are kept where all
+    /// have the same.
     fn mean(all: &[Self]) -> Option<Self> {
         let first = all.first()?;
         let mean = |index: usize| {
@@ -147,12 +168,17 @@ impl Quality {
             cq_level: first
                 .cq_level
                 .filter(|_| all.iter().all(|one| one.cq_level == first.cq_level)),
+            tiles: if all.iter().all(|one| one.tiles == first.tiles) {
+                first.tiles.clone()
+            } else {
+                vec![None; first.tiles.len()]
+            },
         })
     }
 
-    /// Empty for what no encoder is compared in.
+    /// Empty where there is nothing to compare.
     fn columns(&self) -> String {
-        if self.scores.len() < 2 || self.scores.iter().all(Option::is_none) {
+        if self.scores.len() < 2 {
             return String::new();
         }
         let level = self.cq_level.map_or("-".into(), |level| level.to_string());
@@ -160,7 +186,12 @@ impl Quality {
             .scores
             .iter()
             .map(|&score| format!(" {:>9}", cell(score)));
-        format!("{} {level:>5}", scores.collect::<String>())
+        let tiles = self.tiles.iter().map(|tiles| {
+            let tiles = tiles.map_or("-".into(), |[columns, rows]| format!("{columns}x{rows}"));
+            format!(" {tiles:>7}")
+        });
+        let (scores, tiles): (String, String) = (scores.collect(), tiles.collect());
+        format!("{scores} {level:>5}{tiles}")
     }
 }
 
@@ -199,17 +230,19 @@ pub fn print(implementations: &[Implementation], entries: &[Entry]) {
         }
     }
     let qualities: Vec<Quality> = entries.iter().map(Quality::of).collect();
-    let mean = Quality::mean(&qualities).map_or(String::new(), |mean| mean.columns());
-    if let Some(reference) = reference
-        && qualities
-            .iter()
-            .any(|quality| !quality.columns().is_empty())
-    {
-        heading += &format!(" {:>9} {:>9} {:>5}", "SSIMU2", reference.name(), "level");
+    let encoders = reference.filter(|&&reference| reference == Implementation::Libaom);
+    let columns = |quality: &Quality| encoders.map_or(String::new(), |_| quality.columns());
+    let mean = Quality::mean(&qualities).map_or(String::new(), |mean| columns(&mean));
+    if let Some(reference) = encoders {
+        let name = reference.name();
+        heading += &format!(
+            " {:>9} {name:>9} {:>5} {:>7} {name:>7}",
+            "SSIMU2", "level", "tiles"
+        );
     }
     println!("{heading}  image");
     for ((figures, name), quality) in lines.iter().zip(&qualities) {
-        print_line(figures, &quality.columns(), name);
+        print_line(figures, &columns(quality), name);
     }
     if lines.len() > 1 {
         print_line(&total, &mean, "all (largest peaks, mean scores)");
@@ -247,6 +280,8 @@ struct Document<'a> {
     libaom_commit: &'static str,
     /// Whether each image has a libaom level of its own.
     match_quality: bool,
+    /// Whether libaom's tiles are those of this repository's encoder.
+    match_tiles: bool,
     /// The program that gave the scores.
     ssimulacra2: Option<&'a Path>,
     images: &'a [Entry],
@@ -275,12 +310,27 @@ pub fn write_json(
         libaom_version: aom_oracle::VERSION,
         libaom_commit: aom_oracle::COMMIT,
         match_quality: options.match_quality,
+        match_tiles: options.match_tiles,
         ssimulacra2,
         images: entries,
     };
     let mut text = serde_json::to_string_pretty(&document).map_err(|error| failed(&error))?;
     text.push('\n');
     fs::write(path, text).map_err(|error| failed(&error))
+}
+
+/// Writes an encoded file to a directory outside this repository, under the
+/// name of the image it was made from.
+pub fn save(directory: &Path, image: &Path, file: &[u8]) -> Result<(), String> {
+    let mut path = directory.join(image.file_name().ok_or("the image has no name")?);
+    path.set_extension("avif");
+    let failed = |error: &dyn std::fmt::Display| format!("{}: {error}", path.display());
+    if in_repository(&path).map_err(|error| failed(&error))? {
+        return Err(failed(&"encoded images stay outside the repository"));
+    }
+    fs::File::create_new(&path)
+        .and_then(|mut output| output.write_all(file))
+        .map_err(|error| failed(&error))
 }
 
 /// Whether a file to be written lies in a checkout of this repository.
@@ -303,7 +353,8 @@ mod tests {
         Sample {
             width: 10,
             height: 20,
-            encoded_bytes: None,
+            av1_bytes: None,
+            file_bytes: Some(wall_ns),
             wall_ns,
             cpu_ns,
             peak_bytes: Some(wall_ns * 2),
@@ -314,17 +365,20 @@ mod tests {
     #[test]
     fn takes_the_median_of_each_figure() {
         let runs = vec![sample(9, Some(1)), sample(1, Some(7)), sample(5, Some(3))];
-        let measurement = Measurement::new(Implementation::Dav1fe, runs, None).expect("three runs");
+        let measurement =
+            Measurement::new(Implementation::Dav1fe, runs, Written::default()).expect("three runs");
         assert_eq!(measurement.median.wall_ns, 5);
         assert_eq!(measurement.median.cpu_ns, Some(3));
         assert_eq!(measurement.median.peak_bytes, Some(10));
-        assert_eq!(measurement.median.encoded_bytes, None);
+        assert_eq!(measurement.median.av1_bytes, None);
+        assert_eq!(measurement.median.file_bytes, Some(5));
 
         let runs = vec![sample(9, Some(1)), sample(1, None)];
-        let measurement = Measurement::new(Implementation::Dav1fe, runs, None).expect("two runs");
+        let measurement =
+            Measurement::new(Implementation::Dav1fe, runs, Written::default()).expect("two runs");
         assert_eq!(measurement.median.wall_ns, 9);
         assert_eq!(measurement.median.cpu_ns, None);
-        assert!(Measurement::new(Implementation::Dav1fe, Vec::new(), None).is_none());
+        assert!(Measurement::new(Implementation::Dav1fe, Vec::new(), Written::default()).is_none());
     }
 
     #[test]
@@ -332,6 +386,7 @@ mod tests {
         let quality = |ours, theirs, level| Quality {
             scores: vec![ours, theirs],
             cq_level: Some(level),
+            tiles: vec![Some([i32::from(level), 2]), None],
         };
         let all = [
             quality(Some(80.0), Some(70.0), 20),
@@ -340,8 +395,8 @@ mod tests {
         let mean = Quality::mean(&all).expect("two images");
         assert_eq!(mean.scores, [Some(85.0), None]);
         assert_eq!(mean.cq_level, None);
+        assert_eq!(mean.tiles, [None, None]);
         assert_eq!(Quality::mean(&all[..1]), Some(all[0].clone()));
-        assert_eq!(quality(None, None, 20).columns(), "");
         assert_eq!(Quality::mean(&[]), None);
     }
 
