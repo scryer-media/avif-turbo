@@ -167,6 +167,7 @@ const NONE: Tools<'static> = Tools {
     tile_groups: None,
     tile_widths: &[],
     tile_heights: &[],
+    tune: None,
 };
 const LOSSLESS: Tools<'static> = Tools {
     lossless: true,
