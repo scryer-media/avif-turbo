@@ -14,6 +14,9 @@ use super::{
 };
 use crate::error::EncodeError;
 
+/// The AV1 data of the colour, and of the alpha where there is some.
+type Coded = (Vec<u8>, Option<Vec<u8>>);
+
 /// A picture to be coded this way.
 pub(super) struct Streamed<'o> {
     width: usize,
@@ -44,10 +47,7 @@ impl<'o> Streamed<'o> {
     }
 
     /// The AV1 data of the colour and of the alpha.
-    pub fn encode<S: Source>(
-        mut self,
-        source: &mut S,
-    ) -> Result<(Vec<u8>, Option<Vec<u8>>), S::Error> {
+    pub fn encode<S: Source>(mut self, source: &mut S) -> Result<Coded, S::Error> {
         let (width, height) = (self.width, self.height);
         let Some(background) = self.survey_opaque(source)? else {
             let mut color = StreamedEncoder::encode(vec![self.color], |rows, frames| {
@@ -99,7 +99,6 @@ impl<'o> Streamed<'o> {
 
     /// Looks at the luma of a picture as long as it is opaque. When a pixel is
     /// not, gives the background of the clean-up, where it has one.
-    #[expect(clippy::type_complexity)]
     fn survey_opaque<S: Source>(
         &mut self,
         source: &mut S,

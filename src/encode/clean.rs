@@ -188,8 +188,8 @@ impl Background {
             if [above, row, below].into_iter().flatten().any(|n| n[3] == 0) {
                 let weight = 256 - u64::from(px[3]);
                 self.weights += weight;
-                for c in 0..3 {
-                    self.sum[c] += u64::from(px[c]) * weight;
+                for (sum, c) in self.sum.iter_mut().zip(px) {
+                    *sum += u64::from(c) * weight;
                 }
             }
         }
