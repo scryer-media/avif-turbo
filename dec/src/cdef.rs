@@ -8,9 +8,9 @@ use bitflags::bitflags;
 use crate::align::AlignedVec64;
 #[cfg(feature = "asm")]
 use crate::bitdepth::bd_fn;
-#[cfg(all(feature = "asm", any(target_arch = "x86", target_arch = "x86_64")))]
+#[cfg(all(feature = "asm", target_arch = "x86_64"))]
 use crate::bitdepth::bpc_fn;
-#[cfg(all(feature = "asm", any(target_arch = "x86", target_arch = "x86_64")))]
+#[cfg(all(feature = "asm", target_arch = "x86_64"))]
 use crate::bitdepth::BPC;
 use crate::bitdepth::{AsPrimitive, BitDepth, DynPixel, LeftPixelRow2px};
 use crate::cpu::CpuFlags;
@@ -674,7 +674,7 @@ impl Rav1dCdefDSPContext {
         }
     }
 
-    #[cfg(all(feature = "asm", any(target_arch = "x86", target_arch = "x86_64")))]
+    #[cfg(all(feature = "asm", target_arch = "x86_64"))]
     #[inline(always)]
     const fn init_x86<BD: BitDepth>(mut self, flags: CpuFlags) -> Self {
         if matches!(BD::BPC, BPC::BPC8) {
@@ -707,25 +707,22 @@ impl Rav1dCdefDSPContext {
             self.fb[2] = bpc_fn!(cdef::decl_fn, 8 bpc, cdef_filter_4x4, sse4);
         }
 
-        #[cfg(target_arch = "x86_64")]
-        {
-            if !flags.contains(CpuFlags::AVX2) {
-                return self;
-            }
-
-            self.dir = bd_fn!(cdef_dir::decl_fn, BD, cdef_dir, avx2);
-            self.fb[0] = bd_fn!(cdef::decl_fn, BD, cdef_filter_8x8, avx2);
-            self.fb[1] = bd_fn!(cdef::decl_fn, BD, cdef_filter_4x8, avx2);
-            self.fb[2] = bd_fn!(cdef::decl_fn, BD, cdef_filter_4x4, avx2);
-
-            if !flags.contains(CpuFlags::AVX512ICL) {
-                return self;
-            }
-
-            self.fb[0] = bd_fn!(cdef::decl_fn, BD, cdef_filter_8x8, avx512icl);
-            self.fb[1] = bd_fn!(cdef::decl_fn, BD, cdef_filter_4x8, avx512icl);
-            self.fb[2] = bd_fn!(cdef::decl_fn, BD, cdef_filter_4x4, avx512icl);
+        if !flags.contains(CpuFlags::AVX2) {
+            return self;
         }
+
+        self.dir = bd_fn!(cdef_dir::decl_fn, BD, cdef_dir, avx2);
+        self.fb[0] = bd_fn!(cdef::decl_fn, BD, cdef_filter_8x8, avx2);
+        self.fb[1] = bd_fn!(cdef::decl_fn, BD, cdef_filter_4x8, avx2);
+        self.fb[2] = bd_fn!(cdef::decl_fn, BD, cdef_filter_4x4, avx2);
+
+        if !flags.contains(CpuFlags::AVX512ICL) {
+            return self;
+        }
+
+        self.fb[0] = bd_fn!(cdef::decl_fn, BD, cdef_filter_8x8, avx512icl);
+        self.fb[1] = bd_fn!(cdef::decl_fn, BD, cdef_filter_4x8, avx512icl);
+        self.fb[2] = bd_fn!(cdef::decl_fn, BD, cdef_filter_4x4, avx512icl);
 
         self
     }
@@ -751,7 +748,7 @@ impl Rav1dCdefDSPContext {
     const fn init<BD: BitDepth>(self, flags: CpuFlags) -> Self {
         #[cfg(feature = "asm")]
         {
-            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            #[cfg(target_arch = "x86_64")]
             {
                 return self.init_x86::<BD>(flags);
             }

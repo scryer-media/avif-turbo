@@ -26,8 +26,6 @@
 %include "config.asm"
 %include "ext/x86/x86inc.asm"
 
-%if ARCH_X86_64
-
 SECTION_RODATA 64
 
 pb_4x0_4x4_4x8_4x12: times 4 db 0, 0, 0, 0, 4, 4, 4, 4, 8, 8, 8, 8, 12, 12, 12, 12
@@ -319,15 +317,15 @@ SECTION .text
     punpckldq        m14, m15, m5
     punpckhdq        m15, m5
     punpckldq         m5, m7, m6
- %if %1 != 6
+%if %1 != 6
     punpckhdq         m7, m6
- %endif
+%endif
     punpckldq         m6, m4, m13
     punpckhdq         m4, m13
     punpckldq        m13, m3, m12
- %if %1 != 6
+%if %1 != 6
     punpckhdq        m12, m3, m12
- %endif
+%endif
     ; xm14: A0-7,B0-7
     ; xm15: C0-7,D0-7
     ; xm5: E0-7,F0-7
@@ -342,7 +340,7 @@ SECTION .text
     punpcklqdq       m15, m4
     punpcklqdq        m4, m5, m13
     punpckhqdq       m13, m5, m13
- %if %1 == 8
+%if %1 == 8
     punpcklqdq        m5, m7, m12
     punpckhqdq       m25, m7, m12
     ; xm3: A0-15
@@ -357,11 +355,11 @@ SECTION .text
     SWAP              13, 14, 5, 4, 6
     SWAP              15, 22
     ; 3,14,15,6,4,13,5,12 -> 12,13,3,4,5,6,14,22
- %else
+%else
     SWAP              13, 3, 14
     SWAP               6, 4, 15, 5
     ; 3,14,15,6,4,13 -> 13,3,4,5,6,14
- %endif
+%endif
 %else ; 16, h
     ; load and 16x16 transpose. We only use 14 pixels but we'll need the
     ; remainder at the end for the second transpose
@@ -493,39 +491,39 @@ SECTION .text
     pmaxub            m8, m9
     vpcmpub           k1, m8, m1, 6 ; gt    ; hev
 %if %1 != 4
- %if %1 == 6
+%if %1 == 6
     ABSSUB            m9, m13, m4, m10      ; abs(p2-p0)
     pmaxub            m9, m8
- %else
+%else
     ABSSUB            m9, m25, m4, m10      ; abs(p3-p0)
     pmaxub            m9, m8
     ABSSUB           m10, m13, m4, m11      ; abs(p2-p0)
     pmaxub            m9, m10
- %endif
+%endif
     ABSSUB           m10, m5,  m14, m11     ; abs(q2-q0)
     pmaxub            m9, m10
- %if %1 != 6
+%if %1 != 6
     ABSSUB           m10, m5,  m22, m11     ; abs(q3-q0)
     pmaxub            m9, m10
- %endif
+%endif
     vpcmpub       k2{k3}, m9, m15, 2 ; le   ; flat8in
- %if %1 == 6
+%if %1 == 6
     ABSSUB           m10, m13, m3,  m1      ; abs(p2-p1)
- %else
+%else
     ABSSUB           m10, m25, m13, m11     ; abs(p3-p2)
     ABSSUB           m11, m13, m3,  m1      ; abs(p2-p1)
     pmaxub           m10, m11
     ABSSUB           m11, m14, m22, m1      ; abs(q3-q2)
     pmaxub           m10, m11
- %endif
+%endif
     ABSSUB           m11, m14, m6,  m1      ; abs(q2-q1)
     pmaxub           m10, m11
- %if %1 == 16
+%if %1 == 16
     vpbroadcastd     m11, [maskq+8]
     por              m11, [maskq+4]{bcstd}
- %else
+%else
     vpbroadcastd     m11, [maskq+4]
- %endif
+%endif
     vptestmd          k4, m11, pbmask
     vmovdqa32 m10{k4}{z}, m10               ; only apply fm-wide to wd>4 blocks
     pmaxub            m8, m10
@@ -578,12 +576,12 @@ SECTION .text
     vptestmb      k3{k3}, m7, m7
     kandnq            k3, k2, k3            ; fm & !flat8
 %else
- %ifidn %2, v
+%ifidn %2, v
     vptestmd          k4, pbmask, [maskq+0]{bcstd}
- %else
+%else
     vpbroadcastd      m0, [maskq+0]
     vptestmd          k4, m0, pbmask
- %endif
+%endif
     vpmovm2d          m7, k4
     vptestmb      k3{k3}, m7, m7            ; fm
 %endif
@@ -652,8 +650,8 @@ SECTION .text
 %ifidn %2, h
     vpbroadcastd     m27, [pw_2048]
     vpbroadcastd      m1, [pb_m1_1]
- %define pw2048 m27
- %define pbm1_1 m1
+%define pw2048 m27
+%define pbm1_1 m1
 %endif
     punpcklbw         m8, m13, m3
     punpckhbw         m9, m13, m3
@@ -801,7 +799,7 @@ SECTION .text
     SWAP             m15, m9
 %ifidn %2, h
     SWAP              m9, m24
- %define pw2048 m9
+%define pw2048 m9
 %endif
     pmulhrsw         m24, m10, pw2048
     pmulhrsw          m8, m11, pw2048
@@ -816,7 +814,7 @@ SECTION .text
     paddw            m10, m16               ; p4+p3+p2+p1+p0*2+q0*2+q1*2+q2*2+q3+q4+q5+q6
 %ifidn %2, h
     SWAP             m16, m9
- %define pw2048 m16
+%define pw2048 m16
 %endif
     punpckhbw         m9, m3, m31
     SWAP              m3, m12
@@ -827,7 +825,7 @@ SECTION .text
     paddw            m11, m2                ; p4+p3+p2+p1+p0*2+q0*2+q1*2+q2*2+q3+q4+q5+q6
 %ifidn %2, h
     SWAP              m2, m1
- %define pbm1_1 m2
+%define pbm1_1 m2
 %endif
     vpblendmb     m1{k4}, m4, m24           ; don't clobber p0/m4 since we need it in H
 
@@ -837,7 +835,7 @@ SECTION .text
     packuswb          m8, m9
 %ifidn %2, h
     SWAP             m31, m2
- %define pbm1_1 m31
+%define pbm1_1 m31
 %endif
     vpblendmb    m12{k4}, m5, m8            ; don't clobber q0/m5 since we need it in I
 
@@ -889,7 +887,7 @@ SECTION .text
     vmovdqu8 [t0+mstrideq]{k4}, m8
 %else
     SWAP             m29, m16
- %define pw2048 m29
+%define pw2048 m29
     vpblendmb    m16{k4}, m22, m8
 %endif
 
@@ -950,7 +948,7 @@ SECTION .text
     vpbroadcastd      m0, [pb_4]
 %elifidn %2, h
     vpbroadcastd     m31, [pb_m1_1]
- %define pbm1_1 m31
+%define pbm1_1 m31
 %endif
     punpcklbw        m24, m25, m3
     punpckhbw        m26, m25, m3
@@ -975,11 +973,11 @@ SECTION .text
     vpblendmb    m10{k2}, m13, m8           ; p2
 %endif
 %ifidn %2, v
- %if %1 == 8
+%if %1 == 8
     vmovdqu8 [t0+strideq*1]{k2}, m8
- %else
+%else
     mova  [t0+strideq*1], m10
- %endif
+%endif
 %endif
 
     pmaddubsw         m8, m24, pbm1_1
@@ -1079,11 +1077,11 @@ SECTION .text
     vpblendmb     m2{k2}, m14, m2           ; q2
 %endif
 %ifidn %2, v
- %if %1 == 8
+%if %1 == 8
     vmovdqu8 [dstq+strideq*2]{k2}, m2
- %else
+%else
     mova [dstq+strideq*2], m2
- %endif
+%endif
 %endif
 
 %ifidn %2, h
@@ -1256,7 +1254,7 @@ SECTION .text
     pmaddubsw        m12, m10, m12
 %ifidn %2, h
     vpbroadcastd     m15, [pb_m1_1]
- %define pbm1_1 m15
+%define pbm1_1 m15
 %endif
     paddw             m0, m2
     paddw             m1, m12
@@ -1349,11 +1347,11 @@ cglobal lpf_v_sb_y_8bpc, 7, 10, 32, dst, stride, mask, l, l_stride, \
     vpbroadcastd     m19, [pb_128]
     vpbroadcastd     m28, [pb_m1_1]
     vpbroadcastd     m27, [pw_2048]
- %define pbshuf m21
- %define pbmask m20
- %define pb128  m19
- %define pbm1_1 m28
- %define pw2048 m27
+%define pbshuf m21
+%define pbmask m20
+%define pb128  m19
+%define pbm1_1 m28
+%define pw2048 m27
 
 .loop:
     cmp   word [maskq+8], 0                 ; vmask[2]
@@ -1401,9 +1399,9 @@ cglobal lpf_h_sb_y_8bpc, 7, 13, 32, 5*64, dst, stride, mask, l, l_stride, \
     pmulld           m21, m19, [hmulA]
     pmulld           m20, [hmulB]
     pmulld           m19, [hmulC]
- %define pbshuf [pb_4x0_4x4_4x8_4x12]
- %define pbmask [pb_mask]
- %define pb128  [pb_128]{bcstd}
+%define pbshuf [pb_4x0_4x4_4x8_4x12]
+%define pbmask [pb_mask]
+%define pb128  [pb_128]{bcstd}
     shl        l_strideq, 1
 
 .loop:
@@ -1452,10 +1450,10 @@ cglobal lpf_v_sb_uv_8bpc, 7, 10, 22, dst, stride, mask, l, l_stride, \
     vpbroadcastd     m19, [pb_128]
     vpbroadcastd     m17, [pb_m1_1]
     vpbroadcastd     m16, [pw_4096]
- %define pbshuf m21
- %define pbmask m20
- %define pb128  m19
- %define pbm1_1 m17
+%define pbshuf m21
+%define pbmask m20
+%define pb128  m19
+%define pbm1_1 m17
 
 .loop:
     cmp   word [maskq+4], 0                 ; vmask[1]
@@ -1500,9 +1498,9 @@ cglobal lpf_h_sb_uv_8bpc, 7, 12, 22, dst, stride, mask, l, l_stride, \
     mova             m18, [pb_mask]
     vpbroadcastd     m17, [pb_128]
     vpbroadcastd     m16, [pw_4096]
- %define pbshuf [pb_4x0_4x4_4x8_4x12]
- %define pbmask m18
- %define pb128  m17
+%define pbshuf [pb_4x0_4x4_4x8_4x12]
+%define pbmask m18
+%define pb128  m17
     add        l_strideq, l_strideq
 
 .loop:
@@ -1525,5 +1523,3 @@ cglobal lpf_h_sb_uv_8bpc, 7, 12, 22, dst, stride, mask, l, l_stride, \
     sub               hd, 16
     jg .loop
     RET
-
-%endif ; ARCH_X86_64

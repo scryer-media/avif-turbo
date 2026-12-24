@@ -26,8 +26,6 @@
 %include "config.asm"
 %include "ext/x86/x86inc.asm"
 
-%if ARCH_X86_64
-
 SECTION_RODATA 64
 
 %macro SMOOTH_WEIGHT_TABLE 1-*
@@ -3139,5 +3137,3 @@ cglobal ipred_filter_8bpc, 4, 7, 14, dst, stride, tl, w, h, flt
     sub                  hd, 2
     jg .w4_loop
     RET
-
-%endif ; ARCH_X86_64

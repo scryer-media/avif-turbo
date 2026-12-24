@@ -26,8 +26,6 @@
 %include "config.asm"
 %include "ext/x86/x86inc.asm"
 
-%if ARCH_X86_64
-
 SECTION_RODATA 16
 
 ; Note: The order of (at least some of) those constants matter!
@@ -5538,5 +5536,3 @@ cglobal inv_txfm_add_dct_dct_64x64_8bpc, 4, 4, 0, dst, stride, c, eob
     dec                r10b
     jg .pass2_loop
     RET
-
-%endif ; ARCH_X86_64

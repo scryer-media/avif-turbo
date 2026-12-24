@@ -26,8 +26,6 @@
 %include "config.asm"
 %include "ext/x86/x86inc.asm"
 
-%if ARCH_X86_64
-
 SECTION_RODATA 64
 
 ipred_shuf:    db 14, 15, 14, 15,  0,  1,  2,  3,  6,  7,  6,  7,  0,  1,  2,  3
@@ -2655,5 +2653,3 @@ ALIGN function_align
     vextracti32x4 [dstq+strideq*0], m0, 2
     vextracti32x4 [dstq+strideq*1], ym0, 1
     ret
-
-%endif

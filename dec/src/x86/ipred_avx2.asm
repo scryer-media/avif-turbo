@@ -26,8 +26,6 @@
 %include "config.asm"
 %include "ext/x86/x86inc.asm"
 
-%if ARCH_X86_64
-
 SECTION_RODATA 64
 
 %macro SMOOTH_WEIGHT_TABLE 1-*
@@ -5358,5 +5356,3 @@ cglobal pal_pred_8bpc, 4, 6, 5, dst, stride, pal, idx, w, h
     dec                  hd
     jg .w64
     RET
-
-%endif

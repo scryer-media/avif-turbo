@@ -29,17 +29,13 @@
 SECTION_RODATA 64
 
 const pb_0to63,  db  0,  1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11, 12, 13, 14, 15
-%if ARCH_X86_64
                  db 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31
                  db 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47
                  db 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63
-%endif
 pal_idx_w8_padh: db  0,  1,  2,  3,  3,  3,  3,  3,  8,  9, 10, 11, 11, 11, 11, 11
 
 pb_1_16: times 4 db  1, 16
-%if ARCH_X86_64
 pb_32:   times 4 db 32
-%endif
 
 %macro JMP_TABLE 2-*
     %xdefine %1_table (%%table - 2*4)
@@ -52,10 +48,8 @@ pb_32:   times 4 db 32
 %endmacro
 
 JMP_TABLE pal_idx_finish_ssse3,     4, 8, 16, 32, 64
-%if ARCH_X86_64
 JMP_TABLE pal_idx_finish_avx2,      4, 8, 16, 32, 64
 JMP_TABLE pal_idx_finish_avx512icl, 4, 8, 16, 32, 64
-%endif
 
 SECTION .text
 
@@ -269,8 +263,6 @@ cglobal pal_idx_finish, 2, 7, 6, dst, src, bw, bh, w, h
     pshufb               m5, m0
     pminub               m4, m5
     ret
-
-%if ARCH_X86_64
 
 INIT_YMM avx2
 cglobal pal_idx_finish, 4, 7, 5, dst, src, bw, bh, w, h
@@ -637,5 +629,3 @@ cglobal pal_idx_finish, 4, 7, 7, dst, src, bw, bh, w, h
     jg .w64_padv
 .w64_end:
     RET
-
-%endif ; ARCH_X86_64

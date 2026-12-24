@@ -26,8 +26,6 @@
 %include "config.asm"
 %include "ext/x86/x86inc.asm"
 
-%if ARCH_X86_64
-
 SECTION_RODATA 64
 
 rescale_mul:    dd 0,  1,  2,  3,  4,  5,  6,  7
@@ -925,5 +923,3 @@ cglobal resize_16bpc, 6, 12, 16, dst, dst_stride, src, src_stride, \
     dec                  hd
     jg .loop_y
     RET
-
-%endif ; ARCH_X86_64

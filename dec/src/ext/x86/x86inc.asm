@@ -23,7 +23,7 @@
 
 ; This is a header file for the x86inc.asm assembly language, which uses
 ; NASM/YASM syntax combined with a large number of macros to provide easy
-; abstraction between different calling conventions (x86_32, win64, linux64).
+; abstraction between different calling conventions (win64, linux64).
 ; It also has various other useful features to simplify writing the kind of
 ; DSP functions that are most often used.
 
@@ -36,39 +36,23 @@
 %endif
 
 %ifndef STACK_ALIGNMENT
-    %if ARCH_X86_64
-        %define STACK_ALIGNMENT 16
-    %else
-        %define STACK_ALIGNMENT 4
-    %endif
+    %define STACK_ALIGNMENT 16
 %endif
 
 %define WIN64  0
 %define UNIX64 0
-%if ARCH_X86_64
-    %ifidn __OUTPUT_FORMAT__,win32
-        %define WIN64  1
-    %elifidn __OUTPUT_FORMAT__,win64
-        %define WIN64  1
-    %elifidn __OUTPUT_FORMAT__,x64
-        %define WIN64  1
-    %else
-        %define UNIX64 1
-    %endif
+%ifidn __OUTPUT_FORMAT__,win64
+    %define WIN64  1
+%elifidn __OUTPUT_FORMAT__,x64
+    %define WIN64  1
+%else
+    %define UNIX64 1
 %endif
 
 %define FORMAT_ELF 0
 %define FORMAT_MACHO 0
-%ifidn __OUTPUT_FORMAT__,elf
+%ifidn __OUTPUT_FORMAT__,elf64
     %define FORMAT_ELF 1
-%elifidn __OUTPUT_FORMAT__,elf32
-    %define FORMAT_ELF 1
-%elifidn __OUTPUT_FORMAT__,elf64
-    %define FORMAT_ELF 1
-%elifidn __OUTPUT_FORMAT__,macho
-    %define FORMAT_MACHO 1
-%elifidn __OUTPUT_FORMAT__,macho32
-    %define FORMAT_MACHO 1
 %elifidn __OUTPUT_FORMAT__,macho64
     %define FORMAT_MACHO 1
 %endif
@@ -85,23 +69,14 @@
 %endif
 
 %macro SECTION_RODATA 0-1 16
-    %ifidn __OUTPUT_FORMAT__,win32
-        SECTION .rdata align=%1
-    %elif WIN64
+    %if WIN64
         SECTION .rdata align=%1
     %else
         SECTION .rodata align=%1
     %endif
 %endmacro
 
-%if ARCH_X86_64
-    %define PIC 1 ; always use PIC on x86-64
-    default rel
-%elifidn __OUTPUT_FORMAT__,win32
-    %define PIC 0 ; PIC isn't used on 32-bit Windows
-%elifndef PIC
-    %define PIC 0
-%endif
+default rel
 
 %define HAVE_PRIVATE_EXTERN 1
 %ifdef __NASM_VERSION_ID__
@@ -111,7 +86,7 @@
     %endif
 %endif
 
-; Macros to eliminate most code duplication between x86_32 and x86_64:
+; Macros to eliminate most code duplication between win64 and linux64:
 ; Currently this works only for leaf functions which load all their arguments
 ; into registers at the start, and make no other use of the stack. Luckily that
 ; covers most use cases.
@@ -162,12 +137,9 @@
     %if %0 == 2
         %define r%1m  %2d
         %define r%1mp %2
-    %elif ARCH_X86_64 ; memory
+%else
         %define r%1m [rstk + stack_offset + %3]
         %define r%1mp qword r %+ %1 %+ m
-    %else
-        %define r%1m [rstk + stack_offset + %3]
-        %define r%1mp dword r %+ %1 %+ m
     %endif
     %define r%1  %2
 %endmacro
@@ -183,9 +155,6 @@
     %define e%1h %3
     %define r%1b %2
     %define e%1b %2
-    %if ARCH_X86_64 == 0
-        %define r%1 e%1
-    %endif
 %endmacro
 
 DECLARE_REG_SIZE ax, al, ah
@@ -220,22 +189,10 @@ DECLARE_REG_SIZE bp, bpl, null
 
 DECLARE_REG_TMP_SIZE 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14
 
-%if ARCH_X86_64
-    %define gprsize 8
-%else
-    %define gprsize 4
-%endif
+%define gprsize 8
 
 %macro LEA 2
-%if ARCH_X86_64
     lea %1, [%2]
-%elif PIC
-    call $+5 ; special-cased to not affect the RSB on most CPU:s
-    pop %1
-    add %1, -$+1+%2
-%else
-    mov %1, %2
-%endif
 %endmacro
 
 ; Repeats an instruction/operation for multiple arguments.
@@ -309,10 +266,6 @@ DECLARE_REG_TMP_SIZE 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14
     %endif
 %endmacro
 
-%if ARCH_X86_64 == 0
-    %define movsxd movifnidn
-%endif
-
 %macro movsxdifnidn 2
     %ifnidn %1, %2
         movsxd %1, %2
@@ -361,7 +314,7 @@ DECLARE_REG_TMP_SIZE 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14
 %endmacro
 
 %define required_stack_alignment ((mmsize + 15) & ~15)
-%define vzeroupper_required (mmsize > 16 && (ARCH_X86_64 == 0 || xmm_regs_used > 16 || notcpuflag(avx512)))
+%define vzeroupper_required (mmsize > 16 && (xmm_regs_used > 16 || notcpuflag(avx512)))
 %define high_mm_regs (16*cpuflag(avx512))
 
 ; Large stack allocations on Windows need to use stack probing in order
@@ -370,8 +323,6 @@ DECLARE_REG_TMP_SIZE 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14
 ; currently committed pages are touched prior to any pages beyond that.
 %if WIN64
     %assign STACK_PROBE_SIZE 8192
-%elifidn __OUTPUT_FORMAT__, win32
-    %assign STACK_PROBE_SIZE 4096
 %else
     %assign STACK_PROBE_SIZE 0
 %endif
@@ -454,13 +405,11 @@ DECLARE_REG_TMP_SIZE 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14
                 ; Reserve an additional register for storing the original stack pointer, but avoid using
                 ; eax/rax for this purpose since it can potentially get overwritten as a return value.
                 %assign regs_used (regs_used + 1)
-                %if ARCH_X86_64 && regs_used == 7
+                %if regs_used == 7
                     %assign regs_used 8
-                %elif ARCH_X86_64 == 0 && regs_used == 1
-                    %assign regs_used 2
                 %endif
             %endif
-            %if ARCH_X86_64 && regs_used < 5 + UNIX64 * 3
+            %if regs_used < 5 + UNIX64 * 3
                 ; Ensure that we don't clobber any registers containing arguments. For UNIX64 we also preserve r6 (rax)
                 ; since it's used as a hidden argument in vararg functions to specify the number of vector registers used.
                 %assign regs_used 5 + UNIX64 * 3
@@ -610,7 +559,7 @@ DECLARE_REG 14, R13, 120
     AUTO_REP_RET
 %endmacro
 
-%elif ARCH_X86_64 ; *nix x64 ;=============================================
+%else ; *nix x64 ;=============================================
 
 DECLARE_REG 0,  rdi
 DECLARE_REG 1,  rsi
@@ -659,70 +608,6 @@ DECLARE_REG 14, R13, 72
         %endif
     %endif
     POP_IF_USED 14, 13, 12, 11, 10, 9
-    %if vzeroupper_required
-        vzeroupper
-    %endif
-    AUTO_REP_RET
-%endmacro
-
-%else ; X86_32 ;==============================================================
-
-DECLARE_REG 0, eax, 4
-DECLARE_REG 1, ecx, 8
-DECLARE_REG 2, edx, 12
-DECLARE_REG 3, ebx, 16
-DECLARE_REG 4, esi, 20
-DECLARE_REG 5, edi, 24
-DECLARE_REG 6, ebp, 28
-%define rsp esp
-
-%macro DECLARE_ARG 1-*
-    %rep %0
-        %define r%1m [rstk + stack_offset + 4*%1 + 4]
-        %define r%1mp dword r%1m
-        %rotate 1
-    %endrep
-%endmacro
-
-DECLARE_ARG 7, 8, 9, 10, 11, 12, 13, 14
-
-%macro PROLOGUE 2-5+ 0, 0 ; #args, #regs, #xmm_regs, [stack_size,] arg_names...
-    %assign num_args %1
-    %assign regs_used %2
-    ASSERT regs_used >= num_args
-    %if num_args > 7
-        %assign num_args 7
-    %endif
-    %if regs_used > 7
-        %assign regs_used 7
-    %endif
-    SETUP_STACK_POINTER %4
-    ASSERT regs_used <= 7
-    PUSH_IF_USED 3, 4, 5, 6
-    ALLOC_STACK %4, %3
-    LOAD_IF_USED 0, 1, 2, 3, 4, 5, 6
-    %if %0 > 4
-        %ifnum %4
-            DEFINE_ARGS %5
-        %else
-            DEFINE_ARGS %4, %5
-        %endif
-    %elifnnum %4
-        DEFINE_ARGS %4
-    %endif
-%endmacro
-
-%define has_epilogue regs_used > 3 || stack_size > 0 || vzeroupper_required
-
-%macro RET 0
-    %if stack_size_padded > 0
-        %if required_stack_alignment > STACK_ALIGNMENT
-            mov rsp, rstkm
-        %else
-            add rsp, stack_size_padded
-        %endif
-    %endif
-    POP_IF_USED 6, 5, 4, 3
     %if vzeroupper_required
         vzeroupper
     %endif
@@ -895,18 +780,16 @@ BRANCH_INSTR jz, je, jnz, jne, jl, jle, jnl, jnle, jg, jge, jng, jnge, ja, jae, 
 
     %ifdef __NASM_VERSION_ID__
         %if __NASM_VERSION_ID__ >= 0x020e0300 ; 2.14.03
-            %if ARCH_X86_64
-                ; Control-flow Enforcement Technology (CET) properties.
-                [SECTION .note.gnu.property alloc noexec nowrite note align=gprsize]
-                dd 0x00000004  ; n_namesz
-                dd gprsize + 8 ; n_descsz
-                dd 0x00000005  ; n_type = NT_GNU_PROPERTY_TYPE_0
-                db "GNU",0     ; n_name
-                dd 0xc0000002  ; pr_type = GNU_PROPERTY_X86_FEATURE_1_AND
-                dd 0x00000004  ; pr_datasz
-                dd 0x00000002  ; pr_data = GNU_PROPERTY_X86_FEATURE_1_SHSTK
-                dd 0x00000000  ; pr_padding
-            %endif
+            ; Control-flow Enforcement Technology (CET) properties.
+            [SECTION .note.gnu.property alloc noexec nowrite note align=gprsize]
+            dd 0x00000004  ; n_namesz
+            dd gprsize + 8 ; n_descsz
+            dd 0x00000005  ; n_type = NT_GNU_PROPERTY_TYPE_0
+            db "GNU",0     ; n_name
+            dd 0xc0000002  ; pr_type = GNU_PROPERTY_X86_FEATURE_1_AND
+            dd 0x00000004  ; pr_datasz
+            dd 0x00000002  ; pr_data = GNU_PROPERTY_X86_FEATURE_1_SHSTK
+            dd 0x00000000  ; pr_padding
         %endif
     %endif
 %endif
@@ -1000,18 +883,10 @@ BRANCH_INSTR jz, je, jnz, jne, jl, jle, jnl, jnle, jg, jge, jng, jnge, ja, jae, 
         %endif
     %endif
 
-    %if ARCH_X86_64 || cpuflag(sse2)
-        %ifdef __NASM_VERSION_ID__
-            ALIGNMODE p6
-        %else
-            CPU amdnop
-        %endif
+    %ifdef __NASM_VERSION_ID__
+        ALIGNMODE p6
     %else
-        %ifdef __NASM_VERSION_ID__
-            ALIGNMODE nop
-        %else
-            CPU basicnop
-        %endif
+        CPU amdnop
     %endif
 %endmacro
 
@@ -1037,7 +912,7 @@ BRANCH_INSTR jz, je, jnz, jne, jl, jle, jnl, jnle, jg, jge, jng, jnge, ja, jae, 
     %endif
 
     %assign num_mmregs 8
-    %if ARCH_X86_64 && mmsize >= 16
+    %if mmsize >= 16
         %assign num_mmregs 16
         %if cpuflag(avx512) || mmsize == 64
             %assign num_mmregs 32
@@ -1062,7 +937,7 @@ BRANCH_INSTR jz, je, jnz, jne, jl, jle, jnl, jnle, jg, jge, jng, jnge, ja, jae, 
 
 ; Prefer registers 16-31 over 0-15 to avoid having to use vzeroupper
 %macro AVX512_MM_PERMUTATION 0-1 0 ; start_reg
-    %if ARCH_X86_64 && cpuflag(avx512)
+    %if cpuflag(avx512)
         %assign %%i %1
         %rep 16-%1
             %assign %%i_high %%i+16
@@ -1274,18 +1149,10 @@ INIT_XMM
             %xdefine %%i %1
         %endif
     %elif FORMAT_ELF
-        %if ARCH_X86_64
-            %if cglobaled_%2 >= 2
-                ; Always emit PLT relocations when calling external functions,
-                ; the linker will eliminate unnecessary PLT indirections anyway.
-                %define %%j %%i wrt ..plt
-            %endif
-        %elif PIC && cglobaled_%2 == 3
-            ; Go through the GOT for functions declared using cextern_naked with
-            ; PIC, as such functions presumably exists in external libraries.
-            extern _GLOBAL_OFFSET_TABLE_
-            LEA eax, $$+_GLOBAL_OFFSET_TABLE_ wrt ..gotpc
-            %define %%j [eax+%%i wrt ..got]
+        %if cglobaled_%2 >= 2
+            ; Always emit PLT relocations when calling external functions,
+            ; the linker will eliminate unnecessary PLT indirections anyway.
+            %define %%j %%i wrt ..plt
         %endif
     %endif
     call %%j

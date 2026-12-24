@@ -26,8 +26,6 @@
 %include "config.asm"
 %include "ext/x86/x86inc.asm"
 
-%if ARCH_X86_64
-
 SECTION_RODATA 32
 
 pb_4x1_4x5_4x9_4x13: times 2 db 0, 0, 0, 0, 4, 4, 4, 4, 8, 8, 8, 8, 12, 12, 12, 12
@@ -1565,5 +1563,3 @@ cglobal lpf_h_sb_uv_8bpc, 7, 10, 16, \
     sub           hd, 8
     jg .loop
     RET
-
-%endif ; ARCH_X86_64

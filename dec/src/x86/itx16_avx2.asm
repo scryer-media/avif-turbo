@@ -27,8 +27,6 @@
 %include "config.asm"
 %include "ext/x86/x86inc.asm"
 
-%if ARCH_X86_64
-
 SECTION_RODATA 32
 itx4_shuf:       dd 0x50401600, 0xd0c09284, 0x70603422, 0xf0e0b0a6
                  dd 0x50401701, 0xd0c09385, 0x70603523, 0xf0e0b1a7
@@ -8595,5 +8593,3 @@ ALIGN function_align
     jg .main_zero_loop
     call m(inv_txfm_add_dct_dct_64x16_10bpc).main_end
     jmp m(inv_txfm_add_dct_dct_64x16_10bpc).shift_transpose
-
-%endif ; ARCH_X86_64

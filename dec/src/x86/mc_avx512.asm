@@ -26,8 +26,6 @@
 %include "config.asm"
 %include "ext/x86/x86inc.asm"
 
-%if ARCH_X86_64
-
 SECTION_RODATA 64
 
 bilin_h_perm16: db  0,  1,  1,  2,  2,  3,  3,  4,  4,  5,  5,  6,  6,  7,  7,  8
@@ -781,5 +779,3 @@ cglobal resize_8bpc, 6, 12, 19, dst, dst_stride, src, src_stride, \
     dec                  hd
     jg .loop_y
     RET
-
-%endif ; ARCH_X86_64

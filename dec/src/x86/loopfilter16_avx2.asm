@@ -26,8 +26,6 @@
 %include "config.asm"
 %include "ext/x86/x86inc.asm"
 
-%if ARCH_X86_64
-
 SECTION_RODATA 32
 
 pb_mask: dd 1, 1, 2, 2, 4, 4, 8, 8
@@ -1157,5 +1155,3 @@ cglobal lpf_h_sb_uv_16bpc, 6, 12, 16, \
     sub           hd, 4
     jg .loop
     RET
-
-%endif ; ARCH_X86_64

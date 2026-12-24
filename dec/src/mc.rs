@@ -479,7 +479,7 @@ impl Rav1dMCDSPContext {
         }
     }
 
-    #[cfg(all(feature = "asm", any(target_arch = "x86", target_arch = "x86_64")))]
+    #[cfg(all(feature = "asm", target_arch = "x86_64"))]
     #[inline(always)]
     const fn init_x86<BD: BitDepth>(mut self, flags: CpuFlags) -> Self {
         if !flags.contains(CpuFlags::SSSE3) {
@@ -490,25 +490,22 @@ impl Rav1dMCDSPContext {
         self.emu_edge = bd_fn!(emu_edge::decl_fn, BD, emu_edge, ssse3);
         self.resize = bd_fn!(resize::decl_fn, BD, resize, ssse3);
 
-        #[cfg(target_arch = "x86_64")]
-        {
-            if !flags.contains(CpuFlags::AVX2) {
-                return self;
-            }
+        if !flags.contains(CpuFlags::AVX2) {
+            return self;
+        }
 
-            self.put_bilin = bd_fn!(mc::decl_fn, BD, put_bilin, avx2);
-            self.emu_edge = bd_fn!(emu_edge::decl_fn, BD, emu_edge, avx2);
-            self.resize = bd_fn!(resize::decl_fn, BD, resize, avx2);
+        self.put_bilin = bd_fn!(mc::decl_fn, BD, put_bilin, avx2);
+        self.emu_edge = bd_fn!(emu_edge::decl_fn, BD, emu_edge, avx2);
+        self.resize = bd_fn!(resize::decl_fn, BD, resize, avx2);
 
-            if !flags.contains(CpuFlags::AVX512ICL) {
-                return self;
-            }
+        if !flags.contains(CpuFlags::AVX512ICL) {
+            return self;
+        }
 
-            self.put_bilin = bd_fn!(mc::decl_fn, BD, put_bilin, avx512icl);
+        self.put_bilin = bd_fn!(mc::decl_fn, BD, put_bilin, avx512icl);
 
-            if !flags.contains(CpuFlags::SLOW_GATHER) {
-                self.resize = bd_fn!(resize::decl_fn, BD, resize, avx512icl);
-            }
+        if !flags.contains(CpuFlags::SLOW_GATHER) {
+            self.resize = bd_fn!(resize::decl_fn, BD, resize, avx512icl);
         }
 
         self
@@ -531,7 +528,7 @@ impl Rav1dMCDSPContext {
     const fn init<BD: BitDepth>(self, flags: CpuFlags) -> Self {
         #[cfg(feature = "asm")]
         {
-            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            #[cfg(target_arch = "x86_64")]
             {
                 return self.init_x86::<BD>(flags);
             }

@@ -687,13 +687,9 @@ pub static dav1d_dr_intra_derivative: [u16; 44] = [
     0, 57, 51, 0, 45, 0, 40, 35, 0, 31, 27, 0, 23, 19, 0, 15, 0, 11, 0, 7, 3,
 ];
 
-pub const FLT_INCR: usize = if cfg!(any(target_arch = "x86", target_arch = "x86_64")) {
-    2
-} else {
-    1
-};
+pub const FLT_INCR: usize = if cfg!(target_arch = "x86_64") { 2 } else { 1 };
 
-const FILTER_INDICES: [usize; 7] = if cfg!(any(target_arch = "x86", target_arch = "x86_64")) {
+const FILTER_INDICES: [usize; 7] = if cfg!(target_arch = "x86_64") {
     [0, 1, 16, 17, 32, 33, 48]
 } else {
     [0, 8, 16, 24, 32, 40, 48]

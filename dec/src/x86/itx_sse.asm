@@ -144,11 +144,7 @@ SECTION .text
 
 %define m(x) mangle(private_prefix %+ _ %+ x %+ SUFFIX)
 
-%if ARCH_X86_64
 %define o(x) x
-%else
-%define o(x) r5-$$+x ; PIC
-%endif
 
 %macro WRITE_4X4 9  ;src[1-2], tmp[1-3], row[1-4]
     lea                  r2, [dstq+strideq*2]
@@ -234,9 +230,6 @@ SECTION .text
 %macro INV_TXFM_FN 4+ ; type1, type2, size, xmm/stack
 cglobal inv_txfm_add_%1_%2_%3_8bpc, 4, 6, %4, dst, stride, coeff, eob, tx2
     %define %%p1 m(i%1_%3_internal_8bpc)
-%if ARCH_X86_32
-    LEA                    r5, $$
-%endif
 %if has_epilogue
 %ifidn %1_%2, dct_dct
     test                 eobd, eobd
@@ -3375,9 +3368,6 @@ cglobal iidentity_16x16_internal_8bpc, 0, 0, 0, dst, stride, coeff, eob, tx2
 
 
 cglobal inv_txfm_add_dct_dct_8x32_8bpc, 4, 6, 8, 16*36, dst, stride, coeff, eob, tx2
-%if ARCH_X86_32
-    LEA                     r5, $$
-%endif
     test                  eobd, eobd
     jz .dconly
     call  m(idct_8x32_internal_8bpc)
@@ -3860,9 +3850,6 @@ cglobal_label .main
 
 
 cglobal inv_txfm_add_dct_dct_32x8_8bpc, 4, 6, 8, 16*36, dst, stride, coeff, eob, tx2
-%if ARCH_X86_32
-    LEA                     r5, $$
-%endif
     test                  eobd, eobd
     jz .dconly
     call  m(idct_32x8_internal_8bpc)
@@ -4009,9 +3996,6 @@ cglobal inv_txfm_add_identity_identity_8x32_8bpc, 4, 6, 8, 16*4, dst, stride, co
     cmp                   eobd, 107
     cmovns                tx2d, r5d
     mov                    r3d, tx2d
-%if ARCH_X86_32
-    LEA                     r5, $$
-%endif
     lea                   tx2q, [o(m(idct_32x8_internal_8bpc).end8)]
 .loop:
     LOAD_8ROWS     coeffq+16*0, 64
@@ -4039,9 +4023,6 @@ cglobal inv_txfm_add_identity_identity_32x8_8bpc, 4, 6, 8, 16*4, dst, stride, co
     cmp                   eobd, 107
     cmovns                tx2d, r5d
     mov                    r3d, tx2d
-%if ARCH_X86_32
-    LEA                     r5, $$
-%endif
 
 .loop:
     LOAD_8ROWS     coeffq+16*0, 16
@@ -4069,9 +4050,6 @@ cglobal inv_txfm_add_identity_identity_32x8_8bpc, 4, 6, 8, 16*4, dst, stride, co
 
 
 cglobal inv_txfm_add_dct_dct_16x32_8bpc, 4, 6, 8, 16*36, dst, stride, coeff, eob, tx2
-%if ARCH_X86_32
-    LEA                     r5, $$
-%endif
     test                  eobd, eobd
     jz .dconly
     call  m(idct_16x32_internal_8bpc)
@@ -4328,9 +4306,6 @@ cglobal idct_16x32_internal_8bpc, 0, 0, 0, dst, stride, coeff, eob, tx2
 
 
 cglobal inv_txfm_add_dct_dct_32x16_8bpc, 4, 6, 8, 16*36, dst, stride, coeff, eob, tx2
-%if ARCH_X86_32
-    LEA                     r5, $$
-%endif
     test                  eobd, eobd
     jz .dconly
 
@@ -4453,9 +4428,6 @@ cglobal inv_txfm_add_identity_identity_16x32_8bpc, 4, 6, 8, 16*4, dst, stride, c
     cmp                    r4d, 278               ;if (eob > 278)
     sbb                    r3d, -4                ;  iteration_count++
 
-%if ARCH_X86_32
-    LEA                     r5, $$
-%endif
     lea                     r4, [dstq+8]
     mov             [rsp+16*3], r4
     mov     [rsp+gprsize+16*3], r3d
@@ -4516,9 +4488,6 @@ cglobal inv_txfm_add_identity_identity_32x16_8bpc, 4, 6, 8, 16*4, dst, stride, c
     mov                    r3d, 34952             ;1000 1000 1000 1000b
     cmovs                  r3d, r4d               ;  iteration_count += 4
 
-%if ARCH_X86_32
-    LEA                     r5, $$
-%endif
     lea                     r4, [dstq+8]
     mov             [rsp+16*3], r4
 
@@ -4566,9 +4535,6 @@ cglobal inv_txfm_add_identity_identity_32x16_8bpc, 4, 6, 8, 16*4, dst, stride, c
 
 
 cglobal inv_txfm_add_dct_dct_32x32_8bpc, 4, 6, 8, 16*36, dst, stride, coeff, eob, tx2
-%if ARCH_X86_32
-    LEA                     r5, $$
-%endif
     test                  eobd, eobd
     jz .dconly
 
@@ -4591,10 +4557,6 @@ cglobal idct_32x32_internal_8bpc, 0, 0, 0, dst, stride, coeff, eob, tx2
     mov  [rsp+gprsize*1+16*35], eobd
     mov                    r3d, 4
     cmovs                  r3d, r4d
-
-%if ARCH_X86_32
-    LEA                     r5, $$
-%endif
 
     mov  [rsp+gprsize*2+16*35], coeffq
 
@@ -4814,10 +4776,6 @@ cglobal inv_txfm_add_identity_identity_32x32_8bpc, 4, 6, 8, 16*5, dst, stride, c
     mov                    r3d, 4
     cmovs                  r3d, r4d
 
-%if ARCH_X86_32
-    LEA                     r5, $$
-%endif
-
     lea                     r4, [dstq+8]
     mov   [rsp+gprsize*0+16*3], r4
     mov   [rsp+gprsize*1+16*3], r3d
@@ -4864,9 +4822,6 @@ cglobal inv_txfm_add_identity_identity_32x32_8bpc, 4, 6, 8, 16*5, dst, stride, c
 
 
 cglobal inv_txfm_add_dct_dct_16x64_8bpc, 4, 6, 8, 16*68, dst, stride, coeff, eob, tx2
-%if ARCH_X86_32
-    LEA                     r5, $$
-%endif
     test                  eobd, eobd
     jz .dconly
     call m(idct_16x64_internal_8bpc)
@@ -4889,10 +4844,6 @@ cglobal idct_16x64_internal_8bpc, 0, 0, 0, dst, stride, coeff, eob, tx2
     mov  [rsp+gprsize*1+16*67], eobd
     mov                    r3d, 4
     cmovs                  r3d, r4d
-
-%if ARCH_X86_32
-    LEA                     r5, $$
-%endif
 
     mov  [rsp+gprsize*2+16*67], coeffq
 
@@ -5743,9 +5694,6 @@ ALIGN function_align
 
 
 cglobal inv_txfm_add_dct_dct_64x16_8bpc, 4, 6, 8, 16*132, dst, stride, coeff, eob, tx2
-%if ARCH_X86_32
-    LEA                     r5, $$
-%endif
     test                  eobd, eobd
     jz .dconly
 
@@ -6033,9 +5981,6 @@ cglobal idct_64x16_internal_8bpc, 0, 0, 0, dst, stride, coeff, eob, tx2
 
 
 cglobal inv_txfm_add_dct_dct_32x64_8bpc, 4, 6, 8, 16*68, dst, stride, coeff, eob, tx2
-%if ARCH_X86_32
-    LEA                     r5, $$
-%endif
     test                  eobd, eobd
     jz .dconly
     call m(idct_32x64_internal_8bpc)
@@ -6059,10 +6004,6 @@ cglobal idct_32x64_internal_8bpc, 0, 0, 0, dst, stride, coeff, eob, tx2
     mov  [rsp+gprsize*1+16*67], eobd
     mov                    r3d, 4
     cmovs                  r3d, r4d
-
-%if ARCH_X86_32
-    LEA                     r5, $$
-%endif
 
     mov  [rsp+gprsize*2+16*67], coeffq
 
@@ -6162,9 +6103,6 @@ cglobal idct_32x64_internal_8bpc, 0, 0, 0, dst, stride, coeff, eob, tx2
 
 
 cglobal inv_txfm_add_dct_dct_64x32_8bpc, 4, 6, 8, 16*197, dst, stride, coeff, eob, tx2
-%if ARCH_X86_32
-    LEA                     r5, $$
-%endif
     test                  eobd, eobd
     jz .dconly
     call m(idct_64x32_internal_8bpc)
@@ -6188,10 +6126,6 @@ cglobal idct_64x32_internal_8bpc, 0, 0, 0, dst, stride, coeff, eob, tx2
     mov  [rsp+gprsize*1+16*67], eobd
     mov                    r3d, 4
     cmovs                  r3d, r4d
-
-%if ARCH_X86_32
-    LEA                     r5, $$
-%endif
 
     mov  [rsp+gprsize*2+16*67], coeffq
     mov  [rsp+gprsize*3+16*67], dstq
@@ -6342,9 +6276,6 @@ cglobal idct_64x32_internal_8bpc, 0, 0, 0, dst, stride, coeff, eob, tx2
 
 
 cglobal inv_txfm_add_dct_dct_64x64_8bpc, 4, 6, 8, 16*197, dst, stride, coeff, eob, tx2
-%if ARCH_X86_32
-    LEA                     r5, $$
-%endif
     test                  eobd, eobd
     jz .dconly
 
@@ -6365,10 +6296,6 @@ cglobal idct_64x64_internal_8bpc, 0, 0, 0, dst, stride, coeff, eob, tx2
     mov                    r4d, 2
     sub                   eobd, 136
     cmovns                 r4d, r5d
-
-%if ARCH_X86_32
-    LEA                     r5, $$
-%endif
 
     mov  [rsp+gprsize*1+16*67], eobd
     mov                    r3d, r4d

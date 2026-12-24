@@ -64,32 +64,20 @@ cextern shufw_6543210x
 
 SECTION .text
 
-%if ARCH_X86_32
-DECLARE_REG_TMP 5, 3
-%elif WIN64
+%if WIN64
 DECLARE_REG_TMP 8, 4
 %else
 DECLARE_REG_TMP 8, 6
 %endif
 
 %macro CDEF_FILTER 2 ; w, h
-%if ARCH_X86_64
     DEFINE_ARGS dst, stride, _, tmp, pridmp, pri, sec, dir
     mova            m8, [base+pw_2048]
-%else
-    DEFINE_ARGS dst, pridmp, tmp, sec, pri, _, dir
-    %define         m8  [base+pw_2048]
-    %define         m9  [rsp+16*1+gprsize]
-    %define        m10  [rsp+16*2+gprsize]
-%endif
     movifnidn     prid, r5m
     movifnidn     secd, r6m
     test          prid, prid
     jz .sec_only
     movd            m6, r5m
-%if ARCH_X86_32
-    mov       [rsp+24], pridmpd
-%endif
     bsr        pridmpd, prid
     lea           tmpd, [priq*4]
     cmp     dword r10m, 0x3ff ; if (bpc == 10)
@@ -111,18 +99,12 @@ DECLARE_REG_TMP 8, 6
     xor           secd, secd
     neg        pridmpd
     cmovs      pridmpd, secd
-%if ARCH_X86_32
-    mov  [pri_shift+4], secd
-    mov  [sec_shift+4], secd
-%endif
     mov  [pri_shift+0], pridmpq
     mov  [sec_shift+0], tmpq
     lea           tmpq, [px]
 %if WIN64
     movaps         r4m, m9
     movaps         r6m, m10
-%elif ARCH_X86_32
-    mov        pridmpd, [rsp+24]
 %endif
 %rep %1*%2/8
     call mangle(private_prefix %+ _cdef_filter_%1x%1_16bpc %+ SUFFIX).pri_sec
@@ -135,10 +117,6 @@ DECLARE_REG_TMP 8, 6
 .pri_only:
     sub           tmpd, pridmpd
     cmovs         tmpd, secd
-%if ARCH_X86_32
-    mov        pridmpd, [rsp+24]
-    mov  [pri_shift+4], secd
-%endif
     mov  [pri_shift+0], tmpq
     lea           tmpq, [px]
 %rep %1*%2/8
@@ -154,9 +132,6 @@ DECLARE_REG_TMP 8, 6
     pshufb          m6, m7
     sub           tmpd, secd
     lea           dirq, [base+dir_table+dirq*2]
-%if ARCH_X86_32
-    mov  [sec_shift+4], prid
-%endif
     mov  [sec_shift+0], tmpq
     lea           tmpq, [px]
 %rep %1*%2/8
@@ -164,11 +139,7 @@ DECLARE_REG_TMP 8, 6
 %endrep
     jmp .end
 %if %1 == %2
- %if ARCH_X86_64
   DEFINE_ARGS dst, stride, _, tmp, off, pri, _, dir
- %else
-  DEFINE_ARGS dst, stride, tmp, off, pri, _, dir
- %endif
 ALIGN function_align
 .pri:
     movsx         offq, byte [dirq+4]    ; off_k0
@@ -385,17 +356,9 @@ ALIGN function_align
 %endif
     movsx         offq, byte [dirq+0]    ; off3_k0
     pabsw           m4, m2
-%if ARCH_X86_64
     pabsw          m10, m3
     pmaxsw          m9, m2, m3
     pminsw         m10, m4
-%else
-    pabsw           m7, m3
-    pmaxsw          m5, m2, m3
-    pminsw          m4, m7
-    mova            m9, m5
-    mova           m10, m4
-%endif
     psubw           m2, m1               ; diff_k0s0
     psubw           m3, m1               ; diff_k0s1
     pabsw           m4, m2               ; adiff_k0s0
@@ -422,19 +385,10 @@ ALIGN function_align
     pabsw           m7, m4
     psignw          m2, m3
     pabsw           m3, m5               ; constrain(diff_k0s1)
-%if ARCH_X86_64
     pmaxsw          m9, m4
     pminsw         m10, m7
     pmaxsw          m9, m5
     pminsw         m10, m3
-%else
-    pminsw          m7, m10
-    pminsw          m7, m3
-    pmaxsw          m3, m9, m4
-    pmaxsw          m3, m5
-    mova           m10, m7
-    mova            m9, m3
-%endif
     psubw           m4, m1               ; diff_k0s2
     psubw           m5, m1               ; diff_k0s3
     paddw           m0, m2
@@ -463,19 +417,10 @@ ALIGN function_align
     pabsw           m7, m2
     psignw          m4, m5               ; constrain(diff_k0s3)
     pabsw           m5, m3
-%if ARCH_X86_64
     pmaxsw          m9, m2
     pminsw         m10, m7
     pmaxsw          m9, m3
     pminsw         m10, m5
-%else
-    pminsw          m7, m10
-    pminsw          m7, m5
-    pmaxsw          m5, m9, m2
-    pmaxsw          m5, m3
-    mova           m10, m7
-    mova            m9, m5
-%endif
     paddw           m0, m4               ; constrain(diff_k0)
     psubw           m2, m1               ; diff_k1s0
     psubw           m3, m1               ; diff_k1s1
@@ -505,19 +450,10 @@ ALIGN function_align
     pabsw           m7, m4
     psignw          m2, m3               ; constrain(diff_k1s1)
     pabsw           m3, m5
-%if ARCH_X86_64
     pmaxsw          m9, m4
     pminsw         m10, m7
     pmaxsw          m9, m5
     pminsw         m10, m3
-%else
-    pminsw          m7, m10
-    pminsw          m7, m3
-    pmaxsw          m3, m9, m4
-    pmaxsw          m3, m5
-    mova           m10, m7
-    mova            m9, m3
-%endif
     psubw           m4, m1               ; diff_k1s2
     psubw           m5, m1               ; diff_k1s3
     pabsw           m3, m4               ; adiff_k1s2
@@ -546,19 +482,10 @@ ALIGN function_align
     pabsw           m7, m2
     psignw          m4, m5               ; constrain(diff_k1s3)
     pabsw           m5, m3
-%if ARCH_X86_64
     pmaxsw          m9, m2
     pminsw         m10, m7
     pmaxsw          m9, m3
     pminsw         m10, m5
-%else
-    pminsw          m7, m10
-    pminsw          m7, m5
-    pmaxsw          m5, m9, m2
-    pmaxsw          m5, m3
-    mova           m10, m7
-    mova            m9, m5
-%endif
     psubw           m2, m1               ; diff_k0p0
     psubw           m3, m1               ; diff_k0p1
     paddw           m0, m4
@@ -586,19 +513,10 @@ ALIGN function_align
     pabsw           m3, m4
     paddw           m7, m2               ; constrain(diff_k0)
     pabsw           m2, m5
-%if ARCH_X86_64
     pmaxsw          m9, m4
     pminsw         m10, m3
     pmaxsw          m9, m5
     pminsw         m10, m2
-%else
-    pminsw          m3, m10
-    pminsw          m3, m2
-    pmaxsw          m2, m9, m4
-    pmaxsw          m2, m5
-    mova           m10, m3
-    mova            m9, m2
-%endif
     psubw           m4, m1               ; diff_k1p0
     psubw           m5, m1               ; diff_k1p1
     pabsw           m3, m4               ; adiff_k1p0
@@ -620,13 +538,8 @@ ALIGN function_align
     paddw           m0, m2
     pmulhrsw        m0, m8
     paddw           m0, m1
-%if ARCH_X86_64
     pmaxsw          m9, m1
     pminsw          m0, m9
-%else
-    pmaxsw          m2, m9, m1
-    pminsw          m0, m2
-%endif
     pminsw          m1, m10
     pmaxsw          m0, m1
 %if %1 == 4
@@ -644,15 +557,9 @@ ALIGN function_align
 %endmacro
 
 INIT_XMM ssse3
-%if ARCH_X86_64
 cglobal cdef_filter_4x4_16bpc, 5, 9, 9, 32*10, dst, stride, left, top, bot, \
                                                pri, sec, edge
     %define         px  rsp+32*4
-%else
-cglobal cdef_filter_4x4_16bpc, 2, 7, 8, -32*11, dst, stride, edge, top, left
-    %define       botq  topq
-    %define         px  rsp+32*5
-%endif
     %define       base  t0-dir_table
     %define  pri_shift  px-16*6
     %define  sec_shift  px-16*5
@@ -731,12 +638,8 @@ cglobal cdef_filter_4x4_16bpc, 2, 7, 8, -32*11, dst, stride, edge, top, left
 .padding_done:
     CDEF_FILTER      4, 4
 
-%if ARCH_X86_64
 cglobal cdef_filter_4x8_16bpc, 5, 9, 9, 32*14, dst, stride, left, top, bot, \
                                                pri, sec, edge
-%else
-cglobal cdef_filter_4x8_16bpc, 2, 7, 8, -32*15, dst, stride, edge, top, left
-%endif
     mov          edged, r9m
     LEA             t0, dir_table
     movu            m0, [dstq+strideq*0]
@@ -830,12 +733,8 @@ cglobal cdef_filter_4x8_16bpc, 2, 7, 8, -32*15, dst, stride, edge, top, left
 .padding_done:
     CDEF_FILTER      4, 8
 
-%if ARCH_X86_64
 cglobal cdef_filter_8x8_16bpc, 5, 9, 9, 32*14, dst, stride, left, top, bot, \
                                                pri, sec, edge
-%else
-cglobal cdef_filter_8x8_16bpc, 2, 7, 8, -32*15, dst, stride, edge, top, left
-%endif
     mov          edged, r9m
     LEA             t0, dir_table
     mova            m0, [dstq+strideq*0+ 0]
@@ -958,7 +857,6 @@ cglobal cdef_filter_8x8_16bpc, 2, 7, 8, -32*15, dst, stride, edge, top, left
     CDEF_FILTER      8, 8
 
 %macro CDEF_DIR 0
-%if ARCH_X86_64
 cglobal cdef_dir_16bpc, 4, 7, 16, src, stride, var, bdmax
     lea             r6, [dir_shift]
     shr         bdmaxd, 11 ; 0 for 10bpc, 1 for 12bpc
@@ -984,46 +882,6 @@ cglobal cdef_dir_16bpc, 4, 7, 16, src, stride, var, bdmax
     packssdw       m11, m12
     packssdw        m9, m11
     jmp mangle(private_prefix %+ _cdef_dir_8bpc %+ SUFFIX).main
-%else
-cglobal cdef_dir_16bpc, 2, 4, 8, 96, src, stride, var, bdmax
-    mov         bdmaxd, bdmaxm
-    LEA             r2, dir_shift
-    shr         bdmaxd, 11
-    movddup         m7, [r2+bdmaxq*8]
-    lea             r3, [strideq*3]
-    pmulhuw         m3, m7, [srcq+strideq*0]
-    pmulhuw         m4, m7, [srcq+strideq*1]
-    pmulhuw         m5, m7, [srcq+strideq*2]
-    pmulhuw         m6, m7, [srcq+r3       ]
-    movddup         m1, [r2-dir_shift+pw_128]
-    lea           srcq, [srcq+strideq*4]
-    pxor            m0, m0
-    packuswb        m2, m3, m4
-    psubw           m3, m1
-    psubw           m4, m1
-    mova    [esp+0x00], m3
-    mova    [esp+0x10], m4
-    packuswb        m3, m5, m6
-    psadbw          m2, m0
-    psadbw          m3, m0
-    psubw           m5, m1
-    psubw           m6, m1
-    packssdw        m2, m3
-    mova    [esp+0x20], m5
-    mova    [esp+0x50], m6
-    pmulhuw         m4, m7, [srcq+strideq*0]
-    pmulhuw         m5, m7, [srcq+strideq*1]
-    pmulhuw         m6, m7, [srcq+strideq*2]
-    pmulhuw         m7,     [srcq+r3       ]
-    packuswb        m3, m4, m5
-    packuswb        m1, m6, m7
-    psadbw          m3, m0
-    psadbw          m1, m0
-    packssdw        m3, m1
-    movddup         m1, [r2-dir_shift+pw_128]
-    LEA             r2, shufw_6543210x
-    jmp mangle(private_prefix %+ _cdef_dir_8bpc %+ SUFFIX).main
-%endif
 %endmacro
 
 INIT_XMM ssse3
