@@ -193,7 +193,15 @@ pub enum DecodeError {
         /// The samples the buffer holds.
         actual: usize,
     },
+    /// The caller of [`Still::decode_rows`](crate::Still::decode_rows)
+    /// stopped it, with this.
+    Stopped(Stop),
 }
+
+/// Why the caller stopped a decode: a number that means what the caller wants
+/// it to. This crate only hands it back, in [`DecodeError::Stopped`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Stop(pub u32);
 
 /// The rule a malformed container breaks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -359,6 +367,9 @@ impl fmt::Display for DecodeError {
                 f,
                 "AVIF output buffer holds {actual} samples, the picture needs {expected}"
             ),
+            Self::Stopped(Stop(code)) => {
+                write!(f, "AVIF decoding was stopped by its caller, code {code}")
+            }
         }
     }
 }

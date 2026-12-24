@@ -7,15 +7,16 @@ use std::ops::Range;
 use rav1d::Rows;
 
 use super::{
-    AlphaOutput, Layer, Picture, adjustment, av1_failed, check, check_planes,
+    AlphaOutput, CodedRows, Layer, Picture, adjustment, av1_failed, bands, check, check_planes,
     convert::{AlphaScale, Conversion, Matrix, Output, Planes},
+    planes::Format,
     settings_for,
     view::View,
 };
 use crate::{
     av1::SequenceHeader,
-    container::{self, Cicp, Container, Image, Transform, exif_tiff},
-    error::{DecodeError, Malformed},
+    container::{self, Cicp, CodedImage, Container, Image, Transform, exif_tiff},
+    error::{DecodeError, Malformed, Stop},
 };
 
 /// An AVIF still whose container is read and checked, and whose pixels are
@@ -199,6 +200,68 @@ impl Still<'_> {
         self.write(out, alpha)
     }
 
+    /// Decodes the picture and hands `take` its samples as the file stores
+    /// them, a few rows of every plane at a time, so that the planes need not
+    /// be there in full. The caller's thread does the work.
+    ///
+    /// The rows of the colour come first, from the top down and each once,
+    /// then those of the alpha in the same way when there is any
+    /// ([`CodedRows::is_alpha`]), as the two are coded apart. They are the
+    /// rows of [`Picture::color_planes`] and [`Picture::alpha_plane`]:
+    /// [`Self::cicp`] says what the samples mean, and [`Self::transforms`],
+    /// which are not applied, how to cut and turn them for show.
+    ///
+    /// How many rows come at a time is up to the decoder and may change from
+    /// one call to the next. It is mostly one superblock row, 64 or 128 rows
+    /// of luma. A picture coded with intra block copy, super-resolution or film
+    /// grain is decoded in full first, as one decoded on several threads would
+    /// be (this crate uses one), and its rows then come in one call. Of a grid
+    /// with tiles side by side, one row of tiles is held at a time. `take`
+    /// need not tell these apart.
+    ///
+    /// ```
+    /// use dav1fe::{Channel, DecodeError, EncodeOptions, Samples, Stop, encode_rgba8, read};
+    ///
+    /// let file = encode_rgba8(&[90; 40 * 30 * 4], 40, 30, &EncodeOptions::new(8, 80))?;
+    /// let still = read(&file, 1_000_000)?;
+    /// let mut total = 0;
+    /// still.decode_rows(|rows| {
+    ///     let Some(luma) = rows.plane(Channel::Luma) else {
+    ///         return Ok(());
+    ///     };
+    ///     for y in luma.rows() {
+    ///         match luma.row(y) {
+    ///             Some(Samples::U8(row)) => total += row.len(),
+    ///             _ => return Err(Stop(1)),
+    ///         }
+    ///     }
+    ///     Ok(())
+    /// })?;
+    /// assert_eq!(total, 40 * 30);
+    ///
+    /// let stopped = still.decode_rows(|_| Err(Stop(7)));
+    /// assert_eq!(stopped, Err(DecodeError::Stopped(Stop(7))));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Refuses what [`Self::decode`] refuses, some of it only after rows were
+    /// handed out, and a grid whose tiles cut through chroma samples. When
+    /// `take` fails it is not called again, and its [`Stop`] comes back in
+    /// [`DecodeError::Stopped`].
+    pub fn decode_rows(
+        &self,
+        mut take: impl FnMut(&CodedRows<'_>) -> Result<(), Stop>,
+    ) -> Result<(), DecodeError> {
+        let format = Format::color(&self.color, self.cicp.full_range);
+        bands::hand_out(&self.file.color, &self.color, format, &mut take)?;
+        if let (Some(image), Some(header)) = (&self.file.alpha, &self.alpha) {
+            bands::hand_out(image, header, Format::alpha(header), &mut take)?;
+        }
+        Ok(())
+    }
+
     fn write<T: Output>(&self, out: &mut [T], output: AlphaOutput) -> Result<(), DecodeError> {
         if out.len() != self.rgba_len() {
             return Err(DecodeError::BufferLength {
@@ -269,10 +332,7 @@ fn each_row(
         let count = cells.partition_point(|&cell| image.cells[cell] == index);
         let (showing, others) = cells.split_at(count);
         cells = others;
-        let mut give = |rows: &Rows<'_>| {
-            if (rows.width(), rows.height()) != (still.width, still.height) {
-                return Err(Malformed::ImageSize.into());
-            }
+        stream(still, |rows| {
             let planes = Planes::of_rows(rows)?;
             check_planes(&planes, rows.bit_depth(), header)?;
             let first = rows.rows().start as usize;
@@ -292,20 +352,31 @@ fn each_row(
                 }
             }
             Ok(())
-        };
-        let data = still.data.joined()?;
-        let mut refused = None;
-        let result = rav1d::decode_rows(&data, &settings_for(still)?, &mut |rows| {
-            refused = give(rows).err();
-            refused.is_none()
-        });
-        match (refused, result) {
-            (Some(error), _) => return Err(error),
-            (None, Err(error)) => return Err(av1_failed(error)),
-            (None, Ok(())) => {}
-        }
+        })?;
     }
     Ok(())
+}
+
+/// Decodes one still and calls `give` with its rows from the top down, until
+/// that fails.
+pub(super) fn stream(
+    still: &CodedImage<'_>,
+    mut give: impl FnMut(&Rows<'_>) -> Result<(), DecodeError>,
+) -> Result<(), DecodeError> {
+    let data = still.data.joined()?;
+    let mut refused = None;
+    let result = rav1d::decode_rows(&data, &settings_for(still)?, &mut |rows| {
+        refused = if (rows.width(), rows.height()) == (still.width, still.height) {
+            give(rows).err()
+        } else {
+            Some(Malformed::ImageSize.into())
+        };
+        refused.is_none()
+    });
+    match refused {
+        Some(error) => Err(error),
+        None => result.map_err(av1_failed),
+    }
 }
 
 /// The caller's buffer, addressed by the pixels of the coded picture.

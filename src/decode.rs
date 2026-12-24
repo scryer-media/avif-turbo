@@ -3,6 +3,7 @@
 //! owns: either while they are decoded, a few rows at a time, or from a
 //! [`Picture`] that keeps them, which can also be read as they are.
 
+mod bands;
 mod convert;
 mod planes;
 #[cfg(test)]
@@ -16,13 +17,14 @@ mod view;
 
 use rav1d::{Picture as Planar, Rav1dError, Settings};
 
+pub use self::{
+    bands::{CodedRows, PlaneRows},
+    planes::{CodedPlane, CodedPlanes},
+    still::{Still, read},
+};
 use self::{
     convert::{AlphaScale, Conversion, Matrix, Output, Planes, demultiply, premultiply},
     view::View,
-};
-pub use self::{
-    planes::{CodedPlane, CodedPlanes},
-    still::{Still, read},
 };
 #[cfg(test)]
 use crate::container;
@@ -234,7 +236,8 @@ impl std::fmt::Debug for Picture {
 
 /// Reads and decodes an AVIF still, and keeps its planes.
 ///
-/// To get the pixels once, [`read`] and [`Still::write_rgba`] take less memory.
+/// To get the pixels once, [`read`] and [`Still::write_rgba`] take less memory,
+/// and so does [`Still::decode_rows`] for the samples as they are stored.
 ///
 /// A file that declares more than `max_pixels` for its picture, for a coded
 /// image or for all the tiles of a grid together is refused before anything

@@ -5,7 +5,7 @@ use rav1e::prelude::{ChromaSampling, MatrixCoefficients, PixelRange};
 
 use super::*;
 use crate::{
-    EncodeOptions,
+    Channel, EncodeOptions, Layout, Samples, Stop,
     container::{AUXL, CLAP, DIMG, GRID, IMIR, IROT, PREM},
     encode_rgba8,
     testing::{Item, Still as Coded, TestFile, alpha_type, boxed, grid, ispe},
@@ -41,6 +41,8 @@ fn same_as_the_picture(file: &[u8], case: &str) {
         (picture.exif(), picture.xmp()),
         "{case}"
     );
+    let (actual, expected) = (rows_joined(&still, case), planes_joined(&picture));
+    assert!(actual == expected, "{case}: other planes");
     for alpha in [AlphaOutput::Straight, AlphaOutput::Premultiplied] {
         // Different before, so a pixel that neither writes shows.
         let (mut actual, mut expected) = (vec![1; still.rgba_len()], vec![2; still.rgba_len()]);
@@ -52,6 +54,76 @@ fn same_as_the_picture(file: &[u8], case: &str) {
         picture.write_rgba16(&mut expected, alpha).expect(case);
         assert!(actual == expected, "{case}, {alpha:?}, 16 bits");
     }
+}
+
+/// The samples of a row, as wide as the widest there are.
+fn widened(samples: Samples<'_>) -> Vec<u16> {
+    match samples {
+        Samples::U8(samples) => samples.iter().map(|&sample| sample.into()).collect(),
+        Samples::U16(samples) => samples.to_vec(),
+    }
+}
+
+/// The planes that [`Still::decode_rows`] hands out, put together. The first
+/// says whether they are of the alpha.
+type Joined = Vec<(bool, Channel, Vec<u16>)>;
+
+fn rows_joined(still: &Still<'_>, case: &str) -> Result<Joined, DecodeError> {
+    let mut joined = Joined::new();
+    let mut next = 0;
+    still.decode_rows(|rows| {
+        let kind = rows.is_alpha();
+        if !joined.iter().any(|&(alpha, ..)| alpha == kind) {
+            assert_eq!(rows.rows().start, 0, "{case}");
+            assert!(!kind || next == rows.height(), "{case}: alpha too early");
+            joined.extend(rows.planes().iter().map(|p| (kind, p.channel(), vec![])));
+            next = 0;
+        }
+        assert_eq!(rows.rows().start, next, "{case}");
+        assert!(!rows.rows().is_empty(), "{case}");
+        next = rows.rows().end;
+        // No row of chroma is shared with the next ones.
+        let whole = next.is_multiple_of(2) || next == rows.height();
+        assert!(whole || rows.layout() != Layout::I420, "{case}");
+        for plane in rows.planes() {
+            let size = rows
+                .layout()
+                .plane_size(plane.channel(), rows.width(), rows.height());
+            let (width, height) = size.expect(case);
+            assert_eq!(plane.width(), width as usize, "{case}");
+            assert!(plane.rows().end <= height as usize, "{case}");
+            let samples = &mut joined
+                .iter_mut()
+                .find(|(alpha, channel, _)| (*alpha, *channel) == (kind, plane.channel()))
+                .expect(case)
+                .2;
+            assert_eq!(samples.len(), plane.rows().start * plane.width(), "{case}");
+            let eight = matches!(plane.samples(), Samples::U8(_));
+            assert_eq!(eight, rows.bit_depth() == 8, "{case}");
+            for (at, y) in plane.rows().enumerate() {
+                let row = widened(plane.row(y).expect(case));
+                let start = at * plane.stride();
+                let direct = plane.samples().get(start..start + plane.width());
+                assert_eq!(widened(direct.expect(case)), row, "{case}");
+                samples.extend(row);
+            }
+            assert_eq!(plane.row(plane.rows().end), None, "{case}");
+        }
+        Ok(())
+    })?;
+    Ok(joined)
+}
+
+fn planes_joined(picture: &Picture) -> Result<Joined, DecodeError> {
+    let mut joined = Joined::new();
+    let color = (false, Some(picture.color_planes()?));
+    for (kind, planes) in [color, (true, picture.alpha_plane()?)] {
+        for plane in planes.iter().flat_map(|planes| planes.planes()) {
+            let rows = (0..plane.height()).flat_map(|y| plane.row(y));
+            joined.push((kind, plane.channel(), rows.flat_map(widened).collect()));
+        }
+    }
+    Ok(joined)
 }
 
 fn busy(x: usize, y: usize, depth: usize) -> [u16; 3] {
@@ -209,6 +281,8 @@ fn the_same_files_are_refused() {
             Err(error) => Err(error),
         };
         assert_eq!(actual, Err(expected));
+        let actual = read(file, max_pixels).and_then(|still| still.decode_rows(|_| Ok(())));
+        assert_eq!(actual, Err(expected));
     };
     let file =
         |data: &[u8], width, height| TestFile::single(Item::av1(1, data, width, height)).build();
@@ -229,6 +303,80 @@ fn the_same_files_are_refused() {
         }
     }
     refused(&file(&av1[..end], 75, 151), u64::MAX);
+}
+
+/// A grid of `rows` by `columns` tiles of 64x`height` with its picture cut
+/// from it.
+fn tiled(rows: u8, columns: u8, height: usize, layout: ChromaSampling, cut: (u16, u16)) -> Vec<u8> {
+    let tile = |id, depth| {
+        let av1 = coded(64, height, depth, layout);
+        Item::av1(id, &av1, 64, height as u32)
+    };
+    let cells = usize::from(rows) * usize::from(columns);
+    // Two stills in turn.
+    let shown: Vec<u32> = (0..cells).map(|at| 2 + u32::from(at % 3 == 1)).collect();
+    TestFile {
+        items: vec![
+            Item::new(1, GRID, &grid(rows, columns, cut.0, cut.1))
+                .with(ispe(cut.0.into(), cut.1.into()), false),
+            tile(2, 10),
+            tile(3, 10),
+        ],
+        references: Vec::new(),
+    }
+    .refer(DIMG, 1, &shown)
+    .build()
+}
+
+#[test]
+fn rows_of_a_grid_join_like_its_planes() {
+    use ChromaSampling::*;
+    for layout in [Cs420, Cs444] {
+        same_as_the_picture(&tiled(3, 1, 130, layout, (61, 301)), "one column");
+        same_as_the_picture(&tiled(1, 3, 130, layout, (171, 129)), "one row");
+        same_as_the_picture(&tiled(2, 3, 130, layout, (171, 221)), "both");
+    }
+    // An odd height only joins without another tile below, or whole chroma.
+    same_as_the_picture(&tiled(1, 2, 75, Cs420, (120, 75)), "odd, one row");
+    same_as_the_picture(&tiled(2, 2, 75, Cs422, (120, 149)), "odd, 4:2:2");
+    for columns in [1, 2] {
+        let file = tiled(2, columns, 75, Cs420, (u16::from(columns) * 60, 149));
+        same_as_the_picture(&file, "chroma that does not join");
+        let result = read(&file, u64::MAX).unwrap().decode_rows(|_| Ok(()));
+        assert_eq!(result, Err(Malformed::GridChroma.into()));
+    }
+}
+
+/// The caller's reason comes back, and it is not asked again.
+#[test]
+fn the_caller_can_stop_at_any_rows() {
+    let rgba: Vec<u8> = (0..100 * 200 * 4).map(|at| (at / 7 % 251) as u8).collect();
+    let single = encode_rgba8(&rgba, 100, 200, &EncodeOptions::new(9, 60)).unwrap();
+    let side_by_side = tiled(2, 2, 130, ChromaSampling::Cs420, (120, 201));
+    for file in [single, side_by_side] {
+        let still = read(&file, u64::MAX).unwrap();
+        let mut count = 0;
+        still
+            .decode_rows(|_| {
+                count += 1;
+                Ok(())
+            })
+            .unwrap();
+        assert!(count > 3, "{count}");
+        for last in 1..=count {
+            let mut calls = 0;
+            let result = still.decode_rows(|_| {
+                calls += 1;
+                if calls == last {
+                    Err(Stop(40 + last))
+                } else {
+                    Ok(())
+                }
+            });
+            assert_eq!(result, Err(DecodeError::Stopped(Stop(40 + last))));
+            assert_eq!(calls, last);
+        }
+    }
 }
 
 #[test]
