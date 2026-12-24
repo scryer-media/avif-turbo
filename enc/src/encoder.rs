@@ -1122,7 +1122,8 @@ pub fn encode_block_pre_cdef<T: Pixel, W: Writer>(
 
 /// Codes a block, taking from `kept` what its search found, if it did find it
 /// and nothing around the block has changed since. What is coded is recorded in
-/// `record`, for the block to be coded again.
+/// `record`, for the block to be coded again. `edges` are those of the block,
+/// as far as its search read them.
 ///
 /// Returns whether there are coefficients.
 ///
@@ -1134,7 +1135,7 @@ pub(crate) fn encode_block_post_cdef<T: Pixel, W: Writer>(
   cw: &mut ContextWriter, w: &mut W, decision: &PartitionParameters,
   bsize: BlockSize, tile_bo: TileBlockOffset, skip: bool, tx_size: TxSize,
   tx_type: TxType, kept: Option<&KeptBlock<T>>,
-  record: Option<&mut KeptBlock<T>>,
+  record: Option<&mut KeptBlock<T>>, mut edges: Option<&mut BlockEdges<T>>,
 ) -> bool {
   let PartitionParameters {
     pred_mode_luma: luma_mode,
@@ -1170,6 +1171,7 @@ pub(crate) fn encode_block_post_cdef<T: Pixel, W: Writer>(
   let [mut new_luma, mut new_chroma] =
     record.map_or([None, None], |record| record.begin(of).map(Some));
   let mut limit = TrialLimit::none();
+  limit.edges = edges.as_deref_mut();
   limit.record = new_luma.as_deref_mut();
   if let Some(luma) = luma {
     luma.restore(&mut ts.rec, 0..1, tile_bo, bsize);
@@ -1195,6 +1197,7 @@ pub(crate) fn encode_block_post_cdef<T: Pixel, W: Writer>(
     luma.finish(luma_key, &ts.rec, 0..1, tile_bo, bsize);
   }
   let mut limit = TrialLimit::none();
+  limit.edges = edges;
   limit.record = new_chroma.as_deref_mut();
   if let Some(chroma) = chroma {
     chroma.restore(&mut ts.rec, 1..3, tile_bo, bsize);
@@ -1733,6 +1736,7 @@ pub fn encode_block_with_modes<T: Pixel, W: Writer>(
     tx_size,
     tx_type,
     kept.as_deref(),
+    None,
     None,
   );
   ts.kept.put(tile_bo, bsize, kept);

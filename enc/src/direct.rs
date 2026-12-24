@@ -419,14 +419,15 @@ fn encode_block<T: Pixel, W: Writer>(
 
   let bit = bit_cost(fi, ts, bo, bsize);
   let PlaneConfig { xdec, ydec, .. } = ts.input.planes[1].cfg;
-  let luma = pick_luma(fi, ts, cw, bsize, bo, bit);
+  let mut edges = BlockEdges::default();
+  let luma = pick_luma(fi, ts, cw, bsize, bo, bit, &mut edges);
   let (chroma, cfl) = if fi.sequence.chroma_sampling == ChromaSampling::Cs400 {
     (luma, CFLParams::default())
   } else {
-    pick_chroma(fi, ts, bsize, bo, xdec, ydec, luma, bit)
+    pick_chroma(fi, ts, bsize, bo, xdec, ydec, luma, bit, &mut edges)
   };
   let modes = Modes { luma, chroma, cfl };
-  let coded = code_block(fi, ts, cw, w, bsize, bo, modes, again);
+  let coded = code_block(fi, ts, cw, w, bsize, bo, modes, again, &mut edges);
   if again {
     ts.kept.keep_recorded(bo, bsize);
   }
@@ -440,7 +441,7 @@ fn encode_block<T: Pixel, W: Writer>(
 fn code_block<T: Pixel, W: Writer>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
   cw: &mut ContextWriter, w: &mut W, bsize: BlockSize, bo: TileBlockOffset,
-  modes: Modes, again: bool,
+  modes: Modes, again: bool, edges: &mut BlockEdges<T>,
 ) -> Coded {
   cw.fc_log.keep();
   let start =
@@ -457,6 +458,7 @@ fn code_block<T: Pixel, W: Writer>(
     false,
     None,
     record.as_deref_mut(),
+    Some(edges),
   );
   if let Some(record) = record {
     ts.kept.recorded(record);
@@ -466,7 +468,19 @@ fn code_block<T: Pixel, W: Writer>(
     cw.rollback(&start.0);
     w.rollback(&start.1);
     cw.fc_log.settle();
-    code_block_as(fi, ts, cw, w, bsize, bo, modes, true, None, None);
+    code_block_as(
+      fi,
+      ts,
+      cw,
+      w,
+      bsize,
+      bo,
+      modes,
+      true,
+      None,
+      None,
+      Some(edges),
+    );
   }
   Coded { modes, skip: !has_coeff }
 }
@@ -479,7 +493,8 @@ fn code_block_again<T: Pixel, W: Writer>(
 ) {
   let Coded { modes, skip } = coded;
   let kept = ts.kept.take(bo, bsize);
-  code_block_as(fi, ts, cw, w, bsize, bo, modes, skip, kept.as_deref(), None);
+  let kept_block = kept.as_deref();
+  code_block_as(fi, ts, cw, w, bsize, bo, modes, skip, kept_block, None, None);
   ts.kept.put(bo, bsize, kept);
 }
 
@@ -489,7 +504,7 @@ fn code_block_as<T: Pixel, W: Writer>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
   cw: &mut ContextWriter, w: &mut W, bsize: BlockSize, bo: TileBlockOffset,
   modes: Modes, skip: bool, kept: Option<&KeptBlock<T>>,
-  record: Option<&mut KeptBlock<T>>,
+  record: Option<&mut KeptBlock<T>>, edges: Option<&mut BlockEdges<T>>,
 ) -> bool {
   let sidx = *select_segment(fi, ts, bo, bsize, false).start();
   cw.bc.blocks.set_segmentation_idx(bo, bsize, sidx);
@@ -517,24 +532,22 @@ fn code_block_as<T: Pixel, W: Writer>(
     TxType::DCT_DCT,
     kept,
     record,
+    edges,
   )
 }
 
 fn pick_luma<T: Pixel>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>, cw: &ContextWriter,
-  bsize: BlockSize, bo: TileBlockOffset, bit: f32,
+  bsize: BlockSize, bo: TileBlockOffset, bit: f32, edges: &mut BlockEdges<T>,
 ) -> (PredictionMode, i8) {
   let probs = cdf_to_pdf(cw.get_cdf_intra_mode_kf(bo));
   let total: f32 = probs.iter().map(|&p| f32::from(p)).sum();
   let tx_size = max_txsize_rect_lookup[bsize as usize];
-  let mut edge_buf = Aligned::uninit_array();
   let rec = ts.rec.planes[0].as_const();
-  let edge = get_intra_edges(
-    &mut edge_buf,
+  let edge = edges.get(
+    0,
     &rec,
     bo,
-    0,
-    0,
     bsize,
     bo.plane_offset(rec.plane_cfg),
     tx_size,
@@ -582,7 +595,7 @@ fn pick_luma<T: Pixel>(
 fn pick_chroma<T: Pixel>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>, bsize: BlockSize,
   bo: TileBlockOffset, xdec: usize, ydec: usize, luma: (PredictionMode, i8),
-  bit: f32,
+  bit: f32, edges: &mut BlockEdges<T>,
 ) -> ((PredictionMode, i8), CFLParams) {
   let tx_size = bsize.largest_chroma_tx_size(xdec, ydec);
   let uv_bsize = bsize.subsampled_size(xdec, ydec).unwrap();
@@ -606,30 +619,20 @@ fn pick_chroma<T: Pixel>(
   };
   let energy = products::<T>(ac, uv_bsize.width(), bit_depth, None);
 
-  let sides =
-    if luma.0.is_directional() || luma.0 == PredictionMode::PAETH_PRED {
-      None
-    } else {
-      BOTH_SIDES
-    };
-
   let mut alphas = [0_i16; 2];
   // Luma's mode, no mode, and luma itself.
   let mut costs = [bit * 1.0, bit * 3.0, bit * 6.0];
   for p in 1..3 {
-    let mut edge_buf = Aligned::uninit_array();
     let rec = ts.rec.planes[p].as_const();
-    let edge = get_intra_edges(
-      &mut edge_buf,
+    let edge = edges.get(
+      p,
       &rec,
       bo,
-      0,
-      0,
       bsize,
       bo.plane_offset(rec.plane_cfg),
       tx_size,
       bit_depth,
-      sides,
+      None,
       IntraParam::None,
     );
     let ief = IntraEdgeFilterParameters::new(
