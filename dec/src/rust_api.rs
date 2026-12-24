@@ -43,7 +43,7 @@ use crate::internal::{Rav1dContext, Rav1dState};
 use crate::picture::Rav1dPicture;
 pub use crate::picture::RAV1D_PICTURE_ALIGNMENT as PICTURE_ALIGNMENT;
 use crate::settings::Rav1dSettings;
-use crate::{rav1d_flush, rav1d_get_picture, rav1d_open, rav1d_send_data};
+use crate::{rav1d_decode_picture, rav1d_flush, rav1d_get_picture, rav1d_open, rav1d_send_data};
 
 /// Settings for creating a new [`Decoder`] instance.
 #[derive(Default)]
@@ -99,8 +99,8 @@ impl Settings {
 /// A `rav1d` decoder instance.
 pub struct Decoder {
     ctx: Rav1dContext,
-    state: Rav1dState,
-    pending_data: Option<Data>,
+    state: Rav1dState<'static>,
+    pending_data: Option<Data<'static>>,
 }
 
 impl Decoder {
@@ -175,6 +175,17 @@ impl Decoder {
 }
 
 const _: () = assert_send_sync::<Decoder>();
+
+/// Decodes the first picture of `data`, which is read where it is.
+///
+/// Returns [`Rav1dError::TryAgain`] when there is no picture in it.
+pub fn decode_picture(data: &[u8], settings: &Settings) -> Result<Picture, Rav1dError> {
+    let pic = rav1d_decode_picture(&rav1d_open(&settings.inner), data.into())?;
+
+    Ok(Picture {
+        inner: Arc::new(pic),
+    })
+}
 
 /// A decoded frame.
 #[derive(Clone)]

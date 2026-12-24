@@ -204,10 +204,10 @@ fn gen_picture(c: &Rav1dContext, state: &mut Rav1dState) -> Rav1dResult {
 }
 
 /// Takes `in_0` unless this returns an error.
-pub(crate) fn rav1d_send_data(
+pub(crate) fn rav1d_send_data<'a>(
     c: &Rav1dContext,
-    state: &mut Rav1dState,
-    in_0: &mut Option<Data>,
+    state: &mut Rav1dState<'a>,
+    in_0: &mut Option<Data<'a>>,
 ) -> Rav1dResult {
     if let Some(data) = in_0 {
         if data.is_empty() {
@@ -232,6 +232,13 @@ pub(crate) fn rav1d_get_picture(
     gen_picture(c, state)?;
     let out = state.out.take().ok_or(Rav1dError::TryAgain)?;
     output_image(c, out)
+}
+
+/// The first picture of `data`.
+pub(crate) fn rav1d_decode_picture(c: &Rav1dContext, data: Data) -> Rav1dResult<Rav1dPicture> {
+    let mut state = Rav1dState::default();
+    rav1d_send_data(c, &mut state, &mut Some(data))?;
+    rav1d_get_picture(c, &mut state)
 }
 
 /// Returns a copy of `in_0` with the film grain its header asks for.

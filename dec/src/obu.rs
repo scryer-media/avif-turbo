@@ -1131,10 +1131,10 @@ fn parse_tile_hdr(tiling: &Rav1dFrameHeaderTiling, gb: &mut GetBits) -> Rav1dTil
     }
 }
 
-fn parse_obus(
+fn parse_obus<'a>(
     c: &Rav1dContext,
-    state: &mut Rav1dState,
-    r#in: &Data,
+    state: &mut Rav1dState<'a>,
+    r#in: &Data<'a>,
     gb: &mut GetBits,
 ) -> Rav1dResult<()> {
     // obu header
@@ -1180,7 +1180,11 @@ fn parse_obus(
         }
     }
 
-    fn parse_tile_grp(state: &mut Rav1dState, r#in: &Data, gb: &mut GetBits) -> Rav1dResult {
+    fn parse_tile_grp<'a>(
+        state: &mut Rav1dState<'a>,
+        r#in: &Data<'a>,
+        gb: &mut GetBits,
+    ) -> Rav1dResult {
         let hdr = parse_tile_hdr(
             &state
                 .frame_hdr
@@ -1342,10 +1346,10 @@ fn parse_obus(
     Ok(())
 }
 
-pub(crate) fn rav1d_parse_obus(
+pub(crate) fn rav1d_parse_obus<'a>(
     c: &Rav1dContext,
-    state: &mut Rav1dState,
-    r#in: &Data,
+    state: &mut Rav1dState<'a>,
+    r#in: &Data<'a>,
 ) -> Rav1dResult<usize> {
     let gb = &mut GetBits::new(r#in);
 

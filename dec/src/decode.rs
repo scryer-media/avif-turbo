@@ -1438,9 +1438,9 @@ fn reset_context(ctx: &mut BlockContext) {
     ctx.pal_sz.get_mut().0.fill(0);
 }
 
-fn setup_tile(
+fn setup_tile<'a>(
     c: &Rav1dContext,
-    ts: &mut Rav1dTileState,
+    ts: &mut Rav1dTileState<'a>,
     seq_hdr: &Rav1dSequenceHeader,
     frame_hdr: &Rav1dFrameHeader,
     sb_shift: i32,
@@ -1451,7 +1451,7 @@ fn setup_tile(
     sb128w: i32,
     lf: &mut Rav1dFrameContextLf,
     in_cdf: &CdfContext,
-    data: Data,
+    data: Data<'a>,
     tile_row: usize,
     tile_col: usize,
 ) {

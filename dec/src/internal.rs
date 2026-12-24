@@ -150,8 +150,8 @@ pub(crate) struct Rav1dTileGroupHeader {
 }
 
 #[derive(Clone)]
-pub(crate) struct Rav1dTileGroup {
-    pub data: Data,
+pub(crate) struct Rav1dTileGroup<'a> {
+    pub data: Data<'a>,
     pub hdr: Rav1dTileGroupHeader,
 }
 
@@ -175,10 +175,10 @@ impl<BD: BitDepth> Default for GrainBD<BD> {
 
 /// What a decoder keeps between calls.
 #[derive(Default)]
-pub(crate) struct Rav1dState {
+pub(crate) struct Rav1dState<'a> {
     /// The tiles of the frame whose header is in [`Self::frame_hdr`].
     /// It is decoded once all of them are there.
-    pub tiles: Vec<Rav1dTileGroup>,
+    pub tiles: Vec<Rav1dTileGroup<'a>>,
     pub n_tiles: c_int,
     pub seq_hdr: Option<Arc<Rav1dSequenceHeader>>,
     pub frame_hdr: Option<Arc<Rav1dFrameHeader>>,
@@ -186,7 +186,7 @@ pub(crate) struct Rav1dState {
     pub mastering_display: Option<Arc<Rav1dMasteringDisplay>>,
 
     /// Data that is still to be parsed.
-    pub in_0: Option<Data>,
+    pub in_0: Option<Data<'a>>,
     /// The decoded picture that the caller has not taken yet.
     pub out: Option<Rav1dPicture>,
 
@@ -313,7 +313,7 @@ pub struct Rav1dFrameContextLf {
 }
 
 #[derive(Default)]
-pub(crate) struct Rav1dFrameData {
+pub(crate) struct Rav1dFrameData<'a> {
     pub seq_hdr: Option<Arc<Rav1dSequenceHeader>>,
     pub frame_hdr: Option<Arc<Rav1dFrameHeader>>,
     // during block coding / reconstruction
@@ -322,13 +322,13 @@ pub(crate) struct Rav1dFrameData {
     pub sr_cur: Rav1dPicture,
     /// The segment of each 4x4 block, when the frame has segmentation.
     pub cur_segmap: DisjointMut<Vec<SegmentId>>,
-    pub tiles: Vec<Rav1dTileGroup>,
+    pub tiles: Vec<Rav1dTileGroup<'a>>,
 
     // for super-resolution
     pub resize_step: [c_int; 2],  /* y, uv */
     pub resize_start: [c_int; 2], /* y, uv */
 
-    pub ts: Vec<Rav1dTileState>,
+    pub ts: Vec<Rav1dTileState<'a>>,
     pub dsp: &'static Rav1dBitDepthDSPContext,
 
     // `ipred_edge` contains 3 arrays of size `ipred_edge_off`. Use `index *
@@ -361,7 +361,7 @@ pub(crate) struct Rav1dFrameData {
     pub lf: Rav1dFrameContextLf,
 }
 
-impl Rav1dFrameData {
+impl Rav1dFrameData<'_> {
     pub fn bd_fn(&self) -> &'static Rav1dFrameContextBdFn {
         let bpc = BPC::from_bitdepth_max(self.bitdepth_max);
         Rav1dFrameContextBdFn::get(bpc)
@@ -466,15 +466,15 @@ pub struct Rav1dTileStateTiling {
 
 #[derive(Default)]
 #[repr(C, align(32))]
-pub struct Rav1dTileStateContext {
+pub struct Rav1dTileStateContext<'a> {
     pub cdf: CdfContext,
-    pub msac: MsacContext,
+    pub msac: MsacContext<'a>,
 }
 
 #[derive(Default)]
 #[repr(C, align(32))]
-pub struct Rav1dTileState {
-    pub context: Mutex<Rav1dTileStateContext>,
+pub struct Rav1dTileState<'a> {
+    pub context: Mutex<Rav1dTileStateContext<'a>>,
 
     pub tiling: Rav1dTileStateTiling,
 
