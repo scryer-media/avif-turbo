@@ -989,19 +989,23 @@ mod tests {
         }
     }
 
-    /// Reads symbols of every kind through a [`Reader`] and through the functions
-    /// for a [`MsacContext`], with the assembly there is, to past the end of the data.
-    fn compare(disable_cdf_update: bool, len: usize, random: &mut Random) {
-        let data: Vec<u8> = (0..len)
+    fn bytes(len: usize, random: &mut Random) -> Vec<u8> {
+        (0..len)
             .map(|_| match random.next(4) {
                 // Bytes that make likely and unlikely symbols follow each other.
                 0 => 0,
                 1 => 0xff,
                 _ => random.next(256) as u8,
             })
-            .collect();
+            .collect()
+    }
+
+    /// Reads symbols of every kind through a [`Reader`] and through the functions
+    /// for a [`MsacContext`], with the assembly there is, to past the end of the data.
+    fn compare(disable_cdf_update: bool, data: &[u8], random: &mut Random) {
+        let len = data.len();
         let dsp = Rav1dMsacDSPContext::new(crate::cpu::rav1d_get_cpu_flags());
-        let start = || MsacContext::new(Data::from(&data[..]), disable_cdf_update, &dsp);
+        let start = || MsacContext::new(Data::from(data), disable_cdf_update, &dsp);
         let (mut expected, mut read) = (start(), start());
 
         let mut cdfs: Vec<[u16; 4]> = (0..8)
@@ -1138,7 +1142,148 @@ mod tests {
         let long = if cfg!(miri) { [41, 60] } else { [200, 5_000] };
         for len in (0..40).chain(long) {
             for disable_cdf_update in [false, true] {
-                compare(disable_cdf_update, len, &mut random);
+                let data = bytes(len, &mut random);
+                compare(disable_cdf_update, &data, &mut random);
+            }
+        }
+    }
+
+    /// Memory with pages before and after it that cannot be read or written.
+    #[cfg(all(any(target_os = "linux", target_os = "macos"), not(miri)))]
+    mod guarded {
+        use std::ffi::{c_int, c_void};
+        use std::{ptr, slice};
+
+        extern "C" {
+            fn mmap(
+                addr: *mut c_void,
+                len: usize,
+                prot: c_int,
+                flags: c_int,
+                fd: c_int,
+                offset: i64,
+            ) -> *mut c_void;
+            fn mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c_int;
+            fn munmap(addr: *mut c_void, len: usize) -> c_int;
+        }
+
+        /// A multiple of every page size there is on these systems.
+        const PART: usize = 1 << 16;
+
+        pub struct Guarded(*mut u8);
+
+        impl Guarded {
+            pub fn new() -> Self {
+                // `PROT_NONE`, and `MAP_PRIVATE` with `MAP_ANONYMOUS`.
+                let flags = 2 | if cfg!(target_os = "linux") {
+                    0x20
+                } else {
+                    0x1000
+                };
+                // SAFETY: This is a new mapping, wherever the system has room for it.
+                let start = unsafe { mmap(ptr::null_mut(), 3 * PART, 0, flags, -1, 0) };
+                assert_ne!(start as isize, -1);
+                let start = start.cast::<u8>();
+                // SAFETY: The second of the three parts is in the mapping, and nothing uses it yet.
+                // It can be read and written from here on.
+                let result = unsafe { mprotect(start.add(PART).cast(), PART, 1 | 2) };
+                assert_eq!(result, 0);
+                Self(start)
+            }
+
+            /// `N` elements right after the pages that cannot be read, or right before the others.
+            pub fn at<T: Copy>(&mut self, last: bool, from: &[T]) -> &mut [T] {
+                let size = size_of_val(from);
+                assert!(size <= PART && PART % align_of::<T>() == 0);
+                let offset = if last { PART - size } else { 0 };
+                // SAFETY: These bytes are in the part that can be read and written, which `self`
+                // is borrowed for. The start is aligned, as `PART` and `size` are multiples of the
+                // alignment, and all elements are written before there is a slice of them.
+                unsafe {
+                    let to = self.0.add(PART + offset).cast::<T>();
+                    ptr::copy_nonoverlapping(from.as_ptr(), to, from.len());
+                    slice::from_raw_parts_mut(to, from.len())
+                }
+            }
+        }
+
+        impl Drop for Guarded {
+            fn drop(&mut self) {
+                // SAFETY: This is the whole mapping, and what `at` gives out does not outlive `self`.
+                unsafe { munmap(self.0.cast(), 3 * PART) };
+            }
+        }
+    }
+
+    /// The process ends if a byte outside of the data or of a CDF is touched.
+    #[cfg(all(any(target_os = "linux", target_os = "macos"), not(miri)))]
+    #[test]
+    fn reads_nothing_outside_the_data() {
+        use guarded::Guarded;
+
+        /// CDFs of as many symbols as there can be.
+        fn even<const N: usize>() -> [u16; N] {
+            std::array::from_fn(|i| ((N - 1 - i) * ((1 << 15) / N)) as u16)
+        }
+
+        let mut random = Random(0x2545_f491_4f6c_dd1d);
+        let dsp = Rav1dMsacDSPContext::new(crate::cpu::rav1d_get_cpu_flags());
+        let mut memory = Guarded::new();
+        let mut cdf_memory = Guarded::new();
+        for len in (0..70).chain([200]) {
+            let bytes = bytes(len, &mut random);
+            for (last, disable_cdf_update) in
+                [(true, false), (true, true), (false, false), (false, true)]
+            {
+                let data: &[u8] = memory.at(last, &bytes);
+                compare(disable_cdf_update, data, &mut random);
+
+                // Far past the end, where the decoder may still be until the superblock row ends.
+                let start = || MsacContext::new(Data::from(data), disable_cdf_update, &dsp);
+                let mut s = start();
+                let (mut two, mut four) = (even::<2>(), even::<4>());
+                let (mut eight, mut sixteen) = (even::<8>(), even::<16>());
+                for _ in 0..4 * len + 100 {
+                    let cdf = &mut cdf_memory;
+                    match random.next(7) {
+                        0 => _ = rav1d_msac_decode_bool_equi(&mut s),
+                        1 => _ = rav1d_msac_decode_bool(&mut s, 5_000),
+                        2 => _ = rav1d_msac_decode_bools(&mut s, 5),
+                        3 => {
+                            let cdf: &mut [u16; 2] = cdf.at(last, &two).try_into().unwrap();
+                            rav1d_msac_decode_bool_adapt(&mut s, cdf);
+                            two = *cdf;
+                        }
+                        4 => {
+                            let cdf = cdf.at(last, &four);
+                            rav1d_msac_decode_symbol_adapt4(&mut s, cdf, 3);
+                            four.copy_from_slice(cdf);
+                        }
+                        5 => {
+                            let cdf = cdf.at(last, &eight);
+                            rav1d_msac_decode_symbol_adapt8(&mut s, cdf, 7);
+                            eight.copy_from_slice(cdf);
+                        }
+                        _ => {
+                            let cdf = cdf.at(last, &sixteen);
+                            rav1d_msac_decode_symbol_adapt16(&mut s, cdf, 15);
+                            sixteen.copy_from_slice(cdf);
+                        }
+                    }
+                }
+
+                let s = start();
+                let mut reader = s.reader();
+                for _ in 0..4 * len + 100 {
+                    match random.next(6) {
+                        0 => _ = reader.bool_equi(),
+                        1 => _ = reader.bools(5),
+                        2 => _ = reader.bool_adapt(&mut two),
+                        3 => _ = reader.symbol4(&mut four),
+                        4 => _ = reader.hi_tok(&mut four),
+                        _ => _ = reader.symbol::<8>(&mut eight),
+                    }
+                }
             }
         }
     }
