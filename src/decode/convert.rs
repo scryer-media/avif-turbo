@@ -119,7 +119,7 @@ impl Output for u16 {
     }
 
     fn convert_row(planes: &Planes<'_>, conversion: &Conversion<u16>, y: usize, row: &mut [u16]) {
-        planes.convert_each(conversion, y, row);
+        planes.convert_any(conversion, y, row);
     }
 }
 
@@ -185,7 +185,8 @@ impl<T: Output> Conversion<T> {
         }
     }
 
-    #[inline(always)]
+    /// One pixel, which the conversions of whole rows are held to.
+    #[cfg(test)]
     fn rgb(&self, y: i32, cb: i32, cr: i32) -> [T; 3] {
         match self.matrix {
             Matrix::Identity => self.rgb_identity(y, cb, cr),
@@ -245,36 +246,68 @@ impl Conversion<u8> {
         Self::of(depth, full, Matrix::from_code(code).unwrap())
     }
 
-    /// A 4:4:4 8-bit row through the matrix, opaque. NEON on ARM64, sixteen
-    /// pixels at a time, with the same fixed-point steps as
-    /// [`Self::rgb_matrix`] and so the same bytes; the rest one by one.
+    /// An 8-bit row through the matrix, opaque, with chroma for each pixel.
+    /// NEON on ARM64, sixteen pixels at a time, with the same fixed-point
+    /// steps as [`Self::rgb_matrix`] and so the same bytes; the rest one by
+    /// one.
     fn matrix_row(&self, luma: &[u8], cb: &[u8], cr: &[u8], pixels: &mut [[u8; 4]]) {
-        let len = pixels.len().min(luma.len()).min(cb.len()).min(cr.len());
+        self.matrix_row_of::<false>(luma, cb, cr, pixels);
+    }
+
+    /// The same with a chroma sample for every two pixels.
+    fn matrix_row_halved(&self, luma: &[u8], cb: &[u8], cr: &[u8], pixels: &mut [[u8; 4]]) {
+        self.matrix_row_of::<true>(luma, cb, cr, pixels);
+    }
+
+    #[inline(always)]
+    fn matrix_row_of<const HALVED: bool>(
+        &self,
+        luma: &[u8],
+        cb: &[u8],
+        cr: &[u8],
+        pixels: &mut [[u8; 4]],
+    ) {
+        let shift = usize::from(HALVED);
+        let len = pixels.len();
+        let chroma_len = len.div_ceil(1 << shift);
+        let (luma, cb, cr) = (&luma[..len], &cb[..chroma_len], &cr[..chroma_len]);
         #[cfg(target_arch = "aarch64")]
-        let done = self.matrix_row_neon(&luma[..len], &cb[..len], &cr[..len], &mut pixels[..len]);
+        let done = self.matrix_row_neon::<HALVED>(luma, cb, cr, pixels);
         #[cfg(not(target_arch = "aarch64"))]
         let done = 0;
-        for (((pixel, &l), &b), &r) in pixels[done..len]
-            .iter_mut()
-            .zip(&luma[done..len])
-            .zip(&cb[done..len])
-            .zip(&cr[done..len])
-        {
-            let [red, green, blue] = self.rgb_matrix(i32::from(l), i32::from(b), i32::from(r));
-            *pixel = [red, green, blue, 255];
-        }
+        each_pixel(
+            &luma[done..],
+            [&cb[done >> shift..], &cr[done >> shift..]],
+            HALVED,
+            &mut pixels[done..],
+            |y, cb, cr| self.rgb_matrix(y.into(), cb.into(), cr.into()),
+        );
     }
 
     /// The whole sixteen-pixel blocks of a row; returns how many pixels it
-    /// wrote. Every slice is `pixels.len()` long.
+    /// wrote. `luma` has a sample for each of `pixels`, and so do `cb` and
+    /// `cr`, or with `HALVED` one for every two.
     #[cfg(target_arch = "aarch64")]
-    fn matrix_row_neon(&self, luma: &[u8], cb: &[u8], cr: &[u8], pixels: &mut [[u8; 4]]) -> usize {
+    #[inline(always)]
+    fn matrix_row_neon<const HALVED: bool>(
+        &self,
+        luma: &[u8],
+        cb: &[u8],
+        cr: &[u8],
+        pixels: &mut [[u8; 4]],
+    ) -> usize {
         use std::arch::aarch64::*;
         const ROUND: i32 = 1 << (FRACTION_BITS - 1);
         let blocks = pixels.len() / 16;
-        // SAFETY: NEON is part of the ARM64 baseline. Each block reads 16
-        // bytes from each plane at `at` and writes 64 bytes to `pixels` at
-        // `at`, and `at + 16 <= pixels.len()`, which every slice equals.
+        let chroma_len = if HALVED { blocks * 8 } else { blocks * 16 };
+        assert!(luma.len() >= blocks * 16);
+        assert!(cb.len() >= chroma_len && cr.len() >= chroma_len);
+        // SAFETY: NEON is part of the ARM64 baseline. `at + 16` is at most
+        // `blocks * 16`. Each block reads 16 bytes of `luma` at `at` and
+        // writes 64 bytes to `pixels` at `at`, whose lengths are at least
+        // `blocks * 16`. Of `cb` and `cr` it reads 16 bytes at `at`, or with
+        // `HALVED` 8 bytes at `at / 2`, which ends at `blocks * 8` at most;
+        // the lengths of both were checked against that.
         unsafe {
             let luma_offset = vdupq_n_s16(self.luma_offset as i16);
             let chroma_offset = vdupq_n_s16(self.chroma_offset as i16);
@@ -298,11 +331,20 @@ impl Conversion<u8> {
                 let high = vcombine_u16(vqmovun_s32(shifted[2]), vqmovun_s32(shifted[3]));
                 vcombine_u8(vqmovn_u16(low), vqmovn_u16(high))
             };
+            // The chroma of sixteen pixels.
+            let chroma = |plane: &[u8], at: usize| {
+                if HALVED {
+                    let half = vld1_u8(plane.as_ptr().add(at / 2));
+                    vcombine_u8(vzip1_u8(half, half), vzip2_u8(half, half))
+                } else {
+                    vld1q_u8(plane.as_ptr().add(at))
+                }
+            };
             for block in 0..blocks {
                 let at = block * 16;
                 let l = vld1q_u8(luma.as_ptr().add(at));
-                let b = vld1q_u8(cb.as_ptr().add(at));
-                let r = vld1q_u8(cr.as_ptr().add(at));
+                let b = chroma(cb, at);
+                let r = chroma(cr, at);
                 let (l0, l1) = widen(vget_low_u8(l), luma_offset);
                 let (l2, l3) = widen(vget_high_u8(l), luma_offset);
                 let (b0, b1) = widen(vget_low_u8(b), chroma_offset);
@@ -326,19 +368,71 @@ impl Conversion<u8> {
     }
 }
 
-/// An opaque row of 8-bit 4:4:4 samples through `rgb`.
+/// An opaque row through `rgb`. Chroma has a sample for each pixel, or when it
+/// is `halved` one for every two.
 #[inline(always)]
-fn each_pixel(
-    luma: &[u8],
-    cb: &[u8],
-    cr: &[u8],
-    pixels: &mut [[u8; 4]],
-    rgb: impl Fn(i32, i32, i32) -> [u8; 3],
+fn each_pixel<T: Output, S: Copy>(
+    luma: &[S],
+    [cb, cr]: [&[S]; 2],
+    halved: bool,
+    pixels: &mut [[T; 4]],
+    rgb: impl Fn(S, S, S) -> [T; 3],
 ) {
-    for (((pixel, &y), &cb), &cr) in pixels.iter_mut().zip(luma).zip(cb).zip(cr) {
-        let [red, green, blue] = rgb(y.into(), cb.into(), cr.into());
-        *pixel = [red, green, blue, 255];
+    let opaque = T::from_max(T::LARGEST);
+    let convert = |pixel: &mut [T; 4], y, cb, cr| {
+        let [red, green, blue] = rgb(y, cb, cr);
+        *pixel = [red, green, blue, opaque];
+    };
+    if halved {
+        let chroma = cb.iter().zip(cr);
+        for ((pair, luma), (&cb, &cr)) in pixels.chunks_mut(2).zip(luma.chunks(2)).zip(chroma) {
+            for (pixel, &y) in pair.iter_mut().zip(luma) {
+                convert(pixel, y, cb, cr);
+            }
+        }
+    } else {
+        for (((pixel, &y), &cb), &cr) in pixels.iter_mut().zip(luma).zip(cb).zip(cr) {
+            convert(pixel, y, cb, cr);
+        }
     }
+}
+
+/// An opaque row of any kind; no chroma makes it grey. `value` reads a sample.
+#[inline(always)]
+fn convert_samples<T: Output, S: Copy>(
+    conversion: &Conversion<T>,
+    luma: &[S],
+    chroma: Option<([&[S]; 2], bool)>,
+    pixels: &mut [[T; 4]],
+    value: impl Fn(S) -> i32,
+) {
+    let Some((chroma, halved)) = chroma else {
+        let opaque = T::from_max(T::LARGEST);
+        for (pixel, &y) in pixels.iter_mut().zip(luma) {
+            let grey = conversion.grey(value(y));
+            *pixel = [grey, grey, grey, opaque];
+        }
+        return;
+    };
+    // The matrix is chosen once per row, so the loop bodies have no branch and
+    // the compiler can vectorise them.
+    match conversion.matrix {
+        Matrix::Weights { .. } => each_pixel(luma, chroma, halved, pixels, |y, cb, cr| {
+            conversion.rgb_matrix(value(y), value(cb), value(cr))
+        }),
+        Matrix::Identity => each_pixel(luma, chroma, halved, pixels, |y, cb, cr| {
+            conversion.rgb_identity(value(y), value(cb), value(cr))
+        }),
+        Matrix::YCgCo => each_pixel(luma, chroma, halved, pixels, |y, cb, cr| {
+            conversion.rgb_ycgco(value(y), value(cb), value(cr))
+        }),
+    }
+}
+
+/// A sample of more than 8 bits, as the decoder stores it.
+#[inline(always)]
+fn wide(sample: [u8; 2]) -> i32 {
+    u16::from_ne_bytes(sample).into()
 }
 
 /// The planes of a picture or of some of its rows, borrowed from the decoder.
@@ -424,14 +518,21 @@ impl<'a> Planes<'a> {
         })
     }
 
-    #[inline(always)]
-    fn sample(&self, plane: &[u8], stride: usize, x: usize, y: usize) -> i32 {
-        if self.high_bit_depth {
-            let at = y * stride + x * 2;
-            i32::from(u16::from_ne_bytes([plane[at], plane[at + 1]]))
-        } else {
-            i32::from(plane[y * stride + x])
-        }
+    /// The bytes of the first `len` luma samples of row `y`.
+    fn luma_row(&self, y: usize, len: usize) -> &'a [u8] {
+        let size = usize::from(self.high_bit_depth) + 1;
+        &self.luma[y * self.luma_stride..][..len * size]
+    }
+
+    /// The bytes of the chroma samples that go with those, and whether each
+    /// goes with two pixels; `None` for monochrome.
+    fn chroma_row(&self, y: usize, len: usize) -> Option<([&'a [u8]; 2], bool)> {
+        let (shift_x, shift_y) = self.chroma_shift?;
+        let size = usize::from(self.high_bit_depth) + 1;
+        let start = (y >> shift_y) * self.chroma_stride;
+        let len = len.div_ceil(1 << shift_x) * size;
+        let rows = [self.cb, self.cr].map(|plane| &plane[start..][..len]);
+        Some((rows, shift_x == 1))
     }
 
     /// The chroma subsampling, horizontal and vertical; `None` for
@@ -444,64 +545,54 @@ impl<'a> Planes<'a> {
     /// One output row, RGB only; alpha is set opaque here and replaced by
     /// the alpha plane when there is one. `row` may be narrower than the
     /// planes: a grid cuts its last column. Subsampled chroma is taken from
-    /// the nearest sample. 8-bit 4:4:4, which this crate's encoder writes,
-    /// takes the fast path.
+    /// the nearest sample. 8-bit samples with a matrix of luma weights, which
+    /// nearly all files have, take the fast path.
     pub fn convert_row(&self, conversion: &Conversion<u8>, y: usize, row: &mut [u8]) {
-        match self.chroma_shift {
-            Some((0, 0)) if !self.high_bit_depth => {
-                let pixels = row.as_chunks_mut::<4>().0;
-                let luma = &self.luma[y * self.luma_stride..][..pixels.len()];
-                let cb = &self.cb[y * self.chroma_stride..][..pixels.len()];
-                let cr = &self.cr[y * self.chroma_stride..][..pixels.len()];
-                // The matrix is chosen once per row, so the loop bodies have
-                // no branch and the compiler vectorises them.
-                match conversion.matrix {
-                    Matrix::Weights { .. } => conversion.matrix_row(luma, cb, cr, pixels),
-                    Matrix::Identity => {
-                        each_pixel(luma, cb, cr, pixels, |y, cb, cr| {
-                            conversion.rgb_identity(y, cb, cr)
-                        });
-                    }
-                    Matrix::YCgCo => {
-                        each_pixel(luma, cb, cr, pixels, |y, cb, cr| {
-                            conversion.rgb_ycgco(y, cb, cr)
-                        });
-                    }
+        let pixels = row.as_chunks_mut::<4>().0;
+        match (conversion.matrix, self.chroma_row(y, pixels.len())) {
+            (Matrix::Weights { .. }, Some(([cb, cr], halved))) if !self.high_bit_depth => {
+                let luma = self.luma_row(y, pixels.len());
+                if halved {
+                    conversion.matrix_row_halved(luma, cb, cr, pixels);
+                } else {
+                    conversion.matrix_row(luma, cb, cr, pixels);
                 }
             }
-            _ => self.convert_each(conversion, y, row),
+            _ => self.convert_any(conversion, y, row),
         }
     }
 
-    /// The same for any kind of picture and output, one pixel at a time.
-    fn convert_each<T: Output>(&self, conversion: &Conversion<T>, y: usize, row: &mut [T]) {
-        let opaque = T::from_max(T::LARGEST);
-        match self.chroma_shift {
-            Some((shift_x, shift_y)) => {
-                let chroma_y = y >> shift_y;
-                for (x, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                    let l = self.sample(self.luma, self.luma_stride, x, y);
-                    let b = self.sample(self.cb, self.chroma_stride, x >> shift_x, chroma_y);
-                    let r = self.sample(self.cr, self.chroma_stride, x >> shift_x, chroma_y);
-                    let [red, green, blue] = conversion.rgb(l, b, r);
-                    *pixel = [red, green, blue, opaque];
-                }
-            }
-            None => {
-                for (x, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                    let l = self.sample(self.luma, self.luma_stride, x, y);
-                    let grey = conversion.grey(l);
-                    *pixel = [grey, grey, grey, opaque];
-                }
-            }
+    /// The same for any kind of picture and output.
+    fn convert_any<T: Output>(&self, conversion: &Conversion<T>, y: usize, row: &mut [T]) {
+        let pixels = row.as_chunks_mut::<4>().0;
+        let luma = self.luma_row(y, pixels.len());
+        let chroma = self.chroma_row(y, pixels.len());
+        if self.high_bit_depth {
+            let chroma =
+                chroma.map(|(rows, halved)| (rows.map(|row| row.as_chunks::<2>().0), halved));
+            convert_samples(conversion, luma.as_chunks::<2>().0, chroma, pixels, wide);
+        } else {
+            convert_samples(conversion, luma, chroma, pixels, i32::from);
         }
     }
 
     /// The luma of an alpha picture into every fourth sample of `row`.
     pub fn alpha_row<T: Output>(&self, scale: &AlphaScale, y: usize, row: &mut [T]) {
         let pixels = row.as_chunks_mut::<4>().0;
-        for (x, pixel) in pixels.iter_mut().enumerate() {
-            pixel[3] = scale.scaled(self.sample(self.luma, self.luma_stride, x, y));
+        let luma = self.luma_row(y, pixels.len());
+        if self.high_bit_depth {
+            for (pixel, &sample) in pixels.iter_mut().zip(luma.as_chunks::<2>().0) {
+                pixel[3] = scale.scaled(wide(sample));
+            }
+        } else if scale.offset == 0 {
+            // Full range in 8 bits is the value itself, without a division.
+            for (pixel, &sample) in pixels.iter_mut().zip(luma) {
+                pixel[3] = T::pack(sample.into(), T::bits(8));
+            }
+        } else {
+            for (pixel, &sample) in pixels.iter_mut().zip(luma) {
+                pixel[3] = scale.scaled(sample.into());
+            }
         }
     }
 }
@@ -607,6 +698,118 @@ mod tests {
             }
         }
     }
+
+    /// The row kernel with halved chroma against the per-pixel form: every
+    /// Cr, and every fifth luma and Cb with both ends.
+    #[test]
+    fn the_matrix_row_with_halved_chroma_matches_the_per_pixel_form() {
+        for full in [false, true] {
+            let conversion = Conversion::new(8, full, MATRIX_BT601);
+            // An odd end past the last block of sixteen.
+            let width = 515;
+            let cr = (0..258).map(|v| (v % 256) as u8).collect::<Vec<_>>();
+            let mut row = vec![[0_u8; 4]; width];
+            for y in (0..=255_u8).step_by(5) {
+                // The two pixels of a pair differ.
+                let luma = (0..width)
+                    .map(|x| y.wrapping_add((x % 7) as u8))
+                    .collect::<Vec<_>>();
+                for b in (0..=255_u8).step_by(5) {
+                    conversion.matrix_row_halved(&luma, &[b; 258], &cr, &mut row);
+                    for (x, pixel) in row.iter().enumerate() {
+                        let [red, green, blue] = conversion.rgb_matrix(
+                            i32::from(luma[x]),
+                            i32::from(b),
+                            i32::from(cr[x / 2]),
+                        );
+                        assert_eq!(*pixel, [red, green, blue, 255], "{full} {y} {b} {x}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Rows of every layout, depth, range and kind of matrix against the
+    /// per-pixel form, on samples from a fixed seed.
+    #[test]
+    fn rows_of_every_kind_match_the_per_pixel_form() {
+        const WIDTH: usize = 53;
+        const HEIGHT: usize = 4;
+        const STRIDE: usize = 128;
+        let mut state = 0x9E37_79B9_u32;
+        let mut noise = |depth: u8| {
+            let samples = (0..STRIDE / 2 * HEIGHT).map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                (state >> 7) as u16 & ((1 << depth) - 1)
+            });
+            samples.collect::<Vec<_>>()
+        };
+        fn check<T: Output + PartialEq + std::fmt::Debug>(
+            planes: &Planes<'_>,
+            [luma, cb, cr]: &[Vec<u16>; 3],
+            (depth, full, code): (u8, bool, u16),
+        ) {
+            let conversion = Conversion::<T>::of(depth, full, Matrix::from_code(code).unwrap());
+            let scale = AlphaScale::new(depth, full);
+            for y in 0..HEIGHT {
+                let mut row = [T::default(); WIDTH * 4];
+                T::convert_row(planes, &conversion, y, &mut row);
+                let mut alpha = row;
+                planes.alpha_row(&scale, y, &mut alpha);
+                let at = |x: usize, y: usize| y * STRIDE / 2 + x;
+                for x in 0..WIDTH {
+                    let l = i32::from(luma[at(x, y)]);
+                    let [red, green, blue] = match planes.chroma_shift {
+                        Some((shift_x, shift_y)) => {
+                            let at = at(x >> shift_x, y >> shift_y);
+                            conversion.rgb(l, cb[at].into(), cr[at].into())
+                        }
+                        None => [conversion.grey(l); 3],
+                    };
+                    let case = (planes.chroma_shift, depth, full, code, x, y);
+                    let opaque = T::from_max(T::LARGEST);
+                    assert_eq!(row[x * 4..][..4], [red, green, blue, opaque], "{case:?}");
+                    let expected = [red, green, blue, scale.scaled(l)];
+                    assert_eq!(alpha[x * 4..][..4], expected, "{case:?}");
+                }
+            }
+        }
+        for depth in [8, 10, 12] {
+            let samples = [noise(depth), noise(depth), noise(depth)];
+            // 8-bit rows are as far apart as the others, and half as long.
+            let bytes = samples.each_ref().map(|plane| {
+                let mut bytes = vec![0_u8; STRIDE * HEIGHT];
+                for (at, &sample) in plane.iter().enumerate() {
+                    if depth == 8 {
+                        bytes[at / (STRIDE / 2) * STRIDE + at % (STRIDE / 2)] = sample as u8;
+                    } else {
+                        bytes[at * 2..][..2].copy_from_slice(&sample.to_ne_bytes());
+                    }
+                }
+                bytes
+            });
+            for chroma_shift in [None, Some((0, 0)), Some((1, 0)), Some((1, 1))] {
+                let planes = Planes {
+                    luma: &bytes[0],
+                    cb: &bytes[1],
+                    cr: &bytes[2],
+                    luma_stride: STRIDE,
+                    chroma_stride: STRIDE,
+                    chroma_shift,
+                    high_bit_depth: depth > 8,
+                };
+                for full in [false, true] {
+                    for code in [0, 1, 8] {
+                        check::<u8>(&planes, &samples, (depth, full, code));
+                        check::<u16>(&planes, &samples, (depth, full, code));
+                    }
+                }
+            }
+        }
+    }
+
     /// Colours worked out in exact arithmetic from the equations H.273
     /// defines each matrix and range with, away from rounding ties. Each
     /// entry is a matrix code, full range or not, a bit depth, and samples
