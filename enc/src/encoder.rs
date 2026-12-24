@@ -558,6 +558,23 @@ fn diff<T: Pixel>(
   }
 }
 
+/// Finds `src2` of `diff` again from its two other arguments.
+fn undo_diff<T: Pixel>(
+  src2: &mut PlaneRegionMut<'_, T>, src1: &PlaneRegion<'_, T>,
+  residual: &[i16],
+) {
+  let width = src1.rect().width;
+  for ((s2, s1), l) in src2
+    .rows_iter_mut()
+    .zip(src1.rows_iter())
+    .zip(residual.chunks_exact(width))
+  {
+    for ((v2, v1), r) in s2.iter_mut().zip(s1).zip(l) {
+      *v2 = T::cast_from(i16::cast_from(*v1) - *r);
+    }
+  }
+}
+
 fn get_qidx<T: Pixel>(
   fi: &FrameInvariants<T>, ts: &TileStateMut<'_, T>, cw: &ContextWriter,
   tile_bo: TileBlockOffset,
@@ -570,23 +587,58 @@ fn get_qidx<T: Pixel>(
 /// When a block that is only being weighed can be given up: its rate alone
 /// already costs more than the best choice so far, or its transform type looks
 /// worse than another.
-pub struct TrialLimit {
+pub struct TrialLimit<'a> {
   /// What `Writer::tell_frac` reaches once the trial cannot win.
   rate: u32,
   /// The trial was given up, and what it returned means nothing.
   pub exceeded: bool,
   /// Compares transform types, when the search is to be pruned.
   pub(crate) prune: Option<SatdPrune>,
+  /// Shared by the trials of the transform types of one size.
+  pub(crate) first: Option<&'a mut FirstResidual>,
 }
 
-impl TrialLimit {
+/// The residual of the first transform block of a block. Its prediction reads
+/// nothing of the block itself, so it is the same for every transform type.
+pub struct FirstResidual {
+  samples: Aligned<[MaybeUninit<i16>; 32 * 32]>,
+  /// How many of the samples are written: none, or all of the block's.
+  len: usize,
+}
+
+impl FirstResidual {
+  pub const fn new() -> Self {
+    FirstResidual { samples: Aligned::uninit_array(), len: 0 }
+  }
+
+  fn get(&self) -> Option<&[i16]> {
+    let samples = &self.samples.data[..self.len];
+    // SAFETY: `set` wrote the first `len` samples, and a `MaybeUninit` is laid
+    // out as what it holds.
+    let samples =
+      unsafe { std::slice::from_raw_parts(samples.as_ptr().cast(), self.len) };
+    (!samples.is_empty()).then_some(samples)
+  }
+
+  /// Keeps nothing of a block that is too large to have a choice of types.
+  fn set(&mut self, residual: &[i16]) {
+    if let Some(samples) = self.samples.data.get_mut(..residual.len()) {
+      for (to, &from) in samples.iter_mut().zip(residual) {
+        to.write(from);
+      }
+      self.len = residual.len();
+    }
+  }
+}
+
+impl TrialLimit<'_> {
   /// For blocks that are coded, not weighed.
   pub const fn none() -> Self {
     Self::rate(u32::MAX)
   }
 
   pub const fn rate(rate: u32) -> Self {
-    TrialLimit { rate, exceeded: false, prune: None }
+    TrialLimit { rate, exceeded: false, prune: None, first: None }
   }
 
   #[inline]
@@ -661,7 +713,16 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
     p, tx_size.block_size(), plane_bsize, need_recon_pixel
   );
 
-  let ief_params = if mode.is_directional() {
+  let is_first = p == 0 && bx == 0 && by == 0;
+  let known = if is_first {
+    limit.first.as_deref().and_then(FirstResidual::get)
+  } else {
+    None
+  };
+
+  let shared = known.is_some();
+
+  let ief_params = if known.is_none() && mode.is_directional() {
     let (plane_xdec, plane_ydec) = if p == 0 { (0, 0) } else { (xdec, ydec) };
     let above_block_info =
       ts.above_block_info(tile_partition_bo, plane_xdec, plane_ydec);
@@ -673,10 +734,12 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
   };
 
   let frame_bo = ts.to_frame_block_offset(tx_bo);
-  let palette_dims = palette_dims(fi, ts, bsize, tile_partition_bo, p);
-  let rec = &mut ts.rec.planes[p];
 
-  if matches!(pred_intra_param, IntraParam::Palette) {
+  if known.is_some() {
+    // Predicted by an earlier trial.
+  } else if matches!(pred_intra_param, IntraParam::Palette) {
+    let palette_dims = palette_dims(fi, ts, bsize, tile_partition_bo, p);
+    let rec = &mut ts.rec.planes[p];
     let planes = &ts.input_tile.planes;
     let planes: &[_] =
       if p == 0 { &[&planes[0]] } else { &[&planes[1], &planes[2]] };
@@ -696,6 +759,7 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
     );
   } else {
     let bit_depth = fi.sequence.bit_depth;
+    let rec = &mut ts.rec.planes[p];
     let mut edge_buf = Aligned::uninit_array();
     let edge_buf = get_intra_edges(
       &mut edge_buf,
@@ -728,6 +792,7 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
     return (false, ScaledDistortion::zero());
   }
 
+  let rec = &mut ts.rec.planes[p];
   let coded_tx_area = av1_get_coded_tx_size(tx_size).area();
   let mut residual = Aligned::<[MaybeUninit<i16>; 64 * 64]>::uninit_array();
   let mut coeffs = Aligned::<[MaybeUninit<T::Coeff>; 64 * 64]>::uninit_array();
@@ -751,17 +816,27 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
     (frame_bo.0.y << MI_SIZE_LOG2) >> ydec,
   );
 
-  if visible_tx_w != 0 && visible_tx_h != 0 {
-    diff(
-      residual,
-      &ts.input_tile.planes[p].subregion(area),
-      &rec.subregion(area),
-    );
+  let residual = if let Some(known) = known {
+    known
   } else {
-    residual.fill(MaybeUninit::new(0));
-  }
-  // SAFETY: `diff()` inits `tx_size.area()` elements when it matches size of `subregion(area)`
-  let residual = unsafe { slice_assume_init_mut(residual) };
+    if visible_tx_w != 0 && visible_tx_h != 0 {
+      diff(
+        residual,
+        &ts.input_tile.planes[p].subregion(area),
+        &rec.subregion(area),
+      );
+    } else {
+      residual.fill(MaybeUninit::new(0));
+    }
+    // SAFETY: `diff()` inits `tx_size.area()` elements when it matches size of `subregion(area)`
+    let residual = unsafe { slice_assume_init_mut(residual) };
+    if is_first && visible_tx_w != 0 && visible_tx_h != 0 {
+      if let Some(first) = &mut limit.first {
+        first.set(residual);
+      }
+    }
+    residual
+  };
 
   forward_transform(
     residual,
@@ -856,6 +931,15 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
   };
   if limit.check(w) {
     return (has_coeff, ScaledDistortion::zero());
+  }
+
+  if let (true, Some(first)) = (shared, limit.first.as_deref()) {
+    // Another trial has reconstructed over the prediction since.
+    undo_diff(
+      &mut rec.subregion_mut(area),
+      &ts.input_tile.planes[p].subregion(area),
+      first.get().unwrap_or_default(),
+    );
   }
 
   // Reconstruct

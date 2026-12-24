@@ -25,8 +25,8 @@ use crate::encode_block_pre_cdef;
 use crate::encode_block_with_modes;
 use crate::encoder::{
   palette_samples, write_block_modes, write_chroma_tx_blocks,
-  write_luma_tx_blocks, CDEFSearchMethod, FrameInvariants, TrialLimit,
-  IMPORTANCE_BLOCK_SIZE,
+  write_luma_tx_blocks, CDEFSearchMethod, FirstResidual, FrameInvariants,
+  TrialLimit, IMPORTANCE_BLOCK_SIZE,
 };
 use crate::frame::*;
 use crate::lrf::*;
@@ -1669,6 +1669,8 @@ fn rdo_tx_type_decision<T: Pixel>(
   let mut prune =
     fi.config.speed_settings.transform.prune_tx_search.then(SatdPrune::new);
 
+  let mut first = FirstResidual::new();
+
   let mut first_iteration = true;
   for &tx_type in tx_types {
     // Skip unsupported transform types
@@ -1683,6 +1685,7 @@ fn rdo_tx_type_decision<T: Pixel>(
       rate_limit(fi, best_rd.min(cur_best_rd), ScaledDistortion::zero());
     let mut limit = TrialLimit::rate(limit.saturating_add(tell));
     limit.prune = prune.take();
+    limit.first = (tx_types.len() > 1).then_some(&mut first);
     if let Some(prune) = &mut limit.prune {
       prune.next_type();
     }
