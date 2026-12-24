@@ -552,6 +552,7 @@ fn a_buffer_of_the_wrong_length_is_refused() {
 }
 
 /// Streams that libaom wrote, with the coding tools it uses on stills.
+#[cfg(repository)]
 #[test]
 fn streams_of_another_encoder_are_the_same() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/streams");
@@ -569,6 +570,7 @@ fn streams_of_another_encoder_are_the_same() {
 }
 
 /// Any number of threads gives the pixels that one does, and stops when asked.
+#[cfg(repository)]
 #[test]
 fn threads_do_not_change_the_pixels() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/streams");

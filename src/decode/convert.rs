@@ -2,7 +2,7 @@
 
 use std::marker::PhantomData;
 
-use rav1d::{Picture as Planar, PixelLayout, PlanarImageComponent, Rows};
+use crate::av1::dec::{Picture as Planar, PixelLayout, PlanarImageComponent, Rows};
 
 use crate::error::{Av1Error, DecodeError, Unsupported};
 

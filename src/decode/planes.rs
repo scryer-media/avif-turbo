@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use rav1d::{Picture as Planar, PlanarImageComponent};
+use crate::av1::dec::{Picture as Planar, PlanarImageComponent};
 
 use super::Layer;
 use crate::{

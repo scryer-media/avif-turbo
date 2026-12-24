@@ -165,7 +165,8 @@ comparison with libaom's default tuning.
 - **[rav1e](https://github.com/xiph/rav1e)**, the AV1 encoder (BSD 2-Clause),
   taken at `d37e52a0`, in [`enc/`](enc).
 - **[rav1d](https://github.com/memorysafety/rav1d)**, the Rust port of the
-  dav1d AV1 decoder (BSD 2-Clause), taken at `570ea3be`, in [`dec/`](dec).
+  dav1d AV1 decoder (BSD 2-Clause), taken at `570ea3be`, in
+  [`src/av1/dec/`](src/av1/dec).
 
 Both are video codecs. An AVIF still is a single AV1 intra frame, and needs
 none of what a codec carries for the frames in between: motion search and

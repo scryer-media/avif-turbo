@@ -12,7 +12,6 @@ cargo-fuzz = true
 dav1d-oracle = { path = "../tools/dav1d-oracle" }
 dav1fe = { path = ".." }
 libfuzzer-sys = "0.4.13"
-rav1d = { path = "../dec" }
 
 # A workspace of its own: fuzzing needs a nightly compiler and its own lock
 # file.

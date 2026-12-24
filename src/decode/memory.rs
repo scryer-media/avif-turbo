@@ -3,7 +3,7 @@
 
 use std::mem::size_of;
 
-use rav1d::FrameMemory;
+use crate::av1::dec::FrameMemory;
 
 use super::{
     Still, av1_failed,

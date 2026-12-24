@@ -5,9 +5,9 @@
 
 use std::hint::black_box;
 
+use dav1fe::dec::PixelLayout;
 use dav1fe_fuzz::{decode, row};
 use libfuzzer_sys::fuzz_target;
-use rav1d::PixelLayout;
 
 fuzz_target!(|obus: &[u8]| {
     let Ok(Some(picture)) = decode(obus) else {

@@ -9,7 +9,7 @@ use std::{
     thread,
 };
 
-use rav1d::{FrameMemory, PlanarImageComponent, RowDecoder, Rows, Scratch};
+use crate::av1::dec::{FrameMemory, PlanarImageComponent, RowDecoder, Rows, Scratch};
 
 use super::{
     av1_failed, check_planes,

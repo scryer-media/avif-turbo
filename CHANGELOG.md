@@ -6,18 +6,23 @@ How this crate differs from the two projects it was taken from:
 [rav1e](https://github.com/xiph/rav1e) at `d37e52a0` (0.8.1, plus the
 changes that lower its memory use on still pictures), under `enc/`, and
 [rav1d](https://github.com/memorysafety/rav1d) at `570ea3be` (1.1.1), under
-`dec/`.
+`src/av1/dec/`.
 
-- Both are members of one Cargo workspace. Their own workspace and profile
-  sections, lock files, continuous integration files and toolchain pins are
-  removed; the repository root has one of each.
+- The decoder is a private module of this crate, and the encoder a member of
+  its Cargo workspace. Their own workspace and profile sections, lock files,
+  continuous integration files and toolchain pins are removed; the repository
+  root has one of each.
+- The decoder's features are gone: it always decodes 8, 10 and 12 bits, and
+  is built with its assembly wherever there is some. `--cfg dav1fe_portable`
+  and `--cfg dav1fe_cpu_target` in `RUSTFLAGS` do for tests what the features
+  `asm` and `cpu-target` did.
 - The encoder in `enc/` codes one still picture and nothing else: a single
   key frame. Rate control, two-pass, scene detection, lookahead, motion
   search and compensation, the command-line program and the C interface are
   removed, with the assembly only they used. `still_picture` defaults to
   true and a configuration that turns it off, or asks for a bitrate, is
   refused. The bytes it writes for a still are unchanged.
-- The decoder in `dec/` decodes intra frames only. A frame that predicts
+- The decoder in `src/av1/dec/` decodes intra frames only. A frame that predicts
   from another frame is refused with `Rav1dError::NeedsReference`. Inter
   prediction, frame threading, the C interface, the C sources, the
   command-line tools and the 32-bit Arm, RISC-V, LoongArch and PowerPC code
@@ -46,8 +51,8 @@ changes that lower its memory use on still pictures), under `enc/`, and
 - The decoder's AArch64 kernels are those of dav1d 1.5.5, and it skips the
   loop filter where no edge needs it. The samples it returns are unchanged.
 - The decoder can hand out a picture a few rows at a time
-  (`rav1d::decode_rows`, `Rows`), stopping with `Rav1dError::Stopped` when
-  the caller asks, and `rav1d::decode_picture` decodes one picture from
+  (`decode_rows`, `Rows`), stopping with `Rav1dError::Stopped` when
+  the caller asks, and `decode_picture` decodes one picture from
   borrowed data. Pictures that use intra block copy, super-resolution, film
   grain or several threads are still held whole.
 - The encoder holds the reconstruction of one tile at a time, turns an owned
@@ -82,9 +87,9 @@ changes that lower its memory use on still pictures), under `enc/`, and
   of this changes the bytes written.
 - The decoder decodes in a window of rows at every thread count, with the
   loop filters, CDEF, loop restoration, super-resolution and film grain in the
-  row schedule, and hands finished rows out (`rav1d::decode_rows`, `Rows`,
+  row schedule, and hands finished rows out (`decode_rows`, `Rows`,
   `RowDecoder`). A free thread goes on with the tile furthest behind.
-- `rav1d::FrameMemory` works out from the headers of a picture how much memory
+- `FrameMemory` works out from the headers of a picture how much memory
   each way to decode it takes.
 - Decoder fixes: 10 and 12-bit intra block copy with subsampled chroma read
   two constants as full vectors on x86-64 without AVX2 and gave wrong chroma;

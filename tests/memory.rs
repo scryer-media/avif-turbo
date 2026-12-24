@@ -155,7 +155,7 @@ fn check(name: &str, file: &[u8]) {
 fn stream(name: &str) -> (Vec<u8>, (u32, u32)) {
     let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/streams");
     let av1 = fs::read(tests.join(name)).unwrap();
-    let picture = rav1d::decode_picture(&av1, &rav1d::Settings::new()).unwrap();
+    let picture = dav1fe::dec::decode_picture(&av1, &dav1fe::dec::Settings::new()).unwrap();
     let size = (picture.width(), picture.height());
     (av1, size)
 }

@@ -657,15 +657,18 @@ fn empty_metadata_reads_as_none() {
     assert_eq!(metadata(&some), expected);
 }
 
-/// rav1d's assembly is built in: without its `asm` feature the run-time CPU
-/// detection always answers empty, and on x86-64 and aarch64 every CPU has
-/// at least SSE2 or NEON.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+/// The decoder's assembly is built in: a portable build always finds a CPU
+/// without any level, and on x86-64 and aarch64 every CPU has at least SSE2 or
+/// NEON.
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    not(any(dav1fe_portable, miri))
+))]
 #[test]
 fn the_decoder_dispatches_to_assembly() {
     assert!(
-        rav1d::uses_assembly(),
-        "rav1d was built without its assembly"
+        crate::av1::dec::uses_assembly(),
+        "the decoder was built without its assembly"
     );
 }
 

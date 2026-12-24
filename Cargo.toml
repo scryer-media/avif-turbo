@@ -13,19 +13,30 @@ categories = ["multimedia::images", "multimedia::encoding", "encoding"]
 
 include = ["/src", "LICENSE", "LICENSE-BSD-3-Clause", "PATENTS", "README.md", "CHANGELOG.md", "CONTRIBUTORS.md"]
 
-# `enc` is rav1e and `dec` is rav1d, each imported with its history. They are
-# workspace members until their code is folded into this crate; the fuzz and
-# tool crates inside them keep workspaces and toolchains of their own.
+# `enc` is rav1e, imported with its history. It is a workspace member until its
+# code is folded into this crate.
 [workspace]
-members = ["enc", "dec", "tools/aom-oracle", "tools/avif-bench", "tools/dav1d-oracle", "xtask"]
+members = ["enc", "tools/aom-oracle", "tools/avif-bench", "tools/dav1d-oracle", "xtask"]
 exclude = ["fuzz"]
 resolver = "3"
 
 [dependencies]
-rav1d = { path = "dec" }
+atomig = { version = "0.4.0", features = ["derive"] }
+av-data = "0.4.2"
+bitflags = "2.4.0"
+paste = "1.0.14"
 rav1e = { path = "enc", default-features = false, features = ["asm"] }
 # The threads that tiles, colour and alpha are encoded on.
 rayon = "1.12"
+strum = { version = "0.26", features = ["derive"] }
+zerocopy = { version = "0.7.32", features = ["derive"] }
+
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+raw-cpuid = "11.0.1"
+
+[build-dependencies]
+cc = { version = "1.1", features = ["parallel"] }
+nasm-rs = { version = "0.3", features = ["parallel"] }
 
 [dev-dependencies]
 # Fingerprints encoded files in tests; `pure` builds no C.
@@ -36,6 +47,19 @@ blake3 = { version = "1.8", default-features = false, features = ["pure", "std"]
 # compiler here.
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 dav1d-oracle = { path = "tools/dav1d-oracle" }
+
+# What `build.rs` and the flags of a build may set. `repository` is on in a
+# checkout and off in the published crate. `--cfg dav1fe_portable` in RUSTFLAGS
+# leaves out all assembly and vector kernels, and `--cfg dav1fe_cpu_target` has
+# the decoder read RAV1D_CPU_TARGET; both are for `cargo xtask ci`.
+[lints.rust.unexpected_cfgs]
+level = "warn"
+check-cfg = [
+    'cfg(asm)',
+    'cfg(dav1fe_cpu_target)',
+    'cfg(dav1fe_portable)',
+    'cfg(repository)',
+]
 
 # No debug information: it made a build folder several times larger, and a
 # backtrace names its functions without it.
@@ -51,10 +75,5 @@ opt-level = 3
 [profile.dev.package.rav1e]
 opt-level = 3
 
-# The encoder is generic over the sample type, so much of it is compiled into
-# this crate.
 [profile.dev.package.dav1fe]
-opt-level = 2
-
-[profile.dev.package.rav1d]
 opt-level = 3

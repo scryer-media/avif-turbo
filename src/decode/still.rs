@@ -8,7 +8,7 @@ use std::{
     thread,
 };
 
-use rav1d::{FrameMemory, Rav1dError, RowDecoder, Rows, Scratch};
+use crate::av1::dec::{FrameMemory, Rav1dError, RowDecoder, Rows, Scratch};
 
 use super::{
     AlphaOutput, CodedRows, DecodeLimits, Layer, Picture, adjustment, av1_failed,
@@ -765,7 +765,7 @@ impl Streams {
         let settings = settings_for(still, self.threads)?;
         if self.threads > 1 || !self.many {
             return rows_of(still, &mut give, |sink| {
-                rav1d::decode_rows(&data, &settings, sink)
+                crate::av1::dec::decode_rows(&data, &settings, sink)
             });
         }
         let scratch = match &mut self.scratch {

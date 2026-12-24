@@ -97,9 +97,9 @@
 //!
 //! This crate is a fork of two projects, cut down to what a still picture
 //! needs: the [rav1e](https://github.com/xiph/rav1e) AV1 encoder and the
-//! [rav1d](https://github.com/memorysafety/rav1d) AV1 decoder. Both are in
-//! this repository under `enc/` and `dec/`, and are built as dependencies of
-//! this crate while their code is reduced and folded in.
+//! [rav1d](https://github.com/memorysafety/rav1d) AV1 decoder. The
+//! decoder is a module of this crate; the encoder is in this repository under
+//! `enc/`, and is built as a dependency until its code is folded in too.
 
 #![deny(missing_docs)]
 
@@ -111,6 +111,12 @@ mod error;
 mod plane;
 #[cfg(test)]
 mod testing;
+
+/// The decoder by itself, for the tests, the tools and the fuzz targets of the
+/// repository. It is not there in the published crate.
+#[cfg(repository)]
+#[doc(hidden)]
+pub use av1::dec;
 
 /// Whether this target can start threads. Where it cannot, any number that is
 /// asked for is one.
@@ -143,7 +149,7 @@ pub use plane::{Channel, Layout, Samples, SamplesMut};
 /// Files and pictures are the same either way; only the time differs.
 pub fn uses_assembly() -> bool {
     use rav1e::config::CpuFeatureLevel;
-    CpuFeatureLevel::default() != CpuFeatureLevel::RUST && rav1d::uses_assembly()
+    CpuFeatureLevel::default() != CpuFeatureLevel::RUST && av1::dec::uses_assembly()
 }
 
 /// The types a caller may keep or move to another thread.
@@ -168,10 +174,13 @@ fn the_build_uses_assembly_where_there_is_some() {
     if std::env::var_os("RAV1E_CPU_TARGET").is_some() {
         return;
     }
-    let expected = cfg!(any(
-        target_arch = "x86_64",
-        target_arch = "aarch64",
-        all(target_arch = "wasm32", target_feature = "simd128")
+    let expected = cfg!(all(
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            all(target_arch = "wasm32", target_feature = "simd128")
+        ),
+        not(any(dav1fe_portable, miri))
     ));
     assert_eq!(uses_assembly(), expected);
 }

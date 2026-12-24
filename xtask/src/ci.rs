@@ -1,7 +1,11 @@
 //! `cargo xtask ci`: the checks `.github/workflows/ci.yml` runs. The workflow
 //! runs them through this task, so what passes here is what passes there.
 
-use std::{env, process::Command, process::ExitCode};
+use std::{
+    env,
+    path::Path,
+    process::{Command, ExitCode},
+};
 
 use crate::cmd::repo_root;
 
@@ -11,17 +15,17 @@ cargo xtask ci <check>...
   fmt          formatting of every crate
   clippy       lints of the crate, its tools and the fuzz targets
   docs         the crate's documentation, without warnings
-  test         tests of the crate, the encoder, the decoder and the reference
-               decoder, with the assembly of this machine
-  test-scalar  the same tests with the encoder and the decoder kept to their
-               portable code
-  test-levels  the tests of the crate, the encoder and the decoder once for
-               each CPU level with assembly that this machine has, held to it
+  test         tests of the crate, the encoder and the reference decoder, with
+               the assembly of this machine
+  test-scalar  the same tests with the encoder kept to its portable code, and
+               those of the crate built without assembly or vector kernels
+  test-levels  the tests of the crate and the encoder once for each CPU level
+               with assembly that this machine has, held to it
   tools        tests of the benchmark and the reference encoder, and of the
                reference decoder with its assembly
   wasm         builds the crate for WebAssembly with and without its vector
-               kernels, and tests the crate, the encoder and the decoder with
-               them, for which wasmtime has to be installed
+               kernels, and tests the crate and the encoder with them, for
+               which wasmtime has to be installed
   fuzz         builds the fuzz targets, for which cargo-fuzz has to be
                installed
 
@@ -45,7 +49,11 @@ const FMT: &[Step] = &[
     step(&["fmt", "--manifest-path", "fuzz/Cargo.toml", "--check"]),
 ];
 
-// `enc/` and `dec/` are not linted until their code is folded into the crate.
+/// The imported code, whose folders have a `rustfmt.toml` of their own.
+/// `cargo fmt` formats a crate by one file, so it leaves them out.
+const FORMATTED_APART: &[&str] = &["src/av1/dec"];
+
+// `enc/` is not linted until its code is folded into the crate.
 // The features add code that is linted nowhere else; neither needs libaom.
 const CLIPPY: &[Step] = &[
     step(&[
@@ -97,8 +105,6 @@ const TEST: &[Step] = &[
         "-p",
         "rav1e",
         "-p",
-        "rav1d",
-        "-p",
         "dav1d-oracle",
         "--no-fail-fast",
     ]),
@@ -114,7 +120,7 @@ const TEST: &[Step] = &[
 
 // The encoder can be held to portable code when it runs. Some of the decoder's
 // functions are chosen when it is compiled, so its portable code is what a
-// build without the `asm` feature has.
+// build without any assembly has.
 const TEST_SCALAR: &[Step] = &[
     Step {
         variable: Some(("RAV1E_CPU_TARGET", "rust")),
@@ -131,22 +137,24 @@ const TEST_SCALAR: &[Step] = &[
             "--no-fail-fast",
         ],
     },
-    step(&[
-        "nextest",
-        "run",
-        "--locked",
-        "-p",
-        "rav1d",
-        "--no-default-features",
-        "--features",
-        "bitdepth_8,bitdepth_16",
-        "--no-fail-fast",
-    ]),
+    Step {
+        variable: Some(("RUSTFLAGS", "--cfg dav1fe_portable")),
+        args: &[
+            "nextest",
+            "run",
+            "--locked",
+            "-p",
+            "dav1fe",
+            "--no-fail-fast",
+        ],
+    },
 ];
 
 /// The variables that hold the encoder and the decoder to a CPU level. The
-/// decoder reads its own only with the `cpu-target` feature.
+/// decoder reads its own only in a build with `CPU_TARGET`.
 const LEVEL_VARIABLES: [&str; 2] = ["RAV1E_CPU_TARGET", "RAV1D_CPU_TARGET"];
+
+const CPU_TARGET: (&str, &str) = ("RUSTFLAGS", "--cfg dav1fe_cpu_target");
 
 const TEST_AT_LEVEL: &[&str] = &[
     "nextest",
@@ -156,10 +164,6 @@ const TEST_AT_LEVEL: &[&str] = &[
     "dav1fe",
     "-p",
     "rav1e",
-    "-p",
-    "rav1d",
-    "--features",
-    "rav1d/cpu-target",
     "--no-fail-fast",
 ];
 
@@ -198,8 +202,6 @@ const TEST_WASM: &[&str] = &[
     "dav1fe",
     "-p",
     "rav1e",
-    "-p",
-    "rav1d",
     "--target",
     "wasm32-wasip1",
     "--no-fail-fast",
@@ -222,7 +224,7 @@ pub fn ci(args: impl Iterator<Item = String>) -> ExitCode {
     let mut failed = Vec::new();
     for check in &checks {
         let passed = match check.as_str() {
-            "fmt" => all(FMT),
+            "fmt" => fmt(),
             "clippy" => all(CLIPPY),
             "docs" => all(DOCS),
             "test" => all(TEST),
@@ -246,6 +248,24 @@ pub fn ci(args: impl Iterator<Item = String>) -> ExitCode {
         eprintln!("ci: failed: {}", failed.join(", "));
         ExitCode::FAILURE
     }
+}
+
+/// Checks the formatting of every crate, and of the code that has its own.
+fn fmt() -> bool {
+    let mut passed = all(FMT);
+    for folder in FORMATTED_APART {
+        let module = format!("{folder}/mod.rs");
+        let args = [
+            "--check",
+            "--edition",
+            "2024",
+            "--config-path",
+            folder,
+            &module,
+        ];
+        passed &= run(Command::new("rustfmt").args(args), &args);
+    }
+    passed
 }
 
 /// Runs every step, also after one failed, and says whether all passed.
@@ -314,7 +334,7 @@ fn test_levels() -> bool {
             continue;
         }
         let mut command = Command::new(&cargo);
-        command.args(TEST_AT_LEVEL);
+        command.args(TEST_AT_LEVEL).env(CPU_TARGET.0, CPU_TARGET.1);
         for name in LEVEL_VARIABLES {
             println!("ci: {name}='{level}'");
             command.env(name, level);
@@ -371,6 +391,8 @@ fn fuzz() -> bool {
 }
 
 fn run(command: &mut Command, args: &[&str]) -> bool {
-    println!("ci: cargo {}", args.join(" "));
+    let program = Path::new(command.get_program()).file_stem();
+    let program = program.unwrap_or_default().display();
+    println!("ci: {program} {}", args.join(" "));
     command.status().is_ok_and(|status| status.success())
 }

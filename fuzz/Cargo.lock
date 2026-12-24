@@ -186,9 +186,17 @@ dependencies = [
 name = "dav1fe"
 version = "0.1.0"
 dependencies = [
- "rav1d",
+ "atomig",
+ "av-data",
+ "bitflags",
+ "cc",
+ "nasm-rs",
+ "paste",
  "rav1e",
+ "raw-cpuid",
  "rayon",
+ "strum",
+ "zerocopy",
 ]
 
 [[package]]
@@ -198,7 +206,6 @@ dependencies = [
  "dav1d-oracle",
  "dav1fe",
  "libfuzzer-sys",
- "rav1d",
 ]
 
 [[package]]
@@ -410,21 +417,6 @@ name = "r-efi"
 version = "7.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
-
-[[package]]
-name = "rav1d"
-version = "1.1.1"
-dependencies = [
- "atomig",
- "av-data",
- "bitflags",
- "cc",
- "nasm-rs",
- "paste",
- "raw-cpuid",
- "strum",
- "zerocopy",
-]
 
 [[package]]
 name = "rav1e"

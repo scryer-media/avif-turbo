@@ -1,7 +1,7 @@
 //! The decoded planes against dav1d's, sample for sample.
 
+use crate::av1::dec::{PixelLayout, PlanarImageComponent};
 use dav1d_oracle::{Layout, Options};
-use rav1d::{PixelLayout, PlanarImageComponent};
 use rav1e::prelude::{ChromaSampling, MatrixCoefficients, PixelRange};
 
 use super::*;
@@ -382,7 +382,7 @@ fn decode_stream(name: &str) -> Vec<u8> {
     pixels
 }
 
-/// The stills that `rav1d`'s tests decode on several threads.
+/// The stills that `tests/rows.rs` decodes on several threads.
 #[test]
 fn stills_of_all_sizes_decode_to_the_samples_dav1d_gives() {
     let file = streams_dir().with_file_name("sizes.obus");

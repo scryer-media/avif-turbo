@@ -8,7 +8,7 @@ mod convert;
 mod limits;
 mod memory;
 mod planes;
-#[cfg(all(test, not(target_family = "wasm")))]
+#[cfg(all(test, repository, not(target_family = "wasm")))]
 mod reference_tests;
 mod still;
 #[cfg(test)]
@@ -17,7 +17,7 @@ mod still_tests;
 mod tests;
 mod view;
 
-use rav1d::{Picture as Planar, Rav1dError, Settings};
+use crate::av1::dec::{Picture as Planar, Rav1dError, Settings};
 
 pub use self::{
     bands::{CodedRows, PlaneRows},
@@ -429,8 +429,8 @@ fn check_planes(
 /// One AV1 still through the decoder.
 fn decode_av1(image: &CodedImage<'_>, threads: u16) -> Result<Planar, DecodeError> {
     let data = image.data.joined()?;
-    let picture =
-        rav1d::decode_picture(&data, &settings_for(image, threads)?).map_err(av1_failed)?;
+    let picture = crate::av1::dec::decode_picture(&data, &settings_for(image, threads)?)
+        .map_err(av1_failed)?;
     if (picture.width(), picture.height()) != (image.width, image.height) {
         return Err(Malformed::ImageSize.into());
     }

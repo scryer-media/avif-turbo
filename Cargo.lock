@@ -373,11 +373,19 @@ dependencies = [
 name = "dav1fe"
 version = "0.1.0"
 dependencies = [
+ "atomig",
+ "av-data",
+ "bitflags 2.13.2",
  "blake3",
+ "cc",
  "dav1d-oracle",
- "rav1d",
+ "nasm-rs",
+ "paste",
  "rav1e",
+ "raw-cpuid",
  "rayon",
+ "strum",
+ "zerocopy 0.7.35",
 ]
 
 [[package]]
@@ -857,21 +865,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "76afc826de14238e6e8c374ddcc1fa19e374fd8dd986b0d2af0d02377261d83c"
 dependencies = [
  "getrandom 0.3.4",
-]
-
-[[package]]
-name = "rav1d"
-version = "1.1.1"
-dependencies = [
- "atomig",
- "av-data",
- "bitflags 2.13.2",
- "cc",
- "nasm-rs",
- "paste",
- "raw-cpuid",
- "strum",
- "zerocopy 0.7.35",
 ]
 
 [[package]]

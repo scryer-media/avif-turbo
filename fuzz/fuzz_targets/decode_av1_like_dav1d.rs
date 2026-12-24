@@ -5,9 +5,9 @@
 #![no_main]
 
 use dav1d_oracle::{Layout, Options};
+use dav1fe::dec::PixelLayout;
 use dav1fe_fuzz::{MAX_PIXELS, decode, row};
 use libfuzzer_sys::fuzz_target;
-use rav1d::PixelLayout;
 
 fuzz_target!(|obus: &[u8]| {
     let options = Options {

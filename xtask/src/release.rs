@@ -12,10 +12,10 @@ use crate::cmd::{capture, capture_all, cargo, read, repo_root, run, succeeds};
 const CRATE: &str = "dav1fe";
 const CHANGELOG: &str = "CHANGELOG.md";
 const README: &str = "README.md";
-/// The imported encoder and decoder, reached by path until their code is
-/// folded into the crate. A released manifest cannot reach them that way,
+/// The imported encoder, reached by path until its code is folded into the
+/// crate. A released manifest cannot reach them that way,
 /// because crates.io has no such path.
-const SIBLING_DEPS: &[&str] = &["rav1e", "rav1d"];
+const SIBLING_DEPS: &[&str] = &["rav1e"];
 
 const USAGE: &str = "\
 cargo xtask release [--dry-run] [--publish] [--skip-tests]

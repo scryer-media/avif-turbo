@@ -37,9 +37,10 @@ jobs:
           set -eu
           # The images and AV1 streams under tests/ are the decoding corpus,
           # and are tracked deliberately. tests/CREDITS.md says where each
-          # came from. dec/tests/ holds dav1d's conformance streams.
+          # came from. tests/dav1d-test-data holds dav1d's conformance
+          # streams.
           if git ls-files | grep -Ei '\.(avif|obu|ivf|webp|png|jpe?g|gif|bmp|tiff?|ppm|pgm|y4m|yuv)$' \
-              | grep -vE '^(dec/)?tests/' ; then
+              | grep -vE '^tests/' ; then
             echo "images belong under tests/, with their origin in tests/CREDITS.md" >&2
             exit 1
           fi
@@ -53,8 +54,8 @@ jobs:
         run: |
           docker run --rm -v "$PWD:/repo:ro" zricethezav/gitleaks:v8.30.1 git /repo --redact --config=/repo/.gitleaks.toml
 
-  # `enc/` and `dec/` have their own rustfmt.toml, and are not linted until
-  # their code is folded into the crate.
+  # `enc/` has its own rustfmt.toml, and is not linted until its code is
+  # folded into the crate. The decoder's folder has its own rustfmt.toml too.
   fmt:
     name: fmt
     runs-on: ubuntu-24.04
@@ -100,8 +101,8 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y nasm
       - run: cargo run --locked --quiet -p xtask -- ci docs
 
-  # The tests of the crate, the encoder, the decoder and the reference decoder,
-  # on every platform with its assembly. The encoder's bytes and the decoder's
+  # The tests of the crate, the encoder and the reference decoder, on every
+  # platform with its assembly. The encoder's bytes and the decoder's
   # samples are compared with the same recorded values everywhere.
   test:
     name: test (${{ matrix.os }})

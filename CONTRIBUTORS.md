@@ -14,8 +14,10 @@ author.
 <https://github.com/memorysafety/rav1d>, by **the rav1d developers** and the
 Internet Security Research Group, a Rust port of
 <https://code.videolan.org/videolan/dav1d> by **VideoLAN and the dav1d
-authors**, BSD 2-Clause. The commit history under `dec/` up to `570ea3be` is
-theirs and names each author. The assembly in both `enc/` and `dec/` is
+authors**, BSD 2-Clause. The commit history up to `570ea3be`, which is that of
+the code now in `src/av1/dec/`, is theirs and names each author. That folder
+keeps their licence (`COPYING`), their thanks (`THANKS.md`) and the news of
+dav1d (`NEWS.dav1d`). The assembly of both the encoder and the decoder is
 dav1d's.
 
 ## ravif

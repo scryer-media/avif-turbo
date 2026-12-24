@@ -27,7 +27,7 @@ mod direct;
 mod planar;
 #[cfg(test)]
 mod planar_tests;
-#[cfg(all(test, not(target_family = "wasm")))]
+#[cfg(all(test, repository, not(target_family = "wasm")))]
 mod reconstruction_tests;
 mod rgba;
 #[cfg(test)]

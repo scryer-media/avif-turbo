@@ -1,9 +1,21 @@
-//! The AV1 sequence header, read from the AV1 specification's syntax
+//! AV1: the codec, and its sequence header.
+//!
+//! [`dec`] decodes a still, and is rav1d reduced to that.
+//!
+//! The sequence header is read here from the AV1 specification's syntax
 //! (sections 5.3 and 5.5) without starting a decoder: the size is checked
 //! against the caller's limit, and the colour description read, before any
 //! picture is decoded.
 
 use crate::{container::Cicp, error::Av1Error};
+
+// Imported code keeps its own formatting, which `rustfmt.toml` in its folder
+// describes. Nothing in it is part of the API of this crate, which asks for
+// less than all of it: the rest is what the tests of the repository call.
+#[rustfmt::skip]
+#[allow(missing_docs)]
+#[cfg_attr(not(repository), allow(dead_code, unused_imports))]
+pub mod dec;
 
 /// The parts of a sequence header a still picture needs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

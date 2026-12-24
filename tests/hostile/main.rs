@@ -36,10 +36,10 @@ use std::{
     time::Duration,
 };
 
+use dav1fe::dec::{PlanarImageComponent, Rav1dError, RowDecoder, Rows, Scratch, Settings};
 use dav1fe::{
     AlphaOutput, CodedPlanes, DecodeError, DecodeOutput, EncodeOptions, Samples, encode_rgba8, read,
 };
-use rav1d::{PlanarImageComponent, Rav1dError, RowDecoder, Rows, Scratch, Settings};
 
 use files::Image;
 pub use random::Random;
