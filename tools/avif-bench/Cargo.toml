@@ -8,6 +8,10 @@ rust-version = "1.97.1"
 license = "BSD-2-Clause AND BSD-3-Clause"
 publish = false
 
+[features]
+# Compares decoding with dav1d as shipped, not with its portable C.
+dav1d-asm = ["dav1d-oracle/asm"]
+
 [dependencies]
 aom-oracle = { path = "../aom-oracle" }
 dav1d-oracle = { path = "../dav1d-oracle" }
