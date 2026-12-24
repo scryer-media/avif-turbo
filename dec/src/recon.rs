@@ -1960,7 +1960,8 @@ pub(crate) fn rav1d_filter_sbrow_deblock_cols<BD: BitDepth>(f: &Rav1dFrameData, 
 }
 
 /// Filters the horizontal edges of superblock row `sby`, after those of the rows above it.
-/// This changes up to 6 rows above `sby`.
+/// This changes up to 6 rows above `sby`. Then it keeps those rows of `sby` that the
+/// other filters need as they are now.
 pub(crate) fn rav1d_filter_sbrow_deblock_rows<BD: BitDepth>(f: &Rav1dFrameData, sby: c_int) {
     let y = f.plane_row(sby * f.sb_step, 0) as c_int;
     if f.has_deblocking() {
@@ -1968,7 +1969,10 @@ pub(crate) fn rav1d_filter_sbrow_deblock_rows<BD: BitDepth>(f: &Rav1dFrameData, 
         let mask_offset = f.mask_row(sby >> (f.seq_hdr().sb128 == 0) as c_int);
         rav1d_loopfilter_sbrow_rows::<BD>(f, p, mask_offset as usize, sby);
     }
-    if f.lf.cdef_sbrows > 1 && sby + 1 < f.sbh {
+    if !f.lf.restore_planes.is_empty() {
+        rav1d_copy_lpf::<BD>(f, f.cur.lf_offsets::<BD>(y), sby);
+    }
+    if f.has_cdef() && f.lf.filter_sbrows > 1 && sby + 1 < f.sbh {
         let end = f.cur.lf_offsets::<BD>(y + 4 * f.sb_step);
         rav1d_cdef_keep_rows::<BD>(f, end, sby);
     }
@@ -2037,17 +2041,13 @@ fn rav1d_filter_sbrow_lr<BD: BitDepth>(f: &Rav1dFrameData, sby: c_int) {
 
 /// Runs the filters that come after [`rav1d_filter_sbrow_deblock_rows`].
 /// This finishes `sby` but for its last 8 rows, and the last 8 rows above it.
-/// The superblock rows are filtered in order, or in any order if
-/// `f.lf.cdef_sbrows` is more than one.
+/// The superblock rows are filtered in order, or in any order and at the same time if
+/// `f.lf.filter_sbrows` is more than one: each filter changes these rows only, and what
+/// it needs of the rows above and below was kept when they were deblocked.
 ///
 /// The horizontal edges at the top of the superblock row below may be filtered
 /// at the same time: of the rows that changes, this uses none.
 pub(crate) fn rav1d_filter_sbrow<BD: BitDepth>(f: &Rav1dFrameData, sby: c_int) {
-    if !f.lf.restore_planes.is_empty() {
-        // Store loop filtered pixels required by LR.
-        let y = f.plane_row(sby * f.sb_step, 0) as c_int;
-        rav1d_copy_lpf::<BD>(f, f.cur.lf_offsets::<BD>(y), sby);
-    }
     if f.has_cdef() {
         rav1d_filter_sbrow_cdef::<BD>(f, sby);
     }

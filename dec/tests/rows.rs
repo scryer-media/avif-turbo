@@ -142,6 +142,10 @@ fn threads_give_the_samples_of_one_however_they_meet() {
         ("10-bit/argon/test5606.obu", 0),   // 1x6, 6 in a ring of 4
         ("12-bit/argon/test15549_5522_4902.obu", 0), // 2x2, 3
         ("multi-bit/argon/test10100_579_8614.obu", 12), // 2x4, 12
+        // With loop restoration, the last one also with super-resolution.
+        ("8-bit/data/00000017.ivf", 0), // 1x1, 5 in a ring of 4
+        ("10-bit/film_grain/av1-1-b10-23-film_grain-50.ivf", 0), // 1x1, 5 in a ring of 4
+        ("8-bit/data/00000846.ivf", 0), // 3x1, 4
     ] {
         let file = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/dav1d-test-data")

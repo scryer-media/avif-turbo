@@ -1899,23 +1899,19 @@ fn rav1d_decode_frame_init(f: &mut Rav1dFrameData) -> Rav1dResult {
             .map(|(i, &r#type)| ((r#type != Rav1dRestorationType::None) as u8) << i)
             .sum::<u8>(),
     );
+    f.lf.filter_sbrows = if f.n_threads == 1 {
+        1
+    } else {
+        // More would only wait for the rows above them.
+        let sbrows = f
+            .ring
+            .unwrap_or_else(|| (f.sbh as u32).next_power_of_two() as c_int);
+        cmp::min(sbrows, 8)
+    };
+    let filter_sbrows = f.lf.filter_sbrows as usize;
     if f.has_cdef() {
-        // Loop restoration goes by superblock rows that are through CDEF in turn,
-        // and needs the rows of each from before CDEF.
-        let in_turn = f.n_threads == 1
-            || !f.lf.restore_planes.is_empty()
-            || frame_hdr.size.width[0] != frame_hdr.size.width[1];
-        f.lf.cdef_sbrows = if in_turn {
-            1
-        } else {
-            // More would only wait for the rows above them.
-            let sbrows = f
-                .ring
-                .unwrap_or_else(|| (f.sbh as u32).next_power_of_two() as c_int);
-            cmp::min(sbrows, 8)
-        };
         // Pre-CDEF rows: see `Rav1dFrameData::cdef_lines`.
-        let rows = 2 * f.cdef_sets() * f.lf.cdef_sbrows as usize;
+        let rows = 2 * f.cdef_sets() * filter_sbrows;
         let [y_stride, uv_stride] = f.cur.stride.map(|stride| stride.unsigned_abs());
         f.lf.cdef_line_buf
             .try_resize(64 + (y_stride + 2 * uv_stride) * rows, 0)?;
@@ -1923,20 +1919,19 @@ fn rav1d_decode_frame_init(f: &mut Rav1dFrameData) -> Rav1dResult {
         let y = bpc.pxstride(32usize);
         let uv = y + y_stride * rows;
         f.lf.cdef_line = [y, uv, uv + uv_stride * rows];
-    } else {
-        f.lf.cdef_sbrows = 1;
     }
     if !f.lf.restore_planes.is_empty() {
         let lr_mask_sz = f.sr_sb128w * f.sb128h;
         try_resize_with(&mut f.lf.lr_mask, lr_mask_sz as usize, Default::default)?;
 
-        // Rows before restoration, for each plane that has it: see `backup_lpf`.
+        // Rows before restoration, for each plane that has it: see `Rav1dFrameData::lr_lines`.
         // lr simd may overread the input, so slightly over-allocate the lpf buffer
+        let rows = f.lr_rows() * filter_sbrows;
         let mut len = 64;
         for pl in 0..3 {
             f.lf.lr_lpf_line[pl] = bpc.pxstride(len);
             if f.lf.restore_planes.bits() >> pl & 1 != 0 {
-                len += f.sr_cur.stride[(pl != 0) as usize].unsigned_abs() * 12;
+                len += f.sr_cur.stride[(pl != 0) as usize].unsigned_abs() * rows;
             }
         }
         f.lf.lr_line_buf.try_resize(len + 64, 0)?;
@@ -2065,10 +2060,8 @@ fn start_tiles<'a>(
 ///    once the superblock row above is decoded too:
 ///    see [`ScheduleState::decoded_by_a_tile`].
 /// 3. One thread filters the horizontal edges, after those of the superblock row above.
-/// 4. One thread runs the other filters. That is only CDEF in most frames, and then
-///    several threads do it at the same time, each for a superblock row of its own:
-///    see [`Rav1dFrameContextLf::cdef_sbrows`]. Otherwise it is after those of the
-///    superblock row above.
+/// 4. One thread runs the other filters. Several do it at the same time, each for a
+///    superblock row of its own: see [`Rav1dFrameContextLf::filter_sbrows`].
 /// 5. The calling thread gives the rows away, in order.
 ///
 /// With [`Rav1dFrameData::ring`], a superblock row is decoded where an earlier one was,
@@ -2249,7 +2242,7 @@ impl Schedule {
             let may_filter = next_row.is_none() || state.idle == 0;
             if may_filter
                 && state.next_filter < state.deblocked
-                && (f.lf.cdef_sbrows > 1 || state.next_filter == state.filtered)
+                && (f.lf.filter_sbrows > 1 || state.next_filter == state.filtered)
             {
                 let sby = state.next_filter;
                 state.next_filter += 1;
@@ -2265,8 +2258,9 @@ impl Schedule {
             }
             if may_filter
                 && !state.deblocking
-                // It keeps rows for CDEF where those of an earlier superblock row were.
-                && (f.lf.cdef_sbrows == 1 || state.deblocked + 2 <= state.filtered + f.lf.cdef_sbrows)
+                // It keeps rows for step 4 where those of an earlier superblock row were.
+                && (f.lf.filter_sbrows == 1
+                    || state.deblocked + 2 <= state.filtered + f.lf.filter_sbrows)
                 && state.cols_done.get(state.deblocked as usize) == Some(&true)
             {
                 let sby = state.deblocked;

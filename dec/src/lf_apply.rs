@@ -1,7 +1,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
+use std::cmp;
 use std::ffi::{c_int, c_uint};
-use std::{array, cmp};
 
 use crate::align::{AlignedVec2, AlignedVec64};
 use crate::bitdepth::BitDepth;
@@ -14,13 +14,14 @@ use crate::relaxed_atomic::RelaxedAtomic;
 use crate::strided::{Strided as _, WithStride};
 use crate::with_offset::WithOffset;
 
-/// The loop filter buffer stores 12 rows of pixels.
-/// A superblock block will contain at most 2 stripes.
-/// Each stripe requires 4 rows pixels (2 above and 2 below).
-/// The final 4 rows are used to swap the bottom of
-/// the last stripe with the top of the next super block row.
+/// Keeps the rows of one plane that loop restoration of a superblock row needs as they are
+/// before CDEF: see [`Rav1dFrameData::lr_lines`].
+///
+/// `dst` is where these rows go, and `above` where those of the superblock row above are.
+/// `src` is the row of the plane at which the first stripe starts.
 fn backup_lpf<BD: BitDepth>(
     mut dst: WithOffset<WithStride<&DisjointMut<AlignedVec64<u8>>>>,
+    above: usize,
     mut src: Rav1dPictureDataComponentOffset,
     ss_ver: c_int,
     sb128: u8,
@@ -36,107 +37,72 @@ fn backup_lpf<BD: BitDepth>(
     bd: BD,
 ) {
     let src_w = src_w as usize;
-
-    let dst_w = if frame_hdr.size.super_res.enabled {
+    let resized = frame_hdr.size.width[0] != frame_hdr.size.width[1];
+    let dst_w = if resized {
         (frame_hdr.size.width[1] + ss_hor) as usize >> ss_hor
     } else {
         src_w
     };
+    let stride = dst.pixel_stride::<BD>();
+    let buf = dst.data.buf;
+    let copy = |to: usize, from: usize| {
+        BD::pixel_copy(
+            &mut buf.mut_slice_as((to.., ..dst_w)),
+            &buf.slice_as((from.., ..dst_w)),
+            dst_w,
+        );
+    };
+
     // The first stripe of the frame is shorter by 8 luma pixel rows.
     let mut stripe_h = 64 - 8 * (row == 0) as c_int >> ss_ver;
     src += (stripe_h - 2) as isize * src.pixel_stride::<BD>();
     if row != 0 {
-        let top = 4 << sb128;
-        let px_abs_stride = dst.pixel_stride::<BD>().unsigned_abs();
-        let top_size = top * px_abs_stride;
-        // Copy the top part of the stored loop filtered pixels from the
-        // previous sb row needed above the first stripe of this sb row.
-        let (dst_idx, src_idx) = if dst.stride() < 0 {
-            (
-                dst.offset - 3 * px_abs_stride,
-                dst.offset - top_size - 3 * px_abs_stride,
-            )
-        } else {
-            (dst.offset, dst.offset + top_size)
-        };
-
+        // The last line in the superblock row above is the first one here.
+        let last = above + (4 << sb128) * stride as usize;
         for i in 0..4 {
-            BD::pixel_copy(
-                &mut dst
-                    .data
-                    .mut_slice_as((dst_idx + i * px_abs_stride.., ..dst_w)),
-                &dst.data.slice_as((src_idx + i * px_abs_stride.., ..dst_w)),
-                dst_w,
-            );
+            copy(dst.offset + i * stride as usize, last + i * stride as usize);
         }
     }
-    dst += 4 * dst.pixel_stride::<BD>();
-    if frame_hdr.size.width[0] != frame_hdr.size.width[1] {
-        while row + stripe_h <= row_h {
-            let n_lines = 4 - (row + stripe_h + 1 == h) as c_int;
+    dst += 4 * stride;
+    while row + stripe_h <= row_h {
+        // The last row of the picture is there twice if only one is below the line.
+        let n_lines = 4 - (row + stripe_h + 1 == h) as usize;
+        if resized {
             dsp.mc.resize.call::<BD>(
                 WithOffset::buf(dst),
                 src,
                 dst_w,
-                n_lines as usize,
+                n_lines,
                 src_w,
                 resize_step[ss_hor as usize],
                 resize_start[ss_hor as usize],
                 bd,
             );
-            row += stripe_h; // unmodified stripe_h for the 1st stripe
-            stripe_h = 64 >> ss_ver;
-            src += stripe_h as isize * src.pixel_stride::<BD>();
-            dst += n_lines as isize * dst.pixel_stride::<BD>();
-
-            if n_lines == 3 {
-                let dst_abs_px_stride = dst.pixel_stride::<BD>().unsigned_abs();
-                let (src_idx, dst_idx) = if dst.stride() < 0 {
-                    (dst.offset + dst_abs_px_stride, dst.offset)
-                } else {
-                    (dst.offset - dst_abs_px_stride, dst.offset)
-                };
+        } else {
+            for i in 0..n_lines as isize {
                 BD::pixel_copy(
-                    &mut dst.data.mut_slice_as((dst_idx.., ..dst_w)),
-                    &dst.data.slice_as((src_idx.., ..dst_w)),
-                    dst_w,
+                    &mut dst
+                        .data
+                        .buf
+                        .mut_slice_as(((dst + i * stride).offset.., ..src_w)),
+                    &(src + i * src.pixel_stride::<BD>()).slice::<BD>(src_w),
+                    src_w,
                 );
-                dst += dst.pixel_stride::<BD>();
             }
         }
-    } else {
-        while row + stripe_h <= row_h {
-            let n_lines = 4 - (row + stripe_h + 1 == h) as c_int;
-            for i in 0..4 {
-                let dst_abs_px_stride = dst.pixel_stride::<BD>().unsigned_abs();
-                if i != n_lines {
-                    BD::pixel_copy(
-                        &mut dst.data.mut_slice_as((dst.offset.., ..src_w)),
-                        &src.slice::<BD>(src_w),
-                        src_w,
-                    );
-                } else {
-                    let (src_idx, dst_idx) = if dst.stride() < 0 {
-                        (dst.offset + dst_abs_px_stride, dst.offset)
-                    } else {
-                        (dst.offset - dst_abs_px_stride, dst.offset)
-                    };
-                    BD::pixel_copy(
-                        &mut dst.data.mut_slice_as((dst_idx.., ..src_w)),
-                        &dst.data.slice_as((src_idx.., ..src_w)),
-                        src_w,
-                    )
-                }
-                dst += dst.pixel_stride::<BD>();
-                src += src.pixel_stride::<BD>();
-            }
-            row += stripe_h; // unmodified stripe_h for the 1st stripe
-            stripe_h = 64 >> ss_ver;
-            src += (stripe_h - 4) as isize * src.pixel_stride::<BD>();
+        if n_lines == 3 {
+            let last = dst + 3 * stride;
+            copy(last.offset, (last - stride).offset);
         }
-    };
+        dst += 4 * stride;
+        row += stripe_h; // unmodified stripe_h for the 1st stripe
+        stripe_h = 64 >> ss_ver;
+        src += stripe_h as isize * src.pixel_stride::<BD>();
+    }
 }
 
+/// Keeps the rows of superblock row `sby` that loop restoration needs as they are before
+/// CDEF. This is done in order, as soon as they are deblocked. `src` is where it starts.
 pub(crate) fn rav1d_copy_lpf<BD: BitDepth>(
     f: &Rav1dFrameData,
     src: [Rav1dPictureDataComponentOffset; 3],
@@ -147,12 +113,6 @@ pub(crate) fn rav1d_copy_lpf<BD: BitDepth>(
     let frame_hdr = &**f.frame_hdr.as_ref().unwrap();
     let offset_y = 8 * (sby != 0) as c_int;
     let seq_hdr = &**f.seq_hdr.as_ref().unwrap();
-    let sr_cur_data = &f.sr_cur.data.as_ref().unwrap().data;
-    let dst = array::from_fn::<_, 3, _>(|i| {
-        let data = &sr_cur_data[i];
-        let offset = f.lf.lr_lpf_line[i];
-        Rav1dPictureDataComponentOffset { data, offset }
-    });
 
     // TODO Also check block level restore type to reduce copying.
     for pl in 0..3 {
@@ -171,10 +131,11 @@ pub(crate) fn rav1d_copy_lpf<BD: BitDepth>(
             WithOffset {
                 data: WithStride {
                     buf: &f.lf.lr_line_buf,
-                    stride: dst[pl].stride(),
+                    stride: f.sr_cur.stride[(pl != 0) as usize],
                 },
-                offset: dst[pl].offset,
+                offset: f.lr_lines::<BD>(sby, pl),
             },
+            f.lr_lines::<BD>(sby - 1, pl),
             src[pl] - (offset as isize * src[pl].pixel_stride::<BD>()),
             ss_ver,
             seq_hdr.sb128,

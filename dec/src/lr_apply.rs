@@ -36,6 +36,7 @@ fn lr_stripe<BD: BitDepth>(
     unit_w: c_int,
     row_h: c_int,
     lr: Av1RestorationUnit,
+    lpf: usize,
     mut edges: LrEdgeFlags,
 ) {
     let bd = BD::from_c(f.bitdepth_max);
@@ -46,8 +47,7 @@ fn lr_stripe<BD: BitDepth>(
     let stride: isize = f.sr_cur.stride[chroma as usize];
     let sby = y + (if y != 0 { 8 << ss_ver } else { 0 }) >> 6 - ss_ver + seq_hdr.sb128 as c_int;
     let lpf_stride = BD::pxstride(stride);
-    let mut lpf_offset = f.lf.lr_lpf_line[plane as usize] as isize;
-    lpf_offset += x as isize;
+    let mut lpf_offset = (lpf + x as usize) as isize;
     // The first stripe of the frame is shorter by 8 luma pixel rows.
     let mut stripe_h = cmp::min(64 - 8 * (y == 0) as c_int >> ss_ver, row_h - y);
 
@@ -145,6 +145,7 @@ fn lr_sbrow<BD: BitDepth>(
     h: c_int,
     row_h: c_int,
     plane: c_int,
+    lpf: usize,
 ) {
     let chroma = (plane != 0) as c_int;
     let ss_ver = chroma & (f.sr_cur.p.layout == Rav1dPixelLayout::I420) as c_int;
@@ -211,6 +212,7 @@ fn lr_sbrow<BD: BitDepth>(
                 unit_size,
                 row_h,
                 lr[bit as usize],
+                lpf,
                 edges,
             );
         }
@@ -233,6 +235,7 @@ fn lr_sbrow<BD: BitDepth>(
             unit_w,
             row_h,
             lr[bit as usize],
+            lpf,
             edges,
         );
     }
@@ -261,6 +264,7 @@ pub(crate) fn rav1d_lr_sbrow<BD: BitDepth>(
             h,
             row_h,
             0,
+            f.lr_lines::<BD>(sby, 0),
         );
     }
     if restore_planes.intersects(LrRestorePlanes::UV) {
@@ -281,6 +285,7 @@ pub(crate) fn rav1d_lr_sbrow<BD: BitDepth>(
                 h,
                 row_h,
                 1,
+                f.lr_lines::<BD>(sby, 1),
             );
         }
         if restore_planes.contains(LrRestorePlanes::V) {
@@ -292,6 +297,7 @@ pub(crate) fn rav1d_lr_sbrow<BD: BitDepth>(
                 h,
                 row_h,
                 2,
+                f.lr_lines::<BD>(sby, 2),
             );
         }
     }

@@ -134,9 +134,22 @@ impl loop_restoration_filter::Fn {
         #[cfg(debug_assertions)]
         let _borrows = self.is_assembly().then(|| {
             let right = 3 * edges.contains(LrEdgeFlags::RIGHT) as usize;
-            AsmBorrows::default()
+            let borrows = AsmBorrows::default()
                 .write::<BD>(dst, w as usize, h as usize)
-                .read::<BD>(dst + w as usize, right, h as usize)
+                .read::<BD>(dst + w as usize, right, h as usize);
+            // The rows above and below, two of each.
+            let left = 3 * edges.contains(LrEdgeFlags::LEFT) as usize;
+            let rows = [(LrEdgeFlags::TOP, 0), (LrEdgeFlags::BOTTOM, 6)];
+            let rows = rows.into_iter().filter(|&(edge, _)| edges.contains(edge));
+            rows.fold(borrows, |borrows, (_, row)| {
+                let stride = dst.pixel_stride::<BD>();
+                let start = lpf_off - left as isize + row * stride;
+                let at = crate::with_offset::WithOffset {
+                    data: lpf,
+                    offset: start as usize,
+                };
+                borrows.read_buf::<BD>(at, stride, left + w as usize + right, 2)
+            })
         });
         let dst_ptr = dst.as_mut_ptr::<BD>().cast();
         let dst_stride = dst.stride();

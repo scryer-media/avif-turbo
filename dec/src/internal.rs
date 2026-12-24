@@ -316,9 +316,11 @@ pub struct Rav1dFrameContextLf {
     pub lr_line_buf: DisjointMut<AlignedVec64<u8>>,
     /// See [`Rav1dFrameData::cdef_lines`].
     pub cdef_line: [usize; 3], /* [3 plane] */
-    /// For how many superblock rows [`Self::cdef_line_buf`] has room, a power of two.
-    /// With more than one, any number of them go through CDEF at the same time.
-    pub cdef_sbrows: c_int,
+    /// For how many superblock rows [`Self::cdef_line_buf`] and [`Self::lr_line_buf`] have
+    /// room, a power of two. With more than one, any number of them go through the filters
+    /// that come after the loop filter at the same time.
+    pub filter_sbrows: c_int,
+    /// See [`Rav1dFrameData::lr_lines`].
     pub lr_lpf_line: [usize; 3], /* plane */
 
     // in-loop filter per-frame state keeping
@@ -442,7 +444,7 @@ impl Rav1dFrameData<'_> {
     /// turns as the rows above the blocks being filtered. If it is filtered at the same
     /// time as the superblock row below, set 2 has the first two rows that go with that one.
     pub fn cdef_lines<BD: BitDepth>(&self, sby: c_int, set: usize) -> [usize; 3] {
-        let slot = (sby & self.lf.cdef_sbrows - 1) as usize;
+        let slot = (sby & self.lf.filter_sbrows - 1) as usize;
         let rows = 2 * (slot * self.cdef_sets() + set);
         array::from_fn(|pl| {
             let stride = BD::pxstride(self.cur.stride[(pl != 0) as usize]).unsigned_abs();
@@ -452,7 +454,22 @@ impl Rav1dFrameData<'_> {
 
     /// How many sets of rows [`Self::cdef_lines`] has for each superblock row.
     pub fn cdef_sets(&self) -> usize {
-        2 + (self.lf.cdef_sbrows > 1) as usize
+        2 + (self.lf.filter_sbrows > 1) as usize
+    }
+
+    /// Offset in [`Rav1dFrameContextLf::lr_line_buf`], in pixels, of the rows of plane `pl`
+    /// that loop restoration of superblock row `sby` needs as they were before CDEF.
+    /// These are 4 rows for the line where its first stripe starts, 2 on each side,
+    /// and then 4 for each line where one of its stripes ends.
+    pub fn lr_lines<BD: BitDepth>(&self, sby: c_int, pl: usize) -> usize {
+        let slot = (sby & self.lf.filter_sbrows - 1) as usize;
+        let stride = BD::pxstride(self.sr_cur.stride[(pl != 0) as usize]).unsigned_abs();
+        self.lf.lr_lpf_line[pl] + slot * self.lr_rows() * stride
+    }
+
+    /// How many rows [`Self::lr_lines`] has for each superblock row.
+    pub fn lr_rows(&self) -> usize {
+        4 + (4 << self.seq_hdr().sb128)
     }
 
     /// Makes room for superblock row `sby`, which is decoded next,
