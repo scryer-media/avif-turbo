@@ -554,6 +554,77 @@ unsafe fn quantize_ac_with_matrix_neon<C: Lanes>(
   Some((last + 1, vmaxvq_u16(any_open) != 0))
 }
 
+/// Rounds the coefficients of a block to the nearest levels under the steps
+/// a matrix makes of the AC quantizer, and writes the magnitudes in steps.
+/// Returns the largest place in the scan of a level that is not zero, or zero.
+///
+/// The quotient of a magnitude and a step is a half, or at least
+/// `1 / (2 * step)` from it. Steps are below 2^18, so adding a half does not
+/// round one below a half up to one.
+pub(crate) fn round_ac_with_matrix<T: Coefficient>(
+  qc: &MatrixQuant, coeffs: &[T], qcoeffs: &mut [T],
+  magnitudes: &mut [MaybeUninit<f32>], iscan: &[u16], _cpu: CpuFeatureLevel,
+) -> u16 {
+  let n = iscan.len();
+  assert!(n % 8 == 0);
+  assert!(coeffs.len() >= n && qcoeffs.len() >= n);
+  assert!(magnitudes.len() >= n && qc.weights.len() >= n);
+  let (src, dst) = (coeffs.as_ptr(), qcoeffs.as_mut_ptr());
+  let steps = magnitudes.as_mut_ptr() as *mut f32;
+  let order = iscan.as_ptr();
+  // SAFETY: every load and store lies in the first `n` elements of slices
+  // checked above to hold them, `T` is the type its pixel type names, and NEON
+  // is there on every CPU of this architecture.
+  unsafe {
+    match <T::Pixel as Pixel>::type_enum() {
+      PixelType::U8 => {
+        let (src, dst) = (src as *const i16, dst as *mut i16);
+        round_ac_with_matrix_neon(qc, src, dst, steps, order, n)
+      }
+      PixelType::U16 => {
+        let (src, dst) = (src as *const i32, dst as *mut i32);
+        round_ac_with_matrix_neon(qc, src, dst, steps, order, n)
+      }
+    }
+  }
+}
+
+/// # Safety
+///
+/// The pointers, and the weights, are to `n` elements each, and `n` is a
+/// multiple of eight.
+#[inline(always)]
+unsafe fn round_ac_with_matrix_neon<C: Lanes>(
+  qc: &MatrixQuant, coeffs: *const C, qcoeffs: *mut C, magnitudes: *mut f32,
+  iscan: *const u16, n: usize,
+) -> u16 {
+  let weights = qc.weights.as_ptr();
+  let scale = vdupq_n_s32(qc.log_tx_scale as i32);
+  let (half, one) = (vdupq_n_f32(0.5), vdupq_n_u32(1));
+  let round = |c: int32x4_t, step: uint32x4_t| {
+    let abs = vshlq_u32(vreinterpretq_u32_s32(vabsq_s32(c)), scale);
+    let step = vcvtq_f32_u32(vmaxq_u32(step, one));
+    let x = vdivq_f32(vcvtq_f32_u32(abs), step);
+    let level = vcvtq_s32_f32(vaddq_f32(x, half));
+    let sign = vshrq_n_s32::<31>(c);
+    (x, vsubq_s32(veorq_s32(level, sign), sign), vcgeq_f32(x, half))
+  };
+  let mut last = vdupq_n_u16(0);
+  for i in (0..n).step_by(8) {
+    let (c0, c1) = C::load(coeffs.add(i));
+    let (s0, s1) = matrix_steps_wide_neon(weights.add(i), qc.quant);
+    let (x0, l0, coded0) = round(c0, s0);
+    let (x1, l1, coded1) = round(c1, s1);
+    vst1q_f32(magnitudes.add(i), x0);
+    vst1q_f32(magnitudes.add(i + 4), x1);
+    C::store(qcoeffs.add(i), (l0, l1));
+    let coded =
+      vuzp1q_u16(vreinterpretq_u16_u32(coded0), vreinterpretq_u16_u32(coded1));
+    last = vmaxq_u16(last, vandq_u16(vld1q_u16(iscan.add(i)), coded));
+  }
+  vmaxvq_u16(last)
+}
+
 /// `crate::quantize::rust::dequantize` in a kernel where one runs.
 #[inline(always)]
 pub fn dequantize<T: Coefficient>(

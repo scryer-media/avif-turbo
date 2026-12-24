@@ -46,7 +46,7 @@ mod superblock_unit;
 pub use superblock_unit::*;
 
 mod coeff_rate;
-pub(crate) use coeff_rate::{symbol_cost, CoeffCosts};
+pub(crate) use coeff_rate::{symbol_cost, CoeffCosts, LevelRate};
 
 mod transform_unit;
 pub use transform_unit::TxClass::*;

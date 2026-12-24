@@ -1106,6 +1106,135 @@ unsafe fn quantize_ac_with_matrix_avx2<C: Lanes>(
   Some((last as u16 + 1, any_open != 0))
 }
 
+/// Rounds the coefficients of a block to the nearest levels under the steps
+/// a matrix makes of the AC quantizer, and writes the magnitudes in steps.
+/// Returns the largest place in the scan of a level that is not zero, or zero.
+///
+/// The quotient of a magnitude and a step is a half, or at least
+/// `1 / (2 * step)` from it. Steps are below 2^18, so adding a half does not
+/// round one below a half up to one.
+pub(crate) fn round_ac_with_matrix<T: Coefficient>(
+  qc: &MatrixQuant, coeffs: &[T], qcoeffs: &mut [T],
+  magnitudes: &mut [MaybeUninit<f32>], iscan: &[u16], cpu: CpuFeatureLevel,
+) -> u16 {
+  assert!(cpu >= QUANTIZE_AC_LEVEL);
+  let avx2 = cpu >= CpuFeatureLevel::AVX2;
+  let n = iscan.len();
+  assert!(n % 8 == 0);
+  assert!(coeffs.len() >= n && qcoeffs.len() >= n);
+  assert!(magnitudes.len() >= n && qc.weights.len() >= n);
+  let (src, dst) = (coeffs.as_ptr(), qcoeffs.as_mut_ptr());
+  let steps = magnitudes.as_mut_ptr() as *mut f32;
+  let order = iscan.as_ptr();
+  // SAFETY: every load and store lies in the first `n` elements of slices
+  // checked above to hold them, `T` is the type its pixel type names, and the
+  // CPU has the features of the level each kernel is run at.
+  unsafe {
+    match <T::Pixel as Pixel>::type_enum() {
+      PixelType::U8 => {
+        let (src, dst) = (src as *const i16, dst as *mut i16);
+        if avx2 {
+          round_ac_with_matrix_avx2(qc, src, dst, steps, order, n)
+        } else {
+          round_ac_with_matrix_sse4(qc, src, dst, steps, order, n)
+        }
+      }
+      PixelType::U16 => {
+        let (src, dst) = (src as *const i32, dst as *mut i32);
+        if avx2 {
+          round_ac_with_matrix_avx2(qc, src, dst, steps, order, n)
+        } else {
+          round_ac_with_matrix_sse4(qc, src, dst, steps, order, n)
+        }
+      }
+    }
+  }
+}
+
+/// The magnitudes of four coefficients in steps, their signed levels, and
+/// which of those are not zero.
+#[target_feature(enable = "sse4.1")]
+#[inline]
+unsafe fn round_sse4(
+  c: __m128i, step: __m128i, scale: __m128i,
+) -> (__m128, __m128i, __m128i) {
+  let half = _mm_set1_ps(0.5);
+  let abs = _mm_sll_epi32(_mm_abs_epi32(c), scale);
+  let step = _mm_cvtepi32_ps(_mm_max_epi32(step, _mm_set1_epi32(1)));
+  let x = _mm_div_ps(_mm_cvtepi32_ps(abs), step);
+  let level = _mm_cvttps_epi32(_mm_add_ps(x, half));
+  let sign = _mm_srai_epi32::<31>(c);
+  let level = _mm_sub_epi32(_mm_xor_si128(level, sign), sign);
+  (x, level, _mm_castps_si128(_mm_cmpge_ps(x, half)))
+}
+
+/// # Safety
+///
+/// The pointers, and the weights, are to `n` elements each, `n` is a multiple
+/// of eight, and the CPU has SSE4.1.
+#[target_feature(enable = "sse4.1")]
+unsafe fn round_ac_with_matrix_sse4<C: Lanes>(
+  qc: &MatrixQuant, coeffs: *const C, qcoeffs: *mut C, magnitudes: *mut f32,
+  iscan: *const u16, n: usize,
+) -> u16 {
+  let weights = qc.weights.as_ptr();
+  let quant = _mm_set1_epi32(qc.quant as i32);
+  let scale = _mm_cvtsi32_si128(qc.log_tx_scale as i32);
+  let mut last = _mm_setzero_si128();
+  for i in (0..n).step_by(8) {
+    let (c0, c1) = C::load_sse4(coeffs.add(i));
+    let s0 = matrix_steps_wide_sse4(weights.add(i), quant);
+    let s1 = matrix_steps_wide_sse4(weights.add(i + 4), quant);
+    let (x0, l0, coded0) = round_sse4(c0, s0, scale);
+    let (x1, l1, coded1) = round_sse4(c1, s1, scale);
+    _mm_storeu_ps(magnitudes.add(i), x0);
+    _mm_storeu_ps(magnitudes.add(i + 4), x1);
+    C::store_sse4(qcoeffs.add(i), l0, l1);
+    let order = _mm_loadu_si128(iscan.add(i) as *const __m128i);
+    let coded = _mm_packs_epi32(coded0, coded1);
+    last = _mm_max_epu16(last, _mm_and_si128(order, coded));
+  }
+  max_lane_epu16(last)
+}
+
+/// `round_ac_with_matrix_sse4`, on eight lanes.
+///
+/// # Safety
+///
+/// The pointers, and the weights, are to `n` elements each, `n` is a multiple
+/// of eight, and the CPU has AVX2.
+#[target_feature(enable = "avx2")]
+unsafe fn round_ac_with_matrix_avx2<C: Lanes>(
+  qc: &MatrixQuant, coeffs: *const C, qcoeffs: *mut C, magnitudes: *mut f32,
+  iscan: *const u16, n: usize,
+) -> u16 {
+  let weights = qc.weights.as_ptr();
+  let quant = _mm256_set1_epi32(qc.quant as i32);
+  let scale = _mm_cvtsi32_si128(qc.log_tx_scale as i32);
+  let (half, one) = (_mm256_set1_ps(0.5), _mm256_set1_epi32(1));
+  let mut last = _mm_setzero_si128();
+  for i in (0..n).step_by(8) {
+    let c = C::load_avx2(coeffs.add(i));
+    let step = matrix_steps_wide_avx2(weights.add(i), quant);
+    let step = _mm256_cvtepi32_ps(_mm256_max_epi32(step, one));
+    let abs = _mm256_sll_epi32(_mm256_abs_epi32(c), scale);
+    let x = _mm256_div_ps(_mm256_cvtepi32_ps(abs), step);
+    _mm256_storeu_ps(magnitudes.add(i), x);
+    let level = _mm256_cvttps_epi32(_mm256_add_ps(x, half));
+    let sign = _mm256_srai_epi32::<31>(c);
+    let level = _mm256_sub_epi32(_mm256_xor_si256(level, sign), sign);
+    C::store_avx2(qcoeffs.add(i), level);
+    let coded = _mm256_castps_si256(_mm256_cmp_ps::<_CMP_GE_OQ>(x, half));
+    let coded = _mm_packs_epi32(
+      _mm256_castsi256_si128(coded),
+      _mm256_extracti128_si256::<1>(coded),
+    );
+    let order = _mm_loadu_si128(iscan.add(i) as *const __m128i);
+    last = _mm_max_epu16(last, _mm_and_si128(order, coded));
+  }
+  max_lane_epu16(last)
+}
+
 /// `crate::quantize::rust::dequantize` in a kernel where one runs.
 #[inline(always)]
 pub fn dequantize<T: Coefficient>(

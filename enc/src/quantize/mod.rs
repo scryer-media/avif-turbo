@@ -900,6 +900,54 @@ mod kernel_test {
     assert!(raised > 0, "no level depended on the levels before it");
   }
 
+  fn round_matches<T: Coefficient>(bit_depth: usize, max: i32) {
+    let mut rng = ChaChaRng::seed_from_u64(0xb00 + bit_depth as u64);
+    for tx_size in SIZES {
+      let n = crate::context::av1_get_coded_tx_size(tx_size).area();
+      for (qindex, level) in [(0, 10), (1, 0), (81, 9), (153, 6), (255, 4)] {
+        let matrix = weights(level, tx_size, &mut rng);
+        let mut qc = QuantizationContext::default();
+        qc.update(qindex, tx_size, bit_depth, -3, 2);
+        for most in [0, 40, max.min(3000), max] {
+          let coeffs: Vec<T> = (0..n)
+            .map(|_| T::cast_from(rng.random_range(-most..=most)))
+            .collect();
+          let run = |cpu| {
+            let mut levels = vec![T::cast_from(0); n];
+            let mut steps = vec![MaybeUninit::uninit(); n];
+            let (eob, steps) = qc.round_with_matrix(
+              &coeffs,
+              &mut levels,
+              &mut steps,
+              tx_size,
+              TxType::DCT_DCT,
+              &matrix,
+              cpu,
+            );
+            let steps: Vec<u32> = steps.iter().map(|x| x.to_bits()).collect();
+            (eob, levels, steps)
+          };
+          let want = run(CpuFeatureLevel::RUST);
+          let scan = av1_scan_orders[tx_size as usize][0].scan;
+          let coded = |&i: &u16| want.1[usize::from(i)] != T::cast_from(0);
+          let end = scan.iter().rposition(coded).map_or(0, |i| i + 1);
+          assert_eq!(usize::from(want.0), end);
+          for &cpu in levels() {
+            assert_eq!(run(cpu), want, "{cpu:?} {tx_size:?} q{qindex} {most}");
+          }
+        }
+      }
+    }
+  }
+
+  #[test]
+  fn rounding_kernel_with_matrix_matches_scalar() {
+    round_matches::<i16>(8, i16::MAX as i32);
+    round_matches::<i32>(8, 1 << 18);
+    round_matches::<i32>(10, 1 << 20);
+    round_matches::<i32>(12, (1 << 22) - 1);
+  }
+
   #[test]
   fn quantize_kernel_with_matrix_matches_scalar() {
     matrix_matches::<i16>(8, i16::MAX as i32);
@@ -1144,6 +1192,74 @@ impl QuantizationContext {
     );
 
     eob
+  }
+
+  /// Quantizes to the nearest levels, with the step of each coefficient
+  /// weighted by `matrix`, and gives the end of the block. `magnitudes`
+  /// receives the coefficients in steps. Scaled for the transform size, a
+  /// coefficient is below 2^24.
+  pub(crate) fn round_with_matrix<'m, T: Coefficient>(
+    &self, coeffs: &[T], qcoeffs: &mut [T],
+    magnitudes: &'m mut [MaybeUninit<f32>], tx_size: TxSize, tx_type: TxType,
+    matrix: &[u8], cpu: CpuFeatureLevel,
+  ) -> (u16, &'m mut [f32]) {
+    let iscan = av1_scan_orders[tx_size as usize][tx_type as usize].iscan;
+    let n = iscan.len();
+    let (coeffs, qcoeffs) = (&coeffs[..n], &mut qcoeffs[..n]);
+    let (magnitudes, matrix) = (&mut magnitudes[..n], &matrix[..n]);
+
+    #[cfg(any(asm_neon, nasm_x86_64))]
+    let last = if cpu >= QUANTIZE_AC_LEVEL {
+      let ac = crate::asm::shared::quantize::MatrixQuant {
+        quant: self.ac_quant.get().into(),
+        weights: matrix,
+        log_tx_scale: self.log_tx_scale,
+      };
+      round_ac_with_matrix(&ac, coeffs, qcoeffs, magnitudes, iscan, cpu)
+    } else {
+      self.round_ac_scalar(coeffs, qcoeffs, magnitudes, iscan, matrix)
+    };
+    #[cfg(not(any(asm_neon, nasm_x86_64)))]
+    let last = {
+      let _ = cpu;
+      self.round_ac_scalar(coeffs, qcoeffs, magnitudes, iscan, matrix)
+    };
+
+    // The DC coefficient has its own quantizer.
+    let dc = self.round_one(coeffs[0], self.dc_quant, matrix[0]);
+    (qcoeffs[0], _) = (dc.0, magnitudes[0].write(dc.1));
+    let eob =
+      if last > 0 { last + 1 } else { (dc.0 != T::cast_from(0)).into() };
+    // SAFETY: both forms wrote every element.
+    (eob, unsafe { slice_assume_init_mut(magnitudes) })
+  }
+
+  /// The nearest level of a coefficient, and its magnitude in steps.
+  #[inline(always)]
+  fn round_one<T: Coefficient>(
+    &self, coeff: T, quant: NonZeroU16, weight: u8,
+  ) -> (T, f32) {
+    let c = i32::cast_from(coeff);
+    let step = matrix_step(quant, weight).max(1);
+    let x = (c.unsigned_abs() << self.log_tx_scale) as f32 / step as f32;
+    (T::cast_from(copysign((x + 0.5) as u32, c)), x)
+  }
+
+  /// `round_with_matrix` with the AC step everywhere. Returns the largest
+  /// place in the scan of a level that is not zero, or zero.
+  fn round_ac_scalar<T: Coefficient>(
+    &self, coeffs: &[T], qcoeffs: &mut [T],
+    magnitudes: &mut [MaybeUninit<f32>], iscan: &[u16], matrix: &[u8],
+  ) -> u16 {
+    let mut last = 0;
+    for ((((q, x), &c), &m), &i) in
+      (qcoeffs.iter_mut().zip(magnitudes).zip(coeffs).zip(matrix)).zip(iscan)
+    {
+      let (level, steps) = self.round_one(c, self.ac_quant, m);
+      (*q, _) = (level, x.write(steps));
+      last = last.max(if steps >= 0.5 { i } else { 0 });
+    }
+    last
   }
 
   /// `quantize`, with the step of each coefficient weighted by `matrix`.

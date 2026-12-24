@@ -426,6 +426,15 @@ impl CoeffCosts {
   }
 }
 
+/// What `CoeffCosts` says the levels of a block cost.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LevelRate {
+  /// The end of block, the levels and the signs, in 1/512 bit.
+  cost: u32,
+  /// The sum of the magnitudes, exact while it is below 127.
+  sum: u32,
+}
+
 impl ContextWriter<'_> {
   /// libaom: av1_fill_coeff_costs and av1_fill_mode_rates at
   /// INTERNAL_COST_UPD_SB, from the CDFs as they stand at the start of the
@@ -448,6 +457,34 @@ impl ContextWriter<'_> {
     use_reduced_tx_set: bool, frame_clipped_txw: usize,
     frame_clipped_txh: usize, cpu: CpuFeatureLevel,
   ) -> Option<bool> {
+    self.count_priced_levels(
+      w,
+      plane,
+      bo,
+      qcoeffs,
+      eob,
+      None,
+      pred_mode,
+      tx_size,
+      tx_type,
+      plane_bsize,
+      xdec,
+      ydec,
+      use_reduced_tx_set,
+      frame_clipped_txw,
+      frame_clipped_txh,
+      cpu,
+    )
+  }
+
+  /// `count_coeffs_lv_map` for levels whose rate may be `known`.
+  pub(crate) fn count_priced_levels<T: Coefficient, W: Writer>(
+    &mut self, w: &mut W, plane: usize, bo: TileBlockOffset, qcoeffs: &[T],
+    eob: u16, known: Option<LevelRate>, pred_mode: PredictionMode,
+    tx_size: TxSize, tx_type: TxType, plane_bsize: BlockSize, xdec: usize,
+    ydec: usize, use_reduced_tx_set: bool, frame_clipped_txw: usize,
+    frame_clipped_txh: usize, cpu: CpuFeatureLevel,
+  ) -> Option<bool> {
     let costs = self.coeff_costs.as_deref()?;
     let txb_ctx = self.bc.get_txb_ctx(
       plane_bsize,
@@ -468,19 +505,23 @@ impl ContextWriter<'_> {
         cost +=
           costs.tx_type_cost(tx_size, tx_type, pred_mode, use_reduced_tx_set);
       }
-      let (coeffs, sum) = self.coeffs_cost(
-        costs,
-        qcoeffs,
-        eob,
-        tx_size,
-        tx_type,
-        txs_ctx,
-        usize::from(plane != 0),
-        txb_ctx.dc_sign_ctx,
-        cpu,
-      );
-      cost += coeffs;
-      cul_level = sum.min(COEFF_CONTEXT_MASK as u32);
+      let price = || {
+        self.coeffs_cost(
+          costs,
+          qcoeffs,
+          eob,
+          tx_size,
+          tx_type,
+          txs_ctx,
+          usize::from(plane != 0),
+          txb_ctx.dc_sign_ctx,
+          cpu,
+        )
+      };
+      debug_assert!(known.is_none_or(|known| known == price()));
+      let rate = known.unwrap_or_else(price);
+      cost += rate.cost;
+      cul_level = rate.sum.min(COEFF_CONTEXT_MASK as u32);
       BlockContext::set_dc_sign(&mut cul_level, i32::cast_from(qcoeffs[0]));
     }
     // The counter keeps 1/8 bit (OD_BITRES); round the 1/512 sum once.
@@ -496,15 +537,18 @@ impl ContextWriter<'_> {
   /// the square of the DC step over that of the AC step. The levels from `eob`
   /// on are zero.
   ///
+  /// Returns the new end, and the rate of the levels up to it where it is not
+  /// zero: what `coeffs_cost` gives for them.
+  ///
   /// libaom: av1_optimize_txb, in one form for all levels.
   pub(crate) fn optimize_levels<T: Coefficient>(
     &self, qcoeffs: &mut [T], magnitudes: &[f32], eob: u16, plane: usize,
     bo: TileBlockOffset, tx_size: TxSize, tx_type: TxType,
     plane_bsize: BlockSize, xdec: usize, ydec: usize, bit: f32,
     dc_weight: f32, _cpu: CpuFeatureLevel,
-  ) -> u16 {
+  ) -> (u16, Option<LevelRate>) {
     let Some(costs) = self.coeff_costs.as_deref() else {
-      return eob;
+      return (eob, None);
     };
     let txb_ctx = self.bc.get_txb_ctx(
       plane_bsize,
@@ -538,7 +582,7 @@ impl ContextWriter<'_> {
     costs: &CoeffCosts, qcoeffs: &mut [T], magnitudes: &[f32], eob: u16,
     plane: usize, tx_size: TxSize, tx_type: TxType, tx_class: TxClass,
     txb_ctx: &TXB_CTX, bit: f32, dc_weight: f32,
-  ) -> u16 {
+  ) -> (u16, Option<LevelRate>) {
     let plane_type = usize::from(plane != 0);
     let txs_ctx = Self::get_txsize_entropy_ctx(tx_size);
     let scan = &av1_scan_orders[tx_size as usize][tx_type as usize].scan
@@ -560,6 +604,10 @@ impl ContextWriter<'_> {
     let mut open = true;
     // What the coefficients from here to the end cost, against none at all.
     let mut total = f32::MAX;
+    // The same without the error, and exact. There is none before some
+    // coefficient is the last one.
+    let mut rate = LevelRate { cost: 0, sum: 0 };
+    let mut ended = false;
     for (si, &pos) in scan.iter().enumerate().rev() {
       let pos = usize::from(pos);
       // Scan orders hold no other position, but `at` depends on it.
@@ -579,7 +627,9 @@ impl ContextWriter<'_> {
       let coeff = i32::cast_from(qcoeffs[pos]);
       if coeff == 0 {
         // As `level_cost` for zero
-        total += bit * base(ctx)[0] as f32;
+        let cost = base(ctx)[0];
+        total += bit * cost as f32;
+        rate.cost += cost;
         continue;
       }
       let level = coeff.unsigned_abs() as usize;
@@ -600,15 +650,15 @@ impl ContextWriter<'_> {
           0
         }
       };
-      let mut best = (f32::MAX, level);
+      // As in `get_br_ctx`.
+      let near = match tx_class {
+        TX_CLASS_2D => row < 2 && col < 2,
+        TX_CLASS_HORIZ => col == 0,
+        TX_CLASS_VERT => row == 0,
+      };
+      let mut best = (f32::MAX, level, 0);
       if !first {
         let br_ctx = if level > NUM_BASE_LEVELS {
-          // As in `get_br_ctx`.
-          let near = match tx_class {
-            TX_CLASS_2D => row < 2 && col < 2,
-            TX_CLASS_HORIZ => col == 0,
-            TX_CLASS_VERT => row == 0,
-          };
           ((br + 1) >> 1).min(6)
             + match () {
               _ if pos == 0 => 0,
@@ -623,7 +673,7 @@ impl ContextWriter<'_> {
             + if l == 0 { 0 } else { sign + tail(l, br_ctx) };
           let cost = total + bit * rate as f32 + error(l);
           if cost < best.0 {
-            best = (cost, l);
+            best = (cost, l, rate);
           }
         }
       }
@@ -650,7 +700,7 @@ impl ContextWriter<'_> {
             end + base_eob[ctx][l.min(3) - 1] + sign + tail(l, br_ctx);
           let cost = bit * rate as f32 + error(l);
           if cost < best.0 {
-            best = (cost, l);
+            best = (cost, l, rate);
             ends = true;
           }
         }
@@ -661,8 +711,19 @@ impl ContextWriter<'_> {
           sums.remove(pos, level);
         }
         new_eob = si as u16 + 1;
+        ended = true;
+        rate = LevelRate { cost: 0, sum: 0 };
+        if tx_class != TX_CLASS_2D && best.1 > NUM_BASE_LEVELS && pos != 0 {
+          // The choice above took the context of the class for two
+          // dimensions. The rate is that of the right one.
+          let guessed = if col < 2 && row < 2 { 7 } else { 14 };
+          let right = if near { 7 } else { 14 };
+          best.2 = best.2 - tail(best.1, guessed) + tail(best.1, right);
+        }
       }
       total = best.0;
+      rate.cost += best.2;
+      rate.sum = rate.sum.saturating_add(best.1 as u32);
       let chosen = best.1;
       if chosen != level {
         let l = chosen as i32;
@@ -680,19 +741,18 @@ impl ContextWriter<'_> {
       for (pos, _) in kept {
         qcoeffs[pos] = T::cast_from(0);
       }
-      return 0;
+      return (0, None);
     }
-    new_eob
+    (new_eob, ended.then_some(rate))
   }
 
-  /// libaom: the end of block, level and sign costs of av1_cost_coeffs_txb,
-  /// in 1/512 bit, and the sum of the magnitudes, exact while it is below
-  /// 127. `eob` is not zero.
+  /// libaom: the end of block, level and sign costs of av1_cost_coeffs_txb.
+  /// `eob` is not zero.
   fn coeffs_cost<T: Coefficient>(
     &self, costs: &CoeffCosts, qcoeffs: &[T], eob: u16, tx_size: TxSize,
     tx_type: TxType, txs_ctx: usize, plane_type: usize, dc_sign_ctx: usize,
     cpu: CpuFeatureLevel,
-  ) -> (u32, u32) {
+  ) -> LevelRate {
     let tx_class = tx_type_to_class[tx_type as usize];
     let base_eob = &costs.base_eob[txs_ctx][plane_type];
     let lps = &costs.lps[txs_ctx][plane_type];
@@ -708,7 +768,7 @@ impl ContextWriter<'_> {
       if level > NUM_BASE_LEVELS {
         cost += br_cost(level, &lps[0]);
       }
-      return (cost, level as u32);
+      return LevelRate { cost, sum: level as u32 };
     }
 
     let scan = &av1_scan_orders[tx_size as usize][tx_type as usize].scan
@@ -770,7 +830,7 @@ impl ContextWriter<'_> {
       cost += br_cost(level as usize, &lps[ctx]);
       sum = sum.saturating_add(level - 3);
     }
-    (cost, sum)
+    LevelRate { cost, sum }
   }
 }
 
@@ -1735,7 +1795,22 @@ mod test {
             0.8,
             CpuFeatureLevel::default(),
           );
+          let (ours, rate) = ours;
           assert_eq!((ours, &q), (eob, &expected), "{tx:?} {ty:?} {round}");
+          if ours != 0 {
+            let counted = cw.coeffs_cost(
+              cw.coeff_costs.as_deref().unwrap(),
+              &q,
+              ours,
+              tx,
+              ty,
+              ContextWriter::get_txsize_entropy_ctx(tx),
+              usize::from(plane != 0),
+              0,
+              CpuFeatureLevel::default(),
+            );
+            assert_eq!(rate, Some(counted), "{tx:?} {ty:?} {round}");
+          }
           changed += usize::from(q != before);
           ended += usize::from(ours != 0 && usize::from(ours) < end);
           skipped += usize::from(ours == 0);
@@ -1788,7 +1863,7 @@ mod test {
             1.,
             CpuFeatureLevel::default(),
           );
-          (chosen, eob)
+          (chosen, eob.0)
         };
         assert_eq!(choose(1e-7), (q.clone(), area as u16), "{tx:?}");
         let (few, eob) = choose(10.);

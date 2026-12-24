@@ -31,7 +31,9 @@ use crate::predict::{
   luma_ac, IntraEdgeFilterParameters, IntraParam, PredictionMode,
   RAV1E_INTRA_MODES,
 };
-use crate::quantize::{dequantize, dequantize_with_matrix, quant_matrix};
+use crate::quantize::{
+  dequantize, dequantize_with_matrix, quant_matrix, QuantizationContext,
+};
 use crate::rdo::{
   distortion_scale, spatiotemporal_scale, DistortionScale, PartitionParameters,
 };
@@ -41,7 +43,7 @@ use crate::transform::{
   forward_transform, inverse_transform_add, TxSize, TxType,
 };
 use crate::util::{
-  init_slice_repeat_mut, slice_assume_init_mut, Aligned, CastFromPrimitive, Coefficient, Pixel,
+  slice_assume_init_mut, Aligned, CastFromPrimitive, Coefficient, Pixel,
 };
 
 /// How much of its SATD a bit is worth when candidates are ranked, against
@@ -253,72 +255,27 @@ fn satd<T: Pixel>(
   )
 }
 
-/// Quantizes with a matrix to the nearest levels, for `optimize_levels` to
-/// choose from, and gives the end of the block. `magnitudes` receives the
-/// coefficients in steps.
-fn round_weighted<T: Pixel>(
-  fi: &FrameInvariants<T>, qidx: u8, plane: usize, coeffs: &[T::Coeff],
-  qcoeffs: &mut [T::Coeff], tx_size: TxSize, tx_type: TxType, matrix: &[u8],
-  magnitudes: &mut [f32],
-) -> u16 {
-  let depth = fi.sequence.bit_depth;
-  let shift = crate::quantize::get_log_tx_scale(tx_size);
-  let ac =
-    i32::from(crate::quantize::ac_q(qidx, fi.ac_delta_q[plane], depth).get());
-  let dc =
-    i32::from(crate::quantize::dc_q(qidx, fi.dc_delta_q[plane], depth).get());
-  let iscan = crate::scan_order::av1_scan_orders[tx_size as usize]
-    [tx_type as usize]
-    .iscan;
-  let n = qcoeffs.len();
-  let (coeffs, matrix, iscan) = (&coeffs[..n], &matrix[..n], &iscan[..n]);
-  let mut levels = [MaybeUninit::uninit(); MAX_AREA];
-  let levels = init_slice_repeat_mut(&mut levels[..n], 0i32);
-  let mut last = 0u16;
-  for ((((l, xs), &c), &m), &i) in levels
-    .iter_mut()
-    .zip(&mut magnitudes[..n])
-    .zip(coeffs)
-    .zip(matrix)
-    .zip(iscan)
-  {
-    let step = ((ac * i32::from(m) + 16) >> 5).max(1);
-    let x = (i32::cast_from(c).abs() << shift) as f32 / step as f32;
-    *xs = x;
-    // SAFETY: the magnitude of a coefficient, shifted by two at most, over a
-    // step of one or more is finite, not negative and far below 2^31.
-    *l = unsafe { (x + 0.5).to_int_unchecked::<i32>() };
-    last = last.max(if x >= 0.5 { i } else { 0 });
-  }
-  let step = ((dc * i32::from(matrix[0]) + 16) >> 5).max(1);
-  let x = (i32::cast_from(coeffs[0]).abs() << shift) as f32 / step as f32;
-  magnitudes[0] = x;
-  levels[0] = (x + 0.5) as i32;
-  let eob = if last > 0 { last + 1 } else { u16::from(levels[0] != 0) };
-  for (((q, &l), &c), &i) in
-    qcoeffs.iter_mut().zip(&*levels).zip(coeffs).zip(iscan)
-  {
-    let l = if i < eob { l } else { 0 };
-    *q = T::Coeff::cast_from(if i32::cast_from(c) < 0 { -l } else { l });
-  }
-  eob
-}
-
-/// Quantizes with a matrix, and chooses each level between two.
+/// Quantizes with a matrix, and chooses each level between two. Gives the end
+/// of the block, and the rate of the levels where that is known.
 fn weigh_levels<T: Pixel>(
-  fi: &FrameInvariants<T>, cw: &ContextWriter, at: &Place,
-  coeffs: &[T::Coeff], qcoeffs: &mut [T::Coeff], tx_type: TxType, qidx: u8,
-  scale: f32, matrix: &[u8],
-) -> u16 {
+  fi: &FrameInvariants<T>, qc: &QuantizationContext, cw: &ContextWriter,
+  at: &Place, coeffs: &[T::Coeff], qcoeffs: &mut [T::Coeff], tx_type: TxType,
+  qidx: u8, scale: f32, matrix: &[u8],
+) -> (u16, Option<LevelRate>) {
   let tx_size = at.tx_size;
   let mut magnitudes = [MaybeUninit::uninit(); MAX_AREA];
-  let magnitudes =
-    init_slice_repeat_mut(&mut magnitudes[..qcoeffs.len()], 0f32);
-  let eob = round_weighted(
-    fi, qidx, at.plane, coeffs, qcoeffs, tx_size, tx_type, matrix, magnitudes,
+  // The nearest levels, to choose from
+  let (eob, magnitudes) = qc.round_with_matrix(
+    coeffs,
+    qcoeffs,
+    &mut magnitudes,
+    tx_size,
+    tx_type,
+    matrix,
+    fi.cpu_feature_level,
   );
   if eob == 0 {
-    return 0;
+    return (0, None);
   }
   let screening = fi.config.speed_settings.screening.unwrap_or_default();
   let depth = fi.sequence.bit_depth;
@@ -450,9 +407,14 @@ fn weigh_unit<T: Pixel>(
   let screening = fi.config.speed_settings.screening.unwrap_or_default();
   let choose_levels = screening.level_choice > 0.;
   let cpu = fi.cpu_feature_level;
+  let mut rate = None;
   let eob = match matrix {
     Some(m) if choose_levels => {
-      weigh_levels(fi, cw, at, coeffs, qcoeffs, tx_type, qidx, scale, m)
+      let eob;
+      (eob, rate) = weigh_levels(
+        fi, &ts.qc, cw, at, coeffs, qcoeffs, tx_type, qidx, scale, m,
+      );
+      eob
     }
     Some(m) => {
       ts.qc.quantize_with_matrix(coeffs, qcoeffs, tx_size, tx_type, m, cpu)
@@ -461,12 +423,13 @@ fn weigh_unit<T: Pixel>(
   };
   unit.eob = eob;
 
-  cw.count_coeffs_lv_map(
+  cw.count_priced_levels(
     w,
     at.plane,
     at.bo,
     qcoeffs,
     eob,
+    rate,
     mode,
     tx_size,
     tx_type,
