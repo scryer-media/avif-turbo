@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::{
+    av1::SequenceHeader,
     error::{DecodeError, Limit, Malformed, Unsupported},
     testing::{Item, TestFile, alpha_type, av1c, be32, boxed, full, grid, ispe, nclx, pixi},
 };
@@ -23,10 +24,80 @@ fn clap(fields: [i32; 8]) -> Vec<u8> {
     boxed(CLAP, &be32(&fields.map(|field| field as u32)))
 }
 
+/// A 40x30 picture with alpha for the writer: 8-bit 4:4:4 over luma alone.
+fn still(exif: Option<&[u8]>) -> Still<'_> {
+    let color = SequenceHeader {
+        profile: 1,
+        level: 31,
+        high_tier: false,
+        width: 40,
+        height: 30,
+        bit_depth: 8,
+        monochrome: false,
+        subsampling: (false, false),
+        chroma_sample_position: 0,
+        cicp: Cicp::new(1, 13, 6, true),
+        layered: false,
+    };
+    let alpha = SequenceHeader {
+        profile: 0,
+        monochrome: true,
+        subsampling: (true, true),
+        ..color
+    };
+    Still {
+        width: 40,
+        height: 30,
+        color: Coded {
+            data: b"colour",
+            header: color,
+        },
+        alpha: Some(Coded {
+            data: b"alpha",
+            header: alpha,
+        }),
+        cicp: None,
+        icc: None,
+        exif,
+        xmp: None,
+    }
+}
+
+#[test]
+fn a_file_with_everything_reads_back() {
+    let plain = still(Some(b"II\x2A\0tiff"));
+    let mut deep = plain;
+    deep.color.header.bit_depth = 12;
+    deep.color.header.chroma_sample_position = 2;
+    deep.color.header.high_tier = true;
+    let alpha = deep.alpha.as_mut().unwrap();
+    alpha.header.bit_depth = 10;
+    let file = write(&Still {
+        cicp: Some(Cicp::new(9, 16, 300, false)),
+        icc: Some(b"profile"),
+        xmp: Some(b"<x:xmpmeta/>"),
+        ..deep
+    })
+    .unwrap();
+    let read = read(&file).unwrap();
+    assert_eq!(joined(&read.color.coded[0]), b"colour");
+    assert_eq!(read.color.coded[0].depths, [12; 3]);
+    let alpha = read.alpha.unwrap();
+    assert_eq!(joined(&alpha.coded[0]), b"alpha");
+    assert_eq!(alpha.coded[0].depths, [10]);
+    assert_eq!(read.cicp, Some(Cicp::new(9, 16, 300, false)));
+    assert_eq!(read.icc, Some(&b"profile"[..]));
+    assert_eq!(read.xmp.as_deref(), Some(&b"<x:xmpmeta/>"[..]));
+    assert_eq!(exif_tiff(&read.exif.unwrap()), Some(&b"II\x2A\0tiff"[..]));
+    // Tier, two depth flags and the chroma position, in the colour's av1C.
+    let at = file.windows(4).position(|w| w == b"av1C").unwrap();
+    assert_eq!(file[at + 4..at + 8], [0x81, 0x3F, 0xE2, 0]);
+}
+
 #[test]
 fn a_written_file_reads_back() {
     let tiff = b"II\x2A\0\x08\0\0\0metadata";
-    let file = write(b"colour", Some(b"alpha"), 40, 30, Some(tiff)).unwrap();
+    let file = write(&still(Some(tiff))).unwrap();
     let read = read(&file).unwrap();
     assert_eq!((read.color.width, read.color.height), (40, 30));
     assert_eq!(joined(&read.color.coded[0]), b"colour");
@@ -42,7 +113,7 @@ fn a_written_file_reads_back() {
 
 #[test]
 fn a_file_cut_anywhere_is_refused() {
-    let written = write(b"colour", Some(b"alpha"), 40, 30, Some(b"exif")).unwrap();
+    let written = write(&still(Some(b"exif"))).unwrap();
     let built = TestFile {
         items: vec![picture().with(nclx(6, true), false)],
         references: Vec::new(),
@@ -76,7 +147,7 @@ fn a_file_with_any_byte_changed_never_panics() {
     .refer(AUXL, 4, &[1])
     .build();
     assert!(read(&tiles).unwrap().alpha.is_some());
-    let written = write(b"colour", Some(b"alpha"), 40, 30, Some(b"exif")).unwrap();
+    let written = write(&still(Some(b"exif"))).unwrap();
     for file in [tiles, written] {
         for at in 0..file.len() {
             for value in [

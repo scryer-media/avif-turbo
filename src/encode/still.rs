@@ -6,7 +6,8 @@
 // Copyright (c) 2020, Kornel
 //
 // Changes made here:
-// - Only 8-bit input, and only YCbCr with the BT.601 matrix.
+// - RGB input is 8-bit and goes through the BT.601 matrix. Other depths,
+//   layouts and matrices come as planes, with their description.
 // - The planes are filled straight from RGBA8 rows, with the clean-up of
 //   transparent colour applied row by row.
 // - Setting up and filling an encoder is split from running it, so a caller
@@ -39,22 +40,64 @@ fn ycbcr(r: u8, g: u8, b: u8) -> [u8; 3] {
 }
 
 /// An encoder and its one frame, filled and not yet sent.
-pub(super) struct Prepared {
-    ctx: Context<u8>,
-    frame: Frame<u8>,
+pub(super) struct Prepared<T: Pixel> {
+    ctx: Context<T>,
+    frame: Frame<T>,
 }
 
-/// One AV1 still, set up and filled: 4:4:4 colour with its colour
-/// description, or a 4:0:0 alpha plane without one.
-pub(super) fn prepare_av1(
+/// What a still is in the file.
+#[derive(Clone, Copy)]
+pub(super) enum StillRole {
+    ColorPicture,
+    /// An alpha plane, which carries no colour description.
+    AlphaPlane,
+}
+
+/// What the samples of a still are.
+#[derive(Clone, Copy)]
+pub(super) struct Format {
+    pub bit_depth: usize,
+    pub chroma_sampling: ChromaSampling,
+    pub pixel_range: PixelRange,
+    pub primaries: ColorPrimaries,
+    pub transfer: TransferCharacteristics,
+    pub matrix: MatrixCoefficients,
+    pub role: StillRole,
+}
+
+impl Format {
+    /// What [`fill_color`] fills.
+    pub const RGBA8: Self = Self {
+        bit_depth: 8,
+        chroma_sampling: ChromaSampling::Cs444,
+        pixel_range: PixelRange::Full,
+        primaries: ColorPrimaries::BT709,
+        transfer: TransferCharacteristics::SRGB,
+        matrix: MatrixCoefficients::BT601,
+        role: StillRole::ColorPicture,
+    };
+
+    /// The alpha plane that goes with a colour picture of this format.
+    pub fn alpha(self) -> Self {
+        Self {
+            chroma_sampling: ChromaSampling::Cs400,
+            pixel_range: PixelRange::Full,
+            role: StillRole::AlphaPlane,
+            ..self
+        }
+    }
+}
+
+/// One AV1 still, set up and filled.
+pub(super) fn prepare_av1<T: Pixel>(
     width: usize,
     height: usize,
     speed: u8,
     quality: u8,
     tiles: usize,
-    chroma_sampling: ChromaSampling,
-    fill: &dyn Fn(&mut Frame<u8>),
-) -> Result<Prepared, EncodeError> {
+    format: Format,
+    fill: &dyn Fn(&mut Frame<T>),
+) -> Result<Prepared<T>, EncodeError> {
     let quantizer = quality_to_quantizer(f32::from(quality));
     let (speed_settings, _) = speed_settings(speed, quantizer);
     // No `with_threads`: rav1e would build its own pool. With none, its
@@ -63,14 +106,14 @@ pub(super) fn prepare_av1(
         width,
         height,
         time_base: Rational::new(1, 1),
-        bit_depth: 8,
-        chroma_sampling,
-        pixel_range: PixelRange::Full,
-        color_description: (!matches!(chroma_sampling, ChromaSampling::Cs400)).then_some(
+        bit_depth: format.bit_depth,
+        chroma_sampling: format.chroma_sampling,
+        pixel_range: format.pixel_range,
+        color_description: (!matches!(format.role, StillRole::AlphaPlane)).then_some(
             ColorDescription {
-                transfer_characteristics: TransferCharacteristics::SRGB,
-                color_primaries: ColorPrimaries::BT709,
-                matrix_coefficients: MatrixCoefficients::BT601,
+                transfer_characteristics: format.transfer,
+                color_primaries: format.primaries,
+                matrix_coefficients: format.matrix,
             },
         ),
         still_picture: true,
@@ -81,7 +124,7 @@ pub(super) fn prepare_av1(
         speed_settings,
         ..EncoderConfig::with_speed_preset(speed)
     });
-    let ctx: Context<u8> = config
+    let ctx: Context<T> = config
         .new_context()
         .map_err(|_| EncodeError::Configuration)?;
     let mut frame = ctx.new_frame();
@@ -90,7 +133,7 @@ pub(super) fn prepare_av1(
 }
 
 /// The AV1 bitstream of a prepared still.
-pub(super) fn finish_av1(prepared: Prepared) -> Result<Vec<u8>, EncodeError> {
+pub(super) fn finish_av1<T: Pixel>(prepared: Prepared<T>) -> Result<Vec<u8>, EncodeError> {
     let Prepared { mut ctx, frame } = prepared;
     ctx.send_frame(frame).map_err(|_| EncodeError::Encoder)?;
     ctx.flush();
