@@ -27,6 +27,7 @@ mod direct;
 mod planar;
 #[cfg(test)]
 mod planar_tests;
+mod push;
 #[cfg(all(test, repository, not(target_family = "wasm")))]
 mod reconstruction_tests;
 mod rgba;
@@ -46,7 +47,10 @@ use std::{borrow::Cow, ops::Range};
 
 use crate::av1::enc::prelude::{ChromaSampling, Context};
 
-pub use self::planar::{InputPlane, InputPlaneRows, InputRows, PlanarFormat, PlanarImage};
+pub use self::{
+    planar::{InputPlane, InputPlaneRows, InputRows, PlanarFormat, PlanarImage},
+    push::RowEncoder,
+};
 use self::{
     planar::{Item, Sample, View},
     rgba::{Pulled, Whole, is_opaque},
@@ -210,7 +214,8 @@ pub fn encode_rgba8<'a>(
 /// What is held is the encoder's planes, three bytes a pixel, and a fourth for
 /// alpha from the first pixel on that is not opaque. Encoding starts once the
 /// last row is there, because the quantizer depends on all of the picture.
-/// [`encode_rgba8_reread`] holds less when the rows can be made again.
+/// [`encode_rgba8_reread`] holds less when the rows can be made again. For a
+/// source that hands its rows over there is [`RowEncoder`].
 ///
 /// ```
 /// use avif_turbo::{EncodeError, EncodeOptions, encode_rgba8, encode_rgba8_rows};

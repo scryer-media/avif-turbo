@@ -63,6 +63,7 @@ and options. They differ in how much of the picture is in memory at once.
 | --- | --- |
 | an RGBA8 buffer | `encode_rgba8`; give it the `Vec` if you can, and it converts the picture inside it |
 | RGBA8 rows you can make once | `encode_rgba8_rows` |
+| RGBA8 or RGB8 rows that a decoder or a resize hands you | `RowEncoder` |
 | RGBA8 rows you can make again, as from a resize | `encode_rgba8_reread`, which takes the least memory |
 | YUV planes in memory | `encode_planes` |
 | rows of planes you can make once | `encode_planes_rows` |

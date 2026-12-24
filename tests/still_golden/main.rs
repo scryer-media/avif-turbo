@@ -421,10 +421,10 @@ fn optional_tool_bytes() {
     "a quantizer fitted to the picture",
     &|c| {
       c.fit_quantizer = Some(|quantizer, texture| {
-        quantizer - (40. * texture.rough + 20. * texture.smooth) as u8
+        quantizer - (40. * texture.grain + 20. * texture.smooth) as u8
       });
     },
-    (14821, 0xe664_b5ce_f29f_d69c),
+    (13150, 0x8f49_d9f5_afe8_aa3f),
   );
   case("screened search", &|c| screened(c), (13497, 0xa065_0f27_ba7c_3b8b));
   case(

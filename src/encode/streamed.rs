@@ -54,7 +54,7 @@ impl<'o> Streamed<'o> {
     /// The AV1 data of the colour and of the alpha.
     pub fn encode<S: Source>(mut self, source: &mut S) -> Result<Coded, S::Error> {
         let (width, height, pool) = (self.width, self.height, self.workers.pool());
-        let Some(background) = self.survey_opaque(source)? else {
+        let Some(Clear { above, background }) = self.survey_opaque(source)? else {
             let mut color = StreamedEncoder::encode(vec![self.color], pool, |rows, frames| {
                 for band in bands(rows.clone()) {
                     let first = band.start - rows.start;
@@ -85,7 +85,10 @@ impl<'o> Streamed<'o> {
                     luma_row(rgba, luma);
                 },
             )?;
-            self.color.survey(band.clone(), color_frame);
+            // The rows above have been counted, and once is enough.
+            if band.start >= above {
+                self.color.survey(band.clone(), color_frame);
+            }
             alpha.survey(band, alpha_frame);
         }
         drop(frames);
@@ -102,12 +105,9 @@ impl<'o> Streamed<'o> {
         Ok((coded.pop().unwrap_or_default(), alpha))
     }
 
-    /// Looks at the luma of a picture as long as it is opaque. When a pixel is
-    /// not, gives the background of the clean-up, where it has one.
-    fn survey_opaque<S: Source>(
-        &mut self,
-        source: &mut S,
-    ) -> Result<Option<Option<[u8; 3]>>, S::Error> {
+    /// Surveys the luma of a picture as long as it is opaque. When a pixel is
+    /// not, the rest is only read for the background of the clean-up.
+    fn survey_opaque<S: Source>(&mut self, source: &mut S) -> Result<Option<Clear>, S::Error> {
         let (width, height) = (self.width, self.height);
         let mut frame = self.color.new_frame(BAND_ROWS);
         for band in bands(0..height) {
@@ -127,7 +127,8 @@ impl<'o> Streamed<'o> {
                     pixels.first -= above;
                     background.add_row(&pixels, y - above, width, height - above);
                 }
-                return Ok(Some(background.color()));
+                let background = background.color();
+                return Ok(Some(Clear { above, background }));
             }
             for (at, rgba) in rgba.chunks_exact(width * 4).enumerate() {
                 let [luma, ..] = color_rows(&mut frame, at, width);
@@ -137,6 +138,15 @@ impl<'o> Streamed<'o> {
         }
         Ok(None)
     }
+}
+
+/// What is known of a picture that is not opaque.
+struct Clear {
+    /// How many rows at the top are opaque and have been surveyed. A band of
+    /// rows starts after them.
+    above: usize,
+    /// The background of the clean-up, where it has one.
+    background: Option<[u8; 3]>,
 }
 
 /// Some rows of a source, to look at more than one at a time.

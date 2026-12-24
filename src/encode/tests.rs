@@ -687,7 +687,7 @@ fn quality_maps_to_these_quantizers() {
 fn encodes_write_these_base_quantizers() {
     let (w, h) = (96, 64);
     let rgba = test_card(w, h, 12);
-    let cases: [(u8, u8, u8, u32); 3] = [(4, 85, 99, 62), (6, 85, 99, 62), (7, 80, 121, 91)];
+    let cases: [(u8, u8, u8, u32); 3] = [(4, 85, 99, 61), (6, 85, 99, 61), (7, 80, 121, 91)];
     for (speed, quality, quantizer, base_q_idx) in cases {
         assert_eq!(quality_to_quantizer(f32::from(quality)), quantizer);
         let file = pool(1).install(|| encode(&rgba, w, h, speed, quality, None).unwrap());

@@ -59,7 +59,7 @@ pub fn fill_activity_scales<T: Pixel>(
       let variance = variance_8x8(&block);
       *scale = ActivityScale::new(variance, bit_depth);
       if let Some(sum) = &mut texture {
-        sum.add(variance, diagonal_detail(&block), bit_depth);
+        sum.add(&block, variance, bit_depth);
       }
     }
   }
@@ -68,9 +68,9 @@ pub fn fill_activity_scales<T: Pixel>(
 /// What the luma of a picture is made of, as shares of its 8x8 blocks.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Texture {
-  /// Blocks of strong texture without an edge, as film grain gives. A block
-  /// of weaker texture counts in part.
-  pub rough: f32,
+  /// Dark blocks of nothing but grain, as film gives. A brighter block, where
+  /// the eye sees less of it, counts as a quarter.
+  pub grain: f32,
   /// Blocks that vary a little, and slowly.
   pub smooth: f32,
 }
@@ -80,31 +80,31 @@ pub struct Texture {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TextureSum {
   blocks: u32,
-  /// In 512ths of a block.
-  rough: u64,
+  /// In quarters of a block.
+  grain: u32,
   smooth: u32,
 }
 
 impl TextureSum {
-  /// Adds a block by its `variance_8x8` and its `diagonal_detail`.
-  fn add(&mut self, variance: u32, detail: u32, bit_depth: usize) {
+  /// Adds a block, whose `variance_8x8` is `variance`.
+  fn add<T: Pixel>(
+    &mut self, block: &PlaneRegion<'_, T>, variance: u32, bit_depth: usize,
+  ) {
     self.blocks += 1;
     let shift = 2 * (bit_depth - 8);
     // In 64ths of a squared 8-bit step. One step is added to both, so that a
     // flat block has a ratio.
-    let variance = u64::from(variance >> shift) + 64;
-    let detail = u64::from(detail >> shift) + 64;
-    let steps = |n: u64| n * 64;
+    let variance = (variance >> shift) + 64;
+    let detail = (diagonal_detail(block) >> shift) + 64;
+    let steps = |n: u32| n * 64;
     if (steps(2)..steps(64)).contains(&variance) && detail < steps(16) {
       self.smooth += 1;
     }
-    // An edge has over 11 times the variance of its finest detail.
-    if detail > steps(16) && variance < detail * 11 {
-      // The logarithm to base 2, in 256ths, above that of 16.
-      let whole = detail.ilog2();
-      let part = (detail << 8 >> whole) - 256;
-      let above = (u64::from(whole) - 10) * 256 + part;
-      self.rough += above.min(512);
+    // Noise has as much of its finest detail as of any other. With a shape
+    // in the block, however faint, the variance is well above it.
+    if detail >= steps(64) && variance < detail * 2 {
+      let dark = mean_8x8(block) >> (bit_depth - 8) < 64;
+      self.grain += if dark { 4 } else { 1 };
     }
   }
 
@@ -112,10 +112,16 @@ impl TextureSum {
   pub fn shares(&self) -> Texture {
     let blocks = self.blocks.max(1) as f32;
     Texture {
-      rough: self.rough as f32 / 512. / blocks,
+      grain: self.grain as f32 / 4. / blocks,
       smooth: self.smooth as f32 / blocks,
     }
   }
+}
+
+/// The mean of an 8x8 block, rounded down.
+fn mean_8x8<T: Pixel>(src: &PlaneRegion<'_, T>) -> u32 {
+  let row = |y: usize| src[y][..8].iter().map(|&p| u32::cast_from(p));
+  (0..8).flat_map(row).sum::<u32>() / 64
 }
 
 /// The energy of the finest diagonal detail of an 8x8 block. For noise it is
@@ -393,17 +399,20 @@ mod texture_tests {
 
   #[test]
   fn texture_tells_grain_from_slopes_and_edges() {
-    let grain = |x, y| 64 + noise(x, y) / 4;
+    let grain = |x, y| 20 + noise(x, y) / 4;
+    let grained_edges = |x, y| 100 * (x / 4 % 2) as u16 + noise(x, y) / 8;
     let cases = [
       (measure(&plane::<u8>(64, |_, _| 90), 8), 0., 0.),
       (measure(&plane::<u8>(64, |x, _| 60 + x as u16), 8), 0., 1.),
       (measure(&plane::<u8>(64, |x, _| 200 * (x / 4 % 2) as u16), 8), 0., 0.),
       (measure(&plane::<u8>(64, grain), 8), 1., 0.),
+      (measure(&plane::<u8>(64, |x, y| 80 + grain(x, y)), 8), 0.25, 0.),
+      (measure(&plane::<u8>(64, grained_edges), 8), 0., 0.),
       (measure(&plane::<u16>(64, |x, y| grain(x, y) * 4), 10), 1., 0.),
     ];
-    for (i, (sum, rough, smooth)) in cases.into_iter().enumerate() {
+    for (i, (sum, grain, smooth)) in cases.into_iter().enumerate() {
       let texture = sum.shares();
-      assert!((texture.rough - rough).abs() < 0.02, "{i}: {texture:?}");
+      assert!((texture.grain - grain).abs() < 0.05, "{i}: {texture:?}");
       assert!((texture.smooth - smooth).abs() < 0.02, "{i}: {texture:?}");
     }
   }

@@ -58,6 +58,9 @@
 //!   picture or of a file that can be read again, take the least memory. The
 //!   caller makes them twice, or three times when there is alpha, and that is
 //!   the price.
+//! - A source that calls out with its rows, such as a decoder or a resize, hands
+//!   them to a [`RowEncoder`]. It takes the memory of [`encode_rgba8_rows`] and does
+//!   the encoding once the last row is there.
 //! - A caller that has all of the picture in a buffer gains nothing from the
 //!   functions that ask for rows. It gives the buffer to [`encode_rgba8`], which
 //!   converts an opaque picture inside it.
@@ -133,7 +136,7 @@ pub use decode::{
 };
 pub use encode::{
     EncodeOptions, InputPlane, InputPlaneRows, InputRows, MAX_DIMENSION, MAX_PIXELS, PlanarFormat,
-    PlanarImage, encode_planes, encode_planes_reread, encode_planes_rows, encode_rgba8,
+    PlanarImage, RowEncoder, encode_planes, encode_planes_reread, encode_planes_rows, encode_rgba8,
     encode_rgba8_reread, encode_rgba8_rows,
 };
 pub use error::{Av1Error, DecodeError, EncodeError, FourCc, Limit, Malformed, Unsupported};
@@ -162,6 +165,7 @@ const _: () = {
     shared::<EncodeOptions<'_>>();
     shared::<PlanarImage<'_>>();
     shared::<InputRows<'_>>();
+    shared::<RowEncoder<'_>>();
     shared::<EncodeError>();
     shared::<DecodeError>();
 };
