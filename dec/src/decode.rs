@@ -2035,7 +2035,8 @@ fn start_tiles<'a>(
 ///    and a frame that uses intra block copy has no filters, so this
 ///    does not wait for them.
 /// 2. The thread that decodes the last of these filters the vertical edges,
-///    once the superblock row above is decoded too.
+///    once the superblock row above is decoded too:
+///    see [`ScheduleState::decoded_by_a_tile`].
 /// 3. One thread runs the other filters, after those of the superblock row above.
 /// 4. The calling thread gives the rows away.
 ///
@@ -2065,6 +2066,31 @@ struct ScheduleState {
     idle: usize,
     /// A tile is broken, no more rows are wanted, or a thread has panicked.
     stopped: bool,
+}
+
+impl ScheduleState {
+    /// Notes that one more of the `cols` tiles across superblock row `sby` has decoded it.
+    /// Gives the rows whose vertical edges can be filtered now and could not before.
+    ///
+    /// The rule for these: all tiles have decoded the row *and the row above it*.
+    /// The row alone is not enough. Where a row of tiles starts, the filter reads
+    /// from `f.a` the transform sizes that the tiles above have left there,
+    /// and tiles above and below are decoded at the same time, in any order.
+    ///
+    /// So a row can be whole and still wait. The thread that makes the row above it whole
+    /// then has both to filter. Either way it is the last tile to touch the two rows
+    /// that gets the lower one, under the lock, so each row is given exactly once.
+    fn decoded_by_a_tile(&mut self, sby: c_int, cols: u16) -> Range<c_int> {
+        let sby = sby as usize;
+        self.decoded[sby] += 1;
+        let whole = |sby: usize| self.decoded.get(sby) == Some(&cols);
+        if !whole(sby) {
+            return 0..0;
+        }
+        let start = sby + usize::from(sby != 0 && !whole(sby - 1));
+        let end = sby + 1 + usize::from(whole(sby + 1));
+        start as c_int..end as c_int
+    }
 }
 
 /// The superblock rows of a tile that are still to be decoded.
@@ -2210,15 +2236,7 @@ impl Schedule {
                     tile = None;
                 }
                 state = self.lock();
-                state.decoded[sby as usize] += 1;
-                // The filter also needs what the tiles above say of their last blocks,
-                // so the row below may have waited for this one.
-                let whole = |sby: c_int| state.decoded.get(sby as usize) == Some(&cols);
-                let ready = [
-                    whole(sby) && (sby == 0 || whole(sby - 1)),
-                    whole(sby) && whole(sby + 1),
-                ];
-                for (sby, _) in (sby..).zip(ready).filter(|&(_, ready)| ready) {
+                for sby in state.decoded_by_a_tile(sby, cols) {
                     drop(state);
                     (bd_fn.deblock_cols)(f, sby);
                     state = self.lock();
@@ -2449,4 +2467,39 @@ pub fn rav1d_submit_frame(
     state.rows_given = f.gives_rows;
     state.out = Some(mem::take(&mut f.sr_cur));
     Ok(())
+}
+
+/// Two rows of two tiles, the upper ones two superblock rows high and the lower ones one,
+/// decode their rows in every order there is.
+#[test]
+fn vertical_edges_wait_for_the_row_above() {
+    fn go_on(decoded: Vec<u16>, given: Vec<c_int>, tiles: [Range<c_int>; 4], orders: &mut u32) {
+        if tiles.iter().all(Range::is_empty) {
+            assert_eq!(given.len(), 3);
+            *orders += 1;
+        }
+        for n in 0..4 {
+            let mut tiles = tiles.clone();
+            let Some(sby) = tiles[n].next() else { continue };
+            let mut state = Schedule::new(3).unwrap().state.into_inner().unwrap();
+            state.decoded = decoded.clone();
+            let mut given = given.clone();
+            given.extend(state.decoded_by_a_tile(sby, 2));
+
+            let whole = |sby: c_int| state.decoded[sby as usize] == 2;
+            let expected = (0..3).filter(|&sby| whole(sby) && (sby == 0 || whole(sby - 1)));
+            let mut sorted = given.clone();
+            sorted.sort();
+            assert!(sorted.into_iter().eq(expected), "{:?}", state.decoded);
+            go_on(state.decoded, given, tiles, orders);
+        }
+    }
+    let mut orders = 0;
+    go_on(
+        vec![0; 3],
+        Vec::new(),
+        [0..2, 0..2, 2..3, 2..3],
+        &mut orders,
+    );
+    assert_eq!(orders, 180);
 }

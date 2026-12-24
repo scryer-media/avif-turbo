@@ -9,6 +9,8 @@ mod vectors;
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::thread;
+use std::time::Duration;
 
 use rav1d::{
     decode_picture, decode_rows, Decoder, Picture, PixelLayout, PlanarImageComponent, Rav1dError,
@@ -119,6 +121,72 @@ fn rows_are_those_of_the_picture() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     assert!(in_parts > 500, "only {in_parts} pictures came in parts");
+}
+
+/// Pictures of several tiles, by rows and as a whole, on more and on fewer threads
+/// than there are tiles, many times: threads meet in another order each time.
+#[test]
+fn threads_give_the_samples_of_one_however_they_meet() {
+    /// What holds the calling thread up now and then, so that the others have
+    /// to wait for rows to be given away.
+    const PAUSE: Duration = Duration::from_micros(200);
+    const ROUNDS: u32 = 12;
+    let one_thread = Settings::new();
+    for (path, unit) in [
+        // Tiles across by tiles down, and what superblock rows they have.
+        ("8-bit/features/section5.obu", 0), // 3x3, 5 in a ring of 4
+        ("8-bit/features/non_uniform_tiling.ivf", 0), // 1x4, 5 in a ring of 4
+        ("8-bit/data/00000079.ivf", 0),     // 6x5, 5 in a ring of 4
+        ("8-bit/data/00000237.ivf", 0),     // 5x4, 4
+        ("8-bit/data/00000071.ivf", 0),     // 6x2, 5
+        ("10-bit/argon/test5606.obu", 0),   // 1x6, 6 in a ring of 4
+        ("12-bit/argon/test15549_5522_4902.obu", 0), // 2x2, 3
+        ("multi-bit/argon/test10100_579_8614.obu", 12), // 2x4, 12
+    ] {
+        let file = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/dav1d-test-data")
+            .join(path);
+        let data = &streams::temporal_units(path, &std::fs::read(file).unwrap())[unit];
+        let picture = &decode(data, &one_thread);
+        // All at the same time, so that threads also lose the processor.
+        thread::scope(|scope| {
+            for n_threads in [2, 3, 4, 8] {
+                scope.spawn(move || {
+                    let mut settings = Settings::new();
+                    settings.set_n_threads(n_threads).unwrap();
+                    for round in 0..ROUNDS {
+                        let name = format!("{path}, {n_threads} threads, round {round}");
+                        let (mut next, mut same) = (0, true);
+                        let result = decode_rows(data, &settings, &mut |rows| {
+                            same &= rows.rows().start == next && same_samples(rows, picture);
+                            next = rows.rows().end;
+                            if round % 3 == 2 {
+                                thread::sleep(PAUSE);
+                            }
+                            true
+                        });
+                        assert_eq!((result, next), (Ok(()), picture.height()), "{name}");
+                        assert!(same, "{name}");
+                    }
+                    let whole = decode(data, &settings);
+                    for component in COMPONENTS {
+                        let kind = (whole.width(), whole.bit_depth(), whole.pixel_layout());
+                        let (len, _) = shape(component, kind.0, kind.1, kind.2);
+                        if len == 0 {
+                            continue;
+                        }
+                        let rows = |picture: &Picture| {
+                            let stride = picture.stride(component) as usize;
+                            let plane = picture.plane(component);
+                            let rows = plane.chunks(stride).map(|row| row[..len].to_vec());
+                            rows.collect::<Vec<_>>()
+                        };
+                        assert!(rows(&whole) == rows(picture), "{path}, {n_threads} threads");
+                    }
+                });
+            }
+        });
+    }
 }
 
 #[test]
