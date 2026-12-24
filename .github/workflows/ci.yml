@@ -180,10 +180,30 @@ jobs:
           tool: cargo-nextest@0.9.143
       - run: cargo run --locked --quiet -p xtask -- ci test-scalar
 
+  # The reference encoder is built without libaom here, so only what does not
+  # need it is tested; the reference decoder is built with its assembly.
+  tools:
+    name: tools
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - name: Install NASM
+        run: sudo apt-get update && sudo apt-get install -y nasm
+      - uses: taiki-e/install-action@b6b84cf49ebfe0176417bdce007c624f0db37f20 # v2.86.2
+        with:
+          tool: cargo-nextest@0.9.143
+      - run: cargo run --locked --quiet -p xtask -- ci tools
+
   ci-complete:
     name: ci-complete
     if: always()
-    needs: [hygiene, fmt, clippy, docs, test, test-scalar]
+    needs: [hygiene, fmt, clippy, docs, test, test-scalar, tools]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
