@@ -73,8 +73,10 @@
 //!
 //! # WebAssembly
 //!
-//! The crate builds for `wasm32-unknown-unknown` and `wasm32-wasip1`. Without
-//! threads there is only the calling one, and
+//! The crate builds for `wasm32-unknown-unknown` and `wasm32-wasip1`. A module
+//! has vector kernels when it is built with `-C target-feature=+simd128`, which
+//! every engine that is to run it must then support; files and pictures are the
+//! same with and without. Without threads there is only the calling one, and
 //! any number that is asked for is taken for 1.
 //!
 //! # Files that are not trusted

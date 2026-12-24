@@ -120,6 +120,14 @@ impl Output for u16 {
 /// A sample as the decoder stores it: a byte, or for more than 8 bits two in
 /// native order.
 pub(super) trait Sample: Copy {
+    #[cfg_attr(
+        not(any(
+            target_arch = "aarch64",
+            target_arch = "x86_64",
+            all(target_arch = "wasm32", target_feature = "simd128")
+        )),
+        expect(dead_code, reason = "only the vector kernels need it")
+    )]
     const WIDE: bool;
 
     fn value(self) -> i32;
@@ -174,6 +182,9 @@ enum Kernel {
     /// Eight pixels at a time. Only for a processor that has AVX2.
     #[cfg(target_arch = "x86_64")]
     Avx2,
+    /// Sixteen pixels at a time.
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    Simd128,
 }
 
 impl Kernel {
@@ -188,7 +199,13 @@ impl Kernel {
             std::arch::is_x86_feature_detected!("avx2").then_some(Self::Avx2),
             std::arch::is_x86_feature_detected!("sse4.1").then_some(Self::Sse41),
         ];
-        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        let special = [Some(Self::Simd128)];
+        #[cfg(not(any(
+            target_arch = "aarch64",
+            target_arch = "x86_64",
+            all(target_arch = "wasm32", target_feature = "simd128")
+        )))]
         let special: [Option<Self>; 1] = [None];
         special.into_iter().flatten().chain([Self::Portable])
     }
@@ -361,6 +378,8 @@ impl<T: Output> Conversion<T> {
             // SAFETY: as above, with AVX2.
             #[cfg(target_arch = "x86_64")]
             Kernel::Avx2 => unsafe { self.matrix_row_avx2::<S, HALVED>(luma, cb, cr, pixels) },
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            Kernel::Simd128 => self.matrix_row_simd128::<S, HALVED>(luma, cb, cr, pixels),
         };
         each_pixel(
             &luma[done..],
@@ -481,6 +500,184 @@ impl<T: Output> Conversion<T> {
                         let rgba = uint16x8x4_t(red, green, blue, vdupq_n_u16(u16::MAX));
                         vst4q_u16(out.add(half * 8).cast::<u16>(), rgba);
                     }
+                }
+            }
+        }
+        blocks * 16
+    }
+
+    /// The whole sixteen-pixel blocks of a row; returns how many pixels it
+    /// wrote. `luma` has a sample for each of `pixels`, and so do `cb` and
+    /// `cr`, or with `HALVED` one for every two.
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    #[inline(always)]
+    fn matrix_row_simd128<S: Sample, const HALVED: bool>(
+        &self,
+        luma: &[S],
+        cb: &[S],
+        cr: &[S],
+        pixels: &mut [[T; 4]],
+    ) -> usize {
+        use std::arch::wasm32::*;
+        const ROUND: i32 = 1 << (FRACTION_BITS - 1);
+        let blocks = pixels.len() / 16;
+        let chroma_len = if HALVED { blocks * 8 } else { blocks * 16 };
+        assert!(luma.len() >= blocks * 16);
+        assert!(cb.len() >= chroma_len && cr.len() >= chroma_len);
+        let most = u16x8_splat(((1_u32 << self.bits) - 1) as u16);
+        // As in the `pack` of `u16`.
+        let (up, down) = (16 - self.bits, (2 * self.bits).saturating_sub(16));
+        let scale = [
+            self.luma_scale,
+            self.cr_to_r,
+            self.cb_to_g,
+            self.cr_to_g,
+            self.cb_to_b,
+        ];
+        let [luma_scale, cr_to_r, cb_to_g, cr_to_g, cb_to_b] = scale.map(|by| i32x4_splat(by));
+        let luma_offset = i16x8_splat(self.luma_offset as i16);
+        let chroma_offset = i16x8_splat(self.chroma_offset as i16);
+        // Less the offset, as four i32x4.
+        let widen = |halves: [v128; 2], offset: v128| {
+            let [low, high] = halves.map(|half| i16x8_sub(half, offset));
+            [
+                i32x4_extend_low_i16x8(low),
+                i32x4_extend_high_i16x8(low),
+                i32x4_extend_low_i16x8(high),
+                i32x4_extend_high_i16x8(high),
+            ]
+        };
+        // (value + ROUND) >> FRACTION_BITS, held to 0..=65535.
+        let pack = |v: [v128; 4]| {
+            let round = i32x4_splat(ROUND);
+            let v = v.map(|value| i32x4_shr(i32x4_add(value, round), FRACTION_BITS));
+            [
+                u16x8_narrow_i32x4(v[0], v[1]),
+                u16x8_narrow_i32x4(v[2], v[3]),
+            ]
+        };
+        for block in 0..blocks {
+            let at = block * 16;
+            // SAFETY: `at + 16` is at most `blocks * 16`. The loads take 16
+            // samples of `luma` at `at`, whose length was checked against
+            // that. Of `cb` and `cr` they take 16 samples at `at`, or with
+            // `HALVED` 8 samples at `at / 2`, which end at `chroma_len` at
+            // most, and that was checked too. A sample is two bytes if
+            // `S::WIDE` and else one, and that is what the loads take it
+            // for, which need no alignment.
+            let [l, b, r] = unsafe {
+                // Sixteen samples as two halves of 16 bits each.
+                let whole = |plane: &[S], at: usize| {
+                    let from = plane.as_ptr().add(at).cast::<v128>();
+                    if S::WIDE {
+                        [v128_load(from), v128_load(from.add(1))]
+                    } else {
+                        let bytes = v128_load(from);
+                        [
+                            u16x8_extend_low_u8x16(bytes),
+                            u16x8_extend_high_u8x16(bytes),
+                        ]
+                    }
+                };
+                // The chroma of sixteen pixels.
+                let chroma = |plane: &[S], at: usize| {
+                    if HALVED {
+                        let from = plane.as_ptr().add(at / 2);
+                        let half = if S::WIDE {
+                            v128_load(from.cast())
+                        } else {
+                            u16x8_load_extend_u8x8(from.cast())
+                        };
+                        [
+                            i16x8_shuffle::<0, 0, 1, 1, 2, 2, 3, 3>(half, half),
+                            i16x8_shuffle::<4, 4, 5, 5, 6, 6, 7, 7>(half, half),
+                        ]
+                    } else {
+                        whole(plane, at)
+                    }
+                };
+                [whole(luma, at), chroma(cb, at), chroma(cr, at)]
+            };
+            let l = widen(l, luma_offset).map(|value| i32x4_mul(value, luma_scale));
+            let b = widen(b, chroma_offset);
+            let r = widen(r, chroma_offset);
+            let red = pack(std::array::from_fn(|i| {
+                i32x4_add(l[i], i32x4_mul(r[i], cr_to_r))
+            }));
+            let green = pack(std::array::from_fn(|i| {
+                let blue = i32x4_mul(b[i], cb_to_g);
+                i32x4_sub(i32x4_sub(l[i], blue), i32x4_mul(r[i], cr_to_g))
+            }));
+            let blue = pack(std::array::from_fn(|i| {
+                i32x4_add(l[i], i32x4_mul(b[i], cb_to_b))
+            }));
+            let pixels = &mut pixels[at..][..16];
+            if size_of::<T>() == 1 {
+                let bytes = [red, green, blue].map(|[low, high]| {
+                    // Narrowing takes what it is given to have a sign.
+                    let [low, high] = [low, high].map(|v| u16x8_min(v, most));
+                    u8x16_narrow_i16x8(low, high)
+                });
+                let [red, green, blue] = bytes;
+                let opaque = u8x16_splat(u8::MAX);
+                let red_green = [
+                    i8x16_shuffle::<0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23>(
+                        red, green,
+                    ),
+                    i8x16_shuffle::<8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31>(
+                        red, green,
+                    ),
+                ];
+                let blue_alpha = [
+                    i8x16_shuffle::<0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23>(
+                        blue, opaque,
+                    ),
+                    i8x16_shuffle::<8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31>(
+                        blue, opaque,
+                    ),
+                ];
+                let rgba = [0, 1].map(|half| {
+                    let (rg, ba) = (red_green[half], blue_alpha[half]);
+                    [
+                        i16x8_shuffle::<0, 8, 1, 9, 2, 10, 3, 11>(rg, ba),
+                        i16x8_shuffle::<4, 12, 5, 13, 6, 14, 7, 15>(rg, ba),
+                    ]
+                });
+                // SAFETY: These are 16 pixels of four bytes: `T` is `u8` or
+                // `u16`, and its size tells which. Every pattern of bits is a
+                // value of either, and no alignment is needed.
+                unsafe {
+                    pixels
+                        .as_mut_ptr()
+                        .cast::<[[v128; 2]; 2]>()
+                        .write_unaligned(rgba)
+                };
+            } else {
+                for (half, pixels) in pixels.chunks_exact_mut(8).enumerate() {
+                    let [red, green, blue] = [red, green, blue].map(|channel| {
+                        let value = u16x8_min(channel[half], most);
+                        v128_or(i16x8_shl(value, up), u16x8_shr(value, down))
+                    });
+                    let opaque = u16x8_splat(u16::MAX);
+                    let rgba = [
+                        i16x8_shuffle::<0, 8, 1, 9, 2, 10, 3, 11>(red, green),
+                        i16x8_shuffle::<4, 12, 5, 13, 6, 14, 7, 15>(red, green),
+                        i16x8_shuffle::<0, 8, 1, 9, 2, 10, 3, 11>(blue, opaque),
+                        i16x8_shuffle::<4, 12, 5, 13, 6, 14, 7, 15>(blue, opaque),
+                    ];
+                    let rgba = [(rgba[0], rgba[2]), (rgba[1], rgba[3])].map(|(rg, ba)| {
+                        [
+                            i32x4_shuffle::<0, 4, 1, 5>(rg, ba),
+                            i32x4_shuffle::<2, 6, 3, 7>(rg, ba),
+                        ]
+                    });
+                    // SAFETY: As above, with 8 pixels of four `u16`s.
+                    unsafe {
+                        pixels
+                            .as_mut_ptr()
+                            .cast::<[[v128; 2]; 2]>()
+                            .write_unaligned(rgba)
+                    };
                 }
             }
         }

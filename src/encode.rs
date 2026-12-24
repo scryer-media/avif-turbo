@@ -17,7 +17,11 @@
 
 mod clean;
 mod color;
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "x86_64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
 mod convert;
 mod direct;
 mod planar;

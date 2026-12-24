@@ -8,11 +8,11 @@
 // Changes made here:
 // - The conversion of one 8-bit RGB pixel to YCbCr, which `still.rs` has too,
 //   is done for 16 pixels at a time with NEON or with AVX2 and FMA, and for 8
-//   with SSE4.1. Only the BT.601 matrix is here.
+//   with SSE4.1 or the 128-bit vectors of WebAssembly. Only the BT.601 matrix is here.
 // - The pixels are RGBA8, and the planes are rows of bytes. Chroma is left out
 //   when it is not asked for.
-// - SSE4.1 multiplies and adds in double precision, as it has no operation that
-//   rounds once. The result is the same.
+// - SSE4.1 and WebAssembly multiply and add in double precision, as they have no
+//   operation that rounds once. The result is the same.
 
 //! Vector forms of [`ycbcr`](super::still::ycbcr).
 //!
@@ -25,7 +25,10 @@
 /// 0.5 less the least it can be, which added to a positive number before the
 /// fraction is dropped rounds it as [`f32::round`] does. With 0.5 the number
 /// next below 0.5 would become 1.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
 const HALF: f32 = 0.5_f32.next_down();
 
 /// The matrix, as `ycbcr` applies it: the shares of red, green and blue in
@@ -275,6 +278,75 @@ pub(super) mod x86 {
                     _mm_storel_epi64(cb.as_mut_ptr().add(at).cast(), out[1]);
                     _mm_storel_epi64(cr.as_mut_ptr().add(at).cast(), out[2]);
                 }
+            }
+        }
+        whole
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+pub(super) mod simd128 {
+    use std::arch::wasm32::*;
+
+    use super::{BT601, HALF};
+
+    /// Pixels converted at a time.
+    const LANES: usize = 8;
+
+    /// `a * b + c`, rounded to single precision after it is exact or rounded to
+    /// double. For the numbers here that is what rounding once gives, which the
+    /// test over all colours shows.
+    #[inline(always)]
+    fn mul_add(a: v128, b: f32, c: v128) -> v128 {
+        let b = f64x2_splat(b.into());
+        let two = |a, c| {
+            let product = f64x2_mul(f64x2_promote_low_f32x4(a), b);
+            f32x4_demote_f64x2_zero(f64x2_add(product, f64x2_promote_low_f32x4(c)))
+        };
+        let high = |v| i64x2_shuffle::<1, 1>(v, v);
+        i64x2_shuffle::<0, 2>(two(a, c), two(high(a), high(c)))
+    }
+
+    pub fn convert(pixels: &[[u8; 4]], luma: &mut [u8], cb: &mut [u8], cr: &mut [u8]) -> usize {
+        let chroma = !cb.is_empty();
+        let len = pixels.len();
+        assert!(luma.len() == len && cb.len() == cr.len() && (!chroma || cb.len() == len));
+        let whole = len / LANES * LANES;
+        let (half, middle) = (f32x4_splat(HALF), f32x4_splat(128.));
+        let round = |c| i32x4_trunc_sat_f32x4(f32x4_add(c, half));
+        for at in (0..whole).step_by(LANES) {
+            let four = |from: usize| {
+                let from = &pixels[from..from + 4];
+                // SAFETY: Four pixels are the 16 bytes that are read.
+                let v = unsafe { v128_load(from.as_ptr().cast()) };
+                let byte = i32x4_splat(0xff);
+                let [r, g, b] = [v, u32x4_shr(v, 8), u32x4_shr(v, 16)]
+                    .map(|c| f32x4_convert_i32x4(v128_and(c, byte)));
+                let y = f32x4_mul(f32x4_splat(BT601.green), g);
+                let y = mul_add(b, BT601.blue, mul_add(r, BT601.red, y));
+                let (u, v) = if chroma {
+                    (
+                        round(mul_add(f32x4_sub(b, y), BT601.cb, middle)),
+                        round(mul_add(f32x4_sub(r, y), BT601.cr, middle)),
+                    )
+                } else {
+                    (middle, middle)
+                };
+                [round(y), u, v]
+            };
+            let (low, high) = (four(at), four(at + 4));
+            let store = |plane: &mut [u8], i: usize| {
+                let words = i16x8_narrow_i32x4(low[i], high[i]);
+                // 256 becomes 255, as in the cast of `ycbcr`.
+                let bytes = u8x16_narrow_i16x8(words, words);
+                let to = &mut plane[at..at + LANES];
+                // SAFETY: The slice has the eight bytes that are written.
+                unsafe { v128_store64_lane::<0>(bytes, to.as_mut_ptr().cast()) };
+            };
+            store(luma, 0);
+            if chroma {
+                store(cb, 1);
+                store(cr, 2);
             }
         }
         whole

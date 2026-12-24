@@ -148,8 +148,10 @@ changes that lower its memory use on still pictures), under `enc/`, and
   SSIMULACRA 2 score as before in a smaller file. Alpha is not weighted.
 - A mask has a finer quantizer than its picture at speeds 3 to 10, which
   bounds the error at the edges of a logo.
-- The crate builds for `wasm32-unknown-unknown` and `wasm32-wasip1`. Without
-  threads any number of them that is asked for is taken for one.
+- The crate builds for `wasm32-unknown-unknown` and `wasm32-wasip1`. With
+  `-C target-feature=+simd128` it has vector kernels there, those of the
+  encoder and the decoder and its own for the conversion from and to RGBA.
+  Without threads any number of them that is asked for is taken for one.
 - `Still::with_threads`: decode on several threads. `Still::write_rgba8` and
   `Still::write_rgba16` decode the stills of a grid at the same time.
 - Fixed: 10 and 12-bit pictures that use intra block copy with subsampled
