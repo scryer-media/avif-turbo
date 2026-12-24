@@ -566,6 +566,32 @@ fn get_qidx<T: Pixel>(
   clamp(fi.base_q_idx as i16 + delta, 0, 255) as u8
 }
 
+/// When a block that is only being weighed can be given up: its rate alone
+/// already costs more than the best choice so far.
+pub struct TrialLimit {
+  /// What `Writer::tell_frac` reaches once the trial cannot win.
+  rate: u32,
+  /// The trial was given up, and what it returned means nothing.
+  pub exceeded: bool,
+}
+
+impl TrialLimit {
+  /// For blocks that are coded, not weighed.
+  pub const fn none() -> Self {
+    Self::rate(u32::MAX)
+  }
+
+  pub const fn rate(rate: u32) -> Self {
+    TrialLimit { rate, exceeded: false }
+  }
+
+  #[inline]
+  fn check<W: Writer>(&mut self, w: &mut W) -> bool {
+    self.exceeded = self.rate != u32::MAX && w.tell_frac() >= self.rate;
+    self.exceeded
+  }
+}
+
 /// For a transform block,
 /// predict, transform, quantize, write coefficients to a bitstream,
 /// dequantize, inverse-transform.
@@ -602,6 +628,7 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
   pred_intra_param: IntraParam,
   rdo_type: RDOType,
   need_recon_pixel: bool,
+  limit: &mut TrialLimit,
 ) -> (bool, ScaledDistortion) {
   let PlaneConfig { xdec, ydec, .. } = ts.input.planes[p].cfg;
   let tile_rect = ts.tile_rect().decimated(xdec, ydec);
@@ -759,7 +786,9 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
     }
   };
 
-  let has_coeff = if need_recon_pixel || rdo_type.needs_coeff_rate() {
+  let has_coeff = if rdo_type != RDOType::ReconOnly
+    && (need_recon_pixel || rdo_type.needs_coeff_rate())
+  {
     debug_assert!((((fi.w_in_b - frame_bo.0.x) << MI_SIZE_LOG2) >> xdec) >= 4);
     debug_assert!((((fi.h_in_b - frame_bo.0.y) << MI_SIZE_LOG2) >> ydec) >= 4);
     let frame_clipped_txw: usize =
@@ -816,6 +845,9 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
   } else {
     true
   };
+  if limit.check(w) {
+    return (has_coeff, ScaledDistortion::zero());
+  }
 
   // Reconstruct
   match matrix {
@@ -935,6 +967,52 @@ pub fn encode_block_post_cdef<T: Pixel, W: Writer>(
   tile_bo: TileBlockOffset, skip: bool, cfl: CFLParams, tx_size: TxSize,
   tx_type: TxType, rdo_type: RDOType, need_recon_pixel: bool,
 ) -> (bool, ScaledDistortion) {
+  write_block_modes(
+    fi,
+    ts,
+    cw,
+    w,
+    luma_mode,
+    chroma_mode,
+    angle_delta,
+    bsize,
+    tile_bo,
+    skip,
+    cfl,
+    tx_size,
+  );
+  write_tx_blocks(
+    fi,
+    ts,
+    cw,
+    w,
+    luma_mode,
+    chroma_mode,
+    angle_delta,
+    tile_bo,
+    bsize,
+    tx_size,
+    tx_type,
+    skip,
+    cfl,
+    rdo_type,
+    need_recon_pixel,
+    &mut TrialLimit::none(),
+  )
+}
+
+/// Writes what a block says of itself between its CDEF index and its
+/// coefficients.
+///
+/// # Panics
+///
+/// - If chroma from luma is chosen for a block size that does not allow it
+pub fn write_block_modes<T: Pixel, W: Writer>(
+  fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
+  cw: &mut ContextWriter, w: &mut W, luma_mode: PredictionMode,
+  chroma_mode: PredictionMode, angle_delta: AngleDelta, bsize: BlockSize,
+  tile_bo: TileBlockOffset, skip: bool, cfl: CFLParams, tx_size: TxSize,
+) {
   let PlaneConfig { xdec, ydec, .. } = ts.input.planes[1].cfg;
   if skip {
     cw.bc.reset_skip_context(
@@ -999,25 +1077,6 @@ pub fn encode_block_post_cdef<T: Pixel, W: Writer>(
       bi.chroma_mode = chroma_mode;
     }
   }
-
-  write_tx_blocks(
-    fi,
-    ts,
-    cw,
-    w,
-    luma_mode,
-    chroma_mode,
-    angle_delta,
-    tile_bo,
-    bsize,
-    tx_size,
-    tx_type,
-    skip,
-    cfl,
-    false,
-    rdo_type,
-    need_recon_pixel,
-  )
 }
 
 /// The part of a plane that a palette of the block at `tile_bo` covers.
@@ -1090,8 +1149,57 @@ pub fn write_tx_blocks<T: Pixel, W: Writer>(
   cw: &mut ContextWriter, w: &mut W, luma_mode: PredictionMode,
   chroma_mode: PredictionMode, angle_delta: AngleDelta,
   tile_bo: TileBlockOffset, bsize: BlockSize, tx_size: TxSize,
-  tx_type: TxType, skip: bool, cfl: CFLParams, luma_only: bool,
-  rdo_type: RDOType, need_recon_pixel: bool,
+  tx_type: TxType, skip: bool, cfl: CFLParams, rdo_type: RDOType,
+  need_recon_pixel: bool, limit: &mut TrialLimit,
+) -> (bool, ScaledDistortion) {
+  let (luma_has_coeff, mut tx_dist) = write_luma_tx_blocks(
+    fi,
+    ts,
+    cw,
+    w,
+    luma_mode,
+    angle_delta.y,
+    tile_bo,
+    bsize,
+    tx_size,
+    tx_type,
+    skip,
+    rdo_type,
+    need_recon_pixel,
+    limit,
+  );
+  if limit.exceeded {
+    return (luma_has_coeff, tx_dist);
+  }
+  let (chroma_has_coeff, chroma_tx_dist) = write_chroma_tx_blocks(
+    fi,
+    ts,
+    cw,
+    w,
+    chroma_mode,
+    angle_delta.uv,
+    tile_bo,
+    bsize,
+    tx_size,
+    skip,
+    cfl,
+    rdo_type,
+    need_recon_pixel,
+    limit,
+  );
+  tx_dist += chroma_tx_dist;
+  (luma_has_coeff | chroma_has_coeff, tx_dist)
+}
+
+/// # Panics
+///
+/// - If attempting to encode a lossless block (not yet supported)
+pub fn write_luma_tx_blocks<T: Pixel, W: Writer>(
+  fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
+  cw: &mut ContextWriter, w: &mut W, luma_mode: PredictionMode,
+  angle_delta: i8, tile_bo: TileBlockOffset, bsize: BlockSize,
+  tx_size: TxSize, tx_type: TxType, skip: bool, rdo_type: RDOType,
+  need_recon_pixel: bool, limit: &mut TrialLimit,
 ) -> (bool, ScaledDistortion) {
   let bw = bsize.width_mi() / tx_size.width_mi();
   let bh = bsize.height_mi() / tx_size.height_mi();
@@ -1103,12 +1211,8 @@ pub fn write_tx_blocks<T: Pixel, W: Writer>(
     assert_ne!(qidx, 0);
   }
 
-  let PlaneConfig { xdec, ydec, .. } = ts.input.planes[1].cfg;
-  let mut ac = Aligned::<[MaybeUninit<i16>; 32 * 32]>::uninit_array();
   let mut partition_has_coeff: bool = false;
   let mut tx_dist = ScaledDistortion::zero();
-  let do_chroma =
-    has_chroma(tile_bo, bsize, xdec, ydec, fi.sequence.chroma_sampling);
 
   ts.qc.update(qidx, tx_size, fi.sequence.bit_depth, fi.dc_delta_q[0], 0);
 
@@ -1143,29 +1247,53 @@ pub fn write_tx_blocks<T: Pixel, W: Writer>(
         if palette_size[0] > 0 {
           IntraParam::Palette
         } else {
-          IntraParam::AngleDelta(angle_delta.y)
+          IntraParam::AngleDelta(angle_delta)
         },
         rdo_type,
         need_recon_pixel,
+        limit,
       );
       partition_has_coeff |= has_coeff;
       tx_dist += dist;
+      if limit.exceeded {
+        return (partition_has_coeff, tx_dist);
+      }
     }
   }
 
-  if !do_chroma
-    || luma_only
-    || fi.sequence.chroma_sampling == ChromaSampling::Cs400
+  (partition_has_coeff, tx_dist)
+}
+
+/// Does nothing for a block without chroma of its own. `tx_size` is that of
+/// luma, which chroma from luma reads.
+///
+/// # Panics
+///
+/// - If attempting to encode a lossless block (not yet supported)
+pub fn write_chroma_tx_blocks<T: Pixel, W: Writer>(
+  fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
+  cw: &mut ContextWriter, w: &mut W, chroma_mode: PredictionMode,
+  angle_delta: i8, tile_bo: TileBlockOffset, bsize: BlockSize,
+  tx_size: TxSize, skip: bool, cfl: CFLParams, rdo_type: RDOType,
+  need_recon_pixel: bool, limit: &mut TrialLimit,
+) -> (bool, ScaledDistortion) {
+  let mut partition_has_coeff: bool = false;
+  let mut tx_dist = ScaledDistortion::zero();
+  let PlaneConfig { xdec, ydec, .. } = ts.input.planes[1].cfg;
+  if fi.sequence.chroma_sampling == ChromaSampling::Cs400
+    || !has_chroma(tile_bo, bsize, xdec, ydec, fi.sequence.chroma_sampling)
   {
     return (partition_has_coeff, tx_dist);
   };
-  debug_assert!(has_chroma(
-    tile_bo,
-    bsize,
-    xdec,
-    ydec,
-    fi.sequence.chroma_sampling
-  ));
+
+  let bw = bsize.width_mi() / tx_size.width_mi();
+  let bh = bsize.height_mi() / tx_size.height_mi();
+  let qidx = get_qidx(fi, ts, cw, tile_bo);
+  let PaletteInfo { size: palette_size, .. } = cw.bc.palette(tile_bo);
+  if !skip {
+    assert_ne!(qidx, 0);
+  }
+  let mut ac = Aligned::<[MaybeUninit<i16>; 32 * 32]>::uninit_array();
 
   let uv_tx_size = bsize.largest_chroma_tx_size(xdec, ydec);
 
@@ -1236,13 +1364,17 @@ pub fn write_tx_blocks<T: Pixel, W: Writer>(
           } else if palette_size[1] > 0 {
             IntraParam::Palette
           } else {
-            IntraParam::AngleDelta(angle_delta.uv)
+            IntraParam::AngleDelta(angle_delta)
           },
           rdo_type,
           need_recon_pixel,
+          limit,
         );
         partition_has_coeff |= has_coeff;
         tx_dist += dist;
+        if limit.exceeded {
+          return (partition_has_coeff, tx_dist);
+        }
       }
     }
   }
