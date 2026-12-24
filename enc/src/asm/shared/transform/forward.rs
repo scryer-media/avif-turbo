@@ -45,8 +45,9 @@ pub fn cast_mut<const N: usize, T>(x: &mut [T]) -> &mut [T; N] {
 mod test {
   use crate::cpu_features::*;
   use crate::transform::{forward_transform, get_valid_txfm_types, TxSize};
-  use crate::util::slice_assume_init_mut;
-  use rand::Rng;
+  use crate::util::{slice_assume_init_mut, Coefficient};
+  use rand::{Rng, SeedableRng};
+  use rand_chacha::ChaChaRng;
   use std::mem::MaybeUninit;
 
   // Ensure that the simd results match the rust code
@@ -55,13 +56,17 @@ mod test {
     for &cpu in
       &CpuFeatureLevel::all()[1..=CpuFeatureLevel::default().as_index()]
     {
-      println!("Testing {:?}", cpu);
-      test_forward_transform_simd(cpu);
+      test_forward_transform_simd::<i16>(cpu, 8);
+      test_forward_transform_simd::<i32>(cpu, 10);
+      test_forward_transform_simd::<i32>(cpu, 12);
     }
   }
 
-  fn test_forward_transform_simd(cpu: CpuFeatureLevel) {
-    let mut rng = rand::rng();
+  fn test_forward_transform_simd<T: Coefficient>(
+    cpu: CpuFeatureLevel, bd: usize,
+  ) {
+    let mut rng = ChaChaRng::seed_from_u64(bd as u64);
+    let max = (1i16 << bd) - 1;
 
     let tx_sizes = {
       use TxSize::*;
@@ -75,36 +80,35 @@ mod test {
     for &tx_size in &tx_sizes {
       let area = tx_size.area();
 
-      let input: Vec<i16> =
-        (0..area).map(|_| rng.random_range(-255..256)).collect();
+      let inputs: [Vec<i16>; 3] = [
+        (0..area).map(|_| rng.random_range(-max..=max)).collect(),
+        // The largest residuals, with random signs and all alike
+        (0..area).map(|_| if rng.random() { max } else { -max }).collect(),
+        vec![-max; area],
+      ];
 
       for &tx_type in get_valid_txfm_types(tx_size) {
-        let mut output_ref = vec![MaybeUninit::new(0i16); area];
-        let mut output_simd = vec![MaybeUninit::new(0i16); area];
-
-        println!("Testing combination {:?}, {:?}", tx_size, tx_type);
-        forward_transform(
-          &input[..],
-          &mut output_ref[..],
-          tx_size.width(),
-          tx_size,
-          tx_type,
-          8,
-          CpuFeatureLevel::RUST,
-        );
-        let output_ref = unsafe { slice_assume_init_mut(&mut output_ref[..]) };
-        forward_transform(
-          &input[..],
-          &mut output_simd[..],
-          tx_size.width(),
-          tx_size,
-          tx_type,
-          8,
-          cpu,
-        );
-        let output_simd =
-          unsafe { slice_assume_init_mut(&mut output_simd[..]) };
-        assert_eq!(output_ref, output_simd)
+        for input in &inputs {
+          let run = |cpu| {
+            let mut output = vec![MaybeUninit::new(T::cast_from(0)); area];
+            forward_transform(
+              input,
+              &mut output,
+              tx_size.width(),
+              tx_size,
+              tx_type,
+              bd,
+              cpu,
+            );
+            // SAFETY: every element was initialized above.
+            unsafe { slice_assume_init_mut(&mut output) }.to_vec()
+          };
+          assert_eq!(
+            run(cpu),
+            run(CpuFeatureLevel::RUST),
+            "{cpu:?} {tx_size:?} {tx_type:?} {bd} bits"
+          );
+        }
       }
     }
   }

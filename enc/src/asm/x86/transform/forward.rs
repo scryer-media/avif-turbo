@@ -7,6 +7,7 @@
 // Media Patent License 1.0 was not distributed with this source code in the
 // PATENTS file, you can obtain it at www.aomedia.org/license/patent.
 
+use super::forward_sse4::forward_transform_sse4;
 use crate::asm::shared::transform::forward::*;
 use crate::cpu_features::CpuFeatureLevel;
 use crate::transform::forward::rust;
@@ -456,6 +457,12 @@ pub fn forward_transform<T: Coefficient>(
     // SAFETY: Calls Assembly code.
     unsafe {
       forward_transform_avx2(input, output, stride, tx_size, tx_type, bd);
+    }
+  } else if cpu >= CpuFeatureLevel::SSE4_1 {
+    // SAFETY: the CPU level was checked. The kernel reads whole rows of
+    // `input` and checks each store against `output`.
+    unsafe {
+      forward_transform_sse4(input, output, stride, tx_size, tx_type, bd);
     }
   } else {
     rust::forward_transform(input, output, stride, tx_size, tx_type, bd, cpu);
