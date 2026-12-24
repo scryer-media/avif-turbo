@@ -492,14 +492,14 @@ pub(super) fn encode_copied<T: Sample>(
         coder.survey(rows, &mut frame);
     }
     drop(frame);
-    let coded = StreamedEncoder::encode(vec![coder], |tiles, frames| {
+    let mut coded = StreamedEncoder::encode(vec![coder], |tiles, frames| {
         for rows in bands(tiles.clone()) {
             let planes = plane_rows(format, channels, frames[0], tiles.start, &rows).collect();
             fill_rows::<T, _>(format, rows, planes, copy)?;
         }
         Ok(())
     })?;
-    Ok(coded.concat())
+    Ok(coded.pop().unwrap_or_default())
 }
 
 /// The codes AV1 defines; the others are reserved.

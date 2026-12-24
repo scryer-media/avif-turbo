@@ -115,7 +115,7 @@ impl<T: Pixel> StreamedEncoder<T> {
       if threads == 1 { 1 } else { threads.div_ceil(in_row.max(1)) + 1 };
 
     let done = Done::default();
-    let coded = rayon::in_place_scope(|scope| {
+    let coded = rayon::in_place_scope_fifo(|scope| {
       let mut held: VecDeque<Vec<Arc<Frame<T>>>> = VecDeque::new();
       for (row, luma_rows) in rows.iter().enumerate() {
         let mut frames = loop {
@@ -151,7 +151,9 @@ impl<T: Pixel> StreamedEncoder<T> {
             let (done, start) = (&done, luma_rows.start);
             let frame = Arc::clone(frame);
             let height = coder.invariants().height;
-            scope.spawn(move |_| {
+            // First in, first out: a tile that is done before those to its
+            // left waits for them.
+            scope.spawn_fifo(move |_| {
               // Dropped after the picture, also when the coder panics.
               let _signal = Signal(done);
               coder.code(index, Picture::from_row(frame, start, height));

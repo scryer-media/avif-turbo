@@ -23,7 +23,7 @@ use crate::SegmentationState;
 use crate::Sequence;
 
 use arrayvec::ArrayVec;
-use bitstream_io::{BigEndian, BitWrite, BitWriter, LittleEndian};
+use bitstream_io::{BigEndian, BitWrite, BitWriter};
 
 use std::io;
 
@@ -85,20 +85,6 @@ impl<W: io::Write> ULEB128Writer for BitWriter<W, BigEndian> {
     self.write_bytes(&coded_value)?;
 
     Ok(())
-  }
-}
-
-pub trait LEWriter {
-  fn write_le(&mut self, bytes: u32, payload: u64) -> io::Result<()>;
-}
-
-// to write little endian values in a globally big-endian BitWriter
-impl<W: io::Write> LEWriter for BitWriter<W, BigEndian> {
-  fn write_le(&mut self, bytes: u32, value: u64) -> io::Result<()> {
-    let mut data = Vec::new();
-    let mut bwle = BitWriter::endian(&mut data, LittleEndian);
-    bwle.write_var(bytes * 8, value)?;
-    self.write_bytes(&data)
   }
 }
 

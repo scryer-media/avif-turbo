@@ -200,14 +200,7 @@ pub fn encode_rgba8_rows<E: From<EncodeError>>(
     let picture = rgba::gather(&mut source, size, tiles, options)?;
     drop(source);
     let (color, alpha) = picture.encode()?;
-    Ok(wrap(
-        width,
-        height,
-        &color,
-        alpha.as_deref(),
-        None,
-        options,
-    )?)
+    Ok(wrap(width, height, color, alpha.as_deref(), None, options)?)
 }
 
 /// Encodes a picture as [`encode_rgba8_rows`] does, but holds only the planes
@@ -245,14 +238,7 @@ pub fn encode_rgba8_reread<E: From<EncodeError>>(
         width: size.0,
         band: Vec::new(),
     })?;
-    Ok(wrap(
-        width,
-        height,
-        &color,
-        alpha.as_deref(),
-        None,
-        options,
-    )?)
+    Ok(wrap(width, height, color, alpha.as_deref(), None, options)?)
 }
 
 /// Encodes planes of 8, 10 or 12 bits, in 4:4:4, 4:2:2, 4:2:0 or luma alone,
@@ -361,7 +347,7 @@ fn encode_views<T: Sample>(
     );
     let (width, height) = format.size();
     let cicp = Some(format.cicp());
-    wrap(width, height, &color?, alpha?.as_deref(), cicp, options)
+    wrap(width, height, color?, alpha?.as_deref(), cicp, options)
 }
 
 fn planar_encoder<T: Sample>(
@@ -405,7 +391,7 @@ fn encode_filled<T: Sample, E: From<EncodeError>>(
     Ok(wrap(
         width,
         height,
-        &color?,
+        color?,
         alpha?.as_deref(),
         Some(format.cicp()),
         options,
@@ -423,25 +409,27 @@ fn bands(rows: Range<usize>) -> impl Iterator<Item = Range<usize>> {
 fn wrap(
     width: u32,
     height: u32,
-    color: &[u8],
+    color: Vec<u8>,
     alpha: Option<&[u8]>,
     cicp: Option<Cicp>,
     options: &EncodeOptions<'_>,
 ) -> Result<Vec<u8>, EncodeError> {
-    let coded = |data| {
-        let header = SequenceHeader::find(data).map_err(|_| EncodeError::Encoder)?;
+    let header = |data| SequenceHeader::find(data).map_err(|_| EncodeError::Encoder);
+    let alpha = alpha.map(|data| {
+        let header = header(data)?;
         Ok::<_, EncodeError>(Coded { data, header })
-    };
-    container::write(&Still {
+    });
+    let still = Still {
         width,
         height,
-        color: coded(color)?,
-        alpha: alpha.map(coded).transpose()?,
+        color: header(&color)?,
+        alpha: alpha.transpose()?,
         cicp,
         icc: options.icc,
         exif: options.exif,
         xmp: options.xmp,
-    })
+    };
+    container::write(&still, color)
 }
 
 fn check_size(width: u32, height: u32) -> Result<(), EncodeError> {
@@ -552,7 +540,7 @@ fn encode_source(
             Ok(planes) => {
                 let encoder = encoder(w, h, speed, quality, tiles, Format::RGBA8)?;
                 let color = finish_av1(prepare_interleaved(encoder, planes)?)?;
-                return wrap(width, height, &color, None, None, options);
+                return wrap(width, height, color, None, None, options);
             }
             Err(rgba) => Cow::Owned(rgba),
         },
@@ -561,12 +549,12 @@ fn encode_source(
     let rgba = &source[..];
     if let Some(streamed) = Streamed::new((w, h), tiles, options)? {
         let (color, alpha) = streamed.encode(&mut Whole { rgba, width: w })?;
-        return wrap(width, height, &color, alpha.as_deref(), None, options);
+        return wrap(width, height, color, alpha.as_deref(), None, options);
     }
     let picture = rgba::gather(&mut Whole { rgba, width: w }, (w, h), tiles, options)?;
     // The source is released before the encode starts, and so is never held
     // beside the encoder's working memory.
     drop(source);
     let (color, alpha) = picture.encode()?;
-    wrap(width, height, &color, alpha.as_deref(), None, options)
+    wrap(width, height, color, alpha.as_deref(), None, options)
 }

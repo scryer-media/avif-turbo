@@ -7,7 +7,7 @@
 // Media Patent License 1.0 was not distributed with this source code in the
 // PATENTS file, you can obtain it at www.aomedia.org/license/patent.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::Write;
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
@@ -2396,8 +2396,14 @@ pub(crate) struct TileCoder<T: Pixel> {
   fi: FrameInvariants<T>,
   segmentation: SegmentationState,
   pool: BufferPool<T>,
-  /// The bytes and edges of the tiles, in raster order.
-  coded: Mutex<Vec<Option<(Vec<u8>, Option<TileEdges<T>>)>>>,
+  coded: Mutex<CodedTiles<T>>,
+}
+
+/// What the tiles of a frame that are coded so far have left.
+struct CodedTiles<T: Pixel> {
+  bytes: TileBytes,
+  tallies: DeblockTallies,
+  seams: Seams<T>,
 }
 
 impl<T: Pixel> TileCoder<T> {
@@ -2416,8 +2422,11 @@ impl<T: Pixel> TileCoder<T> {
       segmentation_optimize(&fi, &mut fs);
       segmentation = fs.segmentation;
     }
-    let tiles = fi.sequence.tiling.tile_count();
-    let coded = Mutex::new((0..tiles).map(|_| None).collect());
+    let coded = Mutex::new(CodedTiles {
+      bytes: TileBytes::new(),
+      tallies: DeblockTallies::NONE,
+      seams: Seams::new(&fi.sequence.tiling),
+    });
     Self { fi, segmentation, pool: BufferPool::new(), coded }
   }
 
@@ -2440,22 +2449,89 @@ impl<T: Pixel> TileCoder<T> {
   pub fn code(&self, index: usize, input: Picture<T>) {
     let mut fs = Self::state(&self.fi, self.segmentation, input);
     let ts = self.tiling().tile_state_mut(&mut fs, index);
-    let tile = code_tile(&self.fi, &self.pool, ts, None, false);
-    self.coded.lock().unwrap()[index] = Some(tile);
+    let (bytes, edges) = code_tile(&self.fi, &self.pool, ts, None, false);
+    let mut coded = self.coded.lock().unwrap();
+    coded.bytes.add(index, bytes);
+    let Some((tallies, borders)) = edges else { return };
+    coded.tallies.add(&tallies);
+    let seams = coded.seams.add(index, borders);
+    drop(coded);
+    // The sides of the tile and of those next to it go with their seam.
+    let mut tallies = DeblockTallies::NONE;
+    seams.for_each(|seam| seam.tally(&self.fi, None, &mut tallies));
+    self.coded.lock().unwrap().tallies.add(&tallies);
   }
 
   /// The temporal unit, once every tile is coded.
   pub fn finish(self) -> Vec<u8> {
     let Self { fi, segmentation, pool, coded } = self;
     drop(pool);
-    let (tiles, edges): (Vec<_>, Vec<_>) =
-      coded.into_inner().unwrap().into_iter().map(Option::unwrap).unzip();
+    let CodedTiles { bytes, tallies, .. } = coded.into_inner().unwrap();
     let planes =
       if fi.sequence.chroma_sampling == ChromaSampling::Cs400 { 1 } else { 3 };
     let mut fs = Self::state(&fi, segmentation, Picture::empty());
-    fs.deblock.levels = quantizer_deblock_levels(&fi)
-      .unwrap_or_else(|| tally_tiles(&fi, edges, None).levels(planes));
-    write_frame(&fi, &mut fs, tiles, &[])
+    fs.deblock.levels =
+      quantizer_deblock_levels(&fi).unwrap_or_else(|| tallies.levels(planes));
+    bytes.finish(&fi, &mut fs)
+  }
+}
+
+/// The tiles of a frame in the buffer that becomes its temporal unit. Each is
+/// added when it is there, and the headers once all are.
+struct TileBytes {
+  /// Room for the headers, and then the tiles in raster order, each behind room
+  /// for its size.
+  data: Vec<u8>,
+  lens: Vec<usize>,
+  /// Tiles that wait for one before them.
+  early: BTreeMap<usize, Vec<u8>>,
+}
+
+impl TileBytes {
+  /// More than the headers of a frame without metadata take. What is left of it
+  /// is room for the caller to put a header of its own before them.
+  const HEADERS: usize = 1024;
+  /// The most bytes the size of a tile takes.
+  const SIZE: usize = 4;
+
+  fn new() -> Self {
+    let data = vec![0; Self::HEADERS];
+    Self { data, lens: Vec::new(), early: BTreeMap::new() }
+  }
+
+  /// Takes the tile at `index` in raster order. They may come in any order.
+  fn add(&mut self, index: usize, tile: Vec<u8>) {
+    self.early.insert(index, tile);
+    while let Some(tile) = self.early.remove(&self.lens.len()) {
+      self.data.extend_from_slice(&[0; Self::SIZE]);
+      self.data.extend_from_slice(&tile);
+      self.lens.push(tile.len());
+    }
+  }
+
+  fn finish<T: Pixel>(
+    self, fi: &FrameInvariants<T>, fs: &mut FrameState<T>,
+  ) -> Vec<u8> {
+    let Self { mut data, lens, early } = self;
+    assert!(early.is_empty() && lens.len() == fi.sequence.tiling.tile_count());
+    let headers = frame_headers(fi, fs, &lens, &[]);
+    assert!(headers.len() <= Self::HEADERS);
+    data[..headers.len()].copy_from_slice(&headers);
+
+    // Every tile moves toward the start, or stays where it is.
+    let (mut from, mut to) = (Self::HEADERS, headers.len());
+    for (i, &len) in lens.iter().enumerate() {
+      let size = tile_size(&lens, i, fs.max_tile_size_bytes);
+      from += Self::SIZE;
+      let size = size.as_ref().map_or(&[][..], |(bytes, n)| &bytes[..*n]);
+      data[to..to + size.len()].copy_from_slice(size);
+      to += size.len();
+      data.copy_within(from..from + len, to);
+      from += len;
+      to += len;
+    }
+    data.truncate(to);
+    data
   }
 }
 
@@ -2546,7 +2622,7 @@ fn encode_tiles<T: Pixel>(
       let blocks = blocks.as_tile_blocks();
       tally_edges(fi, &fs.rec.as_tile(), &input, &blocks)
     } else {
-      tally_tiles(fi, tile_edges, Some(&input))
+      tally_tiles(fi, tile_edges, &input)
     };
     tallies.levels(planes)
   });
@@ -2649,47 +2725,28 @@ fn encode_tiles<T: Pixel>(
 /// inside them. `input` is the source, unless the borders have it.
 fn tally_tiles<T: Pixel>(
   fi: &FrameInvariants<T>, edges: Vec<Option<TileEdges<T>>>,
-  input: Option<&Tile<'_, T>>,
+  input: &Tile<'_, T>,
 ) -> DeblockTallies {
-  let (counted, borders): (Vec<_>, Vec<_>) =
-    edges.into_iter().flatten().unzip();
-  let mut counted = counted.into_iter();
-  let mut tallies = counted.next().unwrap();
-  counted.for_each(|tile| tallies.add(&tile));
-  if borders.len() > 1 {
-    tally_seams(fi, &borders, input, &mut tallies);
+  let mut tallies = DeblockTallies::NONE;
+  let mut seams = Seams::new(&fi.sequence.tiling);
+  for (index, (tile, borders)) in edges.into_iter().flatten().enumerate() {
+    tallies.add(&tile);
+    for seam in seams.add(index, borders) {
+      seam.tally(fi, Some(input), &mut tallies);
+    }
   }
   tallies
 }
 
-/// The length of the tile group that `write_tile_group` makes of `tiles`.
-fn tile_group_len(tiles: &[Vec<u8>], max_tile_size_bytes: u32) -> usize {
-  let sizes = (tiles.len() - 1) * max_tile_size_bytes as usize;
-  let header = usize::from(tiles.len() > 1);
-  header + sizes + tiles.iter().map(Vec::len).sum::<usize>()
-}
-
-/// Appends the tiles to `packet` as one tile group. Each is freed once it is
-/// written.
-fn write_tile_group(
-  packet: &mut Vec<u8>, ti: &TilingInfo, raw_tiles: Vec<Vec<u8>>,
-  max_tile_size_bytes: u32,
-) {
+/// The size that is written before the tile at `index` in raster order, which
+/// the last has not, and how many of the bytes are.
+fn tile_size(
+  lens: &[usize], index: usize, max_tile_size_bytes: u32,
+) -> Option<([u8; 4], usize)> {
   // <https://aomediacodec.github.io/av1-spec/#general-tile-group-obu-syntax>
-  let mut bw = BitWriter::endian(packet, BigEndian);
-  if ti.cols * ti.rows > 1 {
-    // tile_start_and_end_present_flag
-    bw.write_bit(false).unwrap();
-  }
-  bw.byte_align().unwrap();
-  let last = raw_tiles.len() - 1;
-  for (i, raw_tile) in raw_tiles.into_iter().enumerate() {
-    if i != last {
-      let tile_size_minus_1 = raw_tile.len() - 1;
-      bw.write_le(max_tile_size_bytes, tile_size_minus_1 as u64).unwrap();
-    }
-    bw.write_bytes(&raw_tile).unwrap();
-  }
+  let is_last = index + 1 == lens.len();
+  let size = u32::try_from(lens[index] - 1).unwrap();
+  (!is_last).then(|| (size.to_le_bytes(), max_tile_size_bytes as usize))
 }
 
 pub struct SBSQueueEntry {
@@ -2935,11 +2992,12 @@ fn encode_tile<'a, T: Pixel, W: Writer + StorageBackend>(
       let rec = ts.rec.as_const();
       let tallies =
         tally_edges(fi, &rec, &ts.input_tile, &cw.bc.blocks.as_const());
-      let shared = fi.sequence.tiling.tile_count() > 1;
       let blocks = cw.bc.blocks.as_const();
       let source = (!keeps_input).then_some(&ts.input_tile);
-      let shared_planes = if shared { planes } else { 0 };
-      let borders = TileBorders::new(&rec, source, &blocks, shared_planes);
+      let ti = &fi.sequence.tiling;
+      let SuperBlockOffset { x, y } = ts.sbo.0;
+      let index = y / ti.tile_height_sb * ti.cols + x / ti.tile_width_sb;
+      let borders = TileBorders::new(ti, index, &rec, source, &blocks, planes);
       (tallies.levels(planes), Some((tallies, borders)))
     }
   };
@@ -3013,17 +3071,41 @@ pub fn encode_frame<T: Pixel>(
   write_frame(fi, fs, tiles, t35_metadata)
 }
 
-/// The temporal unit of a frame whose tiles are coded.
+/// The temporal unit of a frame whose tiles are coded. Each is freed once it is
+/// written.
 fn write_frame<T: Pixel>(
   fi: &FrameInvariants<T>, fs: &mut FrameState<T>, tiles: Vec<Vec<u8>>,
   t35_metadata: &[T35],
 ) -> Vec<u8> {
+  let lens: Vec<_> = tiles.iter().map(Vec::len).collect();
+  let mut packet = frame_headers(fi, fs, &lens, t35_metadata);
+  let sizes = (tiles.len() - 1) * fs.max_tile_size_bytes as usize;
+  packet.reserve_exact(sizes + lens.iter().sum::<usize>());
+  for (i, tile) in tiles.into_iter().enumerate() {
+    if let Some((size, n)) = tile_size(&lens, i, fs.max_tile_size_bytes) {
+      packet.extend_from_slice(&size[..n]);
+    }
+    packet.extend_from_slice(&tile);
+  }
+  packet
+}
+
+/// All of the temporal unit that comes before the tiles, which have these
+/// lengths, and before the size of the first.
+fn frame_headers<T: Pixel>(
+  fi: &FrameInvariants<T>, fs: &mut FrameState<T>, lens: &[usize],
+  t35_metadata: &[T35],
+) -> Vec<u8> {
   let mut packet = TEMPORAL_DELIMITER.to_vec();
-  let max_len = tiles.iter().map(Vec::len).max().unwrap();
+  let max_len = *lens.iter().max().unwrap();
   let max_tile_size_bytes = ILog::ilog(max_len).div_ceil(8) as u32;
   debug_assert!(max_tile_size_bytes > 0 && max_tile_size_bytes <= 4);
   fs.max_tile_size_bytes = max_tile_size_bytes;
-  let tile_group_len = tile_group_len(&tiles, fs.max_tile_size_bytes);
+  // With several tiles, a byte whose first bit says that this has all of them.
+  let several = lens.len() > 1;
+  let sizes = (lens.len() - 1) * max_tile_size_bytes as usize;
+  let tile_group_len =
+    usize::from(several) + sizes + lens.iter().sum::<usize>();
 
   write_key_frame_obus(&mut packet, fi).unwrap();
 
@@ -3059,10 +3141,8 @@ fn write_frame<T: Pixel>(
   packet.write_all(&buf2).unwrap();
   buf2.clear();
 
-  packet.reserve_exact(tile_group_len);
-  let start = packet.len();
-  let ti = &fi.sequence.tiling;
-  write_tile_group(&mut packet, ti, tiles, fs.max_tile_size_bytes);
-  assert_eq!(packet.len() - start, tile_group_len);
+  if several {
+    packet.push(0);
+  }
   packet
 }

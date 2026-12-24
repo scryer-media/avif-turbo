@@ -8,7 +8,7 @@ use super::*;
 use crate::{
     EncodeOptions,
     av1::SequenceHeader,
-    container::{Coded, DIMG, GRID},
+    container::{DIMG, GRID},
     encode_rgba8,
     plane::Samples,
     testing::{Item, Still, TestFile, grid, ispe},
@@ -323,17 +323,19 @@ fn streams_dir() -> std::path::PathBuf {
 /// description of its sequence header.
 fn written(av1: &[u8], width: u32, height: u32, case: &str) -> Vec<u8> {
     let header = SequenceHeader::find(av1).expect(case);
-    let color = Coded { data: av1, header };
-    let file = container::write(&container::Still {
-        width,
-        height,
-        color,
-        alpha: None,
-        cicp: Some(header.cicp),
-        icc: None,
-        exif: None,
-        xmp: None,
-    })
+    let file = container::write(
+        &container::Still {
+            width,
+            height,
+            color: header,
+            alpha: None,
+            cicp: Some(header.cicp),
+            icc: None,
+            exif: None,
+            xmp: None,
+        },
+        av1.to_vec(),
+    )
     .expect(case);
     let read = container::read(&file).expect(case);
     let channels = if header.monochrome { 1 } else { 3 };

@@ -28,7 +28,7 @@ mod lanes;
 mod lanes;
 mod seams;
 
-pub(crate) use seams::{tally_seams, TileBorders};
+pub(crate) use seams::{Seams, TileBorders};
 
 cfg_if::cfg_if! {
   if #[cfg(any(asm_neon, nasm_x86_64))] {
@@ -1489,6 +1489,9 @@ pub fn deblock_filter_frame<T: Pixel>(
 pub(crate) struct DeblockTallies([[Tally; 2]; MAX_PLANES]);
 
 impl DeblockTallies {
+  /// Those of no edges.
+  pub const NONE: Self = Self([[[0; MAX_LOOP_FILTER + 2]; 2]; MAX_PLANES]);
+
   pub fn add(&mut self, other: &Self) {
     let to = self.0.iter_mut().flatten().flatten();
     for (to, from) in to.zip(other.0.iter().flatten().flatten()) {
@@ -1530,8 +1533,7 @@ pub(crate) fn tally_edges<T: Pixel>(
       + ILog::ilog(input.planes[0].plane_cfg.height)
       < 35
   );
-  let mut tallies =
-    DeblockTallies([[[0; MAX_LOOP_FILTER + 2]; 2]; MAX_PLANES]);
+  let mut tallies = DeblockTallies::NONE;
   let planes =
     if fi.sequence.chroma_sampling == Cs400 { 1 } else { MAX_PLANES };
   for (pli, [v_tally, h_tally]) in tallies.0[..planes].iter_mut().enumerate() {

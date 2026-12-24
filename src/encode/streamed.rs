@@ -50,7 +50,7 @@ impl<'o> Streamed<'o> {
     ) -> Result<(Vec<u8>, Option<Vec<u8>>), S::Error> {
         let (width, height) = (self.width, self.height);
         let Some(background) = self.survey_opaque(source)? else {
-            let color = StreamedEncoder::encode(vec![self.color], |rows, frames| {
+            let mut color = StreamedEncoder::encode(vec![self.color], |rows, frames| {
                 for band in bands(rows.clone()) {
                     let first = band.start - rows.start;
                     let rgba = source.rows(band)?.chunks_exact(width * 4);
@@ -61,7 +61,7 @@ impl<'o> Streamed<'o> {
                 }
                 Ok::<_, S::Error>(())
             })?;
-            return Ok((color.concat(), None));
+            return Ok((color.pop().unwrap_or_default(), None));
         };
 
         let &EncodeOptions { speed, quality, .. } = self.options;
@@ -94,7 +94,7 @@ impl<'o> Streamed<'o> {
             })
         })?;
         let alpha = coded.pop();
-        Ok((coded.concat(), alpha))
+        Ok((coded.pop().unwrap_or_default(), alpha))
     }
 
     /// Looks at the luma of a picture as long as it is opaque. When a pixel is
