@@ -1842,6 +1842,9 @@ impl RestorationState {
   }
 }
 
+#[cfg(test)]
+mod row_tests;
+
 #[cfg(all(test, asm_neon))]
 mod neon_test {
   use super::*;

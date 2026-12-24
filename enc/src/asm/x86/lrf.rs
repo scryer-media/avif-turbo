@@ -17,17 +17,34 @@ use std::arch::x86::*;
 use std::arch::x86_64::*;
 use std::mem;
 
+mod sse4;
+
 // computes an intermediate (ab) row for stripe_w + 2 columns at row y
 #[inline]
 pub fn sgrproj_box_ab_r1<const BD: usize>(
   af: &mut [u32], bf: &mut [u32], iimg: &[u32], iimg_sq: &[u32],
   iimg_stride: usize, y: usize, stripe_w: usize, s: u32, cpu: CpuFeatureLevel,
 ) {
-  // only use 8-bit AVX2 assembly when bitdepth equals 8
-  if cpu >= CpuFeatureLevel::AVX2 && BD == 8 {
+  if cpu >= CpuFeatureLevel::AVX2 {
     // SAFETY: Calls Assembly code.
     return unsafe {
       sgrproj_box_ab_r1_avx2::<BD>(
+        af,
+        bf,
+        iimg,
+        iimg_sq,
+        iimg_stride,
+        y,
+        stripe_w,
+        s,
+      );
+    };
+  }
+  if cpu >= CpuFeatureLevel::SSE4_1 {
+    // SAFETY: The CPU has SSE4.1.
+    return unsafe {
+      sse4::box_ab::<BD>(
+        1,
         af,
         bf,
         iimg,
@@ -59,11 +76,26 @@ pub fn sgrproj_box_ab_r2<const BD: usize>(
   af: &mut [u32], bf: &mut [u32], iimg: &[u32], iimg_sq: &[u32],
   iimg_stride: usize, y: usize, stripe_w: usize, s: u32, cpu: CpuFeatureLevel,
 ) {
-  // only use 8-bit AVX2 assembly when bitdepth equals 8
-  if cpu >= CpuFeatureLevel::AVX2 && BD == 8 {
+  if cpu >= CpuFeatureLevel::AVX2 {
     // SAFETY: Calls Assembly code.
     return unsafe {
       sgrproj_box_ab_r2_avx2::<BD>(
+        af,
+        bf,
+        iimg,
+        iimg_sq,
+        iimg_stride,
+        y,
+        stripe_w,
+        s,
+      );
+    };
+  }
+  if cpu >= CpuFeatureLevel::SSE4_1 {
+    // SAFETY: The CPU has SSE4.1.
+    return unsafe {
+      sse4::box_ab::<BD>(
+        2,
         af,
         bf,
         iimg,
@@ -100,6 +132,12 @@ pub fn sgrproj_box_f_r0<T: Pixel>(
       sgrproj_box_f_r0_avx2(f, y, w, cdeffed);
     };
   }
+  if cpu >= CpuFeatureLevel::SSE4_1 {
+    // SAFETY: The CPU has SSE4.1.
+    return unsafe {
+      sse4::box_f_r0(f, y, w, cdeffed);
+    };
+  }
 
   rust::sgrproj_box_f_r0(f, y, w, cdeffed, cpu);
 }
@@ -115,6 +153,12 @@ pub fn sgrproj_box_f_r1<T: Pixel>(
       sgrproj_box_f_r1_avx2(af, bf, f, y, w, cdeffed);
     };
   }
+  if cpu >= CpuFeatureLevel::SSE4_1 {
+    // SAFETY: The CPU has SSE4.1.
+    return unsafe {
+      sse4::box_f_r1(af, bf, f, y, w, cdeffed);
+    };
+  }
 
   rust::sgrproj_box_f_r1(af, bf, f, y, w, cdeffed, cpu);
 }
@@ -128,6 +172,12 @@ pub fn sgrproj_box_f_r2<T: Pixel>(
     // SAFETY: Calls Assembly code.
     return unsafe {
       sgrproj_box_f_r2_avx2(af, bf, f0, f1, y, w, cdeffed);
+    };
+  }
+  if cpu >= CpuFeatureLevel::SSE4_1 {
+    // SAFETY: The CPU has SSE4.1.
+    return unsafe {
+      sse4::box_f_r2(af, bf, f0, f1, y, w, cdeffed);
     };
   }
 
@@ -216,13 +266,16 @@ unsafe fn sgrproj_box_ab_8_avx2<const BD: usize>(
     _mm256_min_epi32(z, _mm256_set1_epi32(255)),
     4,
   );
-  let b = _mm256_mullo_epi32(
-    _mm256_madd_epi16(
-      _mm256_sub_epi32(_mm256_set1_epi32(1 << SGRPROJ_SGR_BITS as i32), a),
-      sum,
-    ),
-    _mm256_set1_epi32(one_over_n),
-  );
+  let rest =
+    _mm256_sub_epi32(_mm256_set1_epi32(1 << SGRPROJ_SGR_BITS as i32), a);
+  // The sum is at most 25 * 1023 up to 10 bits, a signed 16-bit value. It
+  // takes 17 bits at 12.
+  let weighed = if BD <= 10 {
+    _mm256_madd_epi16(rest, sum)
+  } else {
+    _mm256_mullo_epi32(rest, sum)
+  };
+  let b = _mm256_mullo_epi32(weighed, _mm256_set1_epi32(one_over_n));
   let b = _mm256_srlv_epi32(
     _mm256_add_epi32(
       b,
