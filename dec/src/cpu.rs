@@ -7,11 +7,7 @@ use bitflags::bitflags;
 
 use crate::const_fn::const_for;
 
-#[cfg(not(any(
-    target_arch = "x86",
-    target_arch = "x86_64",
-    target_arch = "aarch64",
-)))]
+#[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64",)))]
 bitflags! {
     #[derive(Clone, Copy)]
     pub struct CpuFlags: c_uint {}

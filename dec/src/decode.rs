@@ -64,7 +64,6 @@ use crate::msac::{
 use crate::pal::Rav1dPalDSPContext;
 use crate::picture::{rav1d_picture_alloc_copy, rav1d_thread_picture_alloc, Rav1dThreadPicture};
 use crate::qm::DAV1D_QM_TBL;
-use crate::recon::debug_block_info;
 use crate::refmvs::{
     rav1d_refmvs_find, rav1d_refmvs_init_frame, rav1d_refmvs_tile_sbrow_init, RefMvsBlock,
     RefMvsFrame, RefMvsMvPair, RefMvsRefPair,
@@ -760,12 +759,6 @@ fn read_vartx_tree(
             t.b.y += h as c_int;
         }
         t.b.y -= bh4 as c_int;
-        if debug_block_info!(f, t.b) {
-            println!(
-                "Post-vartxtree[{}/{}]: r={}",
-                tx_split[0], tx_split[1], ts_c.msac.rng
-            );
-        }
         uvtx = DAV1D_MAX_TXFM_SIZE_FOR_BS[bs as usize][f.cur.p.layout as usize];
     }
     assert!(tx_split[0] & !0x33 == 0);
@@ -1060,17 +1053,6 @@ fn decode_b(
     intra_edge_flags: EdgeFlags,
 ) -> Result<(), ()> {
     let seq_hdr = &***f.seq_hdr.as_ref().unwrap();
-    use std::fmt;
-
-    /// Helper struct for printing a number as a signed hexidecimal value.
-    struct SignAbs(i32);
-
-    impl fmt::Display for SignAbs {
-        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-            let sign = if self.0 < 0 { "-" } else { " " };
-            write!(f, "{}{:x}", sign, self.0.abs())
-        }
-    }
 
     let mut b_mem = Av1Block::default();
     let b = if t.frame_thread.pass != 0 {
@@ -1167,24 +1149,6 @@ fn decode_b(
                         t.warpmv.matrix[5] = two_d.matrix[3] as i32 + 0x10000;
                         rav1d_set_affine_mv2d(bw4, bh4, two_d.mv2d, &mut t.warpmv, t.b.x, t.b.y);
                         rav1d_get_shear_params(&mut t.warpmv);
-                        if debug_block_info!(f, t.b) {
-                            println!(
-                                "[ {} {} {}\n  {} {} {} ]\n\
-                            alpha={}, beta={}, gamma={}, deta={}, mv=y:{},x:{}",
-                                SignAbs(t.warpmv.matrix[0]),
-                                SignAbs(t.warpmv.matrix[1]),
-                                SignAbs(t.warpmv.matrix[2]),
-                                SignAbs(t.warpmv.matrix[3]),
-                                SignAbs(t.warpmv.matrix[4]),
-                                SignAbs(t.warpmv.matrix[5]),
-                                SignAbs(t.warpmv.alpha().into()),
-                                SignAbs(t.warpmv.beta().into()),
-                                SignAbs(t.warpmv.gamma().into()),
-                                SignAbs(t.warpmv.delta().into()),
-                                two_d.mv2d.y,
-                                two_d.mv2d.x,
-                            );
-                        }
                     }
                 }
 
@@ -1306,10 +1270,6 @@ fn decode_b(
                 b.seg_id = SegmentId::new(seg_id).unwrap_or_default(); // error?
             }
 
-            if debug_block_info!(f, t.b) {
-                println!("Post-segid[preskip;{}]: r={}", b.seg_id, ts_c.msac.rng);
-            }
-
             seg = Some(&frame_hdr.segmentation.seg_data.d[b.seg_id.get()]);
         }
     } else {
@@ -1328,9 +1288,6 @@ fn decode_b(
             &mut ts_c.msac,
             &mut ts_c.cdf.mi.skip_mode.0[smctx as usize],
         ) as u8;
-        if debug_block_info!(f, t.b) {
-            println!("Post-skipmode[{}]: r={}", b.skip_mode, ts_c.msac.rng);
-        }
     } else {
         b.skip_mode = 0;
     }
@@ -1342,9 +1299,6 @@ fn decode_b(
         let sctx = *ta.skip.index(bx4 as usize) + *t.l.skip.index(by4 as usize);
         b.skip =
             rav1d_msac_decode_bool_adapt(&mut ts_c.msac, &mut ts_c.cdf.m.skip[sctx as usize]) as u8;
-        if debug_block_info!(f, t.b) {
-            println!("Post-skip[{}]: r={}", b.skip, ts_c.msac.rng);
-        }
     }
 
     // segment_id
@@ -1396,10 +1350,6 @@ fn decode_b(
         }
 
         seg = Some(&frame_hdr.segmentation.seg_data.d[b.seg_id.get()]);
-
-        if debug_block_info!(f, t.b) {
-            println!("Post-segid[postskip;{}]: r={}", b.seg_id, ts_c.msac.rng);
-        }
     }
 
     // cdef index
@@ -1422,14 +1372,6 @@ fn decode_b(
             }
             if bw4 == 32 && bh4 == 32 {
                 cdef_idx[cur_idx + 3].set(v)
-            }
-
-            if debug_block_info!(f, t.b) {
-                println!(
-                    "Post-cdef_idx[{}]: r={}",
-                    cdef_idx[t.cur_sb_cdef_idx].get(),
-                    ts_c.msac.rng
-                );
             }
         }
     }
@@ -1466,12 +1408,6 @@ fn decode_b(
             }
             let last_qidx = clip(ts.last_qidx.get() as c_int + delta_q, 1, 255);
             ts.last_qidx.set(last_qidx);
-            if have_delta_q && debug_block_info!(f, t.b) {
-                println!(
-                    "Post-delta_q[{}->{}]: r={}",
-                    delta_q, last_qidx, ts_c.msac.rng
-                );
-            }
 
             if frame_hdr.delta.lf.present != 0 {
                 let n_lfs = if frame_hdr.delta.lf.multi != 0 {
@@ -1505,9 +1441,6 @@ fn decode_b(
                         delta_lf *= 1 << frame_hdr.delta.lf.res_log2;
                     }
                     last_delta_lf[i] = clip(last_delta_lf[i] as c_int + delta_lf, -63, 63);
-                    if have_delta_q && debug_block_info!(f, t.b) {
-                        println!("Post-delta_lf[{}:{}]: r={}", i, delta_lf, ts_c.msac.rng);
-                    }
                 }
                 ts.last_delta_lf.set(last_delta_lf);
             }
@@ -1545,16 +1478,10 @@ fn decode_b(
             let ictx = get_intra_ctx(&ta, &t.l, by4, bx4, have_top, have_left);
             let intra =
                 !rav1d_msac_decode_bool_adapt(&mut ts_c.msac, &mut ts_c.cdf.mi.intra[ictx.into()]);
-            if debug_block_info!(f, t.b) {
-                println!("Post-intra[{}]: r={}", intra, ts_c.msac.rng);
-            }
             intra
         }
     } else if frame_hdr.allow_intrabc {
         let intra = !rav1d_msac_decode_bool_adapt(&mut ts_c.msac, &mut ts_c.cdf.m.intrabc.0);
-        if debug_block_info!(f, t.b) {
-            println!("Post-intrabcflag[{}]: r={}", intra, ts_c.msac.rng);
-        }
         intra
     } else {
         true
@@ -1574,9 +1501,6 @@ fn decode_b(
             ymode_cdf,
             N_INTRA_PRED_MODES as u8 - 1,
         );
-        if debug_block_info!(f, t.b) {
-            println!("Post-ymode[{}]: r={}", y_mode, ts_c.msac.rng);
-        }
 
         // angle delta
         let y_angle = if b_dim[2] + b_dim[3] >= 2 && y_mode >= VERT_PRED && y_mode <= VERT_LEFT_PRED
@@ -1603,9 +1527,6 @@ fn decode_b(
                 uvmode_cdf,
                 (N_UV_INTRA_PRED_MODES as u8) - 1 - (!cfl_allowed as u8),
             );
-            if debug_block_info!(f, t.b) {
-                println!("Post-uvmode[{}]: r={}", uv_mode, ts_c.msac.rng);
-            }
 
             if uv_mode == CFL_PRED {
                 let sign =
@@ -1632,12 +1553,6 @@ fn decode_b(
                         cfl_alpha
                     }
                 });
-                if debug_block_info!(f, t.b) {
-                    println!(
-                        "Post-uvalphas[{}/{}]: r={}",
-                        cfl_alpha[0], cfl_alpha[1], ts_c.msac.rng,
-                    );
-                }
                 uv_angle = 0;
             } else if b_dim[2] + b_dim[3] >= 2 && uv_mode >= VERT_PRED && uv_mode <= VERT_LEFT_PRED
             {
@@ -1665,9 +1580,6 @@ fn decode_b(
                     &mut ts_c.msac,
                     &mut ts_c.cdf.m.pal_y[sz_ctx as usize][pal_ctx],
                 );
-                if debug_block_info!(f, t.b) {
-                    println!("Post-y_pal[{}]: r={}", use_y_pal, ts_c.msac.rng);
-                }
                 if use_y_pal {
                     pal_sz[0] = (bd_fn.read_pal_plane)(
                         t,
@@ -1687,9 +1599,6 @@ fn decode_b(
                     &mut ts_c.msac,
                     &mut ts_c.cdf.m.pal_uv[pal_ctx as usize],
                 );
-                if debug_block_info!(f, t.b) {
-                    println!("Post-uv_pal[{}]: r={}", use_uv_pal, ts_c.msac.rng);
-                }
                 if use_uv_pal {
                     // see aomedia bug 2183 for why we use luma coordinates
                     pal_sz[1] = (bd_fn.read_pal_uv)(t, f, ts_c, sz_ctx, bx4 as usize, by4 as usize);
@@ -1717,12 +1626,6 @@ fn decode_b(
                     &mut ts_c.cdf.m.filter_intra.0,
                     4,
                 ) as i8;
-            }
-            if debug_block_info!(f, t.b) {
-                println!(
-                    "Post-filterintramode[{}/{}]: r={}",
-                    y_mode, y_angle, ts_c.msac.rng,
-                );
             }
         }
         let y_mode = y_mode;
@@ -1755,9 +1658,6 @@ fn decode_b(
                 bw4,
                 bh4,
             );
-            if debug_block_info!(f, t.b) {
-                println!("Post-y-pal-indices: r={}", ts_c.msac.rng);
-            }
         }
 
         if has_chroma && pal_sz[1] != 0 {
@@ -1789,9 +1689,6 @@ fn decode_b(
                 cbw4,
                 cbh4,
             );
-            if debug_block_info!(f, t.b) {
-                println!("Post-uv-pal-indices: r={}", ts_c.msac.rng);
-            }
         }
 
         let frame_hdr = f.frame_hdr();
@@ -1814,9 +1711,6 @@ fn decode_b(
                     tx = t_dim.sub;
                     t_dim = &DAV1D_TXFM_DIMENSIONS[tx as usize];
                 }
-            }
-            if debug_block_info!(f, t.b) {
-                println!("Post-tx[{:?}]: r={}", tx, ts_c.msac.rng);
             }
             tx
         };
@@ -2026,24 +1920,10 @@ fn decode_b(
             return Err(());
         }
 
-        let prev_ref = r#ref;
         let r#ref = Mv {
             x: ((src_left - t.b.x * 4) * 8) as i16,
             y: ((src_top - t.b.y * 4) * 8) as i16,
         };
-
-        if debug_block_info!(f, t.b) {
-            println!(
-                "Post-dmv[{}/{},ref={}/{}|{}/{}]: r={}",
-                r#ref.y,
-                r#ref.x,
-                prev_ref.y,
-                prev_ref.x,
-                mvstack[0].mv.mv[0].y,
-                mvstack[0].mv.mv[0].x,
-                ts_c.msac.rng,
-            );
-        }
 
         let VarTx {
             uvtx,
@@ -2130,9 +2010,6 @@ fn decode_b(
             let ctx = get_comp_ctx(ta, &t.l, by4, bx4, have_top, have_left);
             let is_comp =
                 rav1d_msac_decode_bool_adapt(&mut ts_c.msac, &mut ts_c.cdf.mi.comp[ctx as usize]);
-            if debug_block_info!(f, t.b) {
-                println!("Post-compflag[{}]: r={}", is_comp, ts_c.msac.rng);
-            }
             is_comp
         } else {
             false
@@ -2186,12 +2063,6 @@ fn decode_b(
             fix_mv_precision(frame_hdr, &mut mv1d[0]);
             fix_mv_precision(frame_hdr, &mut mv1d[1]);
             let mv1d = mv1d;
-            if debug_block_info!(f, t.b) {
-                println!(
-                    "Post-skipmodeblock[mv=1:y={},x={},2:y={},x={},refs={}+{}",
-                    mv1d[0].y, mv1d[0].x, mv1d[1].y, mv1d[1].x, r#ref[0], r#ref[1],
-                );
-            }
 
             Inter {
                 nd: Av1BlockInter1d {
@@ -2277,9 +2148,6 @@ fn decode_b(
                     r#ref
                 }
             };
-            if debug_block_info!(f, t.b) {
-                println!("Post-refs[{}/{}]: r={}", r#ref[0], r#ref[1], ts_c.msac.rng,);
-            }
 
             let mut mvstack = [Default::default(); 8];
             let mut n_mvs = 0;
@@ -2303,12 +2171,6 @@ fn decode_b(
                 &mut ts_c.cdf.mi.comp_inter_mode[ctx as usize],
                 N_COMP_INTER_PRED_MODES as u8 - 1,
             );
-            if debug_block_info!(f, t.b) {
-                println!(
-                    "Post-compintermode[{},ctx={},n_mvs={}]: r={}",
-                    inter_mode, ctx, n_mvs, ts_c.msac.rng,
-                );
-            }
 
             let im = &DAV1D_COMP_INTER_PRED_MODES[inter_mode as usize];
             let mut drl_idx = DrlProximity::Nearest;
@@ -2332,12 +2194,6 @@ fn decode_b(
                             }
                         }
                     }
-                    if debug_block_info!(f, t.b) {
-                        println!(
-                            "Post-drlidx[{:?},n_mvs={}]: r={}",
-                            drl_idx, n_mvs, ts_c.msac.rng,
-                        );
-                    }
                 }
             } else if im[0] == NEARMV || im[1] == NEARMV {
                 drl_idx = DrlProximity::Nearer;
@@ -2359,12 +2215,6 @@ fn decode_b(
                                 drl_idx = DrlProximity::Nearish;
                             }
                         }
-                    }
-                    if debug_block_info!(f, t.b) {
-                        println!(
-                            "Post-drlidx[{:?},n_mvs={}]: r={}",
-                            drl_idx, n_mvs, ts_c.msac.rng,
-                        );
                     }
                 }
             }
@@ -2396,12 +2246,6 @@ fn decode_b(
                 }
                 _ => unreachable!(),
             });
-            if debug_block_info!(f, t.b) {
-                println!(
-                    "Post-residual_mv[1:y={},x={},2:y={},x={}]: r={}",
-                    mv1d[0].y, mv1d[0].x, mv1d[1].y, mv1d[1].x, ts_c.msac.rng,
-                );
-            }
 
             // jnt_comp vs. seg vs. wedge
             let is_segwedge;
@@ -2411,12 +2255,6 @@ fn decode_b(
                     &mut ts_c.msac,
                     &mut ts_c.cdf.mi.mask_comp[mask_ctx as usize],
                 );
-                if debug_block_info!(f, t.b) {
-                    println!(
-                        "Post-segwedge_vs_jntavg[{},ctx={}]: r={}",
-                        is_segwedge, mask_ctx, ts_c.msac.rng,
-                    );
-                }
             } else {
                 is_segwedge = false;
             }
@@ -2452,20 +2290,6 @@ fn decode_b(
                     } else {
                         CompInterType::WeightedAvg
                     };
-                    if debug_block_info!(f, t.b) {
-                        let a = ta;
-                        let l = &t.l;
-                        println!(
-                            "Post-jnt_comp[{},ctx={}[ac:{:?},ar:{},lc:{:?},lr:{}]]: r={}",
-                            comp_type == CompInterType::Avg,
-                            jnt_ctx,
-                            *a.comp_type.index(bx4 as usize),
-                            *a.r#ref[0].index(bx4 as usize),
-                            *l.comp_type.index(by4 as usize),
-                            *l.r#ref[0].index(by4 as usize),
-                            ts_c.msac.rng,
-                        );
-                    }
                 } else {
                     comp_type = CompInterType::Avg;
                 }
@@ -2494,15 +2318,6 @@ fn decode_b(
                 };
 
                 mask_sign = rav1d_msac_decode_bool_equi(&mut ts_c.msac);
-                if debug_block_info!(f, t.b) {
-                    println!(
-                        "Post-seg/wedge[{},wedge_idx={},sign={}]: r={}",
-                        comp_type == CompInterType::Wedge,
-                        wedge_idx,
-                        mask_sign,
-                        ts_c.msac.rng,
-                    );
-                }
             }
             let wedge_idx = wedge_idx;
 
@@ -2565,9 +2380,6 @@ fn decode_b(
                         ) as i8
                     }
                 };
-                if debug_block_info!(f, t.b) {
-                    println!("Post-ref[{}]: r={}", ref0, ts_c.msac.rng);
-                }
                 ref0
             };
             let r#ref = [ref0, -1];
@@ -2664,13 +2476,6 @@ fn decode_b(
                         fix_mv_precision(frame_hdr, &mut mv1d0);
                     }
                 }
-
-                if debug_block_info!(f, t.b) {
-                    println!(
-                        "Post-intermode[{},drl={:?},mv=y:{},x:{},n_mvs={}]: r={}",
-                        inter_mode, drl_idx, mv1d0.y, mv1d0.x, n_mvs, ts_c.msac.rng,
-                    );
-                }
             } else {
                 has_subpel_filter = true;
                 inter_mode = NEWMV;
@@ -2703,19 +2508,7 @@ fn decode_b(
                     mv1d0 = mvstack[0].mv.mv[0];
                     fix_mv_precision(frame_hdr, &mut mv1d0);
                 }
-                if debug_block_info!(f, t.b) {
-                    println!(
-                        "Post-intermode[{},drl={:?}]: r={}",
-                        inter_mode, drl_idx, ts_c.msac.rng,
-                    );
-                }
                 read_mv_residual(ts_c, &mut mv1d0, mv_prec());
-                if debug_block_info!(f, t.b) {
-                    println!(
-                        "Post-residualmv[mv=y:{},x:{}]: r={}",
-                        mv1d0.y, mv1d0.x, ts_c.msac.rng,
-                    );
-                }
             }
             let drl_idx = drl_idx;
             let mv1d0 = mv1d0;
@@ -2760,15 +2553,6 @@ fn decode_b(
                 interintra_type = None;
             }
             let wedge_idx = wedge_idx;
-            if debug_block_info!(f, t.b)
-                && seq_hdr.inter_intra != 0
-                && INTERINTRA_ALLOWED_MASK & (1 << bs as u8) != 0
-            {
-                println!(
-                    "Post-interintra[t={:?},m={:?},w={}]: r={}",
-                    interintra_type, interintra_mode, wedge_idx, ts_c.msac.rng,
-                );
-            }
 
             // motion variation
             let motion_mode;
@@ -2819,24 +2603,6 @@ fn decode_b(
                 if motion_mode == MotionMode::Warp {
                     has_subpel_filter = false;
                     t.warpmv = derive_warpmv(&f.rf.r, t, bw4, bh4, &mask, mv1d0, t.warpmv.clone());
-                    if debug_block_info!(f, t.b) {
-                        println!(
-                            "[ {} {} {}\n  {} {} {} ]\n\
-                            alpha={}, beta={}, gamma={}, deta={}, mv=y:{},x:{}",
-                            SignAbs(t.warpmv.matrix[0]),
-                            SignAbs(t.warpmv.matrix[1]),
-                            SignAbs(t.warpmv.matrix[2]),
-                            SignAbs(t.warpmv.matrix[3]),
-                            SignAbs(t.warpmv.matrix[4]),
-                            SignAbs(t.warpmv.matrix[5]),
-                            SignAbs(t.warpmv.alpha().into()),
-                            SignAbs(t.warpmv.beta().into()),
-                            SignAbs(t.warpmv.gamma().into()),
-                            SignAbs(t.warpmv.delta().into()),
-                            mv1d0.y,
-                            mv1d0.x,
-                        );
-                    }
                     if t.frame_thread.pass != 0 {
                         matrix = Some(if t.warpmv.r#type == Rav1dWarpedMotionType::Affine {
                             [
@@ -2856,13 +2622,6 @@ fn decode_b(
                             [i16::MIN, 0, 0, 0]
                         });
                     }
-                }
-
-                if debug_block_info!(f, t.b) {
-                    println!(
-                        "Post-motionmode[{:?}]: r={} [mask: 0x{:x}/0x{:x}]",
-                        motion_mode, ts_c.msac.rng, mask[0], mask[1],
-                    );
                 }
             } else {
                 motion_mode = MotionMode::Translation;
@@ -2906,32 +2665,14 @@ fn decode_b(
                 .unwrap();
                 if seq_hdr.dual_filter != 0 {
                     let ctx2 = get_filter_ctx(ta, &t.l, comp, true, r#ref[0], by4, bx4);
-                    if debug_block_info!(f, t.b) {
-                        println!(
-                            "Post-subpel_filter1[{:?},ctx={}]: r={}",
-                            filter0, ctx1, ts_c.msac.rng,
-                        );
-                    }
                     let filter1 = Rav1dFilterMode::from_repr(rav1d_msac_decode_symbol_adapt4(
                         &mut ts_c.msac,
                         &mut ts_c.cdf.mi.filter.0[1][ctx2 as usize],
                         Rav1dFilterMode::N_SWITCHABLE_FILTERS as u8 - 1,
                     ) as usize)
                     .unwrap();
-                    if debug_block_info!(f, t.b) {
-                        println!(
-                            "Post-subpel_filter2[{:?},ctx={}]: r={}",
-                            filter1, ctx2, ts_c.msac.rng,
-                        );
-                    }
                     [filter0, filter1]
                 } else {
-                    if debug_block_info!(f, t.b) {
-                        println!(
-                            "Post-subpel_filter[{:?},ctx={}]: r={}",
-                            filter0, ctx1, ts_c.msac.rng
-                        );
-                    }
                     [filter0; 2]
                 }
             } else {
@@ -3414,12 +3155,6 @@ fn decode_sb(
             {
                 return Err(());
             }
-            if debug_block_info!(f, t.b) {
-                println!(
-                    "poc={},y={},x={},bl={:?},ctx={},bp={:?}: r={}",
-                    frame_hdr.frame_offset, t.b.y, t.b.x, bl, ctx, bp, ts_c.msac.rng,
-                );
-            }
         } else {
             let b = f
                 .frame_thread
@@ -3578,22 +3313,6 @@ fn decode_sb(
         if let Some((ctx, ts_c)) = ctx {
             let pc = &mut ts_c.cdf.m.partition[bl as usize][ctx as usize];
             is_split = rav1d_msac_decode_bool(&mut ts_c.msac, gather_top_partition_prob(pc, bl));
-            if debug_block_info!(f, t.b) {
-                println!(
-                    "poc={},y={},x={},bl={:?},ctx={},bp={:?}: r={}",
-                    frame_hdr.frame_offset,
-                    t.b.y,
-                    t.b.x,
-                    bl,
-                    ctx,
-                    if is_split {
-                        BlockPartition::Split
-                    } else {
-                        BlockPartition::H
-                    },
-                    ts_c.msac.rng,
-                );
-            }
         } else {
             let b = &f
                 .frame_thread
@@ -3635,22 +3354,6 @@ fn decode_sb(
             is_split = rav1d_msac_decode_bool(&mut ts_c.msac, gather_left_partition_prob(pc, bl));
             if f.cur.p.layout == Rav1dPixelLayout::I422 && !is_split {
                 return Err(());
-            }
-            if debug_block_info!(f, t.b) {
-                println!(
-                    "poc={},y={},x={},bl={:?},ctx={},bp={:?}: r={}",
-                    frame_hdr.frame_offset,
-                    t.b.y,
-                    t.b.x,
-                    bl,
-                    ctx,
-                    if is_split {
-                        BlockPartition::Split
-                    } else {
-                        BlockPartition::V
-                    },
-                    ts_c.msac.rng,
-                );
             }
         } else {
             let b = &f
@@ -3878,7 +3581,6 @@ fn read_restoration_info(
     lr: &mut Av1RestorationUnit,
     p: usize,
     frame_type: Rav1dRestorationType,
-    debug_block_info: bool,
 ) {
     let ts_c = &mut *ts.context.try_lock().unwrap();
     let lr_ref = ts.lr_ref.try_read().unwrap()[p];
@@ -3943,19 +3645,6 @@ fn read_restoration_info(
             lr.filter_h[2] = msac_decode_lr_subexp(ts_c, lr_ref.filter_h[2], 3, 17);
             lr.sgr_weights = lr_ref.sgr_weights;
             ts.lr_ref.try_write().unwrap()[p] = *lr;
-            if debug_block_info {
-                println!(
-                    "Post-lr_wiener[pl={},v[{},{},{}],h[{},{},{}]]: r={}",
-                    p,
-                    lr.filter_v[0],
-                    lr.filter_v[1],
-                    lr.filter_v[2],
-                    lr.filter_h[0],
-                    lr.filter_h[1],
-                    lr.filter_h[2],
-                    ts_c.msac.rng,
-                );
-            }
         }
         Rav1dRestorationType::SgrProj(_) => {
             let sgr_idx =
@@ -3975,12 +3664,6 @@ fn read_restoration_info(
             lr.filter_v = lr_ref.filter_v;
             lr.filter_h = lr_ref.filter_h;
             ts.lr_ref.try_write().unwrap()[p] = *lr;
-            if debug_block_info {
-                println!(
-                    "Post-lr_sgrproj[pl={},idx={},w[{},{}]]: r={}",
-                    p, sgr_idx, lr.sgr_weights[0], lr.sgr_weights[1], ts_c.msac.rng,
-                );
-            }
         }
         _ => {}
     }
@@ -4155,7 +3838,7 @@ pub(crate) fn rav1d_decode_tile_sbrow(
                         .try_write()
                         .unwrap();
 
-                    read_restoration_info(ts, &mut lr, p, frame_type, debug_block_info!(f, t.b));
+                    read_restoration_info(ts, &mut lr, p, frame_type);
                 }
             } else {
                 let x = 4 * t.b.x >> ss_hor;
@@ -4174,7 +3857,7 @@ pub(crate) fn rav1d_decode_tile_sbrow(
                     .try_write()
                     .unwrap();
 
-                read_restoration_info(ts, &mut lr, p, frame_type, debug_block_info!(f, t.b));
+                read_restoration_info(ts, &mut lr, p, frame_type);
             }
         }
         decode_sb(
