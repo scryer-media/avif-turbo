@@ -364,6 +364,62 @@ fn whole_superblock_rows_are_the_same_on_threads() {
     }
 }
 
+/// Tiles that are tall enough are decoded in turns, on one thread or several.
+#[test]
+fn tiles_in_turns_give_the_same_rows() {
+    const HEIGHT: usize = 700;
+    for layout in [ChromaSampling::Cs420, ChromaSampling::Cs444] {
+        let tile = |id: u32| {
+            let coded = Coded {
+                width: 64,
+                height: HEIGHT,
+                depth: 10,
+                layout,
+                range: PixelRange::Full,
+                matrix: MatrixCoefficients::BT601,
+            };
+            let shift = 40 * id as usize;
+            // Some of them take longer than others.
+            let scale = 1 + id as usize % 2 * 7;
+            let av1 = coded.encode_at(90, |x, y| busy((x + shift) * scale % 200, y / scale, 10));
+            Item::av1(id, &av1, 64, HEIGHT as u32)
+        };
+        // The second row has one still in it, and the first one twice.
+        let shown = [2, 3, 2, 4, 5, 6, 3, 3, 3, 3, 3, 3];
+        let file = TestFile {
+            items: vec![
+                Item::new(1, GRID, &grid(2, 6, 371, 1111)).with(ispe(371, 1111), false),
+                tile(2),
+                tile(3),
+                tile(4),
+                tile(5),
+                tile(6),
+            ],
+            references: Vec::new(),
+        }
+        .refer(DIMG, 1, &shown)
+        .build();
+        let picture = decode(&file, u64::MAX).unwrap();
+        let expected = planes_joined(&picture);
+        for threads in [1, 2, 3, 4, 8] {
+            let still = read(&file, u64::MAX).unwrap().with_threads(threads);
+            for round in 0..5 {
+                let case = format!("{layout:?}, {threads} threads, round {round}");
+                assert!(rows_joined(&still, &case) == expected, "{case}");
+            }
+            for last in [1, 3, 11, 12, 18] {
+                let mut calls = 0;
+                let result = still.decode_rows(|_| {
+                    calls += 1;
+                    if calls == last { Err(Stop(9)) } else { Ok(()) }
+                });
+                assert_eq!(result, Err(DecodeError::Stopped(Stop(9))));
+                assert_eq!(calls, last);
+            }
+        }
+    }
+}
+
 /// The caller's reason comes back, and it is not asked again.
 #[test]
 fn the_caller_can_stop_at_any_rows() {

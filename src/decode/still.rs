@@ -4,7 +4,7 @@
 
 use std::ops::Range;
 
-use rav1d::Rows;
+use rav1d::{Rav1dError, RowDecoder, Rows, Scratch};
 
 use super::{
     AlphaOutput, CodedRows, Layer, Picture, adjustment, av1_failed, bands, check, check_planes,
@@ -236,8 +236,10 @@ impl Still<'_> {
     /// one call to the next. It is mostly one superblock row, 64 or 128 rows
     /// of luma. A picture coded with intra block copy is
     /// decoded in full first, and its rows then come at once. Of a grid
-    /// with tiles side by side, one row of tiles is held at a time. `take`
-    /// need not tell these apart.
+    /// with tiles side by side, the tiles of a row are decoded in turns, a
+    /// few rows of each, or if that takes no less memory one after the other,
+    /// and then a row of them is held at a time. `take` need not tell these
+    /// apart.
     ///
     /// ```
     /// use dav1fe::{Channel, DecodeError, EncodeOptions, Samples, Stop, encode_rgba8, read};
@@ -360,12 +362,13 @@ fn each_row(
     let mut cells: Vec<usize> = (0..image.cells.len()).collect();
     cells.sort_by_key(|&cell| image.cells[cell]);
     let mut cells = cells.as_slice();
+    let mut streams = Streams::new(image, threads);
     for (index, still) in image.coded.iter().enumerate() {
         let (tile_width, tile_height) = (still.width as usize, still.height as usize);
         let count = cells.partition_point(|&cell| image.cells[cell] == index);
         let (showing, others) = cells.split_at(count);
         cells = others;
-        stream(still, threads, |rows| {
+        streams.decode(still, |rows| {
             let planes = Planes::of_rows(rows)?;
             check_planes(&planes, rows.bit_depth(), header)?;
             let first = rows.rows().start as usize;
@@ -390,16 +393,58 @@ fn each_row(
     Ok(())
 }
 
-/// Decodes one still and calls `give` with its rows from the top down, until
-/// that fails.
-pub(super) fn stream(
-    still: &CodedImage<'_>,
+/// Decodes the stills of an image one after the other.
+pub(super) struct Streams {
     threads: u16,
-    mut give: impl FnMut(&Rows<'_>) -> Result<(), DecodeError>,
-) -> Result<(), DecodeError> {
-    let data = still.data.joined()?;
+    /// There is more than one still.
+    many: bool,
+    /// What one thread needs for a still, kept for the next one.
+    scratch: Option<Scratch>,
+}
+
+impl Streams {
+    pub(super) fn new(image: &Image<'_>, threads: u16) -> Self {
+        Self {
+            threads,
+            many: image.coded.len() > 1,
+            scratch: None,
+        }
+    }
+
+    /// Decodes one still and calls `give` with its rows from the top down,
+    /// until that fails.
+    pub(super) fn decode(
+        &mut self,
+        still: &CodedImage<'_>,
+        mut give: impl FnMut(&Rows<'_>) -> Result<(), DecodeError>,
+    ) -> Result<(), DecodeError> {
+        let data = still.data.joined()?;
+        let settings = settings_for(still, self.threads)?;
+        if self.threads > 1 || !self.many {
+            return rows_of(still, &mut give, |sink| {
+                rav1d::decode_rows(&data, &settings, sink)
+            });
+        }
+        let scratch = match &mut self.scratch {
+            Some(scratch) => scratch,
+            None => self.scratch.insert(Scratch::new().map_err(av1_failed)?),
+        };
+        let mut decoder = RowDecoder::new(&data, &settings).map_err(av1_failed)?;
+        rows_of(still, &mut give, |sink| {
+            while decoder.step(scratch, sink)? {}
+            Ok(())
+        })
+    }
+}
+
+/// Has `decode` give rows of `still` to `give`, until that fails.
+pub(super) fn rows_of<T>(
+    still: &CodedImage<'_>,
+    give: &mut dyn FnMut(&Rows<'_>) -> Result<(), DecodeError>,
+    decode: impl FnOnce(&mut dyn FnMut(&Rows<'_>) -> bool) -> Result<T, Rav1dError>,
+) -> Result<T, DecodeError> {
     let mut refused = None;
-    let result = rav1d::decode_rows(&data, &settings_for(still, threads)?, &mut |rows| {
+    let result = decode(&mut |rows| {
         refused = if (rows.width(), rows.height()) == (still.width, still.height) {
             give(rows).err()
         } else {
