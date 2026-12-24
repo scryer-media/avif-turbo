@@ -1084,8 +1084,7 @@ fn sse_v_edge<T: Pixel>(
   let tx_edge = (bo.0.x >> xdec) & (txsize.width_mi() - 1) == 0;
   if tx_edge {
     let prev_block = deblock_left(blocks, bo, rec_plane);
-    let filter_size =
-      deblock_size(block, prev_block, rec_plane, pli, true);
+    let filter_size = deblock_size(block, prev_block, rec_plane, pli, true);
     let po = bo.plane_offset(rec_plane.plane_cfg); // rec and src have identical subsampling
     let rec_region = rec_plane.subregion(Area::Rect {
       x: po.x - (filter_size >> 1) as isize,
@@ -1174,8 +1173,7 @@ fn sse_h_edge<T: Pixel>(
   let tx_edge = (bo.0.y >> ydec) & (txsize.height_mi() - 1) == 0;
   if tx_edge {
     let prev_block = deblock_up(blocks, bo, rec_plane);
-    let filter_size =
-      deblock_size(block, prev_block, rec_plane, pli, true);
+    let filter_size = deblock_size(block, prev_block, rec_plane, pli, true);
     let po = bo.plane_offset(rec_plane.plane_cfg); // rec and src have identical subsampling
     let rec_region = rec_plane.subregion(Area::Rect {
       x: po.x,
@@ -1541,15 +1539,9 @@ pub fn deblock_filter_optimize<T: Pixel, U: Pixel>(
     let q = ac_q(fi.base_q_idx, 0, fi.sequence.bit_depth).get() as i32;
     let level = clamp(
       match fi.sequence.bit_depth {
-        8 => {
-          (q * 17563 - 421_574 + (1 << 18 >> 1)) >> 18
-        }
-        10 => {
-          ((q * 20723 + 4_060_632 + (1 << 20 >> 1)) >> 20) - 4
-        }
-        12 => {
-          ((q * 20723 + 16_242_526 + (1 << 22 >> 1)) >> 22) - 4
-        }
+        8 => (q * 17563 - 421_574 + (1 << 18 >> 1)) >> 18,
+        10 => ((q * 20723 + 4_060_632 + (1 << 20 >> 1)) >> 20) - 4,
+        12 => ((q * 20723 + 16_242_526 + (1 << 22 >> 1)) >> 22) - 4,
         _ => unreachable!(),
       },
       0,

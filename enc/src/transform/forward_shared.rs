@@ -140,13 +140,7 @@ impl Txfm2DFlipCfg {
       FWD_TXFM_SHIFT_LS[tx_size as usize][(bd - 8) / 2]
     };
 
-    Txfm2DFlipCfg {
-      ud_flip,
-      lr_flip,
-      shift,
-      txfm_type_col,
-      txfm_type_row,
-    }
+    Txfm2DFlipCfg { ud_flip, lr_flip, shift, txfm_type_col, txfm_type_row }
   }
 
   /// Determine the flip config, returning `(ud_flip, lr_flip)`

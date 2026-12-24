@@ -61,9 +61,7 @@ pub static TEMPORAL_DELIMITER: [u8; 2] = [0x12, 0x00];
 pub const IMPORTANCE_BLOCK_SIZE: usize =
   1 << (IMPORTANCE_BLOCK_TO_BLOCK_SHIFT + BLOCK_TO_PLANE_SHIFT);
 
-#[derive(
-  ArgEnum, Copy, Clone, Debug, PartialEq, Eq, Default,
-)]
+#[derive(ArgEnum, Copy, Clone, Debug, PartialEq, Eq, Default)]
 #[repr(C)]
 pub enum Tune {
   Psnr,
@@ -945,9 +943,9 @@ pub fn encode_block_pre_cdef<T: Pixel, W: Writer>(
 pub fn encode_block_post_cdef<T: Pixel, W: Writer>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
   cw: &mut ContextWriter, w: &mut W, luma_mode: PredictionMode,
-  chroma_mode: PredictionMode, angle_delta: AngleDelta,
-  bsize: BlockSize, tile_bo: TileBlockOffset, skip: bool, cfl: CFLParams,
-  tx_size: TxSize, tx_type: TxType, rdo_type: RDOType, need_recon_pixel: bool,
+  chroma_mode: PredictionMode, angle_delta: AngleDelta, bsize: BlockSize,
+  tile_bo: TileBlockOffset, skip: bool, cfl: CFLParams, tx_size: TxSize,
+  tx_type: TxType, rdo_type: RDOType, need_recon_pixel: bool,
   enc_stats: Option<&mut EncoderStats>,
 ) -> (bool, ScaledDistortion) {
   let PlaneConfig { xdec, ydec, .. } = ts.input.planes[1].cfg;
@@ -1088,13 +1086,7 @@ pub fn write_tx_blocks<T: Pixel, W: Writer>(
   let do_chroma =
     has_chroma(tile_bo, bsize, xdec, ydec, fi.sequence.chroma_sampling);
 
-  ts.qc.update(
-    qidx,
-    tx_size,
-    fi.sequence.bit_depth,
-    fi.dc_delta_q[0],
-    0,
-  );
+  ts.qc.update(qidx, tx_size, fi.sequence.bit_depth, fi.dc_delta_q[0], 0);
 
   for by in 0..bh {
     for bx in 0..bw {
@@ -1313,8 +1305,7 @@ fn encode_partition_bottomup<T: Pixel, W: Writer>(
   let must_split =
     is_square && (bsize > fi.partition_range.max || !has_cols || !has_rows);
 
-  let can_split =
-    (bsize > fi.partition_range.min && is_square) || must_split;
+  let can_split = (bsize > fi.partition_range.min && is_square) || must_split;
 
   assert!(bsize >= BlockSize::BLOCK_8X8 || !can_split);
 
@@ -1450,9 +1441,7 @@ fn encode_partition_bottomup<T: Pixel, W: Writer>(
 
         if cost != f64::MAX {
           rd_cost += cost;
-          if !must_split
-            && (rd_cost >= best_rd || rd_cost >= ref_rd_cost)
-          {
+          if !must_split && (rd_cost >= best_rd || rd_cost >= ref_rd_cost) {
             assert!(cost != f64::MAX);
             early_exit = true;
             break;
@@ -1556,8 +1545,7 @@ fn encode_partition_topdown<T: Pixel, W: Writer>(
   let must_split =
     is_square && (bsize > fi.partition_range.max || !has_cols || !has_rows);
 
-  let can_split =
-    (bsize > fi.partition_range.min && is_square) || must_split;
+  let can_split = (bsize > fi.partition_range.min && is_square) || must_split;
 
   let mut rdo_output =
     block_output.clone().unwrap_or_else(|| PartitionGroupParameters {
@@ -1883,15 +1871,7 @@ fn encode_tile_group<T: Pixel>(
       .into_par_iter()
       .map(|((mut ctx, cdf), queue)| {
         let mut w = WriterEncoder::new();
-        replay_tile(
-          fi,
-          &mut ctx.ts,
-          &mut ctx.tb,
-          cdf,
-          &queue,
-          &mut w,
-          false,
-        );
+        replay_tile(fi, &mut ctx.ts, &mut ctx.tb, cdf, &queue, &mut w, false);
         w.done()
       })
       .collect();
@@ -2064,8 +2044,8 @@ fn replay_tile<'a, T: Pixel, W: Writer + StorageBackend>(
 
 fn encode_tile<'a, T: Pixel, W: Writer + StorageBackend>(
   fi: &FrameInvariants<T>, ts: &'a mut TileStateMut<'_, T>,
-  fc: &'a mut CDFContext, blocks: &'a mut TileBlocksMut<'a>,
-  mut w: W, deferred: Option<&mut VecDeque<SBSQueueEntry>>,
+  fc: &'a mut CDFContext, blocks: &'a mut TileBlocksMut<'a>, mut w: W,
+  deferred: Option<&mut VecDeque<SBSQueueEntry>>,
 ) -> (W, EncoderStats) {
   // The tile's working buffers live only while it encodes, so tiles that
   // wait for a thread hold none.

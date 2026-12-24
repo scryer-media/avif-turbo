@@ -30,8 +30,4 @@ pub fn copy_from_raw_u8_10bit(c: &mut Criterion) {
   });
 }
 
-criterion_group!(
-  plane,
-  copy_from_raw_u8_8bit,
-  copy_from_raw_u8_10bit
-);
+criterion_group!(plane, copy_from_raw_u8_8bit, copy_from_raw_u8_10bit);

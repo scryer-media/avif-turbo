@@ -11,7 +11,6 @@ use crate::partition::BlockSize;
 use crate::predict::PREDICTION_MODES;
 use crate::transform::TX_TYPES;
 
-
 use std::ops::{Add, AddAssign};
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -318,15 +318,7 @@ impl Default for PartitionRange {
 }
 
 /// Prediction modes to search.
-#[derive(
-  Clone,
-  Copy,
-  Debug,
-  PartialOrd,
-  PartialEq,
-  Eq,
-  FromPrimitive,
-)]
+#[derive(Clone, Copy, Debug, PartialOrd, PartialEq, Eq, FromPrimitive)]
 pub enum SceneDetectionSpeed {
   /// Fastest scene detection using pixel-wise comparison
   Fast,
@@ -352,15 +344,7 @@ impl fmt::Display for SceneDetectionSpeed {
 }
 
 /// Prediction modes to search.
-#[derive(
-  Clone,
-  Copy,
-  Debug,
-  PartialOrd,
-  PartialEq,
-  Eq,
-  FromPrimitive,
-)]
+#[derive(Clone, Copy, Debug, PartialOrd, PartialEq, Eq, FromPrimitive)]
 #[cfg_attr(test, derive(Default))]
 pub enum PredictionModesSetting {
   /// Only simple prediction modes.
@@ -388,15 +372,7 @@ impl fmt::Display for PredictionModesSetting {
 }
 
 /// Search level for self guided restoration
-#[derive(
-  Clone,
-  Copy,
-  Debug,
-  PartialOrd,
-  PartialEq,
-  Eq,
-  FromPrimitive,
-)]
+#[derive(Clone, Copy, Debug, PartialOrd, PartialEq, Eq, FromPrimitive)]
 pub enum SGRComplexityLevel {
   /// Search all sgr parameters
   Full,
@@ -418,15 +394,7 @@ impl fmt::Display for SGRComplexityLevel {
 }
 
 /// Search level for segmentation
-#[derive(
-  Clone,
-  Copy,
-  Debug,
-  PartialOrd,
-  PartialEq,
-  Eq,
-  FromPrimitive,
-)]
+#[derive(Clone, Copy, Debug, PartialOrd, PartialEq, Eq, FromPrimitive)]
 pub enum SegmentationLevel {
   /// No segmentation is signalled.
   Disabled,

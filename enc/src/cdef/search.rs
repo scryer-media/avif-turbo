@@ -111,14 +111,7 @@ fn measure_block<T: Pixel>(
       );
       let error = |pli| {
         frame_loop_plane_error(
-          ZERO_SB,
-          1,
-          1,
-          fi,
-          &blocks,
-          &filtered,
-          &src,
-          pli,
+          ZERO_SB, 1, 1, fi, &blocks, &filtered, &src, pli,
         )
       };
       errors.y[strength] = error(0);

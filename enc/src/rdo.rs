@@ -629,8 +629,8 @@ pub fn rdo_tx_size_type<T: Pixel>(
   let mut best_tx_size = tx_size;
   let mut best_rd = f64::MAX;
 
-  let do_rdo_tx_size = fi.tx_mode_select
-    && fi.config.speed_settings.transform.rdo_tx_decision;
+  let do_rdo_tx_size =
+    fi.tx_mode_select && fi.config.speed_settings.transform.rdo_tx_decision;
   let rdo_tx_depth = if do_rdo_tx_size { 2 } else { 0 };
   let mut cw_checkpoint: Option<ContextWriterCheckpoint> = None;
 
@@ -1436,14 +1436,7 @@ pub fn rdo_partition_decision<T: Pixel, W: Writer>(
 
     let cost = match partition {
       PARTITION_NONE if bsize <= BlockSize::BLOCK_64X64 => {
-        Some(rdo_partition_none(
-          fi,
-          ts,
-          cw,
-          bsize,
-          tile_bo,
-          &mut child_modes,
-        ))
+        Some(rdo_partition_none(fi, ts, cw, bsize, tile_bo, &mut child_modes))
       }
       PARTITION_SPLIT | PARTITION_HORZ | PARTITION_VERT => {
         rdo_partition_simple(
@@ -1498,8 +1491,8 @@ fn rdo_loop_plane_error<T: Pixel>(
 
 pub(crate) fn frame_loop_plane_error<T: Pixel>(
   offset_sbo: TileSuperBlockOffset, sb_w: usize, sb_h: usize,
-  fi: &FrameInvariants<T>, blocks: &TileBlocks<'_>,
-  test: &Frame<T>, src: &Tile<'_, T>, pli: usize,
+  fi: &FrameInvariants<T>, blocks: &TileBlocks<'_>, test: &Frame<T>,
+  src: &Tile<'_, T>, pli: usize,
 ) -> u64 {
   let sb_w_blocks =
     if fi.sequence.use_128x128_superblock { 16 } else { 8 } * sb_w;
