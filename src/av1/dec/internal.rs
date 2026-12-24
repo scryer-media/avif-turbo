@@ -159,10 +159,18 @@ pub(crate) struct Rav1dTileGroup<'a> {
 
 pub type GrainLut<Entry> = [[Entry; GRAIN_WIDTH]; GRAIN_HEIGHT + 1];
 
+/// The fields are in this order, with bytes after them, for the x86 grain
+/// kernels: they load four bytes from one before the entry of `scaling` they
+/// want, so the entry is the high byte of a word. The first entry's load starts
+/// in `grain_lut` and the last entry's ends in `_after`. Left to choose, the
+/// compiler puts `scaling` first, and the load then starts before a boxed
+/// `GrainBD`, on a page that need not be there.
+#[repr(C)]
 pub struct GrainBD<BD: BitDepth> {
     pub grain_lut: Align16<[GrainLut<BD::Entry>; 3]>,
     // TODO(kkysen) can use `BD::SCALING_LEN` directly with `#![feature(generic_const_exprs)]` when stabilized
     pub scaling: Align64<[BD::Scaling; 3]>,
+    _after: [u8; 8],
 }
 
 // Implemented manually since we don't require `BD: Default`.
@@ -171,6 +179,7 @@ impl<BD: BitDepth> Default for GrainBD<BD> {
         Self {
             grain_lut: Default::default(),
             scaling: Default::default(),
+            _after: [0; 8],
         }
     }
 }

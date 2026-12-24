@@ -129,6 +129,10 @@ changes that lower its memory use on still pictures), under `src/av1/enc/`, and
   feature is gone. Where a pool cannot be started it codes on the calling
   thread.
 - The decoder checks the size a tile declares against the address space.
+- The decoder's film grain tables have a fixed order, with the scaling table
+  after the grain patterns and spare bytes after it. The x86 grain kernels
+  load a few bytes around the entry they want, which reached outside the
+  tables when they were allocated on their own.
 - `EncodeOptions::with_exif` leaves an empty payload out. ravif 0.13.0, whose
   `Encoder::with_exif` it stands in for, hands any payload it is given to its
   container writer, an empty one too. The container writer here is not

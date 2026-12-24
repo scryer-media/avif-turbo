@@ -76,7 +76,9 @@ fn generate_scaling<BD: BitDepth>(bd: BD, points: &[[u8; 2]]) -> BD::Scaling {
 /// The grain for a picture like `in`.
 fn prep_grain<BD: BitDepth>(dsp: &Rav1dFilmGrainDSPContext, r#in: &Rav1dPicture) -> GrainBD<BD> {
     let mut grain = GrainBD::<BD>::default();
-    let GrainBD { grain_lut, scaling } = &mut grain;
+    let GrainBD {
+        grain_lut, scaling, ..
+    } = &mut grain;
     let frame_hdr = &**r#in.frame_hdr.as_ref().unwrap();
     let data = &frame_hdr.film_grain;
     let bitdepth_max = (1 << r#in.p.bpc) - 1;
@@ -115,7 +117,9 @@ fn apply_grain_row<BD: BitDepth>(
     row: usize,
 ) {
     // Synthesize grain for the affected planes
-    let GrainBD { grain_lut, scaling } = grain;
+    let GrainBD {
+        grain_lut, scaling, ..
+    } = grain;
     let seq_hdr = &**out.seq_hdr.as_ref().unwrap();
     let frame_hdr = &**out.frame_hdr.as_ref().unwrap();
     let data = &frame_hdr.film_grain;
