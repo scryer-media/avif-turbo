@@ -4,6 +4,12 @@
 //! Every encoder's output is decoded with dav1d and turned back into RGB the
 //! same way, so a score is that of the encoder alone. None of this is part of
 //! a measurement.
+//!
+//! The scores of the program in libjxl 0.11.2 jump where the shorter side of
+//! an image falls under 113 samples, and again under 57: the same loss takes
+//! up to twice as much off at 112 samples as at 113, and an encoder that wins
+//! on one side of the jump can lose on the other. An image with such a side is
+//! therefore scored [`laid_out`] with mirrored copies of itself.
 
 use std::{
     env,
@@ -17,6 +23,9 @@ use std::{
 use crate::source::Input;
 
 pub const PROGRAM: &str = "ssimulacra2";
+
+/// The shortest side whose scores are like those of larger images.
+const SHORTEST_SIDE: u32 = 113;
 
 /// The program, and the directory its input files are written to.
 pub struct Scorer {
@@ -57,9 +66,10 @@ impl Scorer {
             scorer: self,
             width: input.width,
             height: input.height,
+            copies: copies(input.width, input.height),
             alpha: pixels.iter().any(|pixel| pixel[3] != 255),
         };
-        write_png(&self.source_file(), input, source.alpha)?;
+        source.write(&self.source_file(), input)?;
         Ok(source)
     }
 }
@@ -78,10 +88,25 @@ pub struct Source<'a> {
     scorer: &'a Scorer,
     width: u32,
     height: u32,
+    /// How often the image is repeated along each axis before it is scored.
+    copies: [u32; 2],
     alpha: bool,
 }
 
 impl Source<'_> {
+    /// The copies across and down of an image that is scored tiled.
+    pub fn tiled(&self) -> Option<[u32; 2]> {
+        (self.copies != [1; 2]).then_some(self.copies)
+    }
+
+    fn write(&self, path: &Path, image: &Input) -> Result<(), String> {
+        if self.tiled().is_some() {
+            write_png(path, &laid_out(image, self.copies), self.alpha)
+        } else {
+            write_png(path, image, self.alpha)
+        }
+    }
+
     /// 100 for the very same image, less the worse it looks; it can be
     /// negative.
     pub fn score(&self, decoded: &Input) -> Result<f64, String> {
@@ -89,7 +114,7 @@ impl Source<'_> {
             return Err("the encoded image has another size than the source".into());
         }
         let file = self.scorer.decoded_file();
-        write_png(&file, decoded, self.alpha)?;
+        self.write(&file, decoded)?;
         let program = &self.scorer.program;
         let output = Command::new(program)
             .arg(self.scorer.source_file())
@@ -107,6 +132,46 @@ impl Source<'_> {
             .ok()
             .filter(|score: &f64| score.is_finite())
             .ok_or_else(|| failed(program, &"printed no score"))
+    }
+}
+
+/// What is printed of an image that is scored tiled.
+pub fn tiled_note(file: &Path, [across, down]: [u32; 2]) -> String {
+    format!(
+        "scored as {across}x{down} mirrored copies: {}",
+        file.display()
+    )
+}
+
+/// How often an image is repeated along each axis for both sides to reach
+/// [`SHORTEST_SIDE`].
+fn copies(width: u32, height: u32) -> [u32; 2] {
+    [width, height].map(|side| SHORTEST_SIDE.div_ceil(side.max(1)))
+}
+
+/// The image so many times across and down, every other copy mirrored, so that
+/// it has no edge where two copies meet.
+fn laid_out(image: &Input, [across, down]: [u32; 2]) -> Input {
+    let row_bytes = image.width as usize * 4;
+    let rows: Vec<&[u8]> = image.bytes.chunks_exact(row_bytes).collect();
+    let mut bytes = Vec::with_capacity(image.bytes.len() * across as usize * down as usize);
+    for y in 0..down {
+        for i in 0..rows.len() {
+            let row = rows[if y % 2 == 0 { i } else { rows.len() - 1 - i }];
+            let (pixels, _) = row.as_chunks::<4>();
+            for x in 0..across {
+                if x % 2 == 0 {
+                    bytes.extend_from_slice(row);
+                } else {
+                    bytes.extend(pixels.iter().rev().flatten());
+                }
+            }
+        }
+    }
+    Input {
+        width: image.width * across,
+        height: image.height * down,
+        bytes,
     }
 }
 
@@ -244,6 +309,41 @@ mod tests {
         assert!((psnr(&source, &image(3)) - expected).abs() < 1e-9);
         let similarity = ssim(&source, &image(3));
         assert!(similarity < 1.0 && similarity > 0.99);
+    }
+
+    #[test]
+    fn repeats_images_with_a_short_side() {
+        for (width, height, expected) in [
+            (113, 113, [1, 1]),
+            (2000, 3000, [1, 1]),
+            (112, 168, [2, 1]),
+            (70, 105, [2, 2]),
+            (300, 40, [1, 3]),
+            (1, 1, [113, 113]),
+        ] {
+            assert_eq!(copies(width, height), expected, "{width}x{height}");
+        }
+    }
+
+    #[test]
+    fn mirrors_every_other_copy() {
+        let image = |width, height, gray: &[u8]| Input {
+            width,
+            height,
+            bytes: gray.iter().flat_map(|&g| [g, g + 100, 7, 255]).collect(),
+        };
+        let small = image(2, 2, &[1, 2, 3, 4]);
+        let expected = [
+            1, 2, 2, 1, 1, 2, //
+            3, 4, 4, 3, 3, 4, //
+            3, 4, 4, 3, 3, 4, //
+            1, 2, 2, 1, 1, 2,
+        ];
+        let tiled = laid_out(&small, [3, 2]);
+        let expected = image(6, 4, &expected);
+        assert_eq!((tiled.width, tiled.height), (6, 4));
+        assert_eq!(tiled.bytes, expected.bytes);
+        assert_eq!(laid_out(&small, [1, 1]).bytes, small.bytes);
     }
 
     #[test]

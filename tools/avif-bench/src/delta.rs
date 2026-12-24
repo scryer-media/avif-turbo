@@ -38,6 +38,8 @@ pub enum Error {
     FewCommonImages { common: usize, images: usize },
     /// The two runs have different images under one name.
     DifferentSize { image: String },
+    /// One run scored the image alone and the other as mirrored copies.
+    DifferentScoring { image: String },
     /// The curve has too few different points.
     FewPoints { image: String, points: usize },
     /// A size or a score no encoder can have.
@@ -60,6 +62,11 @@ impl fmt::Display for Error {
             Error::DifferentSize { image } => {
                 write!(f, "{image}: the image has another size in the other run")
             }
+            Error::DifferentScoring { image } => write!(
+                f,
+                "{image}: only one of the runs scored the image as mirrored copies, so their \
+                 scores do not compare"
+            ),
             Error::FewPoints { image, points } => write!(
                 f,
                 "{image}: a curve needs {MIN_POINTS} different points and has {points}"
@@ -96,6 +103,8 @@ pub struct ImageDelta {
     pub image: String,
     /// The lowest and highest score both runs reach.
     pub scores: [f64; 2],
+    /// It was scored as mirrored copies of itself.
+    pub tiled: bool,
     pub delta: Delta,
 }
 
@@ -139,10 +148,16 @@ fn print(first: &Document, second: &Document, comparison: &Comparison) {
     for ImageDelta {
         image,
         scores: [low, high],
+        tiled,
         delta,
     } in &comparison.images
     {
-        line(delta, &format!("{low:.2}-{high:.2}"), image);
+        let name = if *tiled {
+            format!("{image} (scored as mirrored copies)")
+        } else {
+            image.clone()
+        };
+        line(delta, &format!("{low:.2}-{high:.2}"), &name);
     }
     line(&comparison.overall, "", "all (geometric mean)");
     let sizes = comparison.images.iter().map(|image| image.delta.size);
@@ -186,12 +201,16 @@ pub fn compare(first: &[Curve], second: &[Curve]) -> Result<Comparison, Error> {
         if (one.width, one.height) != (other.width, other.height) {
             return Err(Error::DifferentSize { image: name.into() });
         }
+        if one.scored_tiled != other.scored_tiled {
+            return Err(Error::DifferentScoring { image: name.into() });
+        }
         let (scores, logs) = compare_curves(name, &one.points, &other.points)?;
         size += logs.size;
         cpu = cpu.zip(logs.cpu).map(|(sum, log)| sum + log);
         compared.push(ImageDelta {
             image: name.into(),
             scores,
+            tiled: one.scored_tiled.is_some(),
             delta: logs.ratio(1.0),
         });
     }
@@ -417,6 +436,7 @@ mod tests {
             file: file.into(),
             width: 1000,
             height: 1500,
+            scored_tiled: None,
             points: scores.iter().map(point).collect(),
         }
     }
@@ -527,6 +547,10 @@ mod tests {
         let mut small = one.clone();
         small[0].width = 500;
         assert_eq!(error(&small), Error::DifferentSize { image: image() });
+
+        let mut tiled = one.clone();
+        tiled[0].scored_tiled = Some([2, 1]);
+        assert_eq!(error(&tiled), Error::DifferentScoring { image: image() });
 
         // The last two points are the same.
         assert_eq!(

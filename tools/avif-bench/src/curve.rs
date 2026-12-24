@@ -205,6 +205,10 @@ pub struct Curve {
     pub file: String,
     pub width: u32,
     pub height: u32,
+    /// The mirrored copies across and down it was scored as, when it is too
+    /// small to be scored alone. Files of before that lack it.
+    #[serde(default)]
+    pub scored_tiled: Option<[u32; 2]>,
     pub points: Vec<Point>,
 }
 
@@ -332,6 +336,9 @@ fn sweep(
 ) -> Result<Curve, String> {
     let input = source::read(file, Operation::Encode)?;
     let source = scorer.source(&input)?;
+    if let Some(copies) = source.tiled() {
+        println!("{}", score::tiled_note(file, copies));
+    }
     let mut points = Vec::with_capacity(options.levels.len());
     for (&level, &tiles) in options.levels.iter().zip(tiles) {
         let request = Request {
@@ -367,6 +374,7 @@ fn sweep(
         file: file.display().to_string(),
         width: input.width,
         height: input.height,
+        scored_tiled: source.tiled(),
         points,
     })
 }
@@ -486,6 +494,7 @@ mod tests {
                 file: "x/a.jpg".into(),
                 width: 1,
                 height: 1,
+                scored_tiled: None,
                 points: vec![point(60, 60.0, [2, 2]), point(90, 90.0, [3, 3])],
             }],
         };

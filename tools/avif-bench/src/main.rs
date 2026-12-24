@@ -68,6 +68,10 @@
 //! whose score is closest to that of this repository's encoder. What the
 //! search and the scoring take is in none of the figures.
 //!
+//! An image with a side under 113 samples is scored as mirrored copies of
+//! itself, because the program does not score such images like larger ones; a
+//! line says so. `curve` scores the same way.
+//!
 //! # Curves
 //!
 //! A change to the encoder that alters what it writes moves both the size and
@@ -218,6 +222,9 @@ fn measure(
         child::verify(&input)?;
     }
     let source = scorer.map(|scorer| scorer.source(&input)).transpose()?;
+    if let Some(copies) = source.as_ref().and_then(score::Source::tiled) {
+        println!("{}", score::tiled_note(file, copies));
+    }
     let render = |encoded: Option<&Encoded>| -> Result<Rendered, String> {
         codec::render(encoded.ok_or("no encoded image")?).map_err(|error| error.to_string())
     };
