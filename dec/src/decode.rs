@@ -1808,16 +1808,15 @@ fn rav1d_decode_tile_sbrow(
 
 /// How many threads decode a frame of `sbh` superblock rows:
 /// at most one for each tile, one for the filters and one that gives rows away.
-fn n_frame_threads(c: &Rav1dContext, tiling: &Rav1dFrameHeaderTiling, sbh: c_int) -> usize {
-    let n_tiles = tiling.cols as usize * tiling.rows as usize;
+pub(crate) fn n_frame_threads(max_threads: u16, n_tiles: usize, sbh: c_int) -> usize {
     if n_tiles == 1 && sbh == 1 {
         return 1;
     }
-    cmp::min(c.n_threads.into(), n_tiles + 2)
+    cmp::min(max_threads.into(), n_tiles + 2)
 }
 
 /// The least superblock rows the planes need for several threads: see [`Schedule`].
-fn ring_len(tiling: &Rav1dFrameHeaderTiling) -> c_int {
+pub(crate) fn ring_len(tiling: &Rav1dFrameHeaderTiling) -> c_int {
     if tiling.cols == 1 && tiling.rows == 1 {
         return 4;
     }
@@ -2153,7 +2152,7 @@ impl ScheduleState {
 }
 
 /// The superblock rows of a tile.
-struct TileRows {
+pub(crate) struct TileRows {
     /// The first of them, and those that are still to be decoded.
     top: c_int,
     rows: Range<c_int>,
@@ -2568,7 +2567,7 @@ fn get_upscale_x0(in_w: c_int, out_w: c_int, step: c_int) -> c_int {
 }
 
 /// Whether the rows of a frame can be given away as they are finished.
-fn can_give_rows(frame_hdr: &Rav1dFrameHeader) -> bool {
+pub(crate) fn can_give_rows(frame_hdr: &Rav1dFrameHeader) -> bool {
     // Blocks are copied from anywhere above, so the planes hold the whole frame.
     !frame_hdr.allow_intrabc
 }
@@ -2578,6 +2577,7 @@ fn can_give_rows(frame_hdr: &Rav1dFrameHeader) -> bool {
 /// With a `sink` its rows go there instead when they can be given away one
 /// superblock row at a time, which [`Rav1dState::rows_given`] then says.
 /// With [`Rav1dState::stop_at_frame`] the frame is not decoded, but is left there.
+/// What this and [`rav1d_decode_frame_init`] allocate is counted in `memory.rs` too.
 pub fn rav1d_submit_frame(
     c: &Rav1dContext,
     state: &mut Rav1dState,
@@ -2589,6 +2589,10 @@ pub fn rav1d_submit_frame(
     };
     let seq_hdr = state.seq_hdr.clone().ok_or(Rav1dError::InvalidArgument)?;
     let frame_hdr = state.frame_hdr.take().ok_or(Rav1dError::InvalidArgument)?;
+    if state.stop_at_headers {
+        state.headers = Some((seq_hdr, frame_hdr));
+        return Ok(());
+    }
     f.seq_hdr = Some(seq_hdr.clone());
     f.frame_hdr = Some(frame_hdr.clone());
 
@@ -2603,7 +2607,8 @@ pub fn rav1d_submit_frame(
     f.sb_shift = 4 + seq_hdr.sb128 as c_int;
     f.sb_step = 16 << seq_hdr.sb128;
     f.sbh = f.bh + f.sb_step - 1 >> f.sb_shift;
-    f.n_threads = n_frame_threads(c, &frame_hdr.tiling, f.sbh);
+    let n_tiles = frame_hdr.tiling.cols as usize * frame_hdr.tiling.rows as usize;
+    f.n_threads = n_frame_threads(c.n_threads, n_tiles, f.sbh);
 
     // allocate frame
     f.gives_rows = (sink.is_some() || state.stop_at_frame) && can_give_rows(&frame_hdr);

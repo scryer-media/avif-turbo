@@ -181,6 +181,16 @@ pub enum DecodeError {
         /// What the caller allows.
         limits: DecodeLimits,
     },
+    /// Decoding the picture as the caller asked could take more memory than the
+    /// caller allows. Nothing was decoded. [`read`](crate::read) gives this when
+    /// it is so for every [`DecodeOutput`](crate::DecodeOutput).
+    TooMuchMemory {
+        /// The most bytes it could take: see
+        /// [`Still::memory_estimate`](crate::Still::memory_estimate).
+        estimate: u64,
+        /// What the caller allows.
+        limits: DecodeLimits,
+    },
     /// The AV1 data was not decoded.
     Av1(Av1Error),
     /// An allocation failed.
@@ -363,6 +373,13 @@ impl fmt::Display for DecodeError {
                     }
                 }
                 Ok(())
+            }
+            Self::TooMuchMemory { estimate, limits } => {
+                let most = limits.max_memory();
+                write!(
+                    f,
+                    "decoding the AVIF picture may take {estimate} bytes, over the limit of {most}"
+                )
             }
             Self::Av1(error) => write!(f, "AV1 data not decoded: {error}"),
             Self::OutOfMemory => f.write_str("out of memory while decoding AVIF"),

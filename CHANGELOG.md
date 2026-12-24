@@ -84,6 +84,8 @@ changes that lower its memory use on still pictures), under `enc/`, and
   loop filters, CDEF, loop restoration, super-resolution and film grain in the
   row schedule, and hands finished rows out (`rav1d::decode_rows`, `Rows`,
   `RowDecoder`). A free thread goes on with the tile furthest behind.
+- `rav1d::FrameMemory` works out from the headers of a picture how much memory
+  each way to decode it takes.
 - Decoder fixes: 10 and 12-bit intra block copy with subsampled chroma read
   two constants as full vectors on x86-64 without AVX2 and gave wrong chroma;
   a picture of 16 columns or fewer that asks for super-resolution was treated
@@ -176,6 +178,11 @@ changes that lower its memory use on still pictures), under `enc/`, and
 - `to_rgba` and `to_rgba16` on `Still` and `Picture` return the pixels in a
   buffer of their own. `layout` on both gives the chroma layout.
 - `Cicp::SRGB`, `Cicp::DISPLAY_P3`, `Cicp::BT2100_PQ` and `Cicp::BT2100_HLG`.
+- `DecodeLimits::with_max_memory` bounds the memory of a decode, and
+  `Still::memory_estimate` says how much one takes at most for each
+  `DecodeOutput`, on the threads that are set. Both go by an estimate made
+  from the headers. A decode over the limit is refused with
+  `DecodeError::TooMuchMemory`. There is no such limit by default.
 - An empty Exif payload is left out of the file, as an empty ICC profile and
   an empty XMP packet are. Files made with an empty Exif change: they had an
   Exif item with nothing but its four-byte offset. When a file is read, an

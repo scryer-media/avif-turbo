@@ -33,12 +33,21 @@ use crate::encode::MAX_PIXELS;
 /// three samples a pixel at 4:4:4, one and a half at 4:2:0, one more with
 /// alpha, each of one byte at 8 bits and else two. The converted picture takes
 /// four samples a pixel in the caller's buffer.
+///
+/// [`Self::with_max_memory`] bounds the memory itself. How much a decode takes
+/// depends on the threads and on what the picture is decoded to, so each
+/// function of [`Still`](crate::Still) that decodes holds its own
+/// [estimate](crate::Still::memory_estimate) to the limit, before anything is
+/// decoded, and gives
+/// [`DecodeError::TooMuchMemory`](crate::DecodeError::TooMuchMemory) when it is
+/// over. [`read`](crate::read) refuses only what is over it in every form.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[must_use]
 pub struct DecodeLimits {
     max_pixels: u64,
     max_width: u32,
     max_height: u32,
+    max_memory: u64,
 }
 
 impl DecodeLimits {
@@ -48,6 +57,7 @@ impl DecodeLimits {
             max_pixels,
             max_width: u32::MAX,
             max_height: u32::MAX,
+            max_memory: u64::MAX,
         }
     }
 
@@ -69,6 +79,31 @@ impl DecodeLimits {
         self
     }
 
+    /// Allows a decode to take at most `max_memory` bytes, by the estimate of
+    /// [`Still::memory_estimate`](crate::Still::memory_estimate), which says what
+    /// is counted.
+    ///
+    /// [`u64::MAX`], the default, is no limit, and nothing is estimated then.
+    ///
+    /// ```
+    /// use dav1fe::{AlphaOutput, DecodeError, DecodeLimits, EncodeOptions, encode_rgba8, read};
+    ///
+    /// let pixels = [90; 1024 * 1024 * 4];
+    /// let file = encode_rgba8(&pixels, 1024, 1024, &EncodeOptions::new(9, 80))?;
+    /// let still = read(&file, DecodeLimits::default().with_max_memory(3 << 20))?;
+    ///
+    /// // A few rows at a time fit, and a buffer for all of them does not.
+    /// let mut rgba = vec![0; still.rgba_len()];
+    /// still.write_rgba(&mut rgba, AlphaOutput::Straight)?;
+    /// let refused = still.to_rgba(AlphaOutput::Straight).err();
+    /// assert!(matches!(refused, Some(DecodeError::TooMuchMemory { .. })));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub const fn with_max_memory(mut self, max_memory: u64) -> Self {
+        self.max_memory = max_memory;
+        self
+    }
+
     /// The most pixels allowed.
     pub const fn max_pixels(&self) -> u64 {
         self.max_pixels
@@ -82,6 +117,11 @@ impl DecodeLimits {
     /// The most rows allowed.
     pub const fn max_height(&self) -> u32 {
         self.max_height
+    }
+
+    /// The most bytes a decode may take; [`u64::MAX`] when there is no limit.
+    pub const fn max_memory(&self) -> u64 {
+        self.max_memory
     }
 
     /// Whether a picture of this size is allowed. Its RGBA8 output must fit

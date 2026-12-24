@@ -9,7 +9,7 @@ use std::{
     thread,
 };
 
-use rav1d::{PlanarImageComponent, RowDecoder, Rows, Scratch};
+use rav1d::{FrameMemory, PlanarImageComponent, RowDecoder, Rows, Scratch};
 
 use super::{
     av1_failed, check_planes,
@@ -29,7 +29,7 @@ use crate::{
 /// side. An even number, so that they have whole rows of chroma. Tiles are
 /// finished to 8 rows above a superblock row, so with few rows at a time
 /// little more is held than they have in common.
-const HANDED_ROWS: u32 = 16;
+pub(super) const HANDED_ROWS: u32 = 16;
 
 /// Some rows of the colour or of the alpha of a picture, plane by plane, as
 /// the file stores them: before any [`Transform`](crate::Transform), and
@@ -313,42 +313,58 @@ fn in_turns<'d>(
     picture: &CodedRows<'_>,
     threads: usize,
 ) -> Result<Option<Vec<RowDecoder<'d>>>, DecodeError> {
+    let Some(Shown { still, .. }) = stills.first() else {
+        return Ok(None);
+    };
+    if !turns_pay(still, picture.format, picture.bit_depth)? {
+        return Ok(None);
+    }
+    for (Shown { still, .. }, data) in stills.iter().zip(data) {
+        let frame = FrameMemory::new(data, &settings_for(still, 1)?).map_err(av1_failed)?;
+        if !takes_turns(&frame, stills.len(), threads) {
+            return Ok(None);
+        }
+    }
+    let decoders = (stills.iter().zip(data)).map(|(Shown { still, .. }, data)| {
+        RowDecoder::new(data, &settings_for(still, 1)?).map_err(av1_failed)
+    });
+    decoders.collect::<Result<_, _>>().map(Some)
+}
+
+/// Whether stills like `still` side by side take less memory in turns than one
+/// after the other.
+pub(super) fn turns_pay(
+    still: &CodedImage<'_>,
+    format: Format,
+    bit_depth: u8,
+) -> Result<bool, DecodeError> {
     /// What a decoder holds besides its rows, and a good deal more.
     const DECODER: usize = 128 << 10;
     /// Rows that are held of each still: the decoder's own, and those that
     /// wait for the other stills.
     const ROWS: u32 = 256;
 
-    let Some(Shown { still, .. }) = stills.first() else {
-        return Ok(None);
-    };
-    let sample = if picture.bit_depth == 8 { 1 } else { 2 };
+    let sample = if bit_depth == 8 { 1 } else { 2 };
     let mut saved = 0;
-    for &channel in picture.format.channels {
+    for &channel in format.channels {
         let rows = still.height.saturating_sub(ROWS);
-        let (width, height) = (picture.format.layout)
+        let (width, height) = (format.layout)
             .plane_size(channel, still.width, rows)
             .ok_or(Av1Error::Planes)?;
         saved += width as usize * height as usize * sample;
     }
-    if saved < DECODER || threads > 1 && stills.len() == 1 {
-        return Ok(None);
-    }
-    let mut decoders = Vec::with_capacity(stills.len());
-    for (Shown { still, .. }, data) in stills.iter().zip(data) {
-        let decoder = RowDecoder::new(data, &settings_for(still, 1)?).map_err(av1_failed)?;
-        // More threads may find work in the tiles of one still.
-        if !decoder.gives_parts() || stills.len() < threads.min(decoder.n_tiles()) {
-            return Ok(None);
-        }
-        decoders.push(decoder);
-    }
-    Ok(Some(decoders))
+    Ok(saved >= DECODER)
+}
+
+/// Whether one of `stills` side by side can take turns with the others. More
+/// threads may find work in the tiles of one still.
+pub(super) fn takes_turns(frame: &FrameMemory, stills: usize, threads: usize) -> bool {
+    (threads == 1 || stills > 1) && frame.gives_parts() && stills >= threads.min(frame.n_tiles())
 }
 
 /// The stills of a row of a grid that are decoded in turns, a superblock row
 /// at a time, by one thread or by several.
-struct Turns<'t, 'd> {
+pub(super) struct Turns<'t, 'd> {
     stills: &'t [Shown<'t, 't>],
     header: &'t SequenceHeader,
     picture: &'t CodedRows<'t>,
@@ -390,7 +406,7 @@ impl Drop for StopOnPanic<'_, '_, '_> {
 impl<'t, 'd> Turns<'t, 'd> {
     /// How far a still may be ahead of the rows that were handed out, so that
     /// threads need not wait for the slowest one at each band.
-    const AHEAD: u32 = 64;
+    pub(super) const AHEAD: u32 = 64;
 
     fn new(
         stills: &'t [Shown<'t, 't>],

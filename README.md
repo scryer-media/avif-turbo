@@ -97,6 +97,9 @@ height, and a larger picture is refused before memory is taken for it. The
 default allows 100 million pixels. The number of items and boxes, and every
 offset and length, are checked against fixed limits and the bytes that are
 there. A damaged file gives a `DecodeError`.
+`DecodeLimits::with_max_memory` also bounds the memory of a decode, by an
+estimate made from the headers before anything is decoded.
+`Still::memory_estimate` gives that estimate for each form of output.
 
 See [SECURITY.md](SECURITY.md) for how to report a vulnerability.
 

@@ -76,7 +76,9 @@
 //! [`DecodeLimits`] bounds the size of the picture a file may ask for, and is
 //! held before memory is taken for it. What else a file declares is held to the
 //! bytes it has and to fixed limits ([`Limit`]). A file that breaks its format
-//! gives a [`DecodeError`].
+//! gives a [`DecodeError`]. [`DecodeLimits::with_max_memory`] also bounds the
+//! memory of a decode, by an estimate made from the headers.
+//! [`Still::memory_estimate`] gives that estimate for each form of output.
 //!
 //! # What is read
 //!
@@ -109,8 +111,8 @@ struct Readme;
 
 pub use container::{Cicp, Rotation, Transform};
 pub use decode::{
-    AlphaOutput, CodedPlane, CodedPlanes, CodedRows, DecodeLimits, Picture, PlaneRows, Still,
-    decode, read,
+    AlphaOutput, CodedPlane, CodedPlanes, CodedRows, DecodeLimits, DecodeOutput, Picture,
+    PlaneRows, Still, decode, read,
 };
 pub use encode::{
     EncodeOptions, InputPlane, InputPlaneRows, InputRows, MAX_DIMENSION, MAX_PIXELS, PlanarFormat,

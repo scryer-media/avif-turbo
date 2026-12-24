@@ -112,6 +112,11 @@ impl<'a> ItemData<'a> {
         self.copied().map(Cow::Owned)
     }
 
+    /// The bytes that [`Self::joined`] copies.
+    pub fn copy_len(&self) -> usize {
+        if self.pieces.len() == 1 { 0 } else { self.len }
+    }
+
     /// The item's bytes in a buffer of their own. `len` is at most the
     /// file's length.
     pub fn copied(&self) -> Result<Vec<u8>, DecodeError> {

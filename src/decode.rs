@@ -6,6 +6,7 @@
 mod bands;
 mod convert;
 mod limits;
+mod memory;
 mod planes;
 #[cfg(test)]
 mod reference_tests;
@@ -21,6 +22,7 @@ use rav1d::{Picture as Planar, Rav1dError, Settings};
 pub use self::{
     bands::{CodedRows, PlaneRows},
     limits::DecodeLimits,
+    memory::DecodeOutput,
     planes::{CodedPlane, CodedPlanes},
     still::{Still, read},
 };

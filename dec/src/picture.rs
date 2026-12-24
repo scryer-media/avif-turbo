@@ -42,7 +42,7 @@ impl Rav1dPictureParameters {
     ///
     /// Rows are a multiple of 128 pixels wide. `None` when a stride does not
     /// fit its type.
-    fn strides(&self) -> Option<[isize; 2]> {
+    pub(crate) fn strides(&self) -> Option<[isize; 2]> {
         // A stride that is a multiple of 1024 puts the pixels of a column in
         // few cache sets.
         let unaliased = |stride: isize| match stride & 1023 {
@@ -76,6 +76,25 @@ impl Rav1dPictureParameters {
         };
         let [y_stride, uv_stride] = strides.map(isize::unsigned_abs);
         Some([y_stride.checked_mul(rows)?, uv_stride.checked_mul(uv_h)?])
+    }
+
+    /// The bytes that planes of these sizes take in one buffer.
+    ///
+    /// `None` when they do not fit the address space.
+    fn buf_len([y_len, uv_len]: [usize; 2]) -> Option<usize> {
+        uv_len
+            .checked_mul(2)?
+            .checked_add(y_len)?
+            // SIMD code may read and write this much past the last row.
+            .checked_add(RAV1D_PICTURE_ALIGNMENT)
+    }
+
+    /// The bytes that [`Rav1dPicture::new`] takes for the samples of such a picture.
+    ///
+    /// `None` when they do not fit the address space.
+    pub fn memory(&self, held_rows: Option<usize>) -> Option<usize> {
+        let rows = held_rows.or_else(|| self.whole_rows())?;
+        Self::buf_len(self.pic_len(self.strides()?, rows)?)
     }
 }
 
@@ -329,12 +348,8 @@ pub struct Rav1dPictureData {
 impl Rav1dPictureData {
     fn new(p: &Rav1dPictureParameters, strides: [isize; 2], rows: usize) -> Rav1dResult<Self> {
         let [y_len, uv_len] = p.pic_len(strides, rows).ok_or(Rav1dError::OutOfMemory)?;
-        let len = uv_len
-            .checked_mul(2)
-            .and_then(|uv_len| uv_len.checked_add(y_len))
-            // SIMD code may read and write this much past the last row.
-            .and_then(|len| len.checked_add(RAV1D_PICTURE_ALIGNMENT))
-            .ok_or(Rav1dError::OutOfMemory)?;
+        let len = Rav1dPictureParameters::buf_len([y_len, uv_len]);
+        let len = len.ok_or(Rav1dError::OutOfMemory)?;
         let buf = PictureBuf::new(len)?;
         let component = |start: usize, len: usize, stride: isize| {
             assert!(start % RAV1D_PICTURE_ALIGNMENT == 0);
