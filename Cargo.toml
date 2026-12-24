@@ -11,7 +11,17 @@ readme = "README.md"
 keywords = ["avif", "av1", "image", "encoder", "decoder"]
 categories = ["multimedia::images", "multimedia::encoding", "encoding"]
 
-include = ["/src", "LICENSE", "LICENSE-BSD-3-Clause", "PATENTS", "README.md", "CHANGELOG.md", "CONTRIBUTORS.md"]
+# The licences of the encoder and of the decoder are in their folders in `src`.
+include = [
+    "/src",
+    "/build.rs",
+    "/LICENSE",
+    "/LICENSE-BSD-3-Clause",
+    "/PATENTS",
+    "/README.md",
+    "/CHANGELOG.md",
+    "/CONTRIBUTORS.md",
+]
 
 [workspace]
 members = ["tools/aom-oracle", "tools/avif-bench", "tools/dav1d-oracle", "xtask"]
