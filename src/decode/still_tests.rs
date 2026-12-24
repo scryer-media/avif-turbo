@@ -56,8 +56,8 @@ fn same_as_the_picture(file: &[u8], case: &str) {
     for alpha in [AlphaOutput::Straight, AlphaOutput::Premultiplied] {
         // Different before, so a pixel that neither writes shows.
         let (mut actual, mut expected) = (vec![1; still.rgba_len()], vec![2; still.rgba_len()]);
-        still.write_rgba(&mut actual, alpha).expect(case);
-        picture.write_rgba(&mut expected, alpha).expect(case);
+        still.write_rgba8(&mut actual, alpha).expect(case);
+        picture.write_rgba8(&mut expected, alpha).expect(case);
         assert!(actual == expected, "{case}, {alpha:?}");
         let (mut actual, mut expected) = (vec![1; still.rgba_len()], vec![2; still.rgba_len()]);
         still.write_rgba16(&mut actual, alpha).expect(case);
@@ -286,11 +286,11 @@ fn grids_are_the_same_on_threads() {
         let picture = decode(&file, u64::MAX).unwrap();
         for alpha in [AlphaOutput::Straight, AlphaOutput::Premultiplied] {
             let mut expected = vec![2; picture.rgba_len()];
-            picture.write_rgba(&mut expected, alpha).unwrap();
+            picture.write_rgba8(&mut expected, alpha).unwrap();
             for threads in [1, 2, 3, 4, 8] {
                 let still = read(&file, u64::MAX).unwrap().with_threads(threads);
                 let mut actual = vec![1; still.rgba_len()];
-                still.write_rgba(&mut actual, alpha).unwrap();
+                still.write_rgba8(&mut actual, alpha).unwrap();
                 assert!(actual == expected, "{name}, {alpha:?}, {threads} threads");
             }
         }
@@ -325,7 +325,7 @@ fn the_same_grids_are_refused_on_threads() {
             let still = read(&file, u64::MAX).unwrap().with_threads(threads);
             for _ in 0..5 {
                 let mut out = vec![0; still.rgba_len()];
-                let result = still.write_rgba(&mut out, AlphaOutput::Straight);
+                let result = still.write_rgba8(&mut out, AlphaOutput::Straight);
                 assert_eq!(result, Err(expected), "case {at}, {threads} threads");
             }
         }
@@ -360,7 +360,7 @@ fn the_same_files_are_refused() {
     let refused = |file: &[u8], max_pixels| {
         let expected = decode(file, max_pixels).expect_err("a bad file");
         let actual = match read(file, max_pixels) {
-            Ok(still) => still.write_rgba(&mut vec![0; still.rgba_len()], AlphaOutput::Straight),
+            Ok(still) => still.write_rgba8(&mut vec![0; still.rgba_len()], AlphaOutput::Straight),
             Err(error) => Err(error),
         };
         assert_eq!(actual, Err(expected));
@@ -546,7 +546,7 @@ fn a_buffer_of_the_wrong_length_is_refused() {
             expected: 16,
             actual,
         };
-        let result = still.write_rgba(&mut vec![0; actual], AlphaOutput::Straight);
+        let result = still.write_rgba8(&mut vec![0; actual], AlphaOutput::Straight);
         assert_eq!(result, Err(error));
     }
 }
@@ -588,7 +588,7 @@ fn threads_do_not_change_the_pixels() {
         let still = read(&file, u64::MAX).unwrap();
         let mut expected = vec![0; still.rgba_len()];
         still
-            .write_rgba(&mut expected, AlphaOutput::Straight)
+            .write_rgba8(&mut expected, AlphaOutput::Straight)
             .unwrap();
         let rows = rows_joined(&still, &name).unwrap();
         let mut still = still;
@@ -596,7 +596,7 @@ fn threads_do_not_change_the_pixels() {
             still = still.with_threads(threads);
             let mut actual = vec![1; still.rgba_len()];
             still
-                .write_rgba(&mut actual, AlphaOutput::Straight)
+                .write_rgba8(&mut actual, AlphaOutput::Straight)
                 .unwrap();
             assert!(actual == expected, "{name}, {threads} threads");
             let joined = rows_joined(&still, &name).unwrap();

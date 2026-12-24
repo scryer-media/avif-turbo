@@ -377,7 +377,7 @@ fn decode_stream(name: &str) -> Vec<u8> {
     }
     let mut pixels = vec![0; picture.rgba_len()];
     picture
-        .write_rgba(&mut pixels, AlphaOutput::Straight)
+        .write_rgba8(&mut pixels, AlphaOutput::Straight)
         .expect(name);
     pixels
 }

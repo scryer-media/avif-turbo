@@ -78,7 +78,7 @@ impl Picture {
     }
 
     /// Samples in the converted picture, four for each pixel: the bytes
-    /// [`Self::write_rgba`] fills and the `u16`s [`Self::write_rgba16`]
+    /// [`Self::write_rgba8`] fills and the `u16`s [`Self::write_rgba16`]
     /// fills.
     pub fn rgba_len(&self) -> usize {
         self.view.width * self.view.height * 4
@@ -112,7 +112,7 @@ impl Picture {
     }
 
     /// The colour description: the container's when it has one, else the AV1
-    /// data's. [`Self::write_rgba`] applies its matrix and range; primaries
+    /// data's. [`Self::write_rgba8`] applies its matrix and range; primaries
     /// and transfer are left to the caller.
     pub fn cicp(&self) -> Cicp {
         self.cicp
@@ -177,13 +177,13 @@ impl Picture {
     /// # Errors
     ///
     /// Refuses a buffer that is not [`Self::rgba_len`] bytes.
-    pub fn write_rgba(&self, out: &mut [u8], alpha: AlphaOutput) -> Result<(), DecodeError> {
+    pub fn write_rgba8(&self, out: &mut [u8], alpha: AlphaOutput) -> Result<(), DecodeError> {
         self.write(out, alpha)
     }
 
     /// Converts the picture into `out` as RGBA of 16-bit samples in native
     /// byte order, [`Self::rgba_len`] of them. Otherwise the same as
-    /// [`Self::write_rgba`].
+    /// [`Self::write_rgba8`].
     ///
     /// Red, green, blue and alpha are worked out at the bit depth the file
     /// stores them with, then widened to 16 bits by repeating their high bits
@@ -198,15 +198,15 @@ impl Picture {
         self.write(out, alpha)
     }
 
-    /// The picture as RGBA8, as [`Self::write_rgba`] writes it, in a buffer of
+    /// The picture as RGBA8, as [`Self::write_rgba8`] writes it, in a buffer of
     /// its own.
     ///
     /// # Errors
     ///
     /// [`DecodeError::OutOfMemory`] when there is no memory for the buffer.
-    pub fn to_rgba(&self, alpha: AlphaOutput) -> Result<Vec<u8>, DecodeError> {
+    pub fn to_rgba8(&self, alpha: AlphaOutput) -> Result<Vec<u8>, DecodeError> {
         let mut out = zeroed(self.rgba_len())?;
-        self.write_rgba(&mut out, alpha)?;
+        self.write_rgba8(&mut out, alpha)?;
         Ok(out)
     }
 
@@ -285,7 +285,7 @@ impl std::fmt::Debug for Picture {
 
 /// Reads and decodes an AVIF still, and keeps its planes.
 ///
-/// To get the pixels once, [`read`] and [`Still::write_rgba`] take less memory,
+/// To get the pixels once, [`read`] and [`Still::write_rgba8`] take less memory,
 /// and so does [`Still::decode_rows`] for the samples as they are stored.
 ///
 /// A file that declares a picture past `limits` is refused before anything is
@@ -298,7 +298,7 @@ impl std::fmt::Debug for Picture {
 /// let file = encode_rgba8(&[90; 40 * 30 * 4], 40, 30, &EncodeOptions::new(8, 80))?;
 /// let picture = decode(&file, DecodeLimits::default())?;
 /// assert_eq!((picture.width(), picture.height()), (40, 30));
-/// let rgba = picture.to_rgba(AlphaOutput::Straight)?;
+/// let rgba = picture.to_rgba8(AlphaOutput::Straight)?;
 /// assert_eq!(rgba.len(), 40 * 30 * 4);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```

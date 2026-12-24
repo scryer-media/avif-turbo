@@ -60,7 +60,7 @@ fn mean_error(expected: &[u8], actual: &[u8]) -> [f64; 4] {
 
 fn pixels(picture: &Picture, alpha: AlphaOutput) -> Vec<u8> {
     let mut out = vec![7; picture.rgba_len()];
-    picture.write_rgba(&mut out, alpha).expect("conversion");
+    picture.write_rgba8(&mut out, alpha).expect("conversion");
     out
 }
 
@@ -579,7 +579,7 @@ fn a_wrong_output_buffer_is_refused() {
     assert_eq!(picture.rgba_len(), 16);
     for actual in [0, 15, 17] {
         assert_eq!(
-            picture.write_rgba(&mut vec![0; actual], AlphaOutput::Straight),
+            picture.write_rgba8(&mut vec![0; actual], AlphaOutput::Straight),
             Err(DecodeError::BufferLength {
                 expected: 16,
                 actual

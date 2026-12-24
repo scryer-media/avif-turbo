@@ -27,7 +27,7 @@
 //! the instructions the least.
 //!
 //! Encoding is `dav1fe::encode_rgba8`: it takes 8-bit RGBA and ends with an
-//! AVIF file in memory. Decoding is `dav1fe::read` and `write_rgba`: it takes
+//! AVIF file in memory. Decoding is `dav1fe::read` and `write_rgba8`: it takes
 //! an AVIF file and ends with 8-bit RGBA in memory. "AV1 kB" is the AV1 data of
 //! the picture and its alpha; "file kB" is that and the container.
 //!

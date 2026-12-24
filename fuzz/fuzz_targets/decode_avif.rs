@@ -32,7 +32,7 @@ fuzz_target!(|file: &[u8]| {
         // The container is sound and the AV1 data is not.
         let mut rgba = vec![0; still.rgba_len()];
         still
-            .write_rgba(&mut rgba, AlphaOutput::Straight)
+            .write_rgba8(&mut rgba, AlphaOutput::Straight)
             .expect_err("decoding first failed");
         still
             .decode_rows(|_| Ok::<_, DecodeError>(()))
@@ -53,12 +53,12 @@ fn same_pixels(still: &Still<'_>, picture: &Picture) {
     let (mut direct, mut rgba) = (vec![1; still.rgba_len()], vec![2; picture.rgba_len()]);
     for alpha in [AlphaOutput::Straight, AlphaOutput::Premultiplied] {
         picture
-            .write_rgba(&mut rgba, alpha)
+            .write_rgba8(&mut rgba, alpha)
             .expect("the buffer has the size the picture asks for");
         let opaque = rgba.chunks_exact(4).all(|pixel| pixel[3] == 255);
         assert!(opaque || picture.has_alpha());
         still
-            .write_rgba(&mut direct, alpha)
+            .write_rgba8(&mut direct, alpha)
             .expect("the picture decodes");
         assert!(direct == rgba, "other pixels, {alpha:?}");
     }

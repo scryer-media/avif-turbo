@@ -45,7 +45,7 @@ use dav1fe::{AlphaOutput, DecodeLimits, read};
 # let file = dav1fe::encode_rgba8(&[9; 64 * 48 * 4], 64, 48, &dav1fe::EncodeOptions::new(9, 80))?;
 let still = read(&file, DecodeLimits::default())?;
 println!("{}x{}, {} bits", still.width(), still.height(), still.bit_depth());
-let rgba: Vec<u8> = still.to_rgba(AlphaOutput::Straight)?;
+let rgba: Vec<u8> = still.to_rgba8(AlphaOutput::Straight)?;
 # assert_eq!(rgba.len(), 64 * 48 * 4);
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
@@ -70,8 +70,8 @@ and options. They differ in how much of the picture is in memory at once.
 
 | To decode | Function |
 | --- | --- |
-| to a new RGBA buffer | `Still::to_rgba`, `Still::to_rgba16` |
-| into your own buffer | `Still::write_rgba`, `Still::write_rgba16` |
+| to a new RGBA buffer | `Still::to_rgba8`, `Still::to_rgba16` |
+| into your own buffer | `Still::write_rgba8`, `Still::write_rgba16` |
 | a few rows of planes at a time | `Still::decode_rows` |
 | to planes that stay in memory | `decode` or `Still::decode`, then `Picture::color_planes` and `Picture::alpha_plane` |
 

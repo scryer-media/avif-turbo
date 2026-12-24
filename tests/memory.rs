@@ -31,9 +31,9 @@ use random::Random;
 const SLACK: u64 = 1 << 20;
 const THREADS: [u16; 2] = [1, 4];
 const OUTPUTS: [DecodeOutput; 6] = [
-    DecodeOutput::WriteRgba,
+    DecodeOutput::WriteRgba8,
     DecodeOutput::WriteRgba16,
-    DecodeOutput::ToRgba,
+    DecodeOutput::ToRgba8,
     DecodeOutput::ToRgba16,
     DecodeOutput::Planes,
     DecodeOutput::Rows,
@@ -106,9 +106,9 @@ fn decode(still: Still<'_>, output: DecodeOutput) -> Result<(), DecodeError> {
     let len = still.rgba_len();
     let straight = AlphaOutput::Straight;
     match output {
-        DecodeOutput::WriteRgba => still.write_rgba(&mut vec![0; len], straight),
+        DecodeOutput::WriteRgba8 => still.write_rgba8(&mut vec![0; len], straight),
         DecodeOutput::WriteRgba16 => still.write_rgba16(&mut vec![0; len], straight),
-        DecodeOutput::ToRgba => still.to_rgba(straight).map(drop),
+        DecodeOutput::ToRgba8 => still.to_rgba8(straight).map(drop),
         DecodeOutput::ToRgba16 => still.to_rgba16(straight).map(drop),
         DecodeOutput::Planes => still.decode().map(drop),
         DecodeOutput::Rows => still.decode_rows(|_| Ok(())),
@@ -120,7 +120,7 @@ fn decode(still: Still<'_>, output: DecodeOutput) -> Result<(), DecodeError> {
 /// buffer that the caller brings.
 fn measure(still: Still<'_>, output: DecodeOutput) -> u64 {
     let buffer = match output {
-        DecodeOutput::WriteRgba => still.rgba_len(),
+        DecodeOutput::WriteRgba8 => still.rgba_len(),
         DecodeOutput::WriteRgba16 => still.rgba_len() * 2,
         _ => 0,
     };
@@ -315,7 +315,7 @@ fn a_refused_decode_takes_little_memory() {
     let still = read(&file, limits).unwrap();
     let before = USED.load(SeqCst);
     MOST.store(before, SeqCst);
-    let refused = still.to_rgba(AlphaOutput::Straight);
+    let refused = still.to_rgba8(AlphaOutput::Straight);
     assert!(matches!(refused, Err(DecodeError::TooMuchMemory { .. })));
     let taken = MOST.load(SeqCst) - before;
     assert!(taken < 64 << 10, "took {taken}");

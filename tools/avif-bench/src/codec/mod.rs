@@ -383,7 +383,7 @@ fn decode(file: &[u8], threads: u16) -> Result<Input, Error> {
         .with_threads(threads);
     let mut bytes = vec![0; picture.rgba_len()];
     picture
-        .write_rgba(&mut bytes, AlphaOutput::Straight)
+        .write_rgba8(&mut bytes, AlphaOutput::Straight)
         .map_err(Error::Decode)?;
     Ok(Input {
         width: picture.width(),

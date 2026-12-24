@@ -31,9 +31,9 @@ use crate::{
 /// An AVIF still whose container is read and checked, and whose pixels are
 /// not decoded yet.
 ///
-/// [`Self::write_rgba`] decodes and converts in one go. It holds only a few
+/// [`Self::write_rgba8`] decodes and converts in one go. It holds only a few
 /// rows of the picture at a time, where [`Self::decode`] followed by
-/// [`Picture::write_rgba`] holds all of its planes, and writes the same
+/// [`Picture::write_rgba8`] holds all of its planes, and writes the same
 /// pixels.
 ///
 /// It borrows the file and nothing else, keeps no state between calls, and is
@@ -66,7 +66,7 @@ pub struct Still<'a> {
 ///
 /// // Decoded straight into a buffer that the caller has.
 /// let mut rgba = vec![0; still.rgba_len()];
-/// still.with_threads(2).write_rgba(&mut rgba, AlphaOutput::Straight)?;
+/// still.with_threads(2).write_rgba8(&mut rgba, AlphaOutput::Straight)?;
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 ///
@@ -162,7 +162,7 @@ impl Still<'_> {
     /// let pixels = [90; 640 * 480 * 4];
     /// let file = encode_rgba8(&pixels, 640, 480, &EncodeOptions::new(9, 80))?;
     /// let still = read(&file, DecodeLimits::default())?;
-    /// let rows = still.memory_estimate(DecodeOutput::WriteRgba)?;
+    /// let rows = still.memory_estimate(DecodeOutput::WriteRgba8)?;
     /// let planes = still.memory_estimate(DecodeOutput::Planes)?;
     /// assert!(rows < planes);
     /// # Ok::<(), Box<dyn std::error::Error>>(())
@@ -190,7 +190,7 @@ impl Still<'_> {
             return Ok(());
         }
         let outputs = [
-            DecodeOutput::WriteRgba,
+            DecodeOutput::WriteRgba8,
             DecodeOutput::Planes,
             DecodeOutput::Rows,
         ];
@@ -221,7 +221,7 @@ impl Still<'_> {
     }
 
     /// Samples in the converted picture, four for each pixel: the bytes
-    /// [`Self::write_rgba`] fills and the `u16`s [`Self::write_rgba16`]
+    /// [`Self::write_rgba8`] fills and the `u16`s [`Self::write_rgba16`]
     /// fills.
     pub fn rgba_len(&self) -> usize {
         self.view.width * self.view.height * 4
@@ -311,14 +311,14 @@ impl Still<'_> {
     }
 
     /// Decodes the picture into `out` as RGBA8, [`Self::rgba_len`] bytes, the
-    /// same as [`Picture::write_rgba`] writes.
+    /// same as [`Picture::write_rgba8`] writes.
     ///
     /// # Errors
     ///
     /// Refuses a buffer that is not [`Self::rgba_len`] bytes, and what
     /// [`Self::decode`] refuses. Part of the picture may be in `out` then.
-    pub fn write_rgba(&self, out: &mut [u8], alpha: AlphaOutput) -> Result<(), DecodeError> {
-        self.write(out, alpha, Some(DecodeOutput::WriteRgba))
+    pub fn write_rgba8(&self, out: &mut [u8], alpha: AlphaOutput) -> Result<(), DecodeError> {
+        self.write(out, alpha, Some(DecodeOutput::WriteRgba8))
     }
 
     /// Decodes the picture into `out` as RGBA of 16-bit samples in native byte
@@ -333,15 +333,15 @@ impl Still<'_> {
         self.write(out, alpha, Some(DecodeOutput::WriteRgba16))
     }
 
-    /// Decodes the picture as RGBA8, as [`Self::write_rgba`] writes it, in a
+    /// Decodes the picture as RGBA8, as [`Self::write_rgba8`] writes it, in a
     /// buffer of its own.
     ///
     /// # Errors
     ///
     /// Refuses what [`Self::decode`] refuses, and gives
     /// [`DecodeError::OutOfMemory`] when there is no memory for the buffer.
-    pub fn to_rgba(&self, alpha: AlphaOutput) -> Result<Vec<u8>, DecodeError> {
-        self.check_memory(DecodeOutput::ToRgba)?;
+    pub fn to_rgba8(&self, alpha: AlphaOutput) -> Result<Vec<u8>, DecodeError> {
+        self.check_memory(DecodeOutput::ToRgba8)?;
         let mut out = zeroed(self.rgba_len())?;
         self.write::<u8>(&mut out, alpha, None)?;
         Ok(out)

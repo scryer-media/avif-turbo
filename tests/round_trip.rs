@@ -33,7 +33,7 @@ fn round_trip(rgba: &[u8], width: u32, height: u32, options: &EncodeOptions<'_>)
     assert_eq!(picture.bit_depth(), 8);
     let mut out = vec![0; picture.rgba_len()];
     picture
-        .write_rgba(&mut out, AlphaOutput::Straight)
+        .write_rgba8(&mut out, AlphaOutput::Straight)
         .expect("conversion");
     out
 }

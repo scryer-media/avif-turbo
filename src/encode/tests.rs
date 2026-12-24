@@ -81,7 +81,7 @@ fn decode(file: &[u8]) -> Decoded {
     let picture = crate::decode(file, u64::MAX).expect("the file decodes");
     let mut rgba = vec![0; picture.rgba_len()];
     picture
-        .write_rgba(&mut rgba, AlphaOutput::Straight)
+        .write_rgba8(&mut rgba, AlphaOutput::Straight)
         .expect("the picture converts");
     Decoded {
         width: picture.width(),

@@ -94,8 +94,8 @@ impl DecodeLimits {
     ///
     /// // A few rows at a time fit, and a buffer for all of them does not.
     /// let mut rgba = vec![0; still.rgba_len()];
-    /// still.write_rgba(&mut rgba, AlphaOutput::Straight)?;
-    /// let refused = still.to_rgba(AlphaOutput::Straight).err();
+    /// still.write_rgba8(&mut rgba, AlphaOutput::Straight)?;
+    /// let refused = still.to_rgba8(AlphaOutput::Straight).err();
     /// assert!(matches!(refused, Some(DecodeError::TooMuchMemory { .. })));
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
