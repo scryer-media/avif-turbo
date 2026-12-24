@@ -2030,6 +2030,7 @@ fn encode_tile<'a, T: Pixel, W: Writer + StorageBackend>(
   }
 
   ts.integral_buffer = IntegralImageBuffer::zeroed(0);
+  ts.lr_scratch = LrScratch::default();
   (w, deblock_levels)
 }
 
