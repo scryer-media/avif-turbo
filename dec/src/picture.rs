@@ -422,7 +422,9 @@ impl Rav1dPicture {
         self.with_samples(self.p.w, Some(held_rows))
     }
 
-    fn with_samples(&self, w: c_int, held_rows: Option<usize>) -> Rav1dResult<Self> {
+    /// A picture like this one but `w` pixels wide, with samples of its own: those of the
+    /// whole picture, or with `held_rows` of only so many rows of luma, an even number.
+    pub fn with_samples(&self, w: c_int, held_rows: Option<usize>) -> Rav1dResult<Self> {
         Self::new(
             w,
             self.p.h,

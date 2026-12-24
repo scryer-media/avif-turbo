@@ -201,8 +201,7 @@ pub(crate) type RowSink<'a> = dyn FnMut(&Rows<'_>) -> bool + 'a;
 /// On one thread the decoder keeps no more rows than it needs, so this takes
 /// much less memory than [`decode_picture`]. On several it keeps the rows of
 /// one or two rows of tiles, or the whole picture if that is no larger.
-/// Only a picture with intra block copy or super-resolution
-/// is held whole on any number of threads.
+/// Only a picture with intra block copy is held whole on any number of threads.
 /// Film grain is applied to the rows on their way to `sink`.
 /// `sink` is called on the calling thread.
 ///

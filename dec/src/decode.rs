@@ -2371,7 +2371,7 @@ fn give_rows(f: &Rav1dFrameData, sby: c_int, sink: &mut Option<&mut RowSink<'_>>
         f.cur.p.h
     };
     let top = 4 * sby * f.sb_step - f.plane_row(sby * f.sb_step, 0) as c_int;
-    if !sink(&Rows::new(&f.cur, start..end, top)) {
+    if !sink(&Rows::new(&f.sr_cur, start..end, top)) {
         return Err(Rav1dError::Stopped);
     }
     Ok(())
@@ -2443,7 +2443,7 @@ fn get_upscale_x0(in_w: c_int, out_w: c_int, step: c_int) -> c_int {
 /// Whether the rows of a frame can be given away as they are finished.
 fn can_give_rows(frame_hdr: &Rav1dFrameHeader) -> bool {
     // Blocks are copied from anywhere above, so the planes hold the whole frame.
-    !frame_hdr.allow_intrabc && frame_hdr.size.width[0] == frame_hdr.size.width[1]
+    !frame_hdr.allow_intrabc
 }
 
 /// Decodes the frame whose header and tiles are in `state` to [`Rav1dState::out`].
@@ -2503,7 +2503,7 @@ pub fn rav1d_submit_frame(
         state.mastering_display.clone(),
     )?;
     f.cur = if frame_hdr.size.width[0] != frame_hdr.size.width[1] {
-        f.sr_cur.new_like(frame_hdr.size.width[0])?
+        f.sr_cur.with_samples(frame_hdr.size.width[0], held_rows)?
     } else {
         f.sr_cur.clone()
     };
