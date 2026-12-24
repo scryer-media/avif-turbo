@@ -20,6 +20,8 @@ mod clean;
 mod planar;
 #[cfg(test)]
 mod planar_tests;
+#[cfg(test)]
+mod reconstruction_tests;
 mod still;
 #[cfg(test)]
 mod tests;
