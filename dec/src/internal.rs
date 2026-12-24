@@ -189,6 +189,8 @@ pub(crate) struct Rav1dState<'a> {
     pub in_0: Option<Data<'a>>,
     /// The decoded picture that the caller has not taken yet.
     pub out: Option<Rav1dPicture>,
+    /// The rows of [`Self::out`] were given away while it was decoded.
+    pub rows_given: bool,
 
     /// The layers of the first operating point. OBUs of others are skipped.
     pub operating_point_idc: c_uint,
@@ -318,6 +320,14 @@ pub(crate) struct Rav1dFrameData<'a> {
     pub frame_hdr: Option<Arc<Rav1dFrameHeader>>,
     // during block coding / reconstruction
     pub cur: Rav1dPicture,
+    /// The planes of [`Self::cur`] have room for one superblock row and the 8
+    /// rows of luma above it, which the filters still change. Finished rows are
+    /// given away before the next superblock row takes their place.
+    pub windowed: bool,
+    /// The row of the picture that is first in the luma plane of [`Self::cur`].
+    /// It is 0 unless [`Self::windowed`] is set, and negative for the first
+    /// superblock row, which has nothing above it.
+    pub top: c_int,
     // after super-resolution upscaling
     pub sr_cur: Rav1dPicture,
     /// The segment of each 4x4 block, when the frame has segmentation.
@@ -378,6 +388,13 @@ impl Rav1dFrameData<'_> {
         self.ipred_edge_off * pl + self.sb128w as usize * 128 * row
     }
 
+    /// The row in the planes of [`Self::cur`] where the 4x4 row `by` starts,
+    /// in luma or in a plane that is subsampled by `ss_ver`.
+    #[inline(always)]
+    pub fn plane_row(&self, by: c_int, ss_ver: c_int) -> isize {
+        (4 * (by >> ss_ver) - (self.top >> ss_ver)) as isize
+    }
+
     /// The row of [`Rav1dFrameContextLf::level`] for the 4x4 row `by` of luma,
     /// or of a chroma plane that is subsampled by `ss_ver`.
     pub fn level_row(&self, by: c_int, ss_ver: c_int) -> usize {
@@ -396,6 +413,12 @@ impl Rav1dFrameData<'_> {
     /// when [`Rav1dFrameContextLf::by_sbrow`] is set.
     pub fn begin_sbrow(&mut self, sby: c_int) {
         let by = sby << self.sb_shift;
+        if self.windowed {
+            if sby != 0 {
+                self.cur.move_rows_to_top(4 * self.sb_step as usize, 8);
+            }
+            self.top = 4 * by - 8;
+        }
         if by & 31 == 0 {
             // The masks collect bits, so they start from none.
             let start = self.mask_row(by >> 5) as usize;

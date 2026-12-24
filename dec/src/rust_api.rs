@@ -25,8 +25,10 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
+use std::ffi::c_int;
 use std::fmt;
 use std::fmt::{Debug, Formatter};
+use std::ops::Range;
 use std::sync::Arc;
 
 pub use av_data::pixel;
@@ -43,7 +45,10 @@ use crate::internal::{Rav1dContext, Rav1dState};
 use crate::picture::Rav1dPicture;
 pub use crate::picture::RAV1D_PICTURE_ALIGNMENT as PICTURE_ALIGNMENT;
 use crate::settings::Rav1dSettings;
-use crate::{rav1d_decode_picture, rav1d_flush, rav1d_get_picture, rav1d_open, rav1d_send_data};
+use crate::{
+    rav1d_decode_picture, rav1d_decode_rows, rav1d_flush, rav1d_get_picture, rav1d_open,
+    rav1d_send_data,
+};
 
 /// Settings for creating a new [`Decoder`] instance.
 #[derive(Default)]
@@ -185,6 +190,98 @@ pub fn decode_picture(data: &[u8], settings: &Settings) -> Result<Picture, Rav1d
     Ok(Picture {
         inner: Arc::new(pic),
     })
+}
+
+/// Takes rows of a picture that are finished. Returns whether to go on.
+pub(crate) type RowSink<'a> = dyn FnMut(&Rows<'_>) -> bool + 'a;
+
+/// Decodes the first picture of `data` and gives its rows to `sink`,
+/// from the top down, each of them once.
+///
+/// The decoder keeps no more rows than it needs, so this takes much less memory
+/// than [`decode_picture`]. Only a picture with intra block copy,
+/// super-resolution or film grain, or one that is decoded on several threads,
+/// is held whole, and given to `sink` in one call.
+///
+/// When `sink` returns `false` it is not called again,
+/// and this returns [`Rav1dError::Stopped`].
+/// An error can also come after some of the rows.
+/// Returns [`Rav1dError::TryAgain`] when there is no picture in `data`.
+pub fn decode_rows(
+    data: &[u8],
+    settings: &Settings,
+    sink: &mut dyn FnMut(&Rows<'_>) -> bool,
+) -> Result<(), Rav1dError> {
+    rav1d_decode_rows(&rav1d_open(&settings.inner), data.into(), sink)
+}
+
+/// Some rows of a picture that is being decoded.
+pub struct Rows<'a> {
+    picture: &'a Rav1dPicture,
+    /// The rows of luma.
+    rows: Range<c_int>,
+    /// The row that is first in the luma plane.
+    top: c_int,
+}
+
+impl<'a> Rows<'a> {
+    /// The decoder must not write to `picture` while this exists.
+    /// `rows.start` is even, and so is `rows.end` unless it is the height.
+    pub(crate) fn new(picture: &'a Rav1dPicture, rows: Range<c_int>, top: c_int) -> Self {
+        Self { picture, rows, top }
+    }
+
+    /// Width of the picture.
+    pub fn width(&self) -> u32 {
+        self.picture.p.w.try_into().unwrap()
+    }
+
+    /// Height of the picture.
+    pub fn height(&self) -> u32 {
+        self.picture.p.h.try_into().unwrap()
+    }
+
+    /// Bits per sample: 8, 10 or 12.
+    pub fn bit_depth(&self) -> usize {
+        self.picture.p.bpc.into()
+    }
+
+    /// Pixel layout of the picture.
+    pub fn pixel_layout(&self) -> PixelLayout {
+        self.picture.p.layout
+    }
+
+    /// The rows of luma there are. The range starts at an even row,
+    /// and ends before an even row or at the height of the picture.
+    pub fn rows(&self) -> Range<u32> {
+        self.rows.start.try_into().unwrap()..self.rows.end.try_into().unwrap()
+    }
+
+    /// Stride in bytes of the `component`.
+    pub fn stride(&self, component: PlanarImageComponent) -> u32 {
+        self.picture.stride[(component != PlanarImageComponent::Y) as usize]
+            .try_into()
+            .unwrap()
+    }
+
+    /// The samples of the `component` in [`Self::rows`], and nothing above or below them.
+    /// It is empty when the picture does not have the `component`.
+    pub fn plane(&self, component: PlanarImageComponent) -> &[u8] {
+        let is_chroma = component != PlanarImageComponent::Y;
+        let ss_ver = (is_chroma && self.pixel_layout() == PixelLayout::I420) as c_int;
+        let top = self.top >> ss_ver;
+        let start = (self.rows.start >> ss_ver) - top;
+        let end = (self.rows.end + ss_ver >> ss_ver) - top;
+        let stride = self.stride(component) as usize;
+        let data = &self.picture.data.as_ref().unwrap().data[component.as_index()];
+        let guard = data.slice::<BitDepth8, _>(start as usize * stride..end as usize * stride);
+        // SAFETY: `Self` is only made between two superblock rows, or after the last one,
+        // on the only thread that decodes the picture. The caller has it by reference
+        // for the length of one call, and the decoder goes on when that call returns.
+        // So nothing writes to the picture as long as the slice is borrowed from `self`,
+        // and there is no safe public way to have a `&mut` to it.
+        unsafe { guard.get_unchecked() }
+    }
 }
 
 /// A decoded frame.

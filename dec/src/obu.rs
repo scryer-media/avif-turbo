@@ -23,6 +23,7 @@ use crate::headers::{
 use crate::internal::{Rav1dContext, Rav1dState, Rav1dTileGroup, Rav1dTileGroupHeader};
 use crate::intops::clip_u8;
 use crate::levels::ObuMetaType;
+use crate::rust_api::RowSink;
 
 /// Checks that there is room for the bit that ends an OBU, whatever its value.
 fn check_trailing_bits(gb: &mut GetBits) -> Rav1dResult {
@@ -1136,6 +1137,7 @@ fn parse_obus<'a>(
     state: &mut Rav1dState<'a>,
     r#in: &Data<'a>,
     gb: &mut GetBits,
+    sink: Option<&mut RowSink<'_>>,
 ) -> Rav1dResult<()> {
     // obu header
     gb.get_bit(); // forbidden
@@ -1332,7 +1334,7 @@ fn parse_obus<'a>(
                 return Err(Rav1dError::InvalidArgument);
             }
             if frame_hdr.show_frame {
-                rav1d_submit_frame(c, state)?;
+                rav1d_submit_frame(c, state, sink)?;
                 assert!(state.tiles.is_empty());
             } else {
                 // Only another frame can make use of this one.
@@ -1350,10 +1352,11 @@ pub(crate) fn rav1d_parse_obus<'a>(
     c: &Rav1dContext,
     state: &mut Rav1dState<'a>,
     r#in: &Data<'a>,
+    sink: Option<&mut RowSink<'_>>,
 ) -> Rav1dResult<usize> {
     let gb = &mut GetBits::new(r#in);
 
-    parse_obus(c, state, r#in, gb)?;
+    parse_obus(c, state, r#in, gb, sink)?;
     Ok(gb.len())
 }
 

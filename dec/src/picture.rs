@@ -59,21 +59,23 @@ impl Rav1dPictureParameters {
         Some([unaliased(y_stride)?, uv_stride])
     }
 
-    /// The bytes in the luma plane and in a chroma plane.
+    /// The rows of luma a whole picture takes. They are a multiple of 128, as
+    /// blocks at the bottom edge reach past the last row that is shown.
+    fn whole_rows(&self) -> Option<usize> {
+        Some(usize::try_from(self.h).ok()?.checked_add(127)? & !127)
+    }
+
+    /// The bytes in a luma plane of `rows` rows, which is an even number,
+    /// and in a chroma plane that goes with it.
     ///
-    /// Planes are a multiple of 128 rows high, of 64 when the chroma is
-    /// subsampled. `None` when a plane does not fit the address space.
-    pub fn pic_len(&self, strides: [isize; 2]) -> Option<[usize; 2]> {
-        let aligned_h = usize::try_from(self.h).ok()?.checked_add(127)? & !127;
+    /// `None` when a plane does not fit the address space.
+    fn pic_len(&self, strides: [isize; 2], rows: usize) -> Option<[usize; 2]> {
         let uv_h = match self.layout {
-            Rav1dPixelLayout::I420 => aligned_h >> 1,
-            _ => aligned_h,
+            Rav1dPixelLayout::I420 => rows >> 1,
+            _ => rows,
         };
         let [y_stride, uv_stride] = strides.map(isize::unsigned_abs);
-        Some([
-            y_stride.checked_mul(aligned_h)?,
-            uv_stride.checked_mul(uv_h)?,
-        ])
+        Some([y_stride.checked_mul(rows)?, uv_stride.checked_mul(uv_h)?])
     }
 }
 
@@ -315,8 +317,8 @@ pub struct Rav1dPictureData {
 }
 
 impl Rav1dPictureData {
-    fn new(p: &Rav1dPictureParameters, strides: [isize; 2]) -> Rav1dResult<Self> {
-        let [y_len, uv_len] = p.pic_len(strides).ok_or(Rav1dError::OutOfMemory)?;
+    fn new(p: &Rav1dPictureParameters, strides: [isize; 2], rows: usize) -> Rav1dResult<Self> {
+        let [y_len, uv_len] = p.pic_len(strides, rows).ok_or(Rav1dError::OutOfMemory)?;
         let len = uv_len
             .checked_mul(2)
             .and_then(|uv_len| uv_len.checked_add(y_len))
@@ -366,9 +368,12 @@ pub struct Rav1dPicture {
 }
 
 impl Rav1dPicture {
+    /// A picture with samples of its own: those of the whole picture,
+    /// or with `held_rows` of only so many rows of luma, an even number.
     pub fn new(
         w: c_int,
         h: c_int,
+        held_rows: Option<usize>,
         bpc: u8,
         seq_hdr: Arc<Rav1dSequenceHeader>,
         frame_hdr: Option<Arc<Rav1dFrameHeader>>,
@@ -382,8 +387,11 @@ impl Rav1dPicture {
             bpc,
         };
         let stride = p.strides().ok_or(Rav1dError::OutOfMemory)?;
+        let rows = held_rows
+            .or_else(|| p.whole_rows())
+            .ok_or(Rav1dError::OutOfMemory)?;
         Ok(Self {
-            data: Some(Arc::new(Rav1dPictureData::new(&p, stride)?)),
+            data: Some(Arc::new(Rav1dPictureData::new(&p, stride, rows)?)),
             stride,
             p,
             seq_hdr: Some(seq_hdr),
@@ -398,12 +406,33 @@ impl Rav1dPicture {
         Self::new(
             w,
             self.p.h,
+            None,
             self.p.bpc,
             self.seq_hdr.clone().unwrap(),
             self.frame_hdr.clone(),
             self.content_light.clone(),
             self.mastering_display.clone(),
         )
+    }
+
+    /// Moves `n` rows of luma that start at row `from` to the top of the plane,
+    /// and the rows of chroma that go with them. Both numbers are even.
+    pub fn move_rows_to_top(&self, from: usize, n: usize) {
+        let layout = self.p.layout;
+        let n_planes = if layout == Rav1dPixelLayout::I400 {
+            1
+        } else {
+            3
+        };
+        for (i, plane) in self.data.as_ref().unwrap().data[..n_planes]
+            .iter()
+            .enumerate()
+        {
+            let ss_ver = (layout == Rav1dPixelLayout::I420 && i != 0) as u8;
+            let stride = plane.stride().unsigned_abs();
+            let [from, n] = [from, n].map(|rows| (rows >> ss_ver) * stride);
+            plane.0.index_mut(..).copy_within(from..from + n, 0);
+        }
     }
 
     pub fn lf_offsets<BD: BitDepth>(&self, y: c_int) -> [Rav1dPictureDataComponentOffset<'_>; 3] {

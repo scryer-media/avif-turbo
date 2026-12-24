@@ -50,6 +50,7 @@ use crate::refmvs::{
     RefMvsBlock,
 };
 use crate::relaxed_atomic::RelaxedAtomic;
+use crate::rust_api::{RowSink, Rows};
 use crate::tables::{
     CFL_ALLOWED_MASK, DAV1D_AL_PART_CTX, DAV1D_BLOCK_SIZES, DAV1D_INTRA_MODE_CONTEXT,
     DAV1D_MAX_TXFM_SIZE_FOR_BS, DAV1D_PARTITION_TYPE_COUNT, DAV1D_SGR_PARAMS,
@@ -2043,6 +2044,7 @@ fn rav1d_decode_frame_main(
     c: &Rav1dContext,
     t: &mut Rav1dTaskContext,
     f: &mut Rav1dFrameData,
+    mut sink: Option<&mut RowSink<'_>>,
 ) -> Rav1dResult {
     for ctx in &mut f.a {
         reset_context(ctx);
@@ -2081,6 +2083,18 @@ fn rav1d_decode_frame_main(
             }
             // loopfilter + cdef + restoration
             (bd_fn.filter_sbrow)(f, t, sby);
+            if let Some(sink) = sink.as_deref_mut().filter(|_| f.windowed) {
+                // The next superblock row still changes the last 8 rows.
+                let start = cmp::max(f.top, 0);
+                let end = if sby + 1 < f.sbh {
+                    f.top + 4 * f.sb_step
+                } else {
+                    f.cur.p.h
+                };
+                if !sink(&Rows::new(&f.cur, start..end, f.top)) {
+                    return Err(Rav1dError::Stopped);
+                }
+            }
         }
     }
 
@@ -2091,10 +2105,11 @@ fn rav1d_decode_frame(
     c: &Rav1dContext,
     t: &mut Rav1dTaskContext,
     f: &mut Rav1dFrameData,
+    sink: Option<&mut RowSink<'_>>,
 ) -> Rav1dResult {
     rav1d_decode_frame_init(c, f)?;
     rav1d_decode_frame_init_cdf(c, f)?;
-    rav1d_decode_frame_main(c, t, f)
+    rav1d_decode_frame_main(c, t, f, sink)
 }
 
 fn get_upscale_x0(in_w: c_int, out_w: c_int, step: c_int) -> c_int {
@@ -2103,8 +2118,26 @@ fn get_upscale_x0(in_w: c_int, out_w: c_int, step: c_int) -> c_int {
     x0 & 0x3fff
 }
 
+/// Whether the rows of a frame can be given away as they are finished,
+/// so that the planes need not hold all of them.
+fn can_give_rows(c: &Rav1dContext, frame_hdr: &Rav1dFrameHeader) -> bool {
+    // Several threads decode tiles all over the frame before any filter runs.
+    n_tile_threads(c, &frame_hdr.tiling) == 1
+        // Blocks are copied from anywhere above.
+        && !frame_hdr.allow_intrabc
+        && frame_hdr.size.width[0] == frame_hdr.size.width[1]
+        && !(c.apply_grain && frame_hdr.film_grain.has_grain())
+}
+
 /// Decodes the frame whose header and tiles are in `state` to [`Rav1dState::out`].
-pub fn rav1d_submit_frame(c: &Rav1dContext, state: &mut Rav1dState) -> Rav1dResult {
+///
+/// With a `sink` its rows go there instead when they can be given away one
+/// superblock row at a time, which [`Rav1dState::rows_given`] then says.
+pub fn rav1d_submit_frame(
+    c: &Rav1dContext,
+    state: &mut Rav1dState,
+    sink: Option<&mut RowSink<'_>>,
+) -> Rav1dResult {
     let f = &mut Rav1dFrameData {
         tiles: mem::take(&mut state.tiles),
         ..Default::default()
@@ -2122,9 +2155,11 @@ pub fn rav1d_submit_frame(c: &Rav1dContext, state: &mut Rav1dState) -> Rav1dResu
     }
 
     // allocate frame
+    f.windowed = sink.is_some() && can_give_rows(c, &frame_hdr);
     f.sr_cur = Rav1dPicture::new(
         frame_hdr.size.width[1],
         frame_hdr.size.height,
+        f.windowed.then_some(8 + (64 << seq_hdr.sb128)),
         bpc,
         seq_hdr.clone(),
         Some(frame_hdr.clone()),
@@ -2164,8 +2199,9 @@ pub fn rav1d_submit_frame(c: &Rav1dContext, state: &mut Rav1dState) -> Rav1dResu
         f.cur_segmap.try_resize(segmap_size, Default::default())?;
     }
 
-    rav1d_decode_frame(c, &mut *Rav1dTaskContext::new()?, f)?;
+    rav1d_decode_frame(c, &mut *Rav1dTaskContext::new()?, f, sink)?;
 
+    state.rows_given = f.windowed;
     state.out = Some(mem::take(&mut f.sr_cur));
     Ok(())
 }
