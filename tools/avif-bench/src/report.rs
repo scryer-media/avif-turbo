@@ -276,6 +276,7 @@ struct Document<'a> {
     arch: &'static str,
     dav1d_version: &'static str,
     dav1d_commit: &'static str,
+    dav1d_assembly: bool,
     libaom_version: &'static str,
     libaom_commit: &'static str,
     /// Whether each image has a libaom level of its own.
@@ -307,6 +308,7 @@ pub fn write_json(
         arch: std::env::consts::ARCH,
         dav1d_version: dav1d_oracle::VERSION,
         dav1d_commit: dav1d_oracle::COMMIT,
+        dav1d_assembly: dav1d_oracle::has_assembly(),
         libaom_version: aom_oracle::VERSION,
         libaom_commit: aom_oracle::COMMIT,
         match_quality: options.match_quality,

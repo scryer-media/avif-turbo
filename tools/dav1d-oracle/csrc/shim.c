@@ -42,6 +42,11 @@ int dav1d_shim_decode(const uint8_t *data, size_t size, int threads,
                       int apply_grain, unsigned frame_size_limit,
                       OraclePicture *out);
 void dav1d_shim_release(Dav1dPicture *picture);
+int dav1d_shim_has_assembly(void);
+
+int dav1d_shim_has_assembly(void) {
+    return HAVE_ASM;
+}
 
 /* The caller keeps the data alive, and the decoder is closed before the call
  * returns. */

@@ -1,7 +1,9 @@
 //! The oracle against rav1e: what rav1e says it reconstructed is what dav1d
 //! has to decode, for every bit depth and chroma layout.
 
-use dav1d_oracle::{COMMIT, Error, Layout, Options, Tiles, VERSION, decode, library_version};
+use dav1d_oracle::{
+    COMMIT, Error, Layout, Options, Tiles, VERSION, decode, has_assembly, library_version,
+};
 use rav1e::prelude::*;
 
 const WIDTH: usize = 75;
@@ -162,4 +164,9 @@ fn names_the_dav1d_it_holds() {
     assert_eq!(library_version(), VERSION);
     assert_eq!(COMMIT.len(), 40);
     assert!(COMMIT.bytes().all(|byte| byte.is_ascii_hexdigit()));
+}
+
+#[test]
+fn has_assembly_when_asked_for_it() {
+    assert_eq!(has_assembly(), cfg!(feature = "asm"));
 }

@@ -13,7 +13,7 @@ cargo fuzz run decode_av1 -- -max_total_time=60
 |---|---|---|
 | `decode_av1` | the AV1 data of an image item | a panic, a hang, or a memory error |
 | `decode_avif` | a whole AVIF file, through the public decode call | a panic, a hang, a memory error, or an output that is not the declared size |
-| `decode_av1_like_dav1d` | the same | a stream dav1d decodes and this decoder does not, or decodes to other samples |
+| `decode_av1_like_dav1d` | the AV1 data of an image item | a stream dav1d decodes and this decoder does not, or decodes to other samples |
 
 `corpus/` and `artifacts/` are not tracked. The AV1 data of any small still is
 a useful first input; frames over 2^20 pixels are refused to keep inputs fast.

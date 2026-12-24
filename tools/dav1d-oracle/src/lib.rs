@@ -16,11 +16,14 @@
 //! # The dav1d it holds
 //!
 //! `vendor/` holds the C sources and headers of dav1d as they are at one
-//! commit, without the assembly, tools and tests. `vendor/SOURCE` records the
+//! commit, with the assembly for 64-bit Arm and x86, without the tools and
+//! tests. `vendor/SOURCE` records the
 //! version and the commit; [`VERSION`] and [`COMMIT`] give them to programs.
-//! `build.rs` compiles the portable C with the `cc` crate. Only correctness
-//! matters here: **times measured with this build are those of dav1d without
-//! its assembly**, not of dav1d as it is shipped.
+//! `build.rs` compiles the portable C with the `cc` crate, which is all that
+//! correctness needs: **times measured with this build are those of dav1d
+//! without its assembly**, not of dav1d as it is shipped. The `asm` feature
+//! adds the assembly, and is for measuring; [`has_assembly`] tells which build
+//! this is.
 //!
 //! To move to another commit, in a dav1d checkout that has it:
 //!
@@ -30,14 +33,16 @@
 //!    git -C <dav1d> archive <commit> COPYING \
 //!        ':(glob)include/common/*.h' ':(glob)include/dav1d/*.h' \
 //!        ':(glob)include/compat/gcc/*.h' ':(glob)src/*.c' ':(glob)src/*.h' \
-//!        src/win32/thread.c | tar -x -C tools/dav1d-oracle/vendor
+//!        ':(glob)src/arm/*' ':(glob)src/arm/64/*.S' ':(glob)src/x86/*' \
+//!        src/ext/x86/x86inc.asm src/win32/thread.c | tar -x -C tools/dav1d-oracle/vendor
 //!    ```
 //!
 //! 2. Write `vendor/SOURCE`: the full commit id, and the version in the
 //!    `project()` call of dav1d's `meson.build`.
 //! 3. Compare the file lists in `build.rs` with `src/meson.build`, and
 //!    `csrc/config.h` with the names `meson.build` defines.
-//! 4. Run `cargo nextest run --locked -p dav1d-oracle`.
+//! 4. Run `cargo nextest run --locked -p dav1d-oracle`, and again with
+//!    `--features asm`.
 //!
 //! Never edit a file under `vendor/`.
 
@@ -59,6 +64,12 @@ pub fn library_version() -> &'static str {
     // SAFETY: takes nothing, and returns a string literal.
     let version = unsafe { CStr::from_ptr(dav1d_oracle_version()) };
     version.to_str().unwrap_or("not UTF-8")
+}
+
+/// Whether dav1d was compiled with its assembly, as the `asm` feature asks.
+pub fn has_assembly() -> bool {
+    // SAFETY: takes nothing and only returns a constant.
+    unsafe { dav1d_oracle_shim_has_assembly() != 0 }
 }
 
 /// Mirrors `OraclePicture` in `csrc/shim.c`.
@@ -89,6 +100,7 @@ unsafe extern "C" {
         frame_size_limit: c_uint,
         out: *mut RawPicture,
     ) -> c_int;
+    fn dav1d_oracle_shim_has_assembly() -> c_int;
     fn dav1d_oracle_shim_release(picture: *mut c_void);
 }
 

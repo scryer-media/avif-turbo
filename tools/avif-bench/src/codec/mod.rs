@@ -45,7 +45,7 @@ impl Operation {
 pub enum Implementation {
     /// The codec of this repository.
     Dav1fe,
-    /// The C decoder, without its assembly.
+    /// The C decoder, with its assembly only in a `dav1d-asm` build.
     Dav1d,
     /// The C encoder, with its assembly.
     Libaom,
@@ -55,6 +55,7 @@ impl Implementation {
     pub fn name(self) -> &'static str {
         match self {
             Implementation::Dav1fe => "dav1fe",
+            Implementation::Dav1d if dav1d_oracle::has_assembly() => "dav1d-asm",
             Implementation::Dav1d => "dav1d-c",
             Implementation::Libaom => "libaom",
         }

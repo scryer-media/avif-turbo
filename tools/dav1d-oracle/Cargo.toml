@@ -8,6 +8,11 @@ license = "BSD-2-Clause"
 publish = false
 build = "build.rs"
 
+[features]
+# Also builds dav1d's assembly, for 64-bit Arm and x86 (which needs `nasm`), so
+# that its times are those of dav1d as shipped. The samples are the same.
+asm = []
+
 [build-dependencies]
 cc = "1.0.79"
 
