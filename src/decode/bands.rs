@@ -3,13 +3,12 @@
 
 use std::ops::Range;
 
-use rav1d::PlanarImageComponent;
+use rav1d::{PlanarImageComponent, Rows};
 
 use super::{
-    Layer, check_planes,
+    check_planes,
     convert::Planes,
-    decode_av1,
-    planes::{CodedPlanes, Format, sample_slice},
+    planes::{Format, sample_slice},
     still::stream,
 };
 use crate::{
@@ -19,9 +18,9 @@ use crate::{
     plane::{Channel, Layout, Samples},
 };
 
-/// The rows of luma that are put together at a time from tiles that lie side
-/// by side. An even number, so that they have whole rows of chroma.
-const JOINED_ROWS: usize = 64;
+/// The rows of luma that are handed out at a time from tiles that lie side by
+/// side. An even number, so that they have whole rows of chroma.
+const HANDED_ROWS: usize = 64;
 
 /// Some rows of the colour or of the alpha of a picture, plane by plane, as
 /// the file stores them: before any [`Transform`](crate::Transform), and
@@ -217,15 +216,7 @@ fn one_below_the_other(
             if start >= end {
                 return Ok(());
             }
-            picture.hand(start..end, take, |channel| {
-                let component = match channel {
-                    Channel::Luma | Channel::Alpha => PlanarImageComponent::Y,
-                    Channel::Cb => PlanarImageComponent::U,
-                    Channel::Cr => PlanarImageComponent::V,
-                };
-                let stride = rows.stride(component) as usize;
-                sample_slice(rows.plane(component), stride, rows.bit_depth())
-            })
+            picture.hand(start..end, take, |channel| plane_of(rows, channel))
         })?;
         top += still.height;
     }
@@ -233,7 +224,7 @@ fn one_below_the_other(
 }
 
 /// A grid with stills side by side: the decoder makes one after the other, so
-/// each row of them is held whole while its rows are put together.
+/// one row of them is put together at a time, from the rows it hands out.
 fn side_by_side(
     image: &Image<'_>,
     header: &SequenceHeader,
@@ -242,55 +233,69 @@ fn side_by_side(
     take: &mut Take<'_>,
 ) -> Result<(), DecodeError> {
     let columns = image.columns as usize;
+    let tile = image.coded.first().ok_or(Av1Error::Planes)?;
+    let mut strips = (picture.format.channels.iter())
+        .map(|&channel| Strip::new(picture, channel, tile.width))
+        .collect::<Result<Vec<_>, _>>()?;
     let mut top = 0;
     for shown in image.cells.chunks(columns) {
-        // The stills of this row, each once.
-        let mut stills = shown.to_vec();
-        stills.sort_unstable();
-        stills.dedup();
-        let place = |cell| stills.binary_search(cell).map_err(|_| Av1Error::Planes);
-        let cells = shown.iter().map(place).collect::<Result<Vec<_>, _>>()?;
-        let mut decoded = Vec::with_capacity(stills.len());
-        for &still in &stills {
-            let still = decode_av1(image.coded.get(still).ok_or(Av1Error::Planes)?, threads)?;
-            check_planes(&Planes::of(&still)?, still.bit_depth(), header)?;
-            decoded.push(still);
-        }
-        let tile = image.coded.first().ok_or(Av1Error::Planes)?;
         let bottom = (top + tile.height).min(picture.height);
-        let layer = Layer {
-            header: *header,
-            width: image.width as usize,
-            height: (bottom - top) as usize,
-            columns,
-            tile_width: tile.width as usize,
-            tile_height: tile.height as usize,
-            stills: decoded,
-            cells,
-        };
-        let planes = CodedPlanes::of(&layer, picture.format)?;
-        let mut joined = vec![Joined::default(); planes.planes().len()];
-        for start in (top..bottom).step_by(JOINED_ROWS) {
-            let end = bottom.min(start + JOINED_ROWS as u32);
-            for (plane, joined) in planes.planes().iter().zip(&mut joined) {
-                let rows = picture
-                    .format
-                    .plane_rows(plane.channel(), start - top..end - top)?;
-                joined.clear();
-                for piece in rows.flat_map(|y| plane.row(y)) {
-                    joined.extend(piece);
-                }
+        for strip in &mut strips {
+            strip.make_room(header.bit_depth, 0..bottom - top, picture.format)?;
+        }
+        for (column, &cell) in shown.iter().enumerate() {
+            // One that is there twice is decoded once.
+            if shown[..column].contains(&cell) {
+                continue;
             }
+            stream(
+                image.coded.get(cell).ok_or(Av1Error::Planes)?,
+                threads,
+                |rows| {
+                    check_planes(&Planes::of_rows(rows)?, rows.bit_depth(), header)?;
+                    // The picture is cut from the grid.
+                    let Range { start, end } = rows.rows();
+                    let range = start..end.min(bottom - top);
+                    if range.is_empty() {
+                        return Ok(());
+                    }
+                    for strip in &mut strips {
+                        let from = plane_of(rows, strip.channel)?;
+                        let range = picture.format.plane_rows(strip.channel, range.clone())?;
+                        let columns = shown.iter().enumerate().filter(|&(_, &c)| c == cell);
+                        for (column, _) in columns {
+                            strip.put(column, range.clone(), from)?;
+                        }
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+        for start in (top..bottom).step_by(HANDED_ROWS) {
+            let end = bottom.min(start + HANDED_ROWS as u32);
             picture.hand(start..end, take, |channel| {
-                let at = planes.planes().iter().position(|p| p.channel() == channel);
-                let at = at.ok_or(Av1Error::Planes)?;
-                let samples = joined[at].samples(header.bit_depth);
-                Ok((samples, planes.planes()[at].width()))
+                let strip = strips.iter().find(|strip| strip.channel == channel);
+                let strip = strip.ok_or(Av1Error::Planes)?;
+                let rows = (picture.format).plane_rows(channel, start - top..end - top)?;
+                let samples = strip.samples(header.bit_depth);
+                let samples = samples.get(rows.start * strip.width..samples.len());
+                Ok((samples.ok_or(Av1Error::Planes)?, strip.width))
             })?;
         }
         top = bottom;
     }
     Ok(())
+}
+
+/// The samples of a plane in `rows`, and the distance between two rows.
+fn plane_of<'a>(rows: &'a Rows<'_>, channel: Channel) -> Result<(Samples<'a>, usize), DecodeError> {
+    let component = match channel {
+        Channel::Luma | Channel::Alpha => PlanarImageComponent::Y,
+        Channel::Cb => PlanarImageComponent::U,
+        Channel::Cr => PlanarImageComponent::V,
+    };
+    let stride = rows.stride(component) as usize;
+    sample_slice(rows.plane(component), stride, rows.bit_depth())
 }
 
 impl CodedRows<'_> {
@@ -319,24 +324,79 @@ impl CodedRows<'_> {
     }
 }
 
-/// Rows of a plane without a gap between them. Only one of the two is used.
-#[derive(Clone, Default)]
-struct Joined {
+/// One plane of a row of tiles, put together and as wide as the picture. Only
+/// one of the two buffers is used.
+struct Strip {
+    channel: Channel,
+    width: usize,
+    tile_width: usize,
     bytes: Vec<u8>,
     words: Vec<u16>,
 }
 
-impl Joined {
-    fn clear(&mut self) {
-        self.bytes.clear();
-        self.words.clear();
+impl Strip {
+    fn new(
+        picture: &CodedRows<'_>,
+        channel: Channel,
+        tile_width: u32,
+    ) -> Result<Self, DecodeError> {
+        let width = |of| picture.format.layout.plane_size(channel, of, 1);
+        let (width, _) = width(picture.width).ok_or(Av1Error::Planes)?;
+        let (across, _) = (picture.format.layout.shifts(channel)).ok_or(Av1Error::Planes)?;
+        Ok(Self {
+            channel,
+            width: width as usize,
+            tile_width: tile_width.div_ceil(1 << across) as usize,
+            bytes: Vec::new(),
+            words: Vec::new(),
+        })
     }
 
-    fn extend(&mut self, samples: Samples<'_>) {
-        match samples {
-            Samples::U8(samples) => self.bytes.extend_from_slice(samples),
-            Samples::U16(samples) => self.words.extend_from_slice(samples),
+    /// Makes it as high as `rows` of luma are. They are rows of the picture,
+    /// whose size was held to the caller's limit.
+    fn make_room(
+        &mut self,
+        bit_depth: u8,
+        rows: Range<u32>,
+        format: Format,
+    ) -> Result<(), DecodeError> {
+        let len = self.width * format.plane_rows(self.channel, rows)?.len();
+        if bit_depth == 8 {
+            self.bytes.resize(len, 0);
+        } else {
+            self.words.resize(len, 0);
         }
+        Ok(())
+    }
+
+    /// Copies `rows` of the tile in `column`, the first of which is where
+    /// `from` starts.
+    fn put(
+        &mut self,
+        column: usize,
+        rows: Range<usize>,
+        (from, stride): (Samples<'_>, usize),
+    ) -> Result<(), DecodeError> {
+        fn copy<T: Copy>(to: &mut [T], from: &[T]) -> Option<()> {
+            (to.len() == from.len()).then(|| to.copy_from_slice(from))
+        }
+        let left = column * self.tile_width;
+        // The picture is cut from the grid.
+        let Some(len) = self.width.checked_sub(left) else {
+            return Ok(());
+        };
+        let len = len.min(self.tile_width);
+        for (index, y) in rows.enumerate() {
+            let samples = from.get(index * stride..index * stride + len);
+            let place = y * self.width + left..y * self.width + left + len;
+            match samples {
+                Some(Samples::U8(from)) => self.bytes.get_mut(place).and_then(|to| copy(to, from)),
+                Some(Samples::U16(from)) => self.words.get_mut(place).and_then(|to| copy(to, from)),
+                None => None,
+            }
+            .ok_or(Av1Error::Planes)?;
+        }
+        Ok(())
     }
 
     fn samples(&self, bit_depth: u8) -> Samples<'_> {
