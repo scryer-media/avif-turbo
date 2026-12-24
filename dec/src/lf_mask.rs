@@ -64,6 +64,31 @@ pub struct Av1Restoration {
     pub lr: [[RwLock<Av1RestorationUnit>; 4]; 3],
 }
 
+/// Adds `bits` to a mask of `2 * half` bits, which is stored in two halves.
+#[inline]
+fn add_to_mask(mask: &[RelaxedAtomic<u16>; 2], bits: u32, half: usize) {
+    let halves = [bits & ((1 << half) - 1), bits >> half];
+    for (mask, bits) in mask.iter().zip(halves) {
+        if bits != 0 {
+            mask.update(|it| it | bits as u16);
+        }
+    }
+}
+
+/// The masks of an edge from bit `start` on, one for each filter size.
+///
+/// The size is that of the smaller transform next to the edge,
+/// `tx` on one side and `neighbors` on the other.
+#[inline]
+fn edge_masks<const N: usize>(neighbors: &[u8], tx: u8, start: usize) -> [u32; N] {
+    let tx = cmp::min(tx, N as u8 - 1);
+    let mut masks = [0; N];
+    for (i, &neighbor) in neighbors.iter().enumerate() {
+        masks[cmp::min(tx, neighbor) as usize] |= 1 << (start + i);
+    }
+    masks
+}
+
 #[inline]
 fn mask_edges_intra(
     masks: &[[[[RelaxedAtomic<u16>; 2]; 3]; 32]; 2],
@@ -82,37 +107,23 @@ fn mask_edges_intra(
     let thl4c = cmp::min(2, thl4);
 
     // left block edge
-    for y in 0..h4 {
-        let mask = 1u32 << (by4 + y);
-        let sidx = (mask >= 0x10000) as usize;
-        let smask = mask >> (sidx << 4);
-        masks[0][bx4][cmp::min(twl4c, l[y]) as usize][sidx].update(|it| it | smask as u16);
+    let edge = edge_masks::<3>(&l[..h4], twl4c, by4);
+    for (mask, edge) in masks[0][bx4].iter().zip(edge) {
+        add_to_mask(mask, edge, 16);
     }
 
     // top block edge
-    for x in 0..w4 {
-        let mask = 1u32 << (bx4 + x);
-        let sidx = (mask >= 0x10000) as usize;
-        let smask = mask >> (sidx << 4);
-        // SAFETY: No other mutable references to this sub-slice exist on other
-        // threads.
-        masks[1][by4][cmp::min(thl4c, a[x]) as usize][sidx].update(|it| it | smask as u16);
+    let edge = edge_masks::<3>(&a[..w4], thl4c, bx4);
+    for (mask, edge) in masks[1][by4].iter().zip(edge) {
+        add_to_mask(mask, edge, 16);
     }
 
     // inner (tx) left|right edges
     let hstep = t_dim.w as usize;
     let t = 1u32 << by4;
     let inner = (((t as u64) << h4) - (t as u64)) as u32;
-    let inner = [inner as u16, (inner >> 16) as u16];
     for x in (hstep..w4).step_by(hstep) {
-        // SAFETY: No other mutable references to this sub-slice exist on other
-        // threads.
-        if inner[0] != 0 {
-            masks[0][bx4 + x][twl4c as usize][0].update(|it| it | inner[0]);
-        }
-        if inner[1] != 0 {
-            masks[0][bx4 + x][twl4c as usize][1].update(|it| it | inner[1]);
-        }
+        add_to_mask(&masks[0][bx4 + x][twl4c as usize], inner, 16);
     }
 
     //            top
@@ -121,14 +132,8 @@ fn mask_edges_intra(
     let vstep = t_dim.h as usize;
     let t = 1u32 << bx4;
     let inner = (((t as u64) << w4) - (t as u64)) as u32;
-    let inner = [inner as u16, (inner >> 16) as u16];
     for y in (vstep..h4).step_by(vstep) {
-        if inner[0] != 0 {
-            masks[1][by4 + y][thl4c as usize][0].update(|it| it | inner[0]);
-        }
-        if inner[1] != 0 {
-            masks[1][by4 + y][thl4c as usize][1].update(|it| it | inner[1]);
-        }
+        add_to_mask(&masks[1][by4 + y][thl4c as usize], inner, 16);
     }
 
     CaseSet::<32, true>::many(
@@ -158,41 +163,27 @@ fn mask_edges_chroma(
     let thl4 = t_dim.lh;
     let twl4c = (twl4 != 0) as u8;
     let thl4c = (thl4 != 0) as u8;
-    let vbits = 4 - ss_ver;
-    let hbits = 4 - ss_hor;
-    let vmask = 16 >> ss_ver;
-    let hmask = 16 >> ss_hor;
-    let vmax = 1u32 << vmask;
-    let hmax = 1u32 << hmask;
+    let vhalf = 16 >> ss_ver;
+    let hhalf = 16 >> ss_hor;
 
     // left block edge
-    for y in 0..ch4 {
-        let mask = 1u32 << (cby4 + y);
-        let sidx = (mask >= vmax) as usize;
-        let smask = mask >> (sidx << vbits);
-        masks[0][cbx4][cmp::min(twl4c, l[y]) as usize][sidx].update(|it| it | smask as u16);
+    let edge = edge_masks::<2>(&l[..ch4], twl4c, cby4);
+    for (mask, edge) in masks[0][cbx4].iter().zip(edge) {
+        add_to_mask(mask, edge, vhalf);
     }
 
     // top block edge
-    for x in 0..cw4 {
-        let mask = 1u32 << (cbx4 + x);
-        let sidx = (mask >= hmax) as usize;
-        let smask = mask >> (sidx << hbits);
-        masks[1][cby4][cmp::min(thl4c, a[x]) as usize][sidx].update(|it| it | smask as u16);
+    let edge = edge_masks::<2>(&a[..cw4], thl4c, cbx4);
+    for (mask, edge) in masks[1][cby4].iter().zip(edge) {
+        add_to_mask(mask, edge, hhalf);
     }
 
     // inner (tx) left|right edges
     let hstep = t_dim.w as usize;
     let t = 1u32 << cby4;
     let inner = (((t as u64) << ch4) - (t as u64)) as u32;
-    let inner = [(inner & ((1 << vmask) - 1)) as u16, (inner >> vmask) as u16];
     for x in (hstep..cw4).step_by(hstep) {
-        if inner[0] != 0 {
-            masks[0][cbx4 + x][twl4c as usize][0].update(|it| it | inner[0]);
-        }
-        if inner[1] != 0 {
-            masks[0][cbx4 + x][twl4c as usize][1].update(|it| it | inner[1]);
-        }
+        add_to_mask(&masks[0][cbx4 + x][twl4c as usize], inner, vhalf);
     }
 
     //            top
@@ -201,14 +192,8 @@ fn mask_edges_chroma(
     let vstep = t_dim.h as usize;
     let t = 1u32 << cbx4;
     let inner = (((t as u64) << cw4) - (t as u64)) as u32;
-    let inner = [(inner & ((1 << hmask) - 1)) as u16, (inner >> hmask) as u16];
     for y in (vstep..ch4).step_by(vstep) {
-        if inner[0] != 0 {
-            masks[1][cby4 + y][thl4c as usize][0].update(|it| it | inner[0]);
-        }
-        if inner[1] != 0 {
-            masks[1][cby4 + y][thl4c as usize][1].update(|it| it | inner[1]);
-        }
+        add_to_mask(&masks[1][cby4 + y][thl4c as usize], inner, hhalf);
     }
 
     CaseSet::<32, true>::many(
@@ -254,14 +239,25 @@ pub(crate) fn rav1d_create_lf_mask_intra(
     let filter_level_y = u16::from_ne_bytes([y0, y1]);
     let filter_level_uv = u16::from_ne_bytes([uv0, uv1]);
 
+    // Without subsampling, luma and chroma use the same entries of `level_cache`,
+    // and these belong to this block alone, so they can be written a row at a time.
+    // Otherwise the chroma levels are among the luma levels of other blocks,
+    // which another thread may be writing.
+    let is_subsampled = matches!(layout, Rav1dPixelLayout::I420 | Rav1dPixelLayout::I422);
+
     if bw4 != 0 && bh4 != 0 {
         let mut level_cache_off = by * b4_stride + bx;
         for _y in 0..bh4 {
-            for x in 0..bw4 {
-                let idx = 4 * (level_cache_off + x);
-                // `0.., ..2` is for Y
-                let lvl = &mut *level_cache.index_mut((idx + 0.., ..2));
-                *u16::mut_from(lvl).unwrap() = filter_level_y;
+            if is_subsampled {
+                for x in 0..bw4 {
+                    let idx = 4 * (level_cache_off + x);
+                    // `0.., ..2` is for Y
+                    let lvl = &mut *level_cache.index_mut((idx + 0.., ..2));
+                    *u16::mut_from(lvl).unwrap() = filter_level_y;
+                }
+            } else {
+                let row = &mut *level_cache.index_mut((4 * level_cache_off.., ..4 * bw4));
+                <[u8; 4]>::mut_slice_from(row).unwrap().fill(*filter_level);
             }
             level_cache_off += b4_stride;
         }
@@ -292,15 +288,17 @@ pub(crate) fn rav1d_create_lf_mask_intra(
     let cbx4 = bx4 >> ss_hor;
     let cby4 = by4 >> ss_ver;
 
-    let mut level_cache_off = (by >> ss_ver) * b4_stride + (bx >> ss_hor);
-    for _y in 0..cbh4 {
-        for x in 0..cbw4 {
-            let idx = 4 * (level_cache_off + x);
-            // `2.., ..2` is for UV
-            let lvl = &mut *level_cache.index_mut((idx + 2.., ..2));
-            *u16::mut_from(lvl).unwrap() = filter_level_uv;
+    if is_subsampled {
+        let mut level_cache_off = (by >> ss_ver) * b4_stride + (bx >> ss_hor);
+        for _y in 0..cbh4 {
+            for x in 0..cbw4 {
+                let idx = 4 * (level_cache_off + x);
+                // `2.., ..2` is for UV
+                let lvl = &mut *level_cache.index_mut((idx + 2.., ..2));
+                *u16::mut_from(lvl).unwrap() = filter_level_uv;
+            }
+            level_cache_off += b4_stride;
         }
-        level_cache_off += b4_stride;
     }
 
     mask_edges_chroma(

@@ -223,6 +223,9 @@ fn filter_plane_cols_y<BD: BitDepth>(
         } else {
             mask.each_ref().map(|[_, b]| b.get() as u32)
         };
+        if hmask == [0; 3] {
+            continue;
+        }
         let lvl = |y| lvl + (4 * x + y);
         lf_sb.y.h.call::<BD>(f, y_dst(x), &hmask, lvl(0), len);
     }
@@ -255,6 +258,9 @@ fn filter_plane_rows_y<BD: BitDepth>(
         let vmask = mask[y % mask.len()] // To elide the bounds check.
             .each_ref()
             .map(|[a, b]| a.get() as u32 | ((b.get() as u32) << 16));
+        if vmask == [0; 3] {
+            continue;
+        }
         let lvl = |y| lvl + (4 * i * b4_stride + y);
         lf_sb.y.v.call::<BD>(f, y_dst(i), &vmask, lvl(1), w);
     }
@@ -296,6 +302,9 @@ fn filter_plane_cols_uv<BD: BitDepth>(
         } else {
             mask.each_ref().map(|[_, b]| b.get() as u32)
         };
+        if hmask == [0; 2] {
+            continue;
+        }
         let hmask = [hmask[0], hmask[1], 0];
         let lvl = |y| lvl + (4 * x + y);
         lf_sb.uv.h.call::<BD>(f, u_dst(x), &hmask, lvl(2), len);
@@ -334,6 +343,9 @@ fn filter_plane_rows_uv<BD: BitDepth>(
         let vmask = mask[y % mask.len()] // To elide the bounds check.
             .each_ref()
             .map(|[a, b]| a.get() as u32 | ((b.get() as u32) << (16 >> ss_hor)));
+        if vmask == [0; 2] {
+            continue;
+        }
         let vmask = [vmask[0], vmask[1], 0];
         let lvl = |y| lvl + (4 * i * b4_stride + y);
         lf_sb.uv.v.call::<BD>(f, u_dst(i), &vmask, lvl(2), w);

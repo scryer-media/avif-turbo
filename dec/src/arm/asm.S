@@ -183,6 +183,26 @@
 #define EXTERN PRIVATE_PREFIX
 #endif
 
+/* A view of a SIMD register at another size, given its name at any size:
+ * d(v17) is d17. */
+#define b(r) CONCAT(as_b_, r)
+#define h(r) CONCAT(as_h_, r)
+#define s(r) CONCAT(as_s_, r)
+#define d(r) CONCAT(as_d_, r)
+#define q(r) CONCAT(as_q_, r)
+#define v(r) CONCAT(as_v_, r)
+
+.irpc r,bhsdqv
+    .irp i,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+        as_\r\()_b\i .req \r\i
+        as_\r\()_h\i .req \r\i
+        as_\r\()_s\i .req \r\i
+        as_\r\()_d\i .req \r\i
+        as_\r\()_q\i .req \r\i
+        as_\r\()_v\i .req \r\i
+    .endr
+.endr
+
 .macro function name, export=0, align=2
     .macro endfunc
 #ifdef __ELF__
