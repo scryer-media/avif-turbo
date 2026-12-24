@@ -306,7 +306,7 @@ fn a_source_that_fails_is_not_asked_again() {
     let mut calls = 0;
     let stopped = encode_rgba8_rows(20, 200, &options, |rows, _| {
         calls += 1;
-        if rows.start < 64 {
+        if rows.start < BAND_ROWS as u32 {
             Ok(())
         } else {
             Err(Failure::Source)
@@ -316,7 +316,7 @@ fn a_source_that_fails_is_not_asked_again() {
 
     // Whichever time the rows are asked for.
     let rgba = card(400, 601, Alpha::From(300));
-    let bands = 601_usize.div_ceil(64);
+    let bands = 601_usize.div_ceil(BAND_ROWS);
     for stop in [1, bands, bands + 3, 2 * bands + 1, 2 * bands + 9] {
         let mut calls = 0;
         let stopped = encode_rgba8_reread(400, 601, &options, |rows, out| {

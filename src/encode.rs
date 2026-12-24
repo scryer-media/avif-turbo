@@ -62,7 +62,7 @@ pub const MAX_DIMENSION: u32 = 65_535;
 pub const MAX_PIXELS: u64 = 100_000_000;
 /// The most rows that are asked for at a time. An even number, so that they
 /// have whole rows of chroma.
-const BAND_ROWS: usize = 64;
+const BAND_ROWS: usize = 16;
 
 /// How to encode a picture.
 #[derive(Clone, Copy, Debug)]
