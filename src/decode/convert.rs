@@ -123,6 +123,45 @@ impl Output for u16 {
     }
 }
 
+/// The code for rows of 8-bit samples with a matrix of luma weights. All
+/// kinds take the same fixed-point steps as [`Conversion::rgb_matrix`] and so
+/// give the same bytes.
+#[derive(Clone, Copy, Debug)]
+enum Kernel {
+    /// One pixel after the other.
+    Portable,
+    /// Sixteen pixels at a time.
+    #[cfg(target_arch = "aarch64")]
+    Neon,
+    /// Four pixels at a time. Only for a processor that has SSE4.1.
+    #[cfg(target_arch = "x86_64")]
+    Sse41,
+    /// Eight pixels at a time. Only for a processor that has AVX2.
+    #[cfg(target_arch = "x86_64")]
+    Avx2,
+}
+
+impl Kernel {
+    /// The kernels this processor can run, the fastest first. A kernel that
+    /// not every processor of its architecture can run comes from here only.
+    fn on_this_host() -> impl Iterator<Item = Self> {
+        #[cfg(target_arch = "aarch64")]
+        let special = [Some(Self::Neon)];
+        #[cfg(target_arch = "x86_64")]
+        let special = [
+            std::arch::is_x86_feature_detected!("avx2").then_some(Self::Avx2),
+            std::arch::is_x86_feature_detected!("sse4.1").then_some(Self::Sse41),
+        ];
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        let special: [Option<Self>; 1] = [None];
+        special.into_iter().flatten().chain([Self::Portable])
+    }
+
+    fn best() -> Self {
+        Self::on_this_host().next().unwrap_or(Self::Portable)
+    }
+}
+
 /// Fixed-point YUV to RGB for one picture: 16 fractional bits, with the
 /// range offsets and the scale to the output's bits folded in.
 pub(super) struct Conversion<T> {
@@ -136,6 +175,8 @@ pub(super) struct Conversion<T> {
     cb_to_b: i32,
     /// The bits of a converted value before it is packed.
     bits: u32,
+    /// What converts most of an 8-bit row.
+    kernel: Kernel,
     output: PhantomData<T>,
 }
 
@@ -181,6 +222,7 @@ impl<T: Output> Conversion<T> {
             cr_to_g: fixed(chroma * red * (1.0 - red) / green),
             cb_to_b: fixed(chroma * (1.0 - blue)),
             bits,
+            kernel: Kernel::best(),
             output: PhantomData,
         }
     }
@@ -247,9 +289,7 @@ impl Conversion<u8> {
     }
 
     /// An 8-bit row through the matrix, opaque, with chroma for each pixel.
-    /// NEON on ARM64, sixteen pixels at a time, with the same fixed-point
-    /// steps as [`Self::rgb_matrix`] and so the same bytes; the rest one by
-    /// one.
+    /// The kernel does whole blocks of pixels, and the rest go one by one.
     fn matrix_row(&self, luma: &[u8], cb: &[u8], cr: &[u8], pixels: &mut [[u8; 4]]) {
         self.matrix_row_of::<false>(luma, cb, cr, pixels);
     }
@@ -271,10 +311,19 @@ impl Conversion<u8> {
         let len = pixels.len();
         let chroma_len = len.div_ceil(1 << shift);
         let (luma, cb, cr) = (&luma[..len], &cb[..chroma_len], &cr[..chroma_len]);
-        #[cfg(target_arch = "aarch64")]
-        let done = self.matrix_row_neon::<HALVED>(luma, cb, cr, pixels);
-        #[cfg(not(target_arch = "aarch64"))]
-        let done = 0;
+        let done = match self.kernel {
+            Kernel::Portable => 0,
+            #[cfg(target_arch = "aarch64")]
+            Kernel::Neon => self.matrix_row_neon::<HALVED>(luma, cb, cr, pixels),
+            // SAFETY: the function is safe but for needing a processor with
+            // SSE4.1. `Kernel::on_this_host`, the only place this kernel
+            // comes from, gives it after finding that there is SSE4.1.
+            #[cfg(target_arch = "x86_64")]
+            Kernel::Sse41 => unsafe { self.matrix_row_sse41::<HALVED>(luma, cb, cr, pixels) },
+            // SAFETY: as above, with AVX2.
+            #[cfg(target_arch = "x86_64")]
+            Kernel::Avx2 => unsafe { self.matrix_row_avx2::<HALVED>(luma, cb, cr, pixels) },
+        };
         each_pixel(
             &luma[done..],
             [&cb[done >> shift..], &cr[done >> shift..]],
@@ -365,6 +414,137 @@ impl Conversion<u8> {
             }
         }
         blocks * 16
+    }
+
+    /// The whole four-pixel blocks of a row; returns how many pixels it
+    /// wrote. The slices are as in [`Self::matrix_row_of`].
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "sse4.1")]
+    fn matrix_row_sse41<const HALVED: bool>(
+        &self,
+        luma: &[u8],
+        cb: &[u8],
+        cr: &[u8],
+        pixels: &mut [[u8; 4]],
+    ) -> usize {
+        use std::arch::x86_64::*;
+        const ROUND: i32 = 1 << (FRACTION_BITS - 1);
+        let luma_offset = _mm_set1_epi32(self.luma_offset);
+        let chroma_offset = _mm_set1_epi32(self.chroma_offset);
+        let luma_scale = _mm_set1_epi32(self.luma_scale);
+        let cr_to_r = _mm_set1_epi32(self.cr_to_r);
+        let cb_to_g = _mm_set1_epi32(self.cb_to_g);
+        let cr_to_g = _mm_set1_epi32(self.cr_to_g);
+        let cb_to_b = _mm_set1_epi32(self.cb_to_b);
+        let round = _mm_set1_epi32(ROUND);
+        let opaque = _mm_set1_epi32(255);
+        // From four of red, blue, green and alpha to four pixels.
+        let order = _mm_setr_epi8(0, 8, 4, 12, 1, 9, 5, 13, 2, 10, 6, 14, 3, 11, 7, 15);
+        // The chroma of a block, less its offset.
+        let chroma = |plane: &[u8], block: usize| {
+            let samples = if HALVED {
+                let two = plane.as_chunks::<2>().0[block];
+                let half = _mm_cvtsi32_si128(u16::from_le_bytes(two).into());
+                _mm_unpacklo_epi8(half, half)
+            } else {
+                let four = plane.as_chunks::<4>().0[block];
+                _mm_cvtsi32_si128(i32::from_le_bytes(four))
+            };
+            _mm_sub_epi32(_mm_cvtepu8_epi32(samples), chroma_offset)
+        };
+        let blocks = pixels.as_chunks_mut::<4>().0;
+        let done = blocks.len() * 4;
+        for (block, (out, &four)) in blocks.iter_mut().zip(luma.as_chunks::<4>().0).enumerate() {
+            let luma = _mm_cvtepu8_epi32(_mm_cvtsi32_si128(i32::from_le_bytes(four)));
+            let luma = _mm_mullo_epi32(_mm_sub_epi32(luma, luma_offset), luma_scale);
+            let luma = _mm_add_epi32(luma, round);
+            let (cb, cr) = (chroma(cb, block), chroma(cr, block));
+            let red = _mm_add_epi32(luma, _mm_mullo_epi32(cr, cr_to_r));
+            let green = _mm_sub_epi32(luma, _mm_mullo_epi32(cb, cb_to_g));
+            let green = _mm_sub_epi32(green, _mm_mullo_epi32(cr, cr_to_g));
+            let blue = _mm_add_epi32(luma, _mm_mullo_epi32(cb, cb_to_b));
+            let red = _mm_srai_epi32::<16>(red);
+            let green = _mm_srai_epi32::<16>(green);
+            let blue = _mm_srai_epi32::<16>(blue);
+            // Four bytes of red, of blue, of green and of alpha. Both steps
+            // hold a value that does not fit to the nearest one that does,
+            // which clamps it to 0..=255.
+            let planar =
+                _mm_packus_epi16(_mm_packs_epi32(red, blue), _mm_packs_epi32(green, opaque));
+            let rgba = _mm_shuffle_epi8(planar, order);
+            // SAFETY: `out` is a unique borrow of 4 pixels of 4 bytes, the
+            // 16 bytes that are written, and the store needs no alignment.
+            unsafe { _mm_storeu_si128(out.as_mut_ptr().cast::<__m128i>(), rgba) };
+        }
+        done
+    }
+
+    /// The whole eight-pixel blocks of a row; returns how many pixels it
+    /// wrote. The slices are as in [`Self::matrix_row_of`].
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    fn matrix_row_avx2<const HALVED: bool>(
+        &self,
+        luma: &[u8],
+        cb: &[u8],
+        cr: &[u8],
+        pixels: &mut [[u8; 4]],
+    ) -> usize {
+        use std::arch::x86_64::*;
+        const ROUND: i32 = 1 << (FRACTION_BITS - 1);
+        let luma_offset = _mm256_set1_epi32(self.luma_offset);
+        let chroma_offset = _mm256_set1_epi32(self.chroma_offset);
+        let luma_scale = _mm256_set1_epi32(self.luma_scale);
+        let cr_to_r = _mm256_set1_epi32(self.cr_to_r);
+        let cb_to_g = _mm256_set1_epi32(self.cb_to_g);
+        let cr_to_g = _mm256_set1_epi32(self.cr_to_g);
+        let cb_to_b = _mm256_set1_epi32(self.cb_to_b);
+        let round = _mm256_set1_epi32(ROUND);
+        let opaque = _mm256_set1_epi32(255);
+        // From four of red, blue, green and alpha to four pixels, in each half.
+        let order = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+            0, 8, 4, 12, 1, 9, 5, 13, 2, 10, 6, 14, 3, 11, 7, 15,
+        ));
+        // The chroma of a block, less its offset.
+        let chroma = |plane: &[u8], block: usize| {
+            let samples = if HALVED {
+                let four = plane.as_chunks::<4>().0[block];
+                let half = _mm_cvtsi32_si128(i32::from_le_bytes(four));
+                _mm_unpacklo_epi8(half, half)
+            } else {
+                let eight = plane.as_chunks::<8>().0[block];
+                _mm_cvtsi64_si128(i64::from_le_bytes(eight))
+            };
+            _mm256_sub_epi32(_mm256_cvtepu8_epi32(samples), chroma_offset)
+        };
+        let blocks = pixels.as_chunks_mut::<8>().0;
+        let done = blocks.len() * 8;
+        for (block, (out, &eight)) in blocks.iter_mut().zip(luma.as_chunks::<8>().0).enumerate() {
+            let luma = _mm256_cvtepu8_epi32(_mm_cvtsi64_si128(i64::from_le_bytes(eight)));
+            let luma = _mm256_mullo_epi32(_mm256_sub_epi32(luma, luma_offset), luma_scale);
+            let luma = _mm256_add_epi32(luma, round);
+            let (cb, cr) = (chroma(cb, block), chroma(cr, block));
+            let red = _mm256_add_epi32(luma, _mm256_mullo_epi32(cr, cr_to_r));
+            let green = _mm256_sub_epi32(luma, _mm256_mullo_epi32(cb, cb_to_g));
+            let green = _mm256_sub_epi32(green, _mm256_mullo_epi32(cr, cr_to_g));
+            let blue = _mm256_add_epi32(luma, _mm256_mullo_epi32(cb, cb_to_b));
+            let red = _mm256_srai_epi32::<16>(red);
+            let green = _mm256_srai_epi32::<16>(green);
+            let blue = _mm256_srai_epi32::<16>(blue);
+            // The same in each half of the vector, which holds four pixels
+            // and which neither step nor the shuffle crosses. Both steps
+            // hold a value that does not fit to the nearest one that does,
+            // which clamps it to 0..=255.
+            let planar = _mm256_packus_epi16(
+                _mm256_packs_epi32(red, blue),
+                _mm256_packs_epi32(green, opaque),
+            );
+            let rgba = _mm256_shuffle_epi8(planar, order);
+            // SAFETY: `out` is a unique borrow of 8 pixels of 4 bytes, the
+            // 32 bytes that are written, and the store needs no alignment.
+            unsafe { _mm256_storeu_si256(out.as_mut_ptr().cast::<__m256i>(), rgba) };
+        }
+        done
     }
 }
 
@@ -665,16 +845,31 @@ mod tests {
     const MATRIX_BT601: u16 = 6;
     const MATRIX_BT2020_NCL: u16 = 9;
 
-    /// Every 8-bit (Y, Cb, Cr) through the row kernel gives the bytes the
+    /// The conversion once with each kernel this processor can run.
+    fn with_each_kernel<T: Output>(
+        depth: u8,
+        full: bool,
+        code: u16,
+    ) -> impl Iterator<Item = Conversion<T>> {
+        Kernel::on_this_host().map(move |kernel| Conversion {
+            kernel,
+            ..Conversion::of(depth, full, Matrix::from_code(code).unwrap())
+        })
+    }
+
+    /// Every 8-bit (Y, Cb, Cr) through each row kernel gives the bytes the
     /// per-pixel form gives, for each range and the common matrices, with
     /// rows that end part way through a sixteen-pixel block.
     #[test]
     fn the_matrix_row_matches_the_per_pixel_form_for_every_sample() {
         for full in [false, true] {
-            for matrix in [MATRIX_BT601, MATRIX_BT709, MATRIX_BT2020_NCL] {
-                let conversion = Conversion::new(8, full, matrix);
+            let matrices = [MATRIX_BT601, MATRIX_BT709, MATRIX_BT2020_NCL];
+            let conversions = |matrix| {
+                with_each_kernel::<u8>(8, full, matrix).map(move |conversion| (matrix, conversion))
+            };
+            for (matrix, conversion) in matrices.into_iter().flat_map(conversions) {
                 // One row per (Y, Cb) pair holds every Cr, plus a tail of
-                // three that the vector loop leaves to the scalar one.
+                // three that every vector loop leaves to the scalar one.
                 let width = 259;
                 let cr = (0..width).map(|v| (v % 256) as u8).collect::<Vec<_>>();
                 let mut row = vec![[0_u8; 4]; width];
@@ -689,7 +884,8 @@ mod tests {
                             assert_eq!(
                                 *pixel,
                                 [red, green, blue, 255],
-                                "full {full}, matrix {matrix}, Y {y} Cb {b} Cr {}",
+                                "{:?}, full {full}, matrix {matrix}, Y {y} Cb {b} Cr {}",
+                                conversion.kernel,
                                 cr[x]
                             );
                         }
@@ -699,12 +895,15 @@ mod tests {
         }
     }
 
-    /// The row kernel with halved chroma against the per-pixel form: every
+    /// The row kernels with halved chroma against the per-pixel form: every
     /// Cr, and every fifth luma and Cb with both ends.
     #[test]
     fn the_matrix_row_with_halved_chroma_matches_the_per_pixel_form() {
-        for full in [false, true] {
-            let conversion = Conversion::new(8, full, MATRIX_BT601);
+        let ranges = [false, true].into_iter();
+        for (full, conversion) in ranges.flat_map(|full| {
+            with_each_kernel::<u8>(8, full, MATRIX_BT601).map(move |conversion| (full, conversion))
+        }) {
+            let kernel = conversion.kernel;
             // An odd end past the last block of sixteen.
             let width = 515;
             let cr = (0..258).map(|v| (v % 256) as u8).collect::<Vec<_>>();
@@ -722,7 +921,11 @@ mod tests {
                             i32::from(b),
                             i32::from(cr[x / 2]),
                         );
-                        assert_eq!(*pixel, [red, green, blue, 255], "{full} {y} {b} {x}");
+                        assert_eq!(
+                            *pixel,
+                            [red, green, blue, 255],
+                            "{kernel:?} {full} {y} {b} {x}"
+                        );
                     }
                 }
             }
@@ -749,13 +952,13 @@ mod tests {
         fn check<T: Output + PartialEq + std::fmt::Debug>(
             planes: &Planes<'_>,
             [luma, cb, cr]: &[Vec<u16>; 3],
+            conversion: &Conversion<T>,
             (depth, full, code): (u8, bool, u16),
         ) {
-            let conversion = Conversion::<T>::of(depth, full, Matrix::from_code(code).unwrap());
             let scale = AlphaScale::new(depth, full);
             for y in 0..HEIGHT {
                 let mut row = [T::default(); WIDTH * 4];
-                T::convert_row(planes, &conversion, y, &mut row);
+                T::convert_row(planes, conversion, y, &mut row);
                 let mut alpha = row;
                 planes.alpha_row(&scale, y, &mut alpha);
                 let at = |x: usize, y: usize| y * STRIDE / 2 + x;
@@ -768,7 +971,8 @@ mod tests {
                         }
                         None => [conversion.grey(l); 3],
                     };
-                    let case = (planes.chroma_shift, depth, full, code, x, y);
+                    let picture = (planes.chroma_shift, depth, full, code);
+                    let case = (conversion.kernel, picture, x, y);
                     let opaque = T::from_max(T::LARGEST);
                     assert_eq!(row[x * 4..][..4], [red, green, blue, opaque], "{case:?}");
                     let expected = [red, green, blue, scale.scaled(l)];
@@ -802,8 +1006,12 @@ mod tests {
                 };
                 for full in [false, true] {
                     for code in [0, 1, 8] {
-                        check::<u8>(&planes, &samples, (depth, full, code));
-                        check::<u16>(&planes, &samples, (depth, full, code));
+                        for conversion in with_each_kernel::<u8>(depth, full, code) {
+                            check(&planes, &samples, &conversion, (depth, full, code));
+                        }
+                        for conversion in with_each_kernel::<u16>(depth, full, code) {
+                            check(&planes, &samples, &conversion, (depth, full, code));
+                        }
                     }
                 }
             }
