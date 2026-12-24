@@ -5,11 +5,21 @@ use rav1e::prelude::{ChromaSampling, MatrixCoefficients, PixelRange};
 
 use super::*;
 use crate::{
-    Channel, EncodeOptions, Layout, Samples, Stop,
+    Channel, EncodeOptions, Layout, Samples,
     container::{AUXL, CLAP, DIMG, GRID, IMIR, IROT, PREM},
     encode_rgba8,
     testing::{Item, Still as Coded, TestFile, alpha_type, boxed, grid, ispe},
 };
+
+/// The caller's own reason to stop.
+#[derive(Debug, PartialEq)]
+struct Stop(u32);
+
+impl From<DecodeError> for Stop {
+    fn from(error: DecodeError) -> Self {
+        panic!("the decoder failed first: {error}")
+    }
+}
 
 fn same_as_the_picture(file: &[u8], case: &str) {
     let still = read(file, u64::MAX).expect(case);
@@ -109,7 +119,7 @@ fn rows_joined(still: &Still<'_>, case: &str) -> Result<Joined, DecodeError> {
             }
             assert_eq!(plane.row(plane.rows().end), None, "{case}");
         }
-        Ok(())
+        Ok::<_, DecodeError>(())
     })?;
     Ok(joined)
 }
@@ -415,7 +425,9 @@ fn rows_of_a_grid_join_like_its_planes() {
     for columns in [1, 2] {
         let file = tiled(2, columns, 75, Cs420, (u16::from(columns) * 60, 149));
         same_as_the_picture(&file, "chroma that does not join");
-        let result = read(&file, u64::MAX).unwrap().decode_rows(|_| Ok(()));
+        let result = read(&file, u64::MAX)
+            .unwrap()
+            .decode_rows(|_| Ok::<_, DecodeError>(()));
         assert_eq!(result, Err(Malformed::GridChroma.into()));
     }
 }
@@ -486,7 +498,7 @@ fn tiles_in_turns_give_the_same_rows() {
                     calls += 1;
                     if calls == last { Err(Stop(9)) } else { Ok(()) }
                 });
-                assert_eq!(result, Err(DecodeError::Stopped(Stop(9))));
+                assert_eq!(result, Err(Stop(9)));
                 assert_eq!(calls, last);
             }
         }
@@ -505,7 +517,7 @@ fn the_caller_can_stop_at_any_rows() {
         still
             .decode_rows(|_| {
                 count += 1;
-                Ok(())
+                Ok::<_, DecodeError>(())
             })
             .unwrap();
         assert!(count > 3, "{count}");
@@ -519,7 +531,7 @@ fn the_caller_can_stop_at_any_rows() {
                     Ok(())
                 }
             });
-            assert_eq!(result, Err(DecodeError::Stopped(Stop(40 + last))));
+            assert_eq!(result, Err(Stop(40 + last)));
             assert_eq!(calls, last);
         }
     }
@@ -590,7 +602,7 @@ fn threads_do_not_change_the_pixels() {
             let joined = rows_joined(&still, &name).unwrap();
             assert!(joined == rows, "{name}, {threads} threads: other planes");
             let stopped = still.decode_rows(|_| Err(Stop(threads.into())));
-            assert_eq!(stopped, Err(DecodeError::Stopped(Stop(threads.into()))));
+            assert_eq!(stopped, Err(Stop(threads.into())));
         }
     }
 }

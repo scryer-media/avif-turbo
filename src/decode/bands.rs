@@ -21,7 +21,7 @@ use super::{
 use crate::{
     av1::SequenceHeader,
     container::{CodedImage, Image},
-    error::{Av1Error, DecodeError, Stop},
+    error::{Av1Error, DecodeError},
     plane::{Channel, Layout, Samples},
 };
 
@@ -175,9 +175,13 @@ impl<'a> PlaneRows<'a> {
     }
 }
 
-type Take<'t> = dyn FnMut(&CodedRows<'_>) -> Result<(), Stop> + 't;
+/// The caller of a decode wants no more rows. Why is known where it was asked.
+pub(super) struct Refused;
 
-/// Decodes `image` and hands its rows to `take` from the top down, each once.
+type Take<'t> = dyn FnMut(&CodedRows<'_>) -> Result<(), Refused> + 't;
+
+/// Decodes `image` and hands its rows to `take` from the top down, each once,
+/// until it refuses. The error that is returned then is not the reason.
 pub(super) fn hand_out(
     image: &Image<'_>,
     header: &SequenceHeader,
@@ -652,7 +656,7 @@ impl CodedRows<'_> {
             rows,
             ..*self
         };
-        take(&given).map_err(DecodeError::Stopped)
+        take(&given).map_err(|Refused| Av1Error::NoPicture.into())
     }
 }
 

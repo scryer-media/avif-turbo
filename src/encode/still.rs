@@ -13,7 +13,8 @@
 //   time and cleans up transparent colour in the planes.
 // - Setting up and filling an encoder is split from running it, so a caller
 //   can free its pixels in between.
-// - The tile count comes from the caller and no thread count is set.
+// - The tile count comes from the caller, and so does whether the tiles are
+//   coded on its thread. No thread count is set.
 // - Encoder settings that mean nothing to a still keep the encoder's
 //   defaults.
 // - The settings and statuses only a video encoder has are gone from the
@@ -103,11 +104,12 @@ pub(super) fn encoder<T: Pixel>(
     quality: u8,
     tiles: usize,
     format: Format,
+    serial: bool,
 ) -> Result<Context<T>, EncodeError> {
     let quantizer = quality_to_quantizer(f32::from(quality));
     let (speed_settings, _) = speed_settings(speed, quantizer);
-    // No `with_threads`: rav1e would build its own pool. With none, its
-    // parallel work runs on the caller's Rayon pool.
+    // No `with_threads`: rav1e would build a pool for each still. With none,
+    // the work it is not told to do serially runs on the current Rayon pool.
     let weighted = weighted_quantizer(speed, format.role);
     let config = Config::new().with_encoder_config(EncoderConfig {
         width,
@@ -131,6 +133,7 @@ pub(super) fn encoder<T: Pixel>(
         quant_matrices: weighted,
         shared_dc_quantizer: weighted,
         reconstruction: false,
+        serial,
         ..EncoderConfig::with_speed_preset(speed)
     });
     config.new_context().map_err(|_| EncodeError::Configuration)

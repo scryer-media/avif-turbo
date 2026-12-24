@@ -11,16 +11,20 @@ use std::{
 use rav1d::{Rav1dError, RowDecoder, Rows, Scratch};
 
 use super::{
-    AlphaOutput, CodedRows, Layer, Picture, adjustment, av1_failed, bands, check, check_planes,
+    AlphaOutput, CodedRows, DecodeLimits, Layer, Picture, adjustment, av1_failed,
+    bands::{self, Refused},
+    check, check_planes,
     convert::{AlphaScale, Conversion, Matrix, Output, Planes},
     planes::Format,
     settings_for,
     view::View,
+    zeroed,
 };
 use crate::{
     av1::SequenceHeader,
     container::{self, Cicp, CodedImage, Container, Image, Transform, exif_tiff},
-    error::{DecodeError, Malformed, Stop},
+    error::{DecodeError, Malformed},
+    plane::Layout,
 };
 
 /// An AVIF still whose container is read and checked, and whose pixels are
@@ -30,6 +34,9 @@ use crate::{
 /// rows of the picture at a time, where [`Self::decode`] followed by
 /// [`Picture::write_rgba`] holds all of its planes, and writes the same
 /// pixels.
+///
+/// It borrows the file and nothing else, keeps no state between calls, and is
+/// `Send` and `Sync`.
 pub struct Still<'a> {
     file: Container<'a>,
     color: SequenceHeader,
@@ -42,23 +49,39 @@ pub struct Still<'a> {
 
 /// Reads the container of an AVIF still, without decoding the picture.
 ///
-/// A file that declares more than `max_pixels` for its picture, for a coded
-/// image or for all the tiles of a grid together is refused. Colour and alpha
-/// are each held to the limit on their own.
+/// Everything the file says about the picture can be asked for then: its size,
+/// bit depth, layout and colour description, and its metadata. A file that
+/// declares a picture past `limits` is refused; see [`DecodeLimits`].
+///
+/// ```
+/// use dav1fe::{AlphaOutput, Cicp, DecodeLimits, EncodeOptions, Layout, encode_rgba8, read};
+///
+/// let file = encode_rgba8(&[90; 40 * 30 * 4], 40, 30, &EncodeOptions::new(8, 80))?;
+/// let still = read(&file, DecodeLimits::default())?;
+/// assert_eq!((still.width(), still.height()), (40, 30));
+/// assert_eq!((still.bit_depth(), still.layout()), (8, Layout::I444));
+/// assert_eq!(still.cicp(), Cicp::SRGB);
+///
+/// // Decoded straight into a buffer that the caller has.
+/// let mut rgba = vec![0; still.rgba_len()];
+/// still.with_threads(2).write_rgba(&mut rgba, AlphaOutput::Straight)?;
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 ///
 /// # Errors
 ///
 /// Refuses a file that is not AVIF, is damaged, is over the limit or needs
 /// something out of scope, each with its own [`DecodeError`]. Damage in the
 /// AV1 data shows only when that is decoded.
-pub fn read(bytes: &[u8], max_pixels: u64) -> Result<Still<'_>, DecodeError> {
+pub fn read(bytes: &[u8], limits: impl Into<DecodeLimits>) -> Result<Still<'_>, DecodeError> {
+    let limits = limits.into();
     let file = container::read(bytes)?;
     // Every size is checked before the first picture is decoded.
-    let color = check(&file.color, max_pixels)?;
+    let color = check(&file.color, limits)?;
     let alpha = file
         .alpha
         .as_ref()
-        .map(|image| check(image, max_pixels))
+        .map(|image| check(image, limits))
         .transpose()?;
     // The container's colour description takes precedence.
     let cicp = file.cicp.unwrap_or(color.cicp);
@@ -145,6 +168,11 @@ impl Still<'_> {
         self.file.premultiplied && self.has_alpha()
     }
 
+    /// The planes the colour has and how its chroma is subsampled.
+    pub fn layout(&self) -> Layout {
+        Format::color(&self.color, self.cicp.full_range).layout
+    }
+
     /// True when the picture is luma only.
     pub fn is_monochrome(&self) -> bool {
         self.color.monochrome
@@ -227,6 +255,32 @@ impl Still<'_> {
         self.write(out, alpha)
     }
 
+    /// Decodes the picture as RGBA8, as [`Self::write_rgba`] writes it, in a
+    /// buffer of its own.
+    ///
+    /// # Errors
+    ///
+    /// Refuses what [`Self::decode`] refuses, and gives
+    /// [`DecodeError::OutOfMemory`] when there is no memory for the buffer.
+    pub fn to_rgba(&self, alpha: AlphaOutput) -> Result<Vec<u8>, DecodeError> {
+        let mut out = zeroed(self.rgba_len())?;
+        self.write_rgba(&mut out, alpha)?;
+        Ok(out)
+    }
+
+    /// Decodes the picture as RGBA of 16-bit samples, as
+    /// [`Self::write_rgba16`] writes it, in a buffer of its own.
+    ///
+    /// # Errors
+    ///
+    /// Refuses what [`Self::decode`] refuses, and gives
+    /// [`DecodeError::OutOfMemory`] when there is no memory for the buffer.
+    pub fn to_rgba16(&self, alpha: AlphaOutput) -> Result<Vec<u16>, DecodeError> {
+        let mut out = zeroed(self.rgba_len())?;
+        self.write_rgba16(&mut out, alpha)?;
+        Ok(out)
+    }
+
     /// Decodes the picture and hands `take` its samples as the file stores
     /// them, a few rows of every plane at a time, so that the planes need not
     /// be there in full. `take` is called on the caller's thread.
@@ -248,7 +302,7 @@ impl Still<'_> {
     /// apart.
     ///
     /// ```
-    /// use dav1fe::{Channel, DecodeError, EncodeOptions, Samples, Stop, encode_rgba8, read};
+    /// use dav1fe::{Channel, DecodeError, EncodeOptions, Samples, encode_rgba8, read};
     ///
     /// let file = encode_rgba8(&[90; 40 * 30 * 4], 40, 30, &EncodeOptions::new(8, 80))?;
     /// let still = read(&file, 1_000_000)?;
@@ -260,15 +314,26 @@ impl Still<'_> {
     ///     for y in luma.rows() {
     ///         match luma.row(y) {
     ///             Some(Samples::U8(row)) => total += row.len(),
-    ///             _ => return Err(Stop(1)),
+    ///             _ => unreachable!("the file has 8 bits"),
     ///         }
     ///     }
-    ///     Ok(())
+    ///     Ok::<_, DecodeError>(())
     /// })?;
     /// assert_eq!(total, 40 * 30);
     ///
-    /// let stopped = still.decode_rows(|_| Err(Stop(7)));
-    /// assert_eq!(stopped, Err(DecodeError::Stopped(Stop(7))));
+    /// /// The caller's own error, which has to take in this crate's.
+    /// #[derive(Debug, PartialEq)]
+    /// enum Error {
+    ///     Decode(DecodeError),
+    ///     Enough,
+    /// }
+    /// impl From<DecodeError> for Error {
+    ///     fn from(error: DecodeError) -> Self {
+    ///         Self::Decode(error)
+    ///     }
+    /// }
+    /// let stopped = still.decode_rows(|_| Err(Error::Enough));
+    /// assert_eq!(stopped, Err(Error::Enough));
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     ///
@@ -276,28 +341,32 @@ impl Still<'_> {
     ///
     /// Refuses what [`Self::decode`] refuses, some of it only after rows were
     /// handed out, and a grid whose tiles cut through chroma samples. When
-    /// `take` fails it is not called again, and its [`Stop`] comes back in
-    /// [`DecodeError::Stopped`].
-    pub fn decode_rows(
+    /// `take` fails it is not called again, and its error comes back.
+    pub fn decode_rows<E: From<DecodeError>>(
         &self,
-        mut take: impl FnMut(&CodedRows<'_>) -> Result<(), Stop>,
+        mut take: impl FnMut(&CodedRows<'_>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let mut reason = None;
+        let result = self.hand_out(&mut |rows| {
+            take(rows).map_err(|error| {
+                reason = Some(error);
+                Refused
+            })
+        });
+        match reason {
+            Some(error) => Err(error),
+            None => Ok(result?),
+        }
+    }
+
+    fn hand_out(
+        &self,
+        take: &mut dyn FnMut(&CodedRows<'_>) -> Result<(), Refused>,
     ) -> Result<(), DecodeError> {
         let format = Format::color(&self.color, self.cicp.full_range);
-        bands::hand_out(
-            &self.file.color,
-            &self.color,
-            format,
-            self.threads,
-            &mut take,
-        )?;
+        bands::hand_out(&self.file.color, &self.color, format, self.threads, take)?;
         if let (Some(image), Some(header)) = (&self.file.alpha, &self.alpha) {
-            bands::hand_out(
-                image,
-                header,
-                Format::alpha(header),
-                self.threads,
-                &mut take,
-            )?;
+            bands::hand_out(image, header, Format::alpha(header), self.threads, take)?;
         }
         Ok(())
     }

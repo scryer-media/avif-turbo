@@ -1,6 +1,6 @@
 //! Pictures that come a few rows at a time give the files of whole ones.
 
-use super::*;
+use super::{workers::Workers, *};
 use crate::{Channel, Layout, Samples, SamplesMut};
 
 #[derive(Clone, Copy, Debug)]
@@ -102,10 +102,11 @@ fn rows_of_tiles_give_the_file_of_the_whole_picture() {
                 continue;
             }
             let case = format!("{alpha:?}, speed {speed}");
-            let options = EncodeOptions::new(speed, 70);
-            let whole = pools[1].install(|| by_rows(&rgba, width, height, &options));
+            let options = EncodeOptions::new(speed, 70).with_threads(3);
+            let whole = by_rows(&rgba, width, height, &options);
             for pool in &pools {
                 let threads = pool.current_num_threads();
+                let options = options.with_threads(threads as u16);
                 let (file, passes) = pool.install(|| rereading(&rgba, width, height, &options));
                 assert!(file == whole, "{case}, {threads} threads");
                 let expected = match alpha {
@@ -202,8 +203,8 @@ fn planes_are_those_of_the_whole_picture() {
                 rgba: &rgba,
                 width: w,
             };
-            let picture =
-                rgba::gather(&mut source, (w, h), 1, &EncodeOptions::new(10, 80)).unwrap();
+            let options = EncodeOptions::new(10, 80);
+            let picture = rgba::gather(&mut source, (w, h), 1, &options, &Workers::Caller).unwrap();
             for (at, &[r, g, b]) in colors.iter().enumerate() {
                 let (x, y) = (at % w, at / w);
                 let got = picture

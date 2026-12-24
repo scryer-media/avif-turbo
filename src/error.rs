@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use crate::plane::Channel;
+use crate::{decode::DecodeLimits, plane::Channel};
 
 /// A four-character code: a box, item or property type.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -21,7 +21,7 @@ impl fmt::Debug for FourCc {
 }
 
 /// Why a picture was not encoded.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum EncodeError {
     /// A side is zero or exceeds [`MAX_DIMENSION`](crate::MAX_DIMENSION), or
@@ -155,7 +155,7 @@ impl fmt::Display for EncodeError {
 impl std::error::Error for EncodeError {}
 
 /// Why a file was not decoded.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum DecodeError {
     /// The bytes do not begin with a file type box that names AVIF.
@@ -171,15 +171,15 @@ pub enum DecodeError {
     Unsupported(Unsupported),
     /// The file holds more of something than this crate reads.
     TooMany(Limit),
-    /// The picture, or one tile of it, has more pixels than the caller
-    /// allows. Nothing was decoded.
+    /// The picture, or one tile of it, is larger than the caller allows.
+    /// Nothing was decoded.
     TooLarge {
         /// The declared width.
         width: u32,
         /// The declared height.
         height: u32,
-        /// The caller's limit.
-        max_pixels: u64,
+        /// What the caller allows.
+        limits: DecodeLimits,
     },
     /// The AV1 data was not decoded.
     Av1(Av1Error),
@@ -193,18 +193,10 @@ pub enum DecodeError {
         /// The samples the buffer holds.
         actual: usize,
     },
-    /// The caller of [`Still::decode_rows`](crate::Still::decode_rows)
-    /// stopped it, with this.
-    Stopped(Stop),
 }
 
-/// Why the caller stopped a decode: a number that means what the caller wants
-/// it to. This crate only hands it back, in [`DecodeError::Stopped`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct Stop(pub u32);
-
 /// The rule a malformed container breaks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Malformed {
     /// A box's size is smaller than its own header.
@@ -257,7 +249,7 @@ pub enum Malformed {
 }
 
 /// What a file needs that this crate does not read.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Unsupported {
     /// An image sequence with no still picture beside it.
@@ -295,7 +287,7 @@ pub enum Unsupported {
 }
 
 /// What a file holds too many of.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Limit {
     /// Items.
@@ -309,7 +301,7 @@ pub enum Limit {
 }
 
 /// Why AV1 data was not decoded.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Av1Error {
     /// The data has no sequence header, or not a valid one.
@@ -318,8 +310,6 @@ pub enum Av1Error {
     Bitstream,
     /// The data ended without a picture.
     NoPicture,
-    /// The decoder failed to start.
-    Decoder,
     /// The decoded planes do not cover the picture.
     Planes,
 }
@@ -356,25 +346,41 @@ impl fmt::Display for DecodeError {
             Self::TooLarge {
                 width,
                 height,
-                max_pixels,
-            } => write!(
-                f,
-                "AVIF picture of {width}x{height} exceeds the limit of {max_pixels} pixels"
-            ),
+                limits,
+            } => {
+                let pixels = limits.max_pixels();
+                write!(
+                    f,
+                    "AVIF picture of {width}x{height} exceeds the limit of {pixels} pixels"
+                )?;
+                let sides = [
+                    ("width", limits.max_width()),
+                    ("height", limits.max_height()),
+                ];
+                for (side, most) in sides {
+                    if most != u32::MAX {
+                        write!(f, ", {side} {most}")?;
+                    }
+                }
+                Ok(())
+            }
             Self::Av1(error) => write!(f, "AV1 data not decoded: {error}"),
             Self::OutOfMemory => f.write_str("out of memory while decoding AVIF"),
             Self::BufferLength { expected, actual } => write!(
                 f,
                 "AVIF output buffer holds {actual} samples, the picture needs {expected}"
             ),
-            Self::Stopped(Stop(code)) => {
-                write!(f, "AVIF decoding was stopped by its caller, code {code}")
-            }
         }
     }
 }
 
+/// The message holds that of the [`Malformed`], [`Unsupported`] or [`Av1Error`]
+/// inside, so `source` gives nothing.
 impl std::error::Error for DecodeError {}
+
+impl std::error::Error for Malformed {}
+impl std::error::Error for Unsupported {}
+impl std::error::Error for Av1Error {}
 
 impl fmt::Display for Malformed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -443,7 +449,6 @@ impl fmt::Display for Av1Error {
             Self::SequenceHeader => "no valid sequence header",
             Self::Bitstream => "the bitstream is not valid",
             Self::NoPicture => "no picture",
-            Self::Decoder => "the decoder did not start",
             Self::Planes => "the planes do not cover the picture",
         })
     }

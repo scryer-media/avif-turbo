@@ -16,6 +16,8 @@ use crate::encoder::{FrameInvariants, TileCoder, Tune};
 use crate::frame::*;
 use crate::util::Pixel;
 
+use rayon::{ScopeFifo, ThreadPool};
+
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::{Arc, Condvar, Mutex};
@@ -85,8 +87,10 @@ impl<T: Pixel> StreamedEncoder<T> {
   ///
   /// `fill` gets rows of luma that make a row of tiles, from the top down, and
   /// a frame for those rows of each picture. It is called on this thread. The
-  /// tiles are coded on the current Rayon pool, and no more rows of them are
-  /// held than keep its threads busy.
+  /// tiles are coded on `pool`, or without one on the current Rayon pool, and
+  /// no more rows of them are held than keep its threads busy. When the first
+  /// picture is configured to be [`serial`], all tiles are coded on this
+  /// thread, and one row of them is held.
   ///
   /// # Errors
   ///
@@ -95,8 +99,10 @@ impl<T: Pixel> StreamedEncoder<T> {
   /// # Panics
   ///
   /// If the tiles of the pictures differ.
+  ///
+  /// [`serial`]: struct.EncoderConfig.html#structfield.serial
   pub fn encode<E>(
-    encoders: Vec<Self>,
+    encoders: Vec<Self>, pool: Option<&ThreadPool>,
     mut fill: impl FnMut(Range<usize>, &mut [&mut Frame<T>]) -> Result<(), E>,
   ) -> Result<Vec<Vec<u8>>, E> {
     let Some(first) = encoders.first() else { return Ok(Vec::new()) };
@@ -109,14 +115,21 @@ impl<T: Pixel> StreamedEncoder<T> {
         TileCoder::new(encoder.fi)
       })
       .collect();
+    if coders[0].invariants().config.serial {
+      Self::encode_serially(&coders, &rows, fill)?;
+      return Ok(coders.into_iter().map(TileCoder::finish).collect());
+    }
     let in_row: usize = coders.iter().map(|coder| coder.tiling().cols).sum();
     // With one more than the threads can work on, the next is ready for them.
-    let threads = rayon::current_num_threads();
+    let threads = pool.map_or_else(
+      rayon::current_num_threads,
+      ThreadPool::current_num_threads,
+    );
     let most =
       if threads == 1 { 1 } else { threads.div_ceil(in_row.max(1)) + 1 };
 
     let done = Done::default();
-    let coded = rayon::in_place_scope_fifo(|scope| {
+    let coded = scope_on(pool, |scope| {
       let mut held: VecDeque<Vec<Arc<Frame<T>>>> = VecDeque::new();
       for (row, luma_rows) in rows.iter().enumerate() {
         let mut frames = loop {
@@ -166,6 +179,46 @@ impl<T: Pixel> StreamedEncoder<T> {
       Ok(())
     });
     coded.map(|()| coders.into_iter().map(TileCoder::finish).collect())
+  }
+
+  /// Codes all tiles on this thread, a row of them at a time in one buffer.
+  fn encode_serially<E>(
+    coders: &[TileCoder<T>], rows: &[Range<usize>],
+    mut fill: impl FnMut(Range<usize>, &mut [&mut Frame<T>]) -> Result<(), E>,
+  ) -> Result<(), E> {
+    // The first row of tiles is as high as any.
+    let mut frames: Vec<_> = (coders.iter())
+      .map(|coder| Arc::new(coder.new_frame(rows[0].len())))
+      .collect();
+    for (row, luma_rows) in rows.iter().enumerate() {
+      // The tiles of the row above are done with them.
+      let mut own: Vec<_> =
+        frames.iter_mut().filter_map(Arc::get_mut).collect();
+      fill(luma_rows.clone(), &mut own)?;
+      for (frame, coder) in own.iter_mut().zip(coders) {
+        coder.pad(frame, luma_rows.len());
+      }
+      for (coder, frame) in coders.iter().zip(&frames) {
+        let cols = coder.tiling().cols;
+        let height = coder.invariants().height;
+        for index in row * cols..(row + 1) * cols {
+          let frame = Arc::clone(frame);
+          coder.code(index, Picture::from_row(frame, luma_rows.start, height));
+        }
+      }
+    }
+    Ok(())
+  }
+}
+
+/// A scope whose tasks run on `pool`, or on the current one. `op` itself runs
+/// on this thread.
+fn scope_on<'scope, R>(
+  pool: Option<&ThreadPool>, op: impl FnOnce(&ScopeFifo<'scope>) -> R,
+) -> R {
+  match pool {
+    Some(pool) => pool.in_place_scope_fifo(op),
+    None => rayon::in_place_scope_fifo(op),
   }
 }
 

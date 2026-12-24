@@ -72,7 +72,7 @@ impl fmt::Display for Channel {
 
 /// Samples of one plane: `u8` for 8 bits, `u16` in native byte order for 10
 /// and 12 bits, with the value in the low bits.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Samples<'a> {
     /// 8 bits a sample.
     U8(&'a [u8]),
@@ -103,6 +103,18 @@ impl<'a> Samples<'a> {
     }
 }
 
+impl<'a> From<&'a [u8]> for Samples<'a> {
+    fn from(samples: &'a [u8]) -> Self {
+        Self::U8(samples)
+    }
+}
+
+impl<'a> From<&'a [u16]> for Samples<'a> {
+    fn from(samples: &'a [u16]) -> Self {
+        Self::U16(samples)
+    }
+}
+
 /// Samples of one plane to write, held as those of [`Samples`] are.
 #[derive(Debug, PartialEq, Eq)]
 pub enum SamplesMut<'a> {
@@ -113,6 +125,19 @@ pub enum SamplesMut<'a> {
 }
 
 impl<'a> SamplesMut<'a> {
+    /// The number of samples.
+    pub fn len(&self) -> usize {
+        match self {
+            Self::U8(samples) => samples.len(),
+            Self::U16(samples) => samples.len(),
+        }
+    }
+
+    /// True when there are none.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     pub(crate) fn reborrow(&mut self) -> SamplesMut<'_> {
         match self {
             Self::U8(samples) => SamplesMut::U8(samples),

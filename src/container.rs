@@ -10,8 +10,8 @@ mod read;
 pub(crate) mod tests;
 mod write;
 
-pub use read::Transform;
 pub(crate) use read::{CodedImage, Container, Image, read};
+pub use read::{Rotation, Transform};
 #[cfg(test)]
 pub(crate) use write::{ALPHA_ID, COLOR_ID, EXIF_ID};
 pub(crate) use write::{Coded, Still, write};
@@ -19,7 +19,9 @@ pub(crate) use write::{Coded, Still, write};
 use crate::error::FourCc;
 
 /// How a picture's samples map to colour: the code points of ITU-T H.273.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+///
+/// The codes are kept as numbers, because a file may hold any of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct Cicp {
     /// `ColourPrimaries`; 1 is BT.709 and sRGB, 2 is unspecified.
@@ -33,6 +35,19 @@ pub struct Cicp {
 }
 
 impl Cicp {
+    /// sRGB in full range with the BT.601 matrix, which is what
+    /// [`encode_rgba8`](crate::encode_rgba8) writes.
+    pub const SRGB: Self = Self::new(1, 13, 6, true);
+    /// Display P3 in full range: P3 primaries with the D65 white point, the
+    /// sRGB transfer and the BT.601 matrix.
+    pub const DISPLAY_P3: Self = Self::new(12, 13, 6, true);
+    /// BT.2100 with the PQ transfer in full range, with the BT.2020
+    /// non-constant luminance matrix.
+    pub const BT2100_PQ: Self = Self::new(9, 16, 9, true);
+    /// BT.2100 with the HLG transfer in full range, with the BT.2020
+    /// non-constant luminance matrix.
+    pub const BT2100_HLG: Self = Self::new(9, 18, 9, true);
+
     /// A description from its H.273 code points and range.
     pub const fn new(primaries: u16, transfer: u16, matrix: u16, full_range: bool) -> Self {
         Self {

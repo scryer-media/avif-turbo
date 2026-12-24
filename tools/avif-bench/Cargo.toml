@@ -16,8 +16,6 @@ dav1d-asm = ["dav1d-oracle/asm"]
 aom-oracle = { path = "../aom-oracle" }
 dav1d-oracle = { path = "../dav1d-oracle" }
 dav1fe = { path = "../.." }
-# The pool that bounds the threads dav1fe encodes with.
-rayon = "1.12"
 
 # Readers of the source images; PNG is also what the scoring program reads.
 png = "0.17.16"

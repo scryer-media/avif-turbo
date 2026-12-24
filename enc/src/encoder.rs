@@ -2310,16 +2310,23 @@ fn encode_tiles<T: Pixel>(
   };
   let pool = BufferPool::new();
   let (tiles, tile_edges): (Vec<_>, Vec<_>) = if keep_rec {
-    ti.tile_iter_mut(fs, &mut blocks)
-      .collect::<Vec<_>>()
-      .into_par_iter()
-      .map(|ctx| code_tile(fi, &pool, ctx.ts, Some(ctx.tb), true))
-      .unzip()
+    let tiles = ti.tile_iter_mut(fs, &mut blocks).collect::<Vec<_>>();
+    let code = |ctx: TileContextMut<'_, T>| {
+      code_tile(fi, &pool, ctx.ts, Some(ctx.tb), true)
+    };
+    if fi.config.serial {
+      tiles.into_iter().map(code).unzip()
+    } else {
+      tiles.into_par_iter().map(code).unzip()
+    }
   } else {
-    ti.tile_states_mut(fs)
-      .into_par_iter()
-      .map(|ts| code_tile(fi, &pool, ts, None, true))
-      .unzip()
+    let tiles = ti.tile_states_mut(fs);
+    let code = |ts| code_tile(fi, &pool, ts, None, true);
+    if fi.config.serial {
+      tiles.into_iter().map(code).unzip()
+    } else {
+      tiles.into_par_iter().map(code).unzip()
+    }
   };
   drop(pool);
 

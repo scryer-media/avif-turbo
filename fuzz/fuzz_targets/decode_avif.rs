@@ -8,7 +8,7 @@
 use std::hint::black_box;
 
 use dav1fe::{
-    AlphaOutput, CodedPlanes, CodedRows, DecodeError, Picture, Samples, Still, Stop, decode, read,
+    AlphaOutput, CodedPlanes, CodedRows, DecodeError, Picture, Samples, Still, decode, read,
 };
 use libfuzzer_sys::fuzz_target;
 
@@ -35,7 +35,7 @@ fuzz_target!(|file: &[u8]| {
             .write_rgba(&mut rgba, AlphaOutput::Straight)
             .expect_err("decoding first failed");
         still
-            .decode_rows(|_| Ok(()))
+            .decode_rows(|_| Ok::<_, DecodeError>(()))
             .expect_err("decoding first failed");
         return;
     };
@@ -89,14 +89,27 @@ fn same_planes(still: &Still<'_>, picture: &Picture) {
             assert_eq!(rows.rows().start, *next);
             *next = rows.rows().end;
             compare(rows, planes);
-            Ok(())
+            Ok::<_, DecodeError>(())
         })
         .expect("the picture decodes");
     assert_eq!(next[0], color.height());
     assert_eq!(next[1], alpha.map_or(0, |alpha| alpha.height()));
 
-    let stopped = still.decode_rows(|_| Err(Stop(7)));
-    assert_eq!(stopped, Err(DecodeError::Stopped(Stop(7))));
+    let stopped = still.decode_rows(|_| Err(Stop::Asked));
+    assert_eq!(stopped, Err(Stop::Asked));
+}
+
+/// Why handing out rows ended.
+#[derive(Debug, PartialEq)]
+enum Stop {
+    Asked,
+    Failed(DecodeError),
+}
+
+impl From<DecodeError> for Stop {
+    fn from(error: DecodeError) -> Self {
+        Self::Failed(error)
+    }
 }
 
 /// Every sample of `rows` is that of the whole planes.

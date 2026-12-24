@@ -420,7 +420,11 @@ fn crops_and_turns_are_read_in_order() {
     };
     assert_eq!(
         transforms(&[crop.clone(), turn(1), boxed(IMIR, &[1])]).unwrap(),
-        [expected, Transform::Rotate(1), Transform::FlipHorizontal]
+        [
+            expected,
+            Transform::Rotate(Rotation::Quarter),
+            Transform::FlipHorizontal
+        ]
     );
     // After a quarter turn the picture is 30x40.
     assert_eq!(

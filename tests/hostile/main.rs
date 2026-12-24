@@ -170,7 +170,8 @@ fn add_samples(out: &mut Vec<u8>, samples: Samples<'_>) {
 
 /// Decodes a file on every path. Returns why it has no picture.
 fn check_file(file: &[u8]) -> Result<(), DecodeError> {
-    let still = |threads| read(file, MAX_PIXELS.into()).map(|still| still.with_threads(threads));
+    let still =
+        |threads| read(file, u64::from(MAX_PIXELS)).map(|still| still.with_threads(threads));
     let mut seen: Option<Result<(Planes, Vec<u8>), DecodeError>> = None;
     for threads in THREADS {
         let whole = still(threads)
@@ -210,7 +211,7 @@ fn check_file(file: &[u8]) -> Result<(), DecodeError> {
                         *width = out.len() - before;
                     }
                 }
-                Ok(())
+                Ok::<_, DecodeError>(())
             })?;
             Ok(planes)
         });

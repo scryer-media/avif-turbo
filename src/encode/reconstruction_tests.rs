@@ -55,7 +55,7 @@ fn check<T: Sample>(size: (usize, usize), tiles: usize, speed: u8, quality: u8, 
         format.bit_depth, format.chroma_sampling
     );
     let paint = |frame: &mut Frame<T>| fill(frame, size, format.bit_depth);
-    let ctx = encoder::<T>(width, height, speed, quality, tiles, format).expect(&case);
+    let ctx = encoder::<T>(width, height, speed, quality, tiles, format, true).expect(&case);
     let mut frame = ctx.new_frame();
     paint(&mut frame);
     let written = finish_av1(prepare_av1(ctx, frame).expect(&case)).expect(&case);

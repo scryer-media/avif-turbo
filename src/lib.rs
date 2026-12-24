@@ -1,30 +1,39 @@
 //! AVIF still pictures: encode and decode.
 //!
-//! [`encode_rgba8`] turns RGBA8 pixels into an AVIF file and [`decode`] reads
-//! one back:
+//! [`encode_rgba8`] turns RGBA8 pixels into an AVIF file, and [`read`] opens
+//! one:
 //!
 //! ```
-//! use dav1fe::{AlphaOutput, EncodeOptions, decode, encode_rgba8};
+//! use dav1fe::{AlphaOutput, DecodeLimits, EncodeOptions, encode_rgba8, read};
 //!
 //! let pixels = [200, 40, 40, 255].repeat(16 * 16);
 //! let file = encode_rgba8(&pixels, 16, 16, &EncodeOptions::new(8, 80))?;
 //!
-//! let picture = decode(&file, 1_000_000)?;
-//! assert_eq!((picture.width(), picture.height()), (16, 16));
-//! let mut out = vec![0; picture.rgba_len()];
-//! picture.write_rgba(&mut out, AlphaOutput::Straight)?;
+//! let still = read(&file, DecodeLimits::default())?;
+//! assert_eq!((still.width(), still.height()), (16, 16));
+//! let rgba = still.to_rgba(AlphaOutput::Straight)?;
+//! assert_eq!(rgba.len(), pixels.len());
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
-//! [`encode_planes`] takes planes of 8, 10 or 12 bits in any AV1 layout, with
-//! their colour description, and [`Picture::color_planes`] gives them back.
-//! [`Picture::write_rgba16`] converts with all the precision a file has.
+//! # Decoding
 //!
-//! [`decode`] keeps the planes of the picture. [`read`] stops after the
-//! container, and [`Still::write_rgba`] and [`Still::decode_rows`] then give
-//! the pixels or the planes while they are decoded, in much less memory.
+//! [`read`] looks at the container and the AV1 headers and decodes nothing. The
+//! [`Still`] it returns has the size, the [`Layout`], the colour description
+//! ([`Cicp`]), the ICC profile, Exif and XMP. Its methods then decode:
 //!
-//! # Which function to encode with
+//! - [`Still::to_rgba`] and [`Still::to_rgba16`] into a new buffer, and
+//!   [`Still::write_rgba`] and [`Still::write_rgba16`] into the caller's. The
+//!   crop, rotation and mirroring that the file asks for are applied. The
+//!   planes are converted while they are decoded, and are not held whole
+//!   beside the pixels unless the picture is coded with intra block copy.
+//! - [`Still::decode_rows`] hands out the planes as they are stored, a few rows
+//!   at a time.
+//! - [`Still::decode`] keeps all planes in a [`Picture`], which can be converted
+//!   more than once and whose planes [`Picture::color_planes`] and
+//!   [`Picture::alpha_plane`] lend. [`decode`] is [`read`] and this in one.
+//!
+//! //! # Which function to encode with
 //!
 //! All of them write the same file for the same picture and options. They
 //! differ in how the picture reaches the encoder, and so in how much of it is
@@ -55,6 +64,22 @@
 //! - For a picture with one row of tiles, the functions that read twice read
 //!   once and take the memory of those that do.
 //!
+//! # Threads
+//!
+//! Every function works on the thread it is called on and no other, unless
+//! [`EncodeOptions::with_threads`] or [`Still::with_threads`] asks for more. The
+//! number of threads never changes a file or a picture. The types that hold a
+//! picture or lend one are `Send` and `Sync`.
+//!
+//! # Files that are not trusted
+//!
+//! [`DecodeLimits`] bounds the size of the picture a file may ask for, and is
+//! held before memory is taken for it. What else a file declares is held to the
+//! bytes it has and to fixed limits ([`Limit`]). A file that breaks its format
+//! gives a [`DecodeError`].
+//!
+//! # What is read
+//!
 //! Only stills are read and written: one AV1 intra frame for the colour, one
 //! for the alpha, and grids of them. An image sequence is read for its
 //! primary still; one without a still, and a layered picture, are refused
@@ -66,7 +91,7 @@
 //! this repository under `enc/` and `dec/`, and are built as dependencies of
 //! this crate while their code is reduced and folded in.
 
-#![warn(missing_docs)]
+#![deny(missing_docs)]
 
 mod av1;
 mod container;
@@ -77,16 +102,22 @@ mod plane;
 #[cfg(test)]
 mod testing;
 
-pub use container::{Cicp, Transform};
+/// The examples of the README, which are tested with those here.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;
+
+pub use container::{Cicp, Rotation, Transform};
 pub use decode::{
-    AlphaOutput, CodedPlane, CodedPlanes, CodedRows, Picture, PlaneRows, Still, decode, read,
+    AlphaOutput, CodedPlane, CodedPlanes, CodedRows, DecodeLimits, Picture, PlaneRows, Still,
+    decode, read,
 };
 pub use encode::{
     EncodeOptions, InputPlane, InputPlaneRows, InputRows, MAX_DIMENSION, MAX_PIXELS, PlanarFormat,
     PlanarImage, encode_planes, encode_planes_reread, encode_planes_rows, encode_rgba8,
     encode_rgba8_reread, encode_rgba8_rows,
 };
-pub use error::{Av1Error, DecodeError, EncodeError, FourCc, Limit, Malformed, Stop, Unsupported};
+pub use error::{Av1Error, DecodeError, EncodeError, FourCc, Limit, Malformed, Unsupported};
 pub use plane::{Channel, Layout, Samples, SamplesMut};
 
 /// Whether this build encodes and decodes with assembly kernels on this
@@ -99,6 +130,21 @@ pub fn uses_assembly() -> bool {
     use rav1e::config::CpuFeatureLevel;
     CpuFeatureLevel::default() != CpuFeatureLevel::RUST && rav1d::uses_assembly()
 }
+
+/// The types a caller may keep or move to another thread.
+#[cfg(test)]
+const _: () = {
+    const fn shared<T: Send + Sync>() {}
+    shared::<Picture>();
+    shared::<Still<'_>>();
+    shared::<CodedPlanes<'_>>();
+    shared::<CodedRows<'_>>();
+    shared::<EncodeOptions<'_>>();
+    shared::<PlanarImage<'_>>();
+    shared::<InputRows<'_>>();
+    shared::<EncodeError>();
+    shared::<DecodeError>();
+};
 
 /// Every x86-64 and AArch64 processor has at least SSE2 or NEON, so only a
 /// build that left the assembly out answers false there.

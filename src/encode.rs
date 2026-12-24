@@ -11,10 +11,9 @@
 //! with the same settings; those were chosen for 8-bit 4:4:4. An ICC profile
 //! and Exif and XMP items may describe the colour item.
 //!
-//! The encoder's nested work runs on the calling Rayon pool, which only
-//! decides how many tiles encode at once. The tile count comes from the
-//! picture's area alone (see [`PIXELS_PER_TILE`]), so the bytes never depend
-//! on the pool or the host.
+//! The number of threads only decides how many tiles encode at once. The tile
+//! count comes from the picture's area alone (see [`PIXELS_PER_TILE`]), so the
+//! bytes never depend on the threads or the host.
 
 mod clean;
 mod color;
@@ -37,6 +36,7 @@ mod streamed;
 #[cfg(test)]
 mod tests;
 mod tuning;
+mod workers;
 
 use std::{borrow::Cow, ops::Range};
 
@@ -49,6 +49,7 @@ use self::{
     still::{Format, encoder, finish_av1, interleave, prepare_interleaved},
     streamed::Streamed,
     tuning::area_tiles,
+    workers::Workers,
 };
 use crate::{
     av1::SequenceHeader,
@@ -57,19 +58,32 @@ use crate::{
     plane::Channel,
 };
 
-/// AV1 caps each frame side at 65,536 pixels.
+/// The widest and the highest picture that is encoded, in pixels.
 pub const MAX_DIMENSION: u32 = 65_535;
-/// The largest picture that is encoded, in pixels.
+/// The largest picture that is encoded, in pixels, and the largest that is
+/// decoded with the default [`DecodeLimits`](crate::DecodeLimits).
 pub const MAX_PIXELS: u64 = 100_000_000;
 /// The most rows that are asked for at a time. An even number, so that they
 /// have whole rows of chroma.
 const BAND_ROWS: usize = 16;
 
-/// How to encode a picture.
+/// How to encode a picture: speed and quality, the threads to use, and the
+/// metadata that goes into the file.
+///
+/// ```
+/// use dav1fe::EncodeOptions;
+///
+/// let profile = [0; 128];
+/// let options = EncodeOptions::new(6, 85)
+///     .with_threads(4)
+///     .with_icc_profile(&profile);
+/// ```
 #[derive(Clone, Copy, Debug)]
+#[must_use]
 pub struct EncodeOptions<'a> {
     speed: u8,
     quality: u8,
+    threads: u16,
     icc: Option<&'a [u8]>,
     exif: Option<&'a [u8]>,
     xmp: Option<&'a [u8]>,
@@ -78,16 +92,35 @@ pub struct EncodeOptions<'a> {
 impl<'a> EncodeOptions<'a> {
     /// `speed` runs from 1, the slowest and smallest, to 10; `quality` from
     /// 1 to 100, the best. Values outside those ranges are refused by the
-    /// encode. Speeds 1 and 2 are the same. Speed 3 searches a picture of
-    /// 512x768 pixels or fewer as speed 4 does.
-    pub fn new(speed: u8, quality: u8) -> Self {
+    /// encode, with [`EncodeError::Speed`] and [`EncodeError::Quality`].
+    /// Speeds 1 and 2 are the same. Speed 3 searches a picture of 512x768
+    /// pixels or fewer as speed 4 does.
+    pub const fn new(speed: u8, quality: u8) -> Self {
         Self {
             speed,
             quality,
+            threads: 1,
             icc: None,
             exif: None,
             xmp: None,
         }
+    }
+
+    /// Encodes on up to `threads` threads, from 1, which is the default and what
+    /// 0 means too, to 256. The bytes are the same for any number.
+    ///
+    /// With 1 all of the work is done on the calling thread. With more, the
+    /// tiles of the picture are encoded at the same time, those of the colour
+    /// and of the alpha together, on threads that are started for the call and
+    /// end with it. No more are started than there are tiles.
+    ///
+    /// When a call with more than 1 is made on a thread of a Rayon pool, no
+    /// threads are started: that pool does the work, and its size is the limit
+    /// in place of `threads`. So encodes that run side by side on one pool
+    /// together use no more than its threads.
+    pub const fn with_threads(mut self, threads: u16) -> Self {
+        self.threads = threads;
+        self
     }
 
     /// Attaches Exif metadata: a TIFF block, or an already framed HEIF Exif
@@ -131,10 +164,20 @@ impl<'a> EncodeOptions<'a> {
 /// runs. So an owned buffer is never held alongside a second copy of the
 /// picture while it encodes. The bytes are the same either way.
 ///
-/// The parallel work stays on the calling Rayon pool, so concurrent encodes
-/// on one pool together use at most its threads; called off any pool, that
-/// work lands on the global pool. The size of the pool never changes the
-/// bytes.
+/// The file describes its colour as [`Cicp::SRGB`]. It has an alpha item when a
+/// pixel is not opaque, and the colour under transparent pixels is then
+/// smoothed so that it takes fewer bytes.
+///
+/// ```
+/// use dav1fe::{EncodeOptions, encode_rgba8};
+///
+/// let pixels = [200, 40, 40, 255].repeat(32 * 16);
+/// let options = EncodeOptions::new(8, 80);
+/// let kept = encode_rgba8(&pixels, 32, 16, &options)?;
+/// let given = encode_rgba8(pixels, 32, 16, &options)?;
+/// assert_eq!(kept, given);
+/// # Ok::<(), dav1fe::EncodeError>(())
+/// ```
 ///
 /// # Errors
 ///
@@ -156,7 +199,8 @@ pub fn encode_rgba8<'a>(
 /// `fill` gets the numbers of some rows and a buffer for their pixels: row by
 /// row, no padding, colour not multiplied by alpha. It writes all of the
 /// buffer, which may hold anything before. The rows are asked for from the top
-/// down, each once, at most 64 at a time.
+/// down, each once, a few at a time. How many come together may change from
+/// one release to the next.
 ///
 /// What is held is the encoder's planes, three bytes a pixel, and a fourth for
 /// alpha from the first pixel on that is not opaque. Encoding starts once the
@@ -199,9 +243,10 @@ pub fn encode_rgba8_rows<E: From<EncodeError>>(
         width: size.0,
         band: Vec::new(),
     };
-    let picture = rgba::gather(&mut source, size, tiles, options)?;
+    let workers = Workers::new(options.threads, tiles * 2);
+    let picture = rgba::gather(&mut source, size, tiles, options, &workers)?;
     drop(source);
-    let (color, alpha) = picture.encode()?;
+    let (color, alpha) = picture.encode(&workers)?;
     Ok(wrap(width, height, color, alpha.as_deref(), None, options)?)
 }
 
@@ -209,14 +254,33 @@ pub fn encode_rgba8_rows<E: From<EncodeError>>(
 /// of the tiles being coded, by asking for the rows more than once. The file is
 /// the same.
 ///
-/// `fill` is asked for all rows from the top down, at most 64 at a time, and
+/// `fill` is asked for all rows from the top down, a few at a time, and
 /// then for all of them again: twice when the picture is opaque, else three
 /// times. It has to give the same pixels each time; when it does not, the file
 /// is that of no one picture. For a picture with one row of tiles, all planes
 /// are held and the rows asked for once.
 ///
-/// How much is held grows with the threads of the Rayon pool: the rows of tiles
-/// it can work on, and one more when it has several threads.
+/// How much is held grows with [`EncodeOptions::with_threads`]: the rows of
+/// tiles the threads can work on, and one more when there are several threads.
+///
+/// ```
+/// use dav1fe::{EncodeError, EncodeOptions, encode_rgba8_reread};
+///
+/// // Each pixel of a 100x150 picture becomes four of the file.
+/// let small: Vec<[u8; 4]> = (0..15_000_u32).map(|at| [at as u8, 90, 60, 255]).collect();
+/// let file = encode_rgba8_reread(200, 300, &EncodeOptions::new(9, 80), |rows, pixels| {
+///     for (y, row) in rows.zip(pixels.chunks_exact_mut(200 * 4)) {
+///         let source = &small[y as usize / 2 * 100..][..100];
+///         for (pair, pixel) in row.chunks_exact_mut(8).zip(source) {
+///             pair[..4].copy_from_slice(pixel);
+///             pair[4..].copy_from_slice(pixel);
+///         }
+///     }
+///     Ok::<_, EncodeError>(())
+/// })?;
+/// # assert!(!file.is_empty());
+/// # Ok::<(), EncodeError>(())
+/// ```
 ///
 /// # Errors
 ///
@@ -232,7 +296,8 @@ pub fn encode_rgba8_reread<E: From<EncodeError>>(
     let &EncodeOptions { speed, quality, .. } = options;
     let tiles = picture_tiles(width, height, speed, quality, ChromaSampling::Cs444);
     let size = (width as usize, height as usize);
-    let Some(streamed) = Streamed::new(size, tiles, options)? else {
+    let workers = Workers::new(options.threads, tiles * 2);
+    let Some(streamed) = Streamed::new(size, tiles, options, &workers)? else {
         return encode_rgba8_rows(width, height, options, fill);
     };
     let (color, alpha) = streamed.encode(&mut Pulled {
@@ -247,11 +312,29 @@ pub fn encode_rgba8_reread<E: From<EncodeError>>(
 /// as an AVIF file. The samples go to the encoder as they are, and the file
 /// says of them what the image's [`Cicp`] says.
 ///
-/// Speed and quality mean what they mean to [`encode_rgba8`], and the same
-/// rules pick the tiles, so the pool never changes the bytes here either.
+/// Speed, quality and threads mean what they mean to [`encode_rgba8`].
 ///
 /// Every matrix AV1 has a code for is written, also those
 /// [`decode`](crate::decode) refuses because they need more than a sum.
+///
+/// ```
+/// use dav1fe::{
+///     Cicp, EncodeOptions, InputPlane, Layout, PlanarImage, Samples, encode_planes,
+/// };
+///
+/// // 4:2:0 in 10 bits, each plane without a gap between its rows.
+/// let luma = vec![400_u16; 64 * 48];
+/// let chroma = vec![512_u16; 32 * 24];
+/// let planes = [
+///     InputPlane::new(Samples::U16(&luma), 64),
+///     InputPlane::new(Samples::U16(&chroma), 32),
+///     InputPlane::new(Samples::U16(&chroma), 32),
+/// ];
+/// let image = PlanarImage::new(64, 48, Layout::I420, 10, Cicp::BT2100_PQ, &planes);
+/// let file = encode_planes(&image, &EncodeOptions::new(8, 80))?;
+/// # assert_eq!(dav1fe::read(&file, 4000).unwrap().cicp(), Cicp::BT2100_PQ);
+/// # Ok::<(), dav1fe::EncodeError>(())
+/// ```
 ///
 /// # Errors
 ///
@@ -277,9 +360,10 @@ pub fn encode_planes(
 ///
 /// `fill` writes the samples of the rows it gets, straight into the encoder's
 /// planes: every row of every plane, and of the alpha when the format has it.
-/// The rows come from the top down, each once, at most 64 rows of luma at a
-/// time. They match what [`Still::decode_rows`](crate::Still::decode_rows)
-/// gives, but for the alpha, which comes together with the colour here.
+/// The rows come from the top down, each once, a few at a time, and how many
+/// come together may change from one release to the next. They match what
+/// [`Still::decode_rows`](crate::Still::decode_rows) gives, but for the alpha,
+/// which comes together with the colour here.
 ///
 /// ```
 /// use dav1fe::{
@@ -337,9 +421,9 @@ pub fn encode_planes_rows<E: From<EncodeError>>(
 /// the tiles being coded, by asking for the rows more than once. The file is the
 /// same.
 ///
-/// `fill` is asked for all rows from the top down, at most 64 rows of luma at a
-/// time, and then for all of them again. The first time the planes are the luma
-/// and, when the format has it, the alpha; the second time they are all there.
+/// `fill` is asked for all rows from the top down, a few at a time, and then
+/// for all of them again. The first time the planes are the luma and, when the
+/// format has it, the alpha; the second time they are all there.
 /// It has to give the same samples both times; when it does not, the file is
 /// that of no one picture.
 ///
@@ -384,10 +468,11 @@ fn encode_views<T: Sample>(
     let views = image.color_views::<T>()?;
     let alpha = image.alpha_view::<T>()?;
     let format = image.format();
+    let workers = planar_workers(format, coded, options);
     let part = |channels: &[Channel], coded, views: &[View<'_, T>]| {
-        let encoder = planar_encoder::<T>(format, coded, options)?;
+        let encoder = planar_encoder::<T>(format, coded, options, &workers)?;
         let items = vec![Item { channels, encoder }];
-        planar::encode_refilled(format, items, &mut |rows| {
+        planar::encode_refilled(format, items, &workers, &mut |rows| {
             for (rows, view) in rows.planes_mut().iter_mut().zip(views) {
                 view.copy_to(rows);
             }
@@ -395,7 +480,7 @@ fn encode_views<T: Sample>(
         })
         .map(|mut coded| coded.pop().unwrap_or_default())
     };
-    let (color, alpha) = rayon::join(
+    let (color, alpha) = workers.join(
         || part(format.channels(), coded, &views),
         || {
             alpha
@@ -409,16 +494,29 @@ fn encode_views<T: Sample>(
     wrap(width, height, color?, alpha?.as_deref(), cicp, options)
 }
 
+/// The threads for a picture of planes.
+fn planar_workers(format: &PlanarFormat, coded: Format, options: &EncodeOptions<'_>) -> Workers {
+    let (width, height) = format.size();
+    let &EncodeOptions { speed, quality, .. } = options;
+    let tiles = |chroma| picture_tiles(width, height, speed, quality, chroma);
+    let mut all = tiles(coded.chroma_sampling);
+    if format.has_alpha() {
+        all += tiles(ChromaSampling::Cs400);
+    }
+    Workers::new(options.threads, all)
+}
+
 fn planar_encoder<T: Sample>(
     format: &PlanarFormat,
     coded: Format,
     options: &EncodeOptions<'_>,
+    workers: &Workers,
 ) -> Result<Context<T>, EncodeError> {
     let (width, height) = format.size();
     let &EncodeOptions { speed, quality, .. } = options;
     let tiles = picture_tiles(width, height, speed, quality, coded.chroma_sampling);
     let (w, h) = (width as usize, height as usize);
-    encoder(w, h, speed, quality, tiles, coded)
+    encoder(w, h, speed, quality, tiles, coded, workers.is_serial())
 }
 
 /// Encodes with one of the functions of [`planar`] that ask `fill` for rows.
@@ -426,6 +524,7 @@ fn encode_filled<T: Sample, E: From<EncodeError>>(
     encode: impl FnOnce(
         &PlanarFormat,
         Vec<Item<'_, T>>,
+        &Workers,
         &mut planar::Fill<'_, E>,
     ) -> Result<Vec<Vec<u8>>, E>,
     format: &PlanarFormat,
@@ -434,15 +533,16 @@ fn encode_filled<T: Sample, E: From<EncodeError>>(
     fill: &mut planar::Fill<'_, E>,
 ) -> Result<Vec<u8>, E> {
     let (width, height) = format.size();
+    let workers = planar_workers(format, coded, options);
     let item = |channels, coded| {
-        let encoder = planar_encoder::<T>(format, coded, options)?;
+        let encoder = planar_encoder::<T>(format, coded, options, &workers)?;
         Ok::<_, EncodeError>(Item { channels, encoder })
     };
     let mut items = vec![item(format.channels(), coded)?];
     if format.has_alpha() {
         items.push(item(&[Channel::Alpha], coded.alpha())?);
     }
-    let mut data = encode(format, items, fill)?.into_iter();
+    let mut data = encode(format, items, &workers, fill)?.into_iter();
     let color = data.next().unwrap_or_default();
     let (alpha, cicp) = (data.next(), Some(format.cicp()));
     Ok(wrap(width, height, color, alpha.as_deref(), cicp, options)?)
@@ -507,7 +607,7 @@ const PIXELS_PER_TILE: usize = 300 * 300;
 /// `n` tiles, which on a 3840x2160 picture turns a request for 64 into 105.
 /// So this returns the largest count rav1e actually lays out that does not
 /// exceed the target, and requesting it yields exactly that many tiles.
-/// The pool never enters into it.
+/// The threads never enter into it.
 fn picture_tiles(width: u32, height: u32, speed: u8, quality: u8, chroma: ChromaSampling) -> usize {
     // An empty picture has no layout; the encode refuses it afterwards.
     if width == 0 || height == 0 {
@@ -583,13 +683,16 @@ fn encode_source(
     options.check()?;
     let tiles = picture_tiles(width, height, speed, quality, ChromaSampling::Cs444);
     let (w, h) = (width as usize, height as usize);
+    let workers = Workers::new(options.threads, tiles * 2);
     // The planes of an owned opaque picture are made in its own buffer, where
     // they fit in it.
     let source = match source {
         Cow::Owned(rgba) if is_opaque(&rgba) => match interleave(rgba, w, h) {
             Ok(planes) => {
-                let encoder = encoder(w, h, speed, quality, tiles, Format::RGBA8)?;
-                let color = finish_av1(prepare_interleaved(encoder, planes)?)?;
+                let (format, serial) = (Format::RGBA8, workers.is_serial());
+                let encoder = encoder(w, h, speed, quality, tiles, format, serial)?;
+                let prepared = prepare_interleaved(encoder, planes)?;
+                let color = workers.run(|| finish_av1(prepared))?;
                 return wrap(width, height, color, None, None, options);
             }
             Err(rgba) => Cow::Owned(rgba),
@@ -597,14 +700,15 @@ fn encode_source(
         other => other,
     };
     let rgba = &source[..];
-    if let Some(streamed) = Streamed::new((w, h), tiles, options)? {
+    if let Some(streamed) = Streamed::new((w, h), tiles, options, &workers)? {
         let (color, alpha) = streamed.encode(&mut Whole { rgba, width: w })?;
         return wrap(width, height, color, alpha.as_deref(), None, options);
     }
-    let picture = rgba::gather(&mut Whole { rgba, width: w }, (w, h), tiles, options)?;
+    let source_rows = &mut Whole { rgba, width: w };
+    let picture = rgba::gather(source_rows, (w, h), tiles, options, &workers)?;
     // The source is released before the encode starts, and so is never held
     // beside the encoder's working memory.
     drop(source);
-    let (color, alpha) = picture.encode()?;
+    let (color, alpha) = picture.encode(&workers)?;
     wrap(width, height, color, alpha.as_deref(), None, options)
 }

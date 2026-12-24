@@ -131,7 +131,6 @@ dependencies = [
  "dav1fe",
  "libc",
  "png",
- "rayon",
  "serde",
  "serde_json",
  "zune-jpeg",

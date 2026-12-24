@@ -5,6 +5,7 @@
 
 mod bands;
 mod convert;
+mod limits;
 mod planes;
 #[cfg(test)]
 mod reference_tests;
@@ -19,11 +20,13 @@ use rav1d::{Picture as Planar, Rav1dError, Settings};
 
 pub use self::{
     bands::{CodedRows, PlaneRows},
+    limits::DecodeLimits,
     planes::{CodedPlane, CodedPlanes},
     still::{Still, read},
 };
 use self::{
     convert::{AlphaScale, Conversion, Matrix, Output, Planes, demultiply, premultiply},
+    planes::Format,
     view::View,
 };
 #[cfg(test)]
@@ -32,10 +35,11 @@ use crate::{
     av1::SequenceHeader,
     container::{Cicp, CodedImage, Image, Transform},
     error::{Av1Error, DecodeError, Malformed, Unsupported},
+    plane::Layout,
 };
 
 /// How alpha lands in the output.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum AlphaOutput {
     /// Colour not multiplied by alpha.
@@ -45,6 +49,8 @@ pub enum AlphaOutput {
 }
 
 /// A decoded AVIF still: the decoder's YUV planes, not yet converted.
+///
+/// It borrows nothing and is `Send` and `Sync`.
 pub struct Picture {
     color: Layer,
     alpha: Option<Layer>,
@@ -91,6 +97,11 @@ impl Picture {
     /// [`Self::color_planes`] holds them as stored.
     pub fn is_alpha_premultiplied(&self) -> bool {
         self.alpha_premultiplied && self.has_alpha()
+    }
+
+    /// The planes the colour has and how its chroma is subsampled.
+    pub fn layout(&self) -> Layout {
+        Format::color(&self.color.header, self.cicp.full_range).layout
     }
 
     /// True when the picture is luma only.
@@ -183,6 +194,30 @@ impl Picture {
         self.write(out, alpha)
     }
 
+    /// The picture as RGBA8, as [`Self::write_rgba`] writes it, in a buffer of
+    /// its own.
+    ///
+    /// # Errors
+    ///
+    /// [`DecodeError::OutOfMemory`] when there is no memory for the buffer.
+    pub fn to_rgba(&self, alpha: AlphaOutput) -> Result<Vec<u8>, DecodeError> {
+        let mut out = zeroed(self.rgba_len())?;
+        self.write_rgba(&mut out, alpha)?;
+        Ok(out)
+    }
+
+    /// The picture as RGBA of 16-bit samples, as [`Self::write_rgba16`] writes
+    /// it, in a buffer of its own.
+    ///
+    /// # Errors
+    ///
+    /// [`DecodeError::OutOfMemory`] when there is no memory for the buffer.
+    pub fn to_rgba16(&self, alpha: AlphaOutput) -> Result<Vec<u16>, DecodeError> {
+        let mut out = zeroed(self.rgba_len())?;
+        self.write_rgba16(&mut out, alpha)?;
+        Ok(out)
+    }
+
     fn write<T: Output>(&self, out: &mut [T], alpha: AlphaOutput) -> Result<(), DecodeError> {
         if out.len() != self.rgba_len() {
             return Err(DecodeError::BufferLength {
@@ -222,6 +257,16 @@ impl Picture {
     }
 }
 
+/// A buffer of `len` samples for a picture whose size was held to the caller's
+/// limits.
+fn zeroed<T: Output>(len: usize) -> Result<Vec<T>, DecodeError> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(len)
+        .map_err(|_| DecodeError::OutOfMemory)?;
+    out.resize(len, T::default());
+    Ok(out)
+}
+
 impl std::fmt::Debug for Picture {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Picture")
@@ -239,32 +284,40 @@ impl std::fmt::Debug for Picture {
 /// To get the pixels once, [`read`] and [`Still::write_rgba`] take less memory,
 /// and so does [`Still::decode_rows`] for the samples as they are stored.
 ///
-/// A file that declares more than `max_pixels` for its picture, for a coded
-/// image or for all the tiles of a grid together is refused before anything
-/// is decoded. Colour and alpha are each held to the limit on their own. One
-/// thread does the work: the caller's.
+/// A file that declares a picture past `limits` is refused before anything is
+/// decoded; see [`DecodeLimits`]. One thread does the work: the caller's.
+/// [`Still::with_threads`] followed by [`Still::decode`] uses more.
+///
+/// ```
+/// use dav1fe::{AlphaOutput, DecodeLimits, EncodeOptions, decode, encode_rgba8};
+///
+/// let file = encode_rgba8(&[90; 40 * 30 * 4], 40, 30, &EncodeOptions::new(8, 80))?;
+/// let picture = decode(&file, DecodeLimits::default())?;
+/// assert_eq!((picture.width(), picture.height()), (40, 30));
+/// let rgba = picture.to_rgba(AlphaOutput::Straight)?;
+/// assert_eq!(rgba.len(), 40 * 30 * 4);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 ///
 /// # Errors
 ///
 /// Refuses a file that is not AVIF, is damaged, is over the limit or needs
 /// something out of scope, each with its own [`DecodeError`].
-pub fn decode(bytes: &[u8], max_pixels: u64) -> Result<Picture, DecodeError> {
-    read(bytes, max_pixels)?.decode()
+pub fn decode(bytes: &[u8], limits: impl Into<DecodeLimits>) -> Result<Picture, DecodeError> {
+    read(bytes, limits)?.decode()
 }
 
 /// Checks the declared sizes of an image, and of the AV1 data in it, against
-/// the limit, and that its tiles are alike. Returns the first tile's
+/// the limits, and that its tiles are alike. Returns the first tile's
 /// sequence header.
-fn check(image: &Image<'_>, max_pixels: u64) -> Result<SequenceHeader, DecodeError> {
-    // The RGBA8 output must fit this machine's address space as well.
-    let most = max_pixels.min(isize::MAX as u64 / 4);
+fn check(image: &Image<'_>, limits: DecodeLimits) -> Result<SequenceHeader, DecodeError> {
     let within = |width: u64, height: u64| {
-        if width.saturating_mul(height) > most {
+        if !limits.allow(width, height) {
             let side = |side: u64| u32::try_from(side).unwrap_or(u32::MAX);
             return Err(DecodeError::TooLarge {
                 width: side(width),
                 height: side(height),
-                max_pixels,
+                limits,
             });
         }
         Ok(())

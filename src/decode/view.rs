@@ -56,8 +56,8 @@ impl View {
                 self.origin = along(self.origin, self.down, top as usize);
                 (self.width, self.height) = (width as usize, height as usize);
             }
-            Transform::Rotate(turns) => {
-                for _ in 0..turns {
+            Transform::Rotate(rotation) => {
+                for _ in 0..rotation.quarter_turns() {
                     // The right edge, read downwards, becomes the top row.
                     self.origin = along(self.origin, self.right, self.width - 1);
                     (self.right, self.down) = (self.down, back(self.right));
@@ -128,6 +128,7 @@ impl View {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::container::Rotation::{self, *};
 
     /// The decoded pixels of a 3x2 picture numbered row by row, as shown.
     fn shown(transforms: &[Transform]) -> Vec<Vec<usize>> {
@@ -156,12 +157,17 @@ mod tests {
             height: 2,
         };
         let turns = (0..4).flat_map(|turns| {
-            [
-                vec![Rotate(turns)],
-                vec![Rotate(turns), FlipVertical],
-                vec![crop, Rotate(turns)],
-                vec![crop, Rotate(turns), FlipHorizontal],
-            ]
+            let turned = || Rotation::from_quarter_turns(turns).map(Rotate);
+            let with = |before: Option<Transform>, after: Option<Transform>| {
+                [before, turned(), after].into_iter().flatten().collect()
+            };
+            let all: [Vec<Transform>; 4] = [
+                with(None, None),
+                with(None, Some(FlipVertical)),
+                with(Some(crop), None),
+                with(Some(crop), Some(FlipHorizontal)),
+            ];
+            all
         });
         for transforms in turns {
             let view = View::new(5, 6, &transforms);
@@ -190,9 +196,9 @@ mod tests {
     fn transforms_place_each_pixel() {
         use Transform::*;
         assert_eq!(shown(&[]), [[0, 1, 2], [3, 4, 5]]);
-        assert_eq!(shown(&[Rotate(1)]), [[2, 5], [1, 4], [0, 3]]);
-        assert_eq!(shown(&[Rotate(2)]), [[5, 4, 3], [2, 1, 0]]);
-        assert_eq!(shown(&[Rotate(3)]), [[3, 0], [4, 1], [5, 2]]);
+        assert_eq!(shown(&[Rotate(Quarter)]), [[2, 5], [1, 4], [0, 3]]);
+        assert_eq!(shown(&[Rotate(Half)]), [[5, 4, 3], [2, 1, 0]]);
+        assert_eq!(shown(&[Rotate(ThreeQuarters)]), [[3, 0], [4, 1], [5, 2]]);
         assert_eq!(shown(&[FlipVertical]), [[3, 4, 5], [0, 1, 2]]);
         assert_eq!(shown(&[FlipHorizontal]), [[2, 1, 0], [5, 4, 3]]);
         let crop = Crop {
@@ -202,7 +208,10 @@ mod tests {
             height: 2,
         };
         assert_eq!(shown(&[crop]), [[1, 2], [4, 5]]);
-        assert_eq!(shown(&[crop, Rotate(1)]), [[2, 5], [1, 4]]);
-        assert_eq!(shown(&[crop, Rotate(1), FlipHorizontal]), [[5, 2], [4, 1]]);
+        assert_eq!(shown(&[crop, Rotate(Quarter)]), [[2, 5], [1, 4]]);
+        assert_eq!(
+            shown(&[crop, Rotate(Quarter), FlipHorizontal]),
+            [[5, 2], [4, 1]]
+        );
     }
 }

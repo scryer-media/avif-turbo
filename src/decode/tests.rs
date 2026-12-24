@@ -2,7 +2,7 @@ use rav1e::prelude::{ChromaSampling, MatrixCoefficients, PixelRange};
 
 use super::*;
 use crate::{
-    EncodeOptions,
+    EncodeOptions, Rotation,
     container::{AUXL, AV1C, CLAP, DIMG, GRID, IMIR, IROT, PREM},
     encode_rgba8,
     plane::{Channel, Layout, Samples},
@@ -352,7 +352,7 @@ fn a_grid_is_put_together_and_cut_to_size() {
         Some(DecodeError::TooLarge {
             width: 128,
             height: 128,
-            max_pixels: 128 * 128 - 1,
+            limits: DecodeLimits::new(128 * 128 - 1),
         })
     );
 }
@@ -509,7 +509,7 @@ fn a_picture_past_the_limit_is_refused_before_decoding() {
         Some(DecodeError::TooLarge {
             width,
             height,
-            max_pixels,
+            limits: DecodeLimits::new(max_pixels),
         })
     };
     assert_eq!(decode(&file, 2399).err(), over(40, 60, 2399));
@@ -684,7 +684,10 @@ fn planes_are_as_stored_and_pixels_as_shown() {
             width: 10,
             height: 6,
         };
-        assert_eq!(picture.transforms(), [crop, Transform::Rotate(1)]);
+        assert_eq!(
+            picture.transforms(),
+            [crop, Transform::Rotate(Rotation::Quarter)]
+        );
         assert!(picture.alpha_plane().unwrap().is_none());
 
         let planes = picture.color_planes().unwrap();

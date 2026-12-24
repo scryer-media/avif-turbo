@@ -236,8 +236,6 @@ pub enum Error {
     Encode(EncodeError),
     /// This repository's decoder refused the input.
     Decode(DecodeError),
-    /// The threads to encode with could not be started.
-    Threads,
     /// The rows to encode could not be read.
     Input,
     /// dav1d refused the input.
@@ -262,7 +260,6 @@ impl fmt::Display for Error {
             Error::Container(error) => write!(f, "cannot read the AVIF file: {error}"),
             Error::Encode(error) => write!(f, "dav1fe: {error}"),
             Error::Decode(error) => write!(f, "dav1fe: {error}"),
-            Error::Threads => f.write_str("cannot start the threads"),
             Error::Input => f.write_str("cannot read the rows to encode"),
             Error::Dav1d(error) => write!(f, "dav1d: {error}"),
             Error::Libaom(error) => write!(f, "libaom: {error}"),
@@ -353,13 +350,14 @@ pub fn run(
 pub fn encode_rows(
     (width, height): (u32, u32),
     settings: &Settings,
-    fill: impl FnMut(Range<u32>, &mut [u8]) -> Result<(), Error> + Send,
+    fill: impl FnMut(Range<u32>, &mut [u8]) -> Result<(), Error>,
 ) -> Result<Done, Error> {
-    let options = EncodeOptions::new(settings.speed, settings.quality);
-    let file = pool(settings)?.install(|| match settings.feed {
-        Feed::Reread => dav1fe::encode_rgba8_reread(width, height, &options, fill),
-        _ => dav1fe::encode_rgba8_rows(width, height, &options, fill),
-    })?;
+    let options =
+        EncodeOptions::new(settings.speed, settings.quality).with_threads(settings.threads);
+    let file = match settings.feed {
+        Feed::Reread => dav1fe::encode_rgba8_reread(width, height, &options, fill)?,
+        _ => dav1fe::encode_rgba8_rows(width, height, &options, fill)?,
+    };
     Ok(Done::Encoded {
         width,
         height,
@@ -368,22 +366,15 @@ pub fn encode_rows(
 }
 
 fn encode(input: Input, settings: &Settings) -> Result<Vec<u8>, Error> {
-    let options = EncodeOptions::new(settings.speed, settings.quality);
+    let options =
+        EncodeOptions::new(settings.speed, settings.quality).with_threads(settings.threads);
     let (width, height) = (input.width, input.height);
-    let file = pool(settings)?.install(|| match settings.feed {
-        Feed::Borrowed => dav1fe::encode_rgba8(&input.bytes[..], width, height, &options),
+    let file = match settings.feed {
+        Feed::Borrowed => dav1fe::encode_rgba8(&input.bytes[..], width, height, &options)?,
         // The pixels are given away, so that the crate can free them early.
-        _ => dav1fe::encode_rgba8(input.bytes, width, height, &options),
-    })?;
+        _ => dav1fe::encode_rgba8(input.bytes, width, height, &options)?,
+    };
     Ok(file)
-}
-
-/// The crate encodes on the pool it is called from.
-fn pool(settings: &Settings) -> Result<rayon::ThreadPool, Error> {
-    rayon::ThreadPoolBuilder::new()
-        .num_threads(settings.threads.into())
-        .build()
-        .map_err(|_| Error::Threads)
 }
 
 fn decode(file: &[u8], threads: u16) -> Result<Input, Error> {
