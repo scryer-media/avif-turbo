@@ -456,6 +456,7 @@ impl<T: Pixel> FrameInvariants<T> {
     self.qm_levels = quant_matrix_levels(
       self.base_q_idx,
       self.ac_delta_q,
+      self.sequence.chroma_sampling,
       self.config.quant_matrices,
     );
     self.lambda =

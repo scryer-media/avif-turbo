@@ -409,7 +409,7 @@ fn optional_tool_bytes() {
   case(
     "quantization matrices",
     &|c| c.quant_matrices = true,
-    (11353, 0xf286_134b_570e_bb51),
+    (10857, 0xcfe7_31da_e213_6afe),
   );
   case(
     "quantization matrices, 4:2:0 10-bit preset 6",

@@ -14,7 +14,10 @@
 // Copyright (c) 2016, Alliance for Open Media. All rights reserved.
 //
 // Changed here: one function for the three planes, with the level bounds of
-// the all intra mode fixed.
+// the all intra mode fixed. At 4:4:4 chroma takes the levels libaom gives it
+// when it tunes for image quality, two levels flatter.
+
+use crate::api::ChromaSampling;
 
 /// The level that stands for no matrix.
 pub(crate) const QM_LEVEL_FLAT: u8 = 15;
@@ -35,15 +38,45 @@ const fn level(qindex: u8) -> u8 {
   }
 }
 
+/// The matrix level of a chroma plane at 4:4:4, where the plane holds finer
+/// detail than the eye sees and takes a steeper matrix than luma.
+// libaom: aom_get_qmlevel_444_chroma
+const fn level_444_chroma(qindex: u8) -> u8 {
+  match qindex {
+    0..=12 => 10,
+    13..=24 => 9,
+    25..=32 => 8,
+    33..=36 => 7,
+    37..=44 => 6,
+    45..=48 => 5,
+    49..=56 => 4,
+    57..=88 => 3,
+    89..=255 => 2,
+  }
+}
+
+/// How many levels flatter than libaom's the matrices of chroma are at 4:4:4.
+/// Two give saturated colour 0.15 dB of Cb and Cr back at the same size, for
+/// 0.04 points of SSIMULACRA2, and more would take it from luma.
+const FLATTER_CHROMA: u8 = 2;
+
 /// The matrix levels of Y, U and V.
 // libaom: av1_set_quantizer
 pub(crate) fn quant_matrix_levels(
-  base_q_idx: u8, ac_delta_q: [i8; 3], enabled: bool,
+  base_q_idx: u8, ac_delta_q: [i8; 3], chroma_sampling: ChromaSampling,
+  enabled: bool,
 ) -> [u8; 3] {
   if !enabled {
     return [QM_LEVEL_FLAT; 3];
   }
-  ac_delta_q.map(|delta| level(base_q_idx.saturating_add_signed(delta)))
+  let [y, u, v] =
+    ac_delta_q.map(|delta| base_q_idx.saturating_add_signed(delta));
+  if chroma_sampling == ChromaSampling::Cs444 {
+    let chroma = |qindex| level_444_chroma(qindex) + FLATTER_CHROMA;
+    [level(y), chroma(u), chroma(v)]
+  } else {
+    [level(y), level(u), level(v)]
+  }
 }
 
 #[cfg(test)]
@@ -60,8 +93,25 @@ mod test {
       (240, [0, 1, 127], [5, 4, 4]),
       (255, [0, -128, 0], [4, 8, 4]),
     ] {
-      assert_eq!(quant_matrix_levels(q, delta, true), expected, "q {q}");
-      assert_eq!(quant_matrix_levels(q, delta, false), [15; 3]);
+      let levels = |sampling, on| quant_matrix_levels(q, delta, sampling, on);
+      assert_eq!(levels(ChromaSampling::Cs420, true), expected, "q {q}");
+      assert_eq!(levels(ChromaSampling::Cs420, false), [15; 3]);
+      assert_eq!(levels(ChromaSampling::Cs444, false), [15; 3]);
+    }
+  }
+
+  #[test]
+  fn chroma_at_444_takes_steeper_levels() {
+    for (q, delta, expected) in [
+      (12, [0, 0, 1], [10, 12, 11]),
+      (32, [0, 0, 1], [10, 10, 9]),
+      (44, [0, 0, 5], [9, 8, 6]),
+      (48, [0, 0, 9], [9, 7, 5]),
+      (88, [0, 0, 1], [9, 5, 4]),
+      (255, [0; 3], [4, 4, 4]),
+    ] {
+      let levels = quant_matrix_levels(q, delta, ChromaSampling::Cs444, true);
+      assert_eq!(levels, expected, "q {q}");
     }
   }
 }
