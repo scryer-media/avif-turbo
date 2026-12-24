@@ -10,7 +10,7 @@
 pub mod cdef;
 pub mod coef;
 pub mod dist;
-pub mod lrf;
+pub mod ec;
 pub mod predict;
 pub mod quantize;
 pub mod transform;

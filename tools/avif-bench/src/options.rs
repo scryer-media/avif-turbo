@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use crate::{
-    codec::{self, Operation, Settings},
+    codec::{self, Feed, Operation, Settings, Tune},
     score,
 };
 
@@ -18,12 +18,17 @@ avif-bench curve-compare A.json B.json
                (default 5)
   --json PATH  also write the figures of every run to PATH, which has to be
                outside this repository
+  --threads A,B,...
+               threads each codec may use, 1 to 256 (default 1); each number
+               gives a table of its own
 
-encode; decoding takes one thread:
+encode:
 
-  --threads N  threads each encoder may use, 1 to 256 (default 1)
   --speed S    encoder speed, 1 (slowest) to 10 (default 6)
   --quality Q  encoder quality, 1 to 100 (default 80)
+  --feed NAME  how this repository's encoder gets the picture: owned (default),
+               borrowed, rows (a few at a time, once) or reread (a few at a
+               time, more than once)
   --save DIR   also write each AVIF file of this repository's encoder to DIR,
                which has to exist and be outside this repository; a file that
                exists is an error
@@ -33,6 +38,9 @@ compare encode, whose reference is libaom:
   --cpu-used N      libaom's speed, 0 (slowest) to 9 (default 6)
   --cq-level N      libaom's quality, 0 (lossless) to 63 (worst); by default
                     what --quality is when moved to that scale
+  --tune NAME       what libaom is tuned for: psnr (its default), ssim, or one of
+                    its two for stills, iq and ssimulacra2, which also turn on
+                    quantizer matrices and a quantizer for each superblock
   --match-quality   for each image, use the level whose SSIMULACRA 2 score is
                     closest to that of this repository's encoder
   --tiles CxR       libaom's columns and rows of tiles, powers of two up to 64;
@@ -42,7 +50,7 @@ compare encode, whose reference is libaom:
                     the program that scores (default: ssimulacra2 in PATH)
 
 curve, which encodes each image once at each of several qualities; --json,
---threads and --ssimulacra2 are as above:
+--tune and --ssimulacra2 are as above, and --threads takes one number:
 
   --encoder NAME    dav1fe (the default) or libaom
   --speed S         on the scale of the encoder: --speed or --cpu-used above
@@ -61,7 +69,9 @@ pub struct Options {
     pub operation: Operation,
     pub compare: bool,
     pub runs: usize,
+    /// Its threads are the first of `threads`.
     pub settings: Settings,
+    pub threads: Vec<u16>,
     pub match_quality: bool,
     /// Give libaom the tiles this repository's encoder chose.
     pub match_tiles: bool,
@@ -86,6 +96,7 @@ impl Options {
             compare,
             runs: 5,
             settings: Settings::default(),
+            threads: vec![1],
             match_quality: false,
             match_tiles: compare && operation == Operation::Encode,
             ssimulacra2: score::PROGRAM.into(),
@@ -106,9 +117,22 @@ impl Options {
             // The bounds make the narrowing conversions exact.
             match arg.as_str() {
                 "--runs" => options.runs = number(1, 10_000)?,
-                "--threads" if encode => options.settings.threads = number(1, 256)? as u16,
+                "--threads" => {
+                    let list = args.next().ok_or("--threads takes a value")?;
+                    options.threads = threads(&list)?;
+                    options.settings.threads = options.threads[0];
+                }
+                "--tune" if compare_encode => {
+                    options.settings.tune = tune(&args.next().ok_or("--tune takes a name")?)?;
+                }
                 "--speed" if encode => options.settings.speed = number(1, 10)? as u8,
                 "--quality" if encode => options.settings.quality = number(1, 100)? as u8,
+                "--feed" if encode => {
+                    options.settings.feed = args
+                        .next()
+                        .and_then(|name| Feed::from_name(&name))
+                        .ok_or("--feed takes owned, borrowed, rows or reread")?;
+                }
                 "--cpu-used" if compare_encode => options.settings.cpu_used = number(0, 9)? as u8,
                 "--cq-level" if compare_encode => cq_level = Some(number(0, 63)? as u8),
                 "--match-quality" if compare_encode => options.match_quality = true,
@@ -146,6 +170,19 @@ impl Options {
     }
 }
 
+/// One number of threads or more, from such as `1,4,8`.
+fn threads(list: &str) -> Result<Vec<u16>, String> {
+    list.split(',')
+        .map(|count| count.parse().ok().filter(|count| (1..=256).contains(count)))
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| "--threads takes 1 to 256, or several such as 1,4,8".into())
+}
+
+/// What libaom can be tuned for, by its name there.
+pub fn tune(name: &str) -> Result<Tune, String> {
+    Tune::from_name(name).ok_or_else(|| "--tune takes psnr, ssim, iq or ssimulacra2".into())
+}
+
 /// Columns and rows of tiles as powers of two, from such as `4x2`.
 pub fn tiles_log2(value: &str) -> Result<[u8; 2], String> {
     let log2 = |count: &str| {
@@ -179,6 +216,32 @@ mod tests {
         assert!(level("compare encode --cq-level 7 --match-quality a.png").is_err());
         assert!(level("encode --cq-level 7 a.png").is_err());
         assert!(level("compare decode --match-quality a.avif").is_err());
+    }
+
+    #[test]
+    fn takes_several_numbers_of_threads() {
+        let threads =
+            |line: &str| parse(line).map(|options| (options.threads, options.settings.threads));
+        assert_eq!(threads("encode a.png"), Ok((vec![1], 1)));
+        assert_eq!(threads("encode --threads 4,1 a.png"), Ok((vec![4, 1], 4)));
+        for wrong in ["0", "1,", "257", "1,x"] {
+            let line = format!("encode --threads {wrong} a.png");
+            assert!(threads(&line).is_err());
+        }
+        assert_eq!(threads("decode --threads 2 a.avif"), Ok((vec![2], 2)));
+        assert_eq!(
+            threads("compare decode --threads 1,8 a.avif"),
+            Ok((vec![1, 8], 1))
+        );
+    }
+
+    #[test]
+    fn tunes_libaom() {
+        let tune = |line| parse(line).map(|options| options.settings.tune);
+        assert_eq!(tune("compare encode a.png"), Ok(Tune::Psnr));
+        assert_eq!(tune("compare encode --tune iq a.png"), Ok(Tune::Iq));
+        assert!(tune("compare encode --tune vmaf a.png").is_err());
+        assert!(tune("encode --tune iq a.png").is_err());
     }
 
     #[test]

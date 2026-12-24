@@ -55,11 +55,13 @@ mod cpu_features;
 
 mod activity;
 pub(crate) mod asm;
+mod direct;
 mod dist;
 mod ec;
 mod partition;
 mod predict;
 mod quantize;
+mod quick;
 mod rdo;
 mod rdo_tables;
 #[macro_use]
@@ -71,7 +73,6 @@ mod deblock;
 mod encoder;
 mod entropymode;
 mod levels;
-mod lrf;
 mod palette;
 mod rate;
 mod recon_intra;
@@ -85,9 +86,11 @@ mod tx_prune;
 mod api;
 mod frame;
 mod header;
+mod kept;
 
 /// Commonly used types and traits.
 pub mod prelude {
+  pub use crate::activity::Texture;
   pub use crate::api::*;
   pub use crate::encoder::{Sequence, Tune};
   pub use crate::frame::{
@@ -108,13 +111,14 @@ pub mod data {
 
 /// Encoder configuration and settings
 pub mod config {
+  pub use crate::activity::Texture;
   pub use crate::api::config::{
     GrainTableSegment, NoiseGenArgs, TransferFunction, NUM_UV_COEFFS,
     NUM_UV_POINTS, NUM_Y_COEFFS, NUM_Y_POINTS,
   };
   pub use crate::api::{
-    Config, EncoderConfig, InvalidConfig, PredictionModesSetting,
-    SpeedSettings,
+    Config, DirectSettings, EncoderConfig, InvalidConfig,
+    PredictionModesSetting, QuantizerFit, ScreeningSettings, SpeedSettings,
   };
   pub use crate::cpu_features::CpuFeatureLevel;
 }

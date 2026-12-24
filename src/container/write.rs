@@ -69,7 +69,7 @@ pub(crate) struct Coded<'a> {
 pub(crate) struct Still<'a> {
     pub width: u32,
     pub height: u32,
-    pub color: Coded<'a>,
+    pub color: SequenceHeader,
     /// A picture of the same size whose luma is the alpha.
     pub alpha: Option<Coded<'a>>,
     /// The `nclx` colour description. Without one, readers take it from the
@@ -125,12 +125,12 @@ impl Properties {
     }
 }
 
-/// Writes a still.
+/// Writes a still, whose colour is `color_data`. The file is made in that buffer.
 ///
 /// The file is ftyp, meta and mdat: the Exif item, the XMP item, the alpha
 /// item, then the colour item in `iloc` and in `mdat`; colour, Exif, alpha,
 /// XMP in `iinf`.
-pub(crate) fn write(still: &Still<'_>) -> Result<Vec<u8>, EncodeError> {
+pub(crate) fn write(still: &Still<'_>, color_data: Vec<u8>) -> Result<Vec<u8>, EncodeError> {
     let &Still {
         width,
         height,
@@ -151,9 +151,10 @@ pub(crate) fn write(still: &Still<'_>) -> Result<Vec<u8>, EncodeError> {
     if let Some(alpha) = alpha {
         items.push((ALPHA_ID, vec![alpha.data]));
     }
-    items.push((COLOR_ID, vec![color.data]));
+    items.push((COLOR_ID, vec![&color_data]));
     let payload: usize = items.iter().flat_map(|(_, e)| e).map(|e| e.len()).sum();
-    let mut out = Vec::with_capacity(payload + icc.map_or(0, <[u8]>::len) + 500);
+    let others = payload - color_data.len();
+    let mut out = Vec::with_capacity(others + icc.map_or(0, <[u8]>::len) + 500);
     put_box(&mut out, FTYP, |out| {
         out.extend_from_slice(&BRAND_AVIF.0);
         out.extend_from_slice(&0u32.to_be_bytes());
@@ -231,7 +232,7 @@ pub(crate) fn write(still: &Still<'_>) -> Result<Vec<u8>, EncodeError> {
                     out.extend_from_slice(&height.to_be_bytes());
                 });
             });
-            let header = &color.header;
+            let header = &color;
             let channels = if header.monochrome { 1 } else { 3 };
             let mut color_uses = vec![
                 ispe,
@@ -292,11 +293,16 @@ pub(crate) fn write(still: &Still<'_>) -> Result<Vec<u8>, EncodeError> {
         out[slot..slot + 4].copy_from_slice(&next.to_be_bytes());
         next += extent.len() as u32;
     }
-    out.reserve_exact(file_len - out.len());
-    put_box(&mut out, MDAT, |out| {
-        for extent in extents {
-            out.extend_from_slice(extent);
-        }
-    });
-    Ok(out)
+    out.extend_from_slice(&((8 + payload) as u32).to_be_bytes());
+    out.extend_from_slice(&MDAT.0);
+    // The colour comes last, and the rest goes before it.
+    let (_, before) = items.split_last().ok_or(EncodeError::Encoder)?;
+    for extent in before.iter().flat_map(|(_, extents)| extents) {
+        out.extend_from_slice(extent);
+    }
+    let mut file = color_data;
+    file.reserve_exact(out.len());
+    file.splice(0..0, out);
+    file.shrink_to_fit();
+    Ok(file)
 }

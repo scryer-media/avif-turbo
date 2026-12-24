@@ -1,9 +1,11 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use std::ffi::c_int;
-use std::mem;
+use std::{array, mem};
 
 use crate::align::AlignedVec64;
+#[cfg(debug_assertions)]
+use crate::asm_borrows::AsmBorrows;
 #[cfg(feature = "asm")]
 use crate::bitdepth::bd_fn;
 use crate::bitdepth::{BitDepth, DynPixel};
@@ -241,16 +243,16 @@ fn resize_rust<BD: BitDepth>(
         };
         for dst_x in 0..dst_w {
             let f = &dav1d_resize_filter[(mx >> 8) as usize];
-            dst[dst_x] = bd.iclip_pixel(
-                -(0..f.len())
-                    .map(|i| {
-                        f[i] as i32
-                            * Into::<i32>::into(src[iclip(src_x + i as i32, 0, max) as usize])
-                    })
-                    .sum::<i32>()
-                    + 64
-                    >> 7,
-            );
+            let inside = usize::try_from(src_x).ok();
+            let inside = inside.and_then(|x| src.get(x..)?.first_chunk::<8>());
+            // Only the first and the last few pixels reach past the edges.
+            let samples = match inside {
+                Some(samples) => *samples,
+                None => array::from_fn(|i| src[iclip(src_x + i as i32, 0, max) as usize]),
+            };
+            let sum = f.iter().zip(samples);
+            let sum = sum.map(|(&f, sample)| f as i32 * Into::<i32>::into(sample));
+            dst[dst_x] = bd.iclip_pixel(-sum.sum::<i32>() + 64 >> 7);
             mx += dx;
             src_x += mx >> 14;
             mx &= 0x3fff;
@@ -367,6 +369,12 @@ impl resize::Fn {
         mx: i32,
         bd: BD,
     ) {
+        #[cfg(debug_assertions)]
+        let _borrows = self.is_assembly().then(|| {
+            AsmBorrows::default()
+                .read::<BD>(src, src_w, h)
+                .either::<BD>(dst, dst_w, h, true)
+        });
         let dst_ptr = dst.as_mut_ptr::<BD>().cast();
         let dst_stride = dst.stride();
         let src_ptr = src.as_ptr::<BD>().cast();
@@ -547,5 +555,76 @@ impl Rav1dMCDSPContext {
 
     pub const fn new<BD: BitDepth>(flags: CpuFlags) -> Self {
         Self::default::<BD>().init::<BD>(flags)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::align::Align64;
+    use crate::bitdepth::{BitDepth16, BitDepth8};
+
+    const STRIDE: usize = 192;
+    const LEN: usize = STRIDE * 130;
+
+    fn put_bilin<BD: BitDepth>(
+        dsp: &Rav1dMCDSPContext,
+        src: &mut Align64<[BD::Pixel; LEN]>,
+        [w, h, mx, my]: [i32; 4],
+        bd: BD,
+    ) -> Vec<BD::Pixel> {
+        let mut dst = Align64([BD::Pixel::from(0u8); LEN]);
+        dsp.put_bilin.call::<BD>(
+            Rav1dPictureDataComponent::wrap_buf::<BD>(&mut dst.0, STRIDE).with_offset::<BD>(),
+            Rav1dPictureDataComponent::wrap_buf::<BD>(&mut src.0, STRIDE).with_offset::<BD>()
+                + 3usize,
+            w,
+            h,
+            mx,
+            my,
+            bd,
+        );
+        dst.0.to_vec()
+    }
+
+    fn compare<BD: BitDepth>(bd: BD, pixel: impl Fn(u32) -> BD::Pixel) {
+        let max: u32 = bd.into_c() as u32;
+        let mut seed = 1u32;
+        // Half of the samples are the least or the most there is.
+        let mut src = Align64(std::array::from_fn(|_| {
+            seed = seed.wrapping_mul(0x915f_77f5).wrapping_add(1);
+            pixel(match seed >> 30 {
+                0 => 0,
+                1 => max,
+                _ => seed >> 8 & max,
+            })
+        }));
+        let portable = Rav1dMCDSPContext::default::<BD>();
+        let levels = CpuFlags::levels();
+        for w in [2, 4, 8, 16, 32, 64, 128] {
+            for h in [2, w] {
+                for mx in [0, 1, 8, 15] {
+                    for my in [0, 1, 8, 15] {
+                        let block = [w, h, mx, my];
+                        let expected = put_bilin(&portable, &mut src, block, bd);
+                        for &flags in &levels {
+                            let dsp = Rav1dMCDSPContext::new::<BD>(flags);
+                            assert!(
+                                put_bilin(&dsp, &mut src, block, bd) == expected,
+                                "{w}x{h}, mx {mx}, my {my}, up to {max}, CPU flags {:#x}",
+                                flags.bits()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn put_bilin_is_that_of_the_portable_code() {
+        compare(BitDepth8::new(()), |px| px as u8);
+        compare(BitDepth16::new(0x3ff), |px| px as u16);
+        compare(BitDepth16::new(0xfff), |px| px as u16);
     }
 }

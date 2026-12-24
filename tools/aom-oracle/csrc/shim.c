@@ -37,6 +37,7 @@ typedef struct {
     uint32_t tile_rows_log2;
     /* -1 keeps what libaom does by itself; 0 and up are the control's own
      * numbers. */
+    int32_t tune;
     int32_t lossless;
     int32_t content;
     int32_t palette;
@@ -135,6 +136,8 @@ static int configure(aom_codec_ctx_t *const codec, const OracleInput *const in) 
     do {                                                           \
         if ((value) >= 0) SET(control, (type) (value));            \
     } while (0)
+    /* First, because some tunings set several of the tools below. */
+    SET_IF(AOME_SET_TUNING, int, in->tune);
     SET_IF(AV1E_SET_LOSSLESS, unsigned, in->lossless);
     SET_IF(AV1E_SET_TUNE_CONTENT, int, in->content);
     SET_IF(AV1E_SET_ENABLE_PALETTE, int, in->palette);

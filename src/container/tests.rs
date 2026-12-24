@@ -48,10 +48,7 @@ fn still(exif: Option<&[u8]>) -> Still<'_> {
     Still {
         width: 40,
         height: 30,
-        color: Coded {
-            data: b"colour",
-            header: color,
-        },
+        color,
         alpha: Some(Coded {
             data: b"alpha",
             header: alpha,
@@ -67,17 +64,20 @@ fn still(exif: Option<&[u8]>) -> Still<'_> {
 fn a_file_with_everything_reads_back() {
     let plain = still(Some(b"II\x2A\0tiff"));
     let mut deep = plain;
-    deep.color.header.bit_depth = 12;
-    deep.color.header.chroma_sample_position = 2;
-    deep.color.header.high_tier = true;
+    deep.color.bit_depth = 12;
+    deep.color.chroma_sample_position = 2;
+    deep.color.high_tier = true;
     let alpha = deep.alpha.as_mut().unwrap();
     alpha.header.bit_depth = 10;
-    let file = write(&Still {
-        cicp: Some(Cicp::new(9, 16, 300, false)),
-        icc: Some(b"profile"),
-        xmp: Some(b"<x:xmpmeta/>"),
-        ..deep
-    })
+    let file = write(
+        &Still {
+            cicp: Some(Cicp::new(9, 16, 300, false)),
+            icc: Some(b"profile"),
+            xmp: Some(b"<x:xmpmeta/>"),
+            ..deep
+        },
+        b"colour".to_vec(),
+    )
     .unwrap();
     let read = read(&file).unwrap();
     assert_eq!(joined(&read.color.coded[0]), b"colour");
@@ -97,7 +97,7 @@ fn a_file_with_everything_reads_back() {
 #[test]
 fn a_written_file_reads_back() {
     let tiff = b"II\x2A\0\x08\0\0\0metadata";
-    let file = write(&still(Some(tiff))).unwrap();
+    let file = write(&still(Some(tiff)), b"colour".to_vec()).unwrap();
     let read = read(&file).unwrap();
     assert_eq!((read.color.width, read.color.height), (40, 30));
     assert_eq!(joined(&read.color.coded[0]), b"colour");
@@ -113,7 +113,7 @@ fn a_written_file_reads_back() {
 
 #[test]
 fn a_file_cut_anywhere_is_refused() {
-    let written = write(&still(Some(b"exif"))).unwrap();
+    let written = write(&still(Some(b"exif")), b"colour".to_vec()).unwrap();
     let built = TestFile {
         items: vec![picture().with(nclx(6, true), false)],
         references: Vec::new(),
@@ -147,7 +147,7 @@ fn a_file_with_any_byte_changed_never_panics() {
     .refer(AUXL, 4, &[1])
     .build();
     assert!(read(&tiles).unwrap().alpha.is_some());
-    let written = write(&still(Some(b"exif"))).unwrap();
+    let written = write(&still(Some(b"exif")), b"colour".to_vec()).unwrap();
     for file in [tiles, written] {
         for at in 0..file.len() {
             for value in [

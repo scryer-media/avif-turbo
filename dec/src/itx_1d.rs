@@ -37,20 +37,108 @@
 //! e.g. x86 assembly, integer overflows are not considered UB, but they merely
 //! wrap around.
 
+use std::array;
 use std::ffi::c_int;
 use std::num::NonZeroUsize;
+use std::ops::{Add, Mul, Neg, Shr, Sub};
 
 use crate::intops::iclip;
 
+/// One value of each of four transforms that are done at once,
+/// which the compiler makes a vector of.
+///
+/// Values that do not fit wrap around. That only happens in streams that are not valid.
+#[derive(Clone, Copy)]
+#[repr(C, align(16))]
+pub struct Lanes(pub [i32; Lanes::LEN]);
+
+impl Lanes {
+    pub const LEN: usize = 4;
+    pub const ZERO: Self = Self([0; Self::LEN]);
+
+    #[inline(always)]
+    pub fn from_fn(f: impl FnMut(usize) -> i32) -> Self {
+        Self(array::from_fn(f))
+    }
+
+    #[inline(always)]
+    pub fn clip(self, min: i32, max: i32) -> Self {
+        Self(self.0.map(|v| iclip(v, min, max)))
+    }
+}
+
+impl Add for Lanes {
+    type Output = Self;
+
+    #[inline(always)]
+    fn add(self, other: Self) -> Self {
+        Self::from_fn(|i| self.0[i].wrapping_add(other.0[i]))
+    }
+}
+
+impl Add<i32> for Lanes {
+    type Output = Self;
+
+    #[inline(always)]
+    fn add(self, other: i32) -> Self {
+        Self(self.0.map(|v| v.wrapping_add(other)))
+    }
+}
+
+impl Sub for Lanes {
+    type Output = Self;
+
+    #[inline(always)]
+    fn sub(self, other: Self) -> Self {
+        Self::from_fn(|i| self.0[i].wrapping_sub(other.0[i]))
+    }
+}
+
+impl Neg for Lanes {
+    type Output = Self;
+
+    #[inline(always)]
+    fn neg(self) -> Self {
+        Self(self.0.map(i32::wrapping_neg))
+    }
+}
+
+impl Mul<i32> for Lanes {
+    type Output = Self;
+
+    #[inline(always)]
+    fn mul(self, by: i32) -> Self {
+        Self(self.0.map(|v| v.wrapping_mul(by)))
+    }
+}
+
+impl Mul<Lanes> for i32 {
+    type Output = Lanes;
+
+    #[inline(always)]
+    fn mul(self, lanes: Lanes) -> Lanes {
+        lanes * self
+    }
+}
+
+impl Shr<i32> for Lanes {
+    type Output = Self;
+
+    #[inline(always)]
+    fn shr(self, by: i32) -> Self {
+        Self(self.0.map(|v| v >> by))
+    }
+}
+
 #[inline(never)]
 fn inv_dct4_1d_internal_c(
-    c: &mut [i32],
+    c: &mut [Lanes],
     stride: NonZeroUsize,
     min: c_int,
     max: c_int,
     tx64: c_int,
 ) {
-    let clip = |v| iclip(v, min, max);
+    let clip = |v: Lanes| v.clip(min, max);
     let stride = stride.get();
 
     let in0 = c[0 * stride];
@@ -81,19 +169,19 @@ fn inv_dct4_1d_internal_c(
     c[3 * stride] = clip(t0 - t3);
 }
 
-pub fn rav1d_inv_dct4_1d_c(c: &mut [i32], stride: NonZeroUsize, min: c_int, max: c_int) {
+pub fn rav1d_inv_dct4_1d_c(c: &mut [Lanes], stride: NonZeroUsize, min: c_int, max: c_int) {
     inv_dct4_1d_internal_c(c, stride, min, max, 0);
 }
 
 #[inline(never)]
 fn inv_dct8_1d_internal_c(
-    c: &mut [i32],
+    c: &mut [Lanes],
     stride: NonZeroUsize,
     min: c_int,
     max: c_int,
     tx64: c_int,
 ) {
-    let clip = |v| iclip(v, min, max);
+    let clip = |v: Lanes| v.clip(min, max);
     let stride = stride.get();
 
     inv_dct4_1d_internal_c(c, (stride << 1).try_into().unwrap(), min, max, tx64);
@@ -143,19 +231,19 @@ fn inv_dct8_1d_internal_c(
     c[7 * stride] = clip(t0 - t7);
 }
 
-pub fn rav1d_inv_dct8_1d_c(c: &mut [i32], stride: NonZeroUsize, min: c_int, max: c_int) {
+pub fn rav1d_inv_dct8_1d_c(c: &mut [Lanes], stride: NonZeroUsize, min: c_int, max: c_int) {
     inv_dct8_1d_internal_c(c, stride, min, max, 0);
 }
 
 #[inline(never)]
 fn inv_dct16_1d_internal_c(
-    c: &mut [i32],
+    c: &mut [Lanes],
     stride: NonZeroUsize,
     min: c_int,
     max: c_int,
     tx64: c_int,
 ) {
-    let clip = |v| iclip(v, min, max);
+    let clip = |v: Lanes| v.clip(min, max);
     let stride = stride.get();
 
     inv_dct8_1d_internal_c(c, (stride << 1).try_into().unwrap(), min, max, tx64);
@@ -252,19 +340,19 @@ fn inv_dct16_1d_internal_c(
     c[15 * stride] = clip(t0 - t15a);
 }
 
-pub fn rav1d_inv_dct16_1d_c(c: &mut [i32], stride: NonZeroUsize, min: c_int, max: c_int) {
+pub fn rav1d_inv_dct16_1d_c(c: &mut [Lanes], stride: NonZeroUsize, min: c_int, max: c_int) {
     inv_dct16_1d_internal_c(c, stride, min, max, 0);
 }
 
 #[inline(never)]
 fn inv_dct32_1d_internal_c(
-    c: &mut [i32],
+    c: &mut [Lanes],
     stride: NonZeroUsize,
     min: c_int,
     max: c_int,
     tx64: c_int,
 ) {
-    let clip = |v| iclip(v, min, max);
+    let clip = |v: Lanes| v.clip(min, max);
     let stride = stride.get();
 
     inv_dct16_1d_internal_c(c, (stride << 1).try_into().unwrap(), min, max, tx64);
@@ -468,12 +556,12 @@ fn inv_dct32_1d_internal_c(
     c[31 * stride] = clip(t0 - t31);
 }
 
-pub fn rav1d_inv_dct32_1d_c(c: &mut [i32], stride: NonZeroUsize, min: c_int, max: c_int) {
+pub fn rav1d_inv_dct32_1d_c(c: &mut [Lanes], stride: NonZeroUsize, min: c_int, max: c_int) {
     inv_dct32_1d_internal_c(c, stride, min, max, 0);
 }
 
-pub fn rav1d_inv_dct64_1d_c(c: &mut [i32], stride: NonZeroUsize, min: c_int, max: c_int) {
-    let clip = |v| iclip(v, min, max);
+pub fn rav1d_inv_dct64_1d_c(c: &mut [Lanes], stride: NonZeroUsize, min: c_int, max: c_int) {
+    let clip = |v: Lanes| v.clip(min, max);
     let stride = stride.get();
 
     inv_dct32_1d_internal_c(c, (stride << 1).try_into().unwrap(), min, max, 1);
@@ -829,7 +917,7 @@ pub fn rav1d_inv_dct64_1d_c(c: &mut [i32], stride: NonZeroUsize, min: c_int, max
 
 #[inline(never)]
 fn inv_adst4_1d_internal_c(
-    c: &mut [i32],
+    c: &mut [Lanes],
     stride: NonZeroUsize,
     out_backwards: bool,
     _min: c_int,
@@ -873,13 +961,13 @@ fn inv_adst4_1d_internal_c(
 
 #[inline(never)]
 fn inv_adst8_1d_internal_c(
-    c: &mut [i32],
+    c: &mut [Lanes],
     stride: NonZeroUsize,
     out_backwards: bool,
     min: c_int,
     max: c_int,
 ) {
-    let clip = |v| iclip(v, min, max);
+    let clip = |v: Lanes| v.clip(min, max);
     let stride = stride.get();
 
     let in_0 = &c[..];
@@ -942,13 +1030,13 @@ fn inv_adst8_1d_internal_c(
 
 #[inline(never)]
 fn inv_adst16_1d_internal_c(
-    c: &mut [i32],
+    c: &mut [Lanes],
     stride: NonZeroUsize,
     out_backwards: bool,
     min: c_int,
     max: c_int,
 ) {
-    let clip = |v| iclip(v, min, max);
+    let clip = |v: Lanes| v.clip(min, max);
     let stride = stride.get();
 
     let in_0 = &c[..];
@@ -1075,31 +1163,31 @@ fn inv_adst16_1d_internal_c(
     out[(out_off + 10 * out_s) as usize] = (t14a - t15a) * 181 + 128 >> 8;
 }
 
-pub fn rav1d_inv_flipadst4_1d_c(c: &mut [i32], stride: NonZeroUsize, min: c_int, max: c_int) {
+pub fn rav1d_inv_flipadst4_1d_c(c: &mut [Lanes], stride: NonZeroUsize, min: c_int, max: c_int) {
     inv_adst4_1d_internal_c(c, stride, true, min, max);
 }
 
-pub fn rav1d_inv_adst4_1d_c(c: &mut [i32], stride: NonZeroUsize, min: c_int, max: c_int) {
+pub fn rav1d_inv_adst4_1d_c(c: &mut [Lanes], stride: NonZeroUsize, min: c_int, max: c_int) {
     inv_adst4_1d_internal_c(c, stride, false, min, max);
 }
 
-pub fn rav1d_inv_adst8_1d_c(c: &mut [i32], stride: NonZeroUsize, min: c_int, max: c_int) {
+pub fn rav1d_inv_adst8_1d_c(c: &mut [Lanes], stride: NonZeroUsize, min: c_int, max: c_int) {
     inv_adst8_1d_internal_c(c, stride, false, min, max);
 }
 
-pub fn rav1d_inv_flipadst8_1d_c(c: &mut [i32], stride: NonZeroUsize, min: c_int, max: c_int) {
+pub fn rav1d_inv_flipadst8_1d_c(c: &mut [Lanes], stride: NonZeroUsize, min: c_int, max: c_int) {
     inv_adst8_1d_internal_c(c, stride, true, min, max);
 }
 
-pub fn rav1d_inv_flipadst16_1d_c(c: &mut [i32], stride: NonZeroUsize, min: c_int, max: c_int) {
+pub fn rav1d_inv_flipadst16_1d_c(c: &mut [Lanes], stride: NonZeroUsize, min: c_int, max: c_int) {
     inv_adst16_1d_internal_c(c, stride, true, min, max);
 }
 
-pub fn rav1d_inv_adst16_1d_c(c: &mut [i32], stride: NonZeroUsize, min: c_int, max: c_int) {
+pub fn rav1d_inv_adst16_1d_c(c: &mut [Lanes], stride: NonZeroUsize, min: c_int, max: c_int) {
     inv_adst16_1d_internal_c(c, stride, false, min, max);
 }
 
-pub fn rav1d_inv_identity4_1d_c(c: &mut [i32], stride: NonZeroUsize, _min: c_int, _max: c_int) {
+pub fn rav1d_inv_identity4_1d_c(c: &mut [Lanes], stride: NonZeroUsize, _min: c_int, _max: c_int) {
     let stride = stride.get();
 
     for i in 0..4 {
@@ -1108,15 +1196,15 @@ pub fn rav1d_inv_identity4_1d_c(c: &mut [i32], stride: NonZeroUsize, _min: c_int
     }
 }
 
-pub fn rav1d_inv_identity8_1d_c(c: &mut [i32], stride: NonZeroUsize, _min: c_int, _max: c_int) {
+pub fn rav1d_inv_identity8_1d_c(c: &mut [Lanes], stride: NonZeroUsize, _min: c_int, _max: c_int) {
     let stride = stride.get();
 
     for i in 0..8 {
-        c[stride * i] *= 2;
+        c[stride * i] = c[stride * i] * 2;
     }
 }
 
-pub fn rav1d_inv_identity16_1d_c(c: &mut [i32], stride: NonZeroUsize, _min: c_int, _max: c_int) {
+pub fn rav1d_inv_identity16_1d_c(c: &mut [Lanes], stride: NonZeroUsize, _min: c_int, _max: c_int) {
     let stride = stride.get();
 
     for i in 0..16 {
@@ -1125,11 +1213,11 @@ pub fn rav1d_inv_identity16_1d_c(c: &mut [i32], stride: NonZeroUsize, _min: c_in
     }
 }
 
-pub fn rav1d_inv_identity32_1d_c(c: &mut [i32], stride: NonZeroUsize, _min: c_int, _max: c_int) {
+pub fn rav1d_inv_identity32_1d_c(c: &mut [Lanes], stride: NonZeroUsize, _min: c_int, _max: c_int) {
     let stride = stride.get();
 
     for i in 0..32 {
-        c[stride * i] *= 4;
+        c[stride * i] = c[stride * i] * 4;
     }
 }
 

@@ -6,10 +6,11 @@
 // Copyright (c) 2020, Kornel
 //
 // Changes made here:
-// - RGB input is 8-bit and goes through the BT.601 matrix. Other depths,
-//   layouts and matrices come as planes, with their description.
-// - The planes are filled straight from RGBA8 rows, with the clean-up of
-//   transparent colour applied row by row.
+// - RGB input is 8-bit and goes through the BT.601 matrix. The vector forms of
+//   that conversion are in `convert.rs`. Other depths, layouts and matrices come
+//   as planes, with their description.
+// - The planes are filled by the caller, which has the pixels a few rows at a
+//   time and cleans up transparent colour in the planes.
 // - Setting up and filling an encoder is split from running it, so a caller
 //   can free its pixels in between.
 // - The tile count comes from the caller and no thread count is set.
@@ -20,6 +21,8 @@
 // - The settings are adjusted to the size of the picture.
 // - The encoder does not finish its decoded picture, which nothing reads.
 // - An owned RGBA8 buffer is turned into planes in its own memory.
+// - Quantizer matrices and the DC step of chroma are set by speed, and the
+//   quantizer is made finer to suit them.
 // - Failures map to this crate's error type.
 
 //! One AV1 still through the encoder.
@@ -27,7 +30,8 @@
 use rav1e::prelude::*;
 
 use super::{
-    clean::Cleaner,
+    color::color_row,
+    screening::{base_quantizer, quantizer_fit, weighted_quantizer},
     small::for_size,
     tuning::{quality_to_quantizer, speed_settings},
 };
@@ -36,7 +40,7 @@ use crate::error::EncodeError;
 const BT601: [f32; 3] = [0.2990, 0.5870, 0.1140];
 
 #[inline(always)]
-fn ycbcr(r: u8, g: u8, b: u8) -> [u8; 3] {
+pub(super) fn ycbcr(r: u8, g: u8, b: u8) -> [u8; 3] {
     let [kr, kg, kb] = BT601;
     let (r, g, b) = (f32::from(r), f32::from(g), f32::from(b));
     let y = kb.mul_add(b, kr.mul_add(r, kg * g));
@@ -69,7 +73,7 @@ pub(super) struct Format {
 }
 
 impl Format {
-    /// What [`fill_color`] fills.
+    /// What [`color_row`] fills.
     pub const RGBA8: Self = Self {
         bit_depth: 8,
         chroma_sampling: ChromaSampling::Cs444,
@@ -104,6 +108,7 @@ pub(super) fn encoder<T: Pixel>(
     let (speed_settings, _) = speed_settings(speed, quantizer);
     // No `with_threads`: rav1e would build its own pool. With none, its
     // parallel work runs on the caller's Rayon pool.
+    let weighted = weighted_quantizer(speed, format.role);
     let config = Config::new().with_encoder_config(EncoderConfig {
         width,
         height,
@@ -118,23 +123,24 @@ pub(super) fn encoder<T: Pixel>(
                 matrix_coefficients: format.matrix,
             },
         ),
-        quantizer: quantizer.into(),
+        quantizer: base_quantizer(quantizer, speed, format.role).into(),
+        fit_quantizer: quantizer_fit(speed, format.role),
         tune: Tune::Psychovisual,
         tiles,
-        speed_settings: for_size(speed_settings, width, height),
+        speed_settings: for_size(speed_settings, speed, width, height, format),
+        quant_matrices: weighted,
+        shared_dc_quantizer: weighted,
         reconstruction: false,
         ..EncoderConfig::with_speed_preset(speed)
     });
     config.new_context().map_err(|_| EncodeError::Configuration)
 }
 
-/// Gives the encoder planes of its own, which `fill` fills.
+/// Gives the encoder its frame, which came from it and has been filled.
 pub(super) fn prepare_av1<T: Pixel>(
     mut ctx: Context<T>,
-    fill: &dyn Fn(&mut Frame<T>),
+    frame: Frame<T>,
 ) -> Result<Prepared<T>, EncodeError> {
-    let mut frame = ctx.new_frame();
-    fill(&mut frame);
     ctx.send_frame(frame).map_err(|_| EncodeError::Encoder)?;
     Ok(Prepared(ctx))
 }
@@ -157,7 +163,7 @@ pub(super) fn interleave(
     height: usize,
 ) -> Result<InterleavedFrame<u8>, Vec<u8>> {
     InterleavedFrame::convert(rgba, width, height, width * 4, |source, [y, u, v]| {
-        convert_row(source, y, u, v);
+        color_row(source, y, u, v);
     })
 }
 
@@ -168,58 +174,4 @@ pub(super) fn finish_av1<T: Pixel>(prepared: Prepared<T>) -> Result<Vec<u8>, Enc
     // The one frame is one packet.
     let packet = ctx.receive_packet().map_err(|_| EncodeError::Encoder)?;
     Ok(packet.data)
-}
-
-fn convert_row(rgba: &[u8], y: &mut [u8], u: &mut [u8], v: &mut [u8]) {
-    for (x, px) in rgba.as_chunks::<4>().0.iter().enumerate() {
-        [y[x], u[x], v[x]] = ycbcr(px[0], px[1], px[2]);
-    }
-}
-
-/// Fills the YCbCr planes. With `clean`, the colour under transparent
-/// pixels is first smoothed by [`Cleaner`].
-pub(super) fn fill_color(
-    frame: &mut Frame<u8>,
-    rgba: &[u8],
-    width: usize,
-    height: usize,
-    clean: bool,
-) {
-    let mut cleaner = clean.then(|| Cleaner::new(rgba, width, height)).flatten();
-    let [y, u, v] = &mut frame.planes;
-    let (mut y, mut u, mut v) = (
-        y.mut_slice(Default::default()),
-        u.mut_slice(Default::default()),
-        v.mut_slice(Default::default()),
-    );
-    let rows = y
-        .rows_iter_mut()
-        .zip(u.rows_iter_mut())
-        .zip(v.rows_iter_mut())
-        .zip(rgba.chunks_exact(width * 4))
-        .enumerate();
-    for (row, (((y, u), v), source)) in rows {
-        match cleaner.as_mut() {
-            Some(cleaner) => {
-                for (x, [r, g, b]) in cleaner.row(row).iter().enumerate() {
-                    [y[x], u[x], v[x]] = ycbcr(*r, *g, *b);
-                }
-            }
-            None => convert_row(source, y, u, v),
-        }
-    }
-}
-
-/// Fills a monochrome frame's only plane with the alpha channel.
-pub(super) fn fill_alpha(frame: &mut Frame<u8>, rgba: &[u8], width: usize, height: usize) {
-    let mut plane = frame.planes[0].mut_slice(Default::default());
-    for (y, source) in plane
-        .rows_iter_mut()
-        .zip(rgba.chunks_exact(width * 4))
-        .take(height)
-    {
-        for (x, px) in source.as_chunks::<4>().0.iter().enumerate() {
-            y[x] = px[3];
-        }
-    }
 }

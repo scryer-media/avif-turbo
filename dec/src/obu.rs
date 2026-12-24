@@ -338,7 +338,6 @@ fn parse_frame_size(
         width,
         height,
         super_res: Rav1dFrameHeaderSuperRes {
-            enabled,
             width_scale_denominator,
         },
     }
@@ -797,13 +796,13 @@ fn parse_cdef(
 fn parse_restoration(
     seqhdr: &Rav1dSequenceHeader,
     all_lossless: bool,
-    super_res_enabled: bool,
+    is_scaled: bool,
     allow_intrabc: bool,
     gb: &mut GetBits,
 ) -> Rav1dFrameHeaderRestoration {
     let r#type;
     let unit_size;
-    if (!all_lossless || super_res_enabled) && seqhdr.restoration != 0 && !allow_intrabc {
+    if (!all_lossless || is_scaled) && seqhdr.restoration != 0 && !allow_intrabc {
         let type_0 = Rav1dRestorationType::from_repr(gb.get_bits(2) as usize).unwrap();
         r#type = if seqhdr.monochrome == 0 {
             [
@@ -1060,7 +1059,9 @@ fn parse_frame_hdr(
         }
     }
     let size = parse_frame_size(seqhdr, frame_size_override, gb);
-    let allow_intrabc = allow_screen_content_tools && !size.super_res.enabled && gb.get_bit();
+    // A picture of 16 columns or fewer can ask for super-resolution and keep its width.
+    let is_scaled = size.width[0] != size.width[1];
+    let allow_intrabc = allow_screen_content_tools && !is_scaled && gb.get_bit();
 
     if !reduced && !disable_cdf_update {
         // Whether a later frame may start from the probabilities this one ends with.
@@ -1074,13 +1075,7 @@ fn parse_frame_hdr(
     let delta = parse_delta(&quant, allow_intrabc, gb);
     let loopfilter = parse_loopfilter(seqhdr, all_lossless, allow_intrabc, gb);
     let cdef = parse_cdef(seqhdr, all_lossless, allow_intrabc, gb);
-    let restoration = parse_restoration(
-        seqhdr,
-        all_lossless,
-        size.super_res.enabled,
-        allow_intrabc,
-        gb,
-    );
+    let restoration = parse_restoration(seqhdr, all_lossless, is_scaled, allow_intrabc, gb);
 
     let txfm_mode = if all_lossless {
         Rav1dTxfmMode::Only4x4

@@ -14,10 +14,7 @@ use crate::ffi_safe::FFISafe;
 use crate::headers::{Dav1dFilmGrainData, Rav1dFilmGrainData, Rav1dPixelLayoutSubSampled};
 use crate::internal::GrainLut;
 use crate::intops::iclip;
-use crate::picture::{
-    FFISafeRav1dPictureDataComponentOffset, Rav1dPictureDataComponent,
-    Rav1dPictureDataComponentOffset,
-};
+use crate::picture::{FFISafeRav1dPictureDataComponentOffset, Rav1dPictureDataComponentOffset};
 use crate::strided::Strided as _;
 use crate::tables::dav1d_gaussian_sequence;
 use crate::wrap_fn_ptr::wrap_fn_ptr;
@@ -96,8 +93,8 @@ wrap_fn_ptr!(pub unsafe extern "C" fn fgy_32x32xn(
 impl fgy_32x32xn::Fn {
     pub fn call<BD: BitDepth>(
         &self,
-        dst: &Rav1dPictureDataComponent,
-        src: &Rav1dPictureDataComponent,
+        dst_row: Rav1dPictureDataComponentOffset,
+        src_row: Rav1dPictureDataComponentOffset,
         data: &Rav1dFilmGrainData,
         pw: usize,
         scaling: &BD::Scaling,
@@ -106,12 +103,9 @@ impl fgy_32x32xn::Fn {
         row_num: usize,
         bd: BD,
     ) {
-        let row_strides = (row_num * FG_BLOCK_SIZE) as isize;
-        let dst_row = dst.with_offset::<BD>() + row_strides * dst.pixel_stride::<BD>();
-        let src_row = src.with_offset::<BD>() + row_strides * src.pixel_stride::<BD>();
         let dst_row_ptr = dst_row.as_mut_ptr::<BD>().cast();
         let src_row_ptr = src_row.as_ptr::<BD>().cast();
-        let stride = dst.stride();
+        let stride = dst_row.stride();
         let data = &data.clone().into();
         let scaling = ptr::from_ref(scaling).cast();
         let grain_lut = ptr::from_ref(grain_lut).cast();
@@ -163,35 +157,29 @@ wrap_fn_ptr!(pub unsafe extern "C" fn fguv_32x32xn(
 impl fguv_32x32xn::Fn {
     pub fn call<BD: BitDepth>(
         &self,
-        layout: Rav1dPixelLayoutSubSampled,
-        dst: &Rav1dPictureDataComponent,
-        src: &Rav1dPictureDataComponent,
+        dst_row: Rav1dPictureDataComponentOffset,
+        src_row: Rav1dPictureDataComponentOffset,
         data: &Rav1dFilmGrainData,
         pw: usize,
         scaling: &BD::Scaling,
         grain_lut: &GrainLut<BD::Entry>,
         bh: usize,
         row_num: usize,
-        luma: &Rav1dPictureDataComponent,
+        luma_row: Rav1dPictureDataComponentOffset,
         is_uv: bool,
         is_id: bool,
         bd: BD,
     ) {
-        let ss_y = (layout == Rav1dPixelLayoutSubSampled::I420) as usize;
-        let row_strides = (row_num * FG_BLOCK_SIZE) as isize;
-        let dst_row = dst.with_offset::<BD>() + (row_strides * dst.pixel_stride::<BD>() >> ss_y);
-        let src_row = src.with_offset::<BD>() + (row_strides * src.pixel_stride::<BD>() >> ss_y);
         let dst_row_ptr = dst_row.as_mut_ptr::<BD>().cast();
         let src_row_ptr = src_row.as_ptr::<BD>().cast();
-        let stride = dst.stride();
+        let stride = dst_row.stride();
         let data = &data.clone().into();
         let scaling = (scaling as *const BD::Scaling).cast();
         let grain_lut = (grain_lut as *const GrainLut<BD::Entry>).cast();
         let bh = bh as c_int;
         let row_num = row_num as c_int;
-        let luma_row = luma.with_offset::<BD>() + (row_strides * luma.pixel_stride::<BD>());
         let luma_row_ptr = luma_row.as_ptr::<BD>().cast();
-        let luma_stride = luma.stride();
+        let luma_stride = luma_row.stride();
         let uv_pl = is_uv as c_int;
         let is_id = is_id as c_int;
         let bd = bd.into_c();

@@ -24,20 +24,14 @@ pub struct SpeedSettings {
   /// Enables CDEF.
   pub cdef: bool,
 
-  /// Enables LRF.
-  pub lrf: bool,
-
-  /// Enable searching loop restoration units when no transforms have been coded
-  /// restoration unit.
-  pub lru_on_skip: bool,
-
-  /// The amount of search done for self guided restoration.
-  pub sgr_complexity: SGRComplexityLevel,
-
   /// Search level for segmentation.
   ///
   /// Full search is at least twice as slow.
   pub segmentation: SegmentationLevel,
+
+  /// How much the rate of a choice counts against its distortion, as a
+  /// factor of what the quantizer asks for.
+  pub rate_weight: f32,
 
   // NOTE: put enums and basic type fields above
   /// Speed settings related to partition decision
@@ -48,6 +42,39 @@ pub struct SpeedSettings {
 
   /// Speed settings related to intra prediction mode selection
   pub prediction: PredictionSpeedSettings,
+
+  /// Decides square blocks of 8 to 32 samples with the screened search,
+  /// which transforms only the modes that rank first by SATD. It needs
+  /// `coeff_rate_tables`, and gives way to `rdo_tx_decision` and to
+  /// transform-domain distortion. No preset turns it on.
+  pub screening: Option<ScreeningSettings>,
+
+  /// Decides blocks from what prediction leaves of the source, and codes
+  /// each once, in place of the searches the other settings shape. Of the
+  /// partition range it keeps to blocks from 8x8 up. No preset sets it.
+  pub direct: Option<DirectSettings>,
+}
+
+/// Settings of the blocks that are decided without coding candidates.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DirectSettings {
+  /// A block is not split when prediction leaves less than this of it, in
+  /// thousandths of a sample per sample at a multiplier of one.
+  ///
+  /// Higher is faster.
+  pub flat: u16,
+
+  /// Codes a 16x16 both whole and split when the estimates are less than
+  /// this many percent apart, and keeps the cheaper.
+  ///
+  /// Higher is slower.
+  pub close_layouts: u16,
+
+  /// How many levels flatter the quantizer matrices of chroma are at 4:4:4
+  /// than those of a searched picture.
+  ///
+  /// Higher keeps saturated colours closer to the source.
+  pub flatter_chroma: u8,
 }
 
 impl Default for SpeedSettings {
@@ -56,13 +83,9 @@ impl Default for SpeedSettings {
     SpeedSettings {
       fast_deblock: false,
       cdef: true,
-      lrf: true,
-      lru_on_skip: true,
-      sgr_complexity: SGRComplexityLevel::Full,
       segmentation: SegmentationLevel::Complex,
+      rate_weight: 1.,
       partition: PartitionSpeedSettings {
-        encode_bottomup: true,
-        bound_split_search: false,
         non_square_partition_max_threshold: BlockSize::BLOCK_64X64,
         partition_range: PartitionRange::new(
           BlockSize::BLOCK_4X4,
@@ -83,6 +106,8 @@ impl Default for SpeedSettings {
         prediction_modes: PredictionModesSetting::ComplexAll,
         fine_directional_intra: true,
       },
+      screening: None,
+      direct: None,
     }
   }
 }
@@ -94,7 +119,6 @@ impl SpeedSettings {
     let mut settings = SpeedSettings::default();
 
     if speed >= 1 {
-      settings.lru_on_skip = false;
       settings.segmentation = SegmentationLevel::Simple;
     }
 
@@ -108,14 +132,6 @@ impl SpeedSettings {
         PartitionRange::new(BlockSize::BLOCK_8X8, BlockSize::BLOCK_64X64);
     }
 
-    if speed >= 4 {
-      settings.partition.encode_bottomup = false;
-    }
-
-    if speed >= 5 {
-      settings.sgr_complexity = SGRComplexityLevel::Reduced;
-    }
-
     if speed >= 6 {
       settings.transform.rdo_tx_decision = false;
       settings.transform.reduced_tx_set = true;
@@ -124,10 +140,6 @@ impl SpeedSettings {
     if speed >= 7 {
       settings.prediction.prediction_modes = PredictionModesSetting::Simple;
       settings.fast_deblock = true;
-    }
-
-    if speed >= 8 {
-      settings.lrf = false;
     }
 
     if speed >= 9 {
@@ -190,18 +202,6 @@ pub struct TransformSpeedSettings {
 #[cfg_attr(test, derive(Default))]
 /// Speed settings related to partition decision
 pub struct PartitionSpeedSettings {
-  /// Enables bottom-up encoding, rather than top-down.
-  ///
-  /// Enabled is slower.
-  pub encode_bottomup: bool,
-
-  /// Enables giving up on a block, or on a way to split it, as soon as it
-  /// costs more than the best way to code the same area found so far. Only
-  /// the top-down search looks at it. No preset turns it on.
-  ///
-  /// Enabled is faster.
-  pub bound_split_search: bool,
-
   /// Allow non-square partition type outside of frame borders
   /// on any blocks at or below this size.
   pub non_square_partition_max_threshold: BlockSize,
@@ -223,6 +223,90 @@ pub struct PredictionSpeedSettings {
 
   /// Use fine directional intra prediction
   pub fine_directional_intra: bool,
+}
+
+/// What the screened search tries.
+///
+/// The flatness thresholds are variances of 8x8 blocks of the source, in
+/// units of the square of the quantizer step.
+#[derive(Clone, Copy, Debug)]
+pub struct ScreeningSettings {
+  /// How many luma modes are transformed and weighed.
+  pub luma_modes: usize,
+  /// The factor of the best rank within which a luma mode is weighed.
+  pub luma_window: f32,
+  /// How many directional modes have their angle refined.
+  pub turned_modes: usize,
+  /// Weighs the chosen luma mode with every pair of DCT and ADST and with no
+  /// transform too. It is always weighed with the DCT, with the transform type
+  /// that goes with it and, in blocks up to 8x8, with a DCT along one
+  /// direction only.
+  pub every_transform: bool,
+  /// Gives up a luma mode or transform type when the sum of its coefficients
+  /// is not within this factor of the least of those before it.
+  pub transform_window: Option<f32>,
+  /// The share of its coefficients that a block must reach, counted to the
+  /// last one that is not zero, for a transform type to be weighed that is
+  /// neither the DCT nor the one that goes with the mode.
+  pub min_coefficients: f32,
+  /// An 8x8 block is tried as four of 4x4 when more luma coefficients than
+  /// this are coded, counted in the same way. `None` never tries it.
+  pub split_8x8: Option<u16>,
+  /// Ranks only DC, vertical, horizontal, Paeth, smooth and the mode of the
+  /// 8x8 block for a 4x4 block.
+  pub few_4x4_modes: bool,
+  /// How much a bit counts against the error when each level is chosen
+  /// between two, as a factor of lambda. At zero levels are only rounded.
+  /// Only with quantization matrices. The modes and the transforms are
+  /// compared with rounded levels, and those of the best are then chosen.
+  pub level_choice: f32,
+  /// How many chroma modes are transformed and weighed.
+  pub chroma_modes: usize,
+  /// The factor of the best rank within which a chroma mode is weighed.
+  pub chroma_window: f32,
+  /// Ranks more chroma modes than DC, the luma mode and chroma from luma.
+  pub more_chroma_modes: bool,
+  /// A 16x16 block whose busiest part is not above this stays whole.
+  pub flat_16x16: f32,
+  /// A 32x32 block is coded whole when its busiest part is not above this,
+  /// and split otherwise.
+  pub flat_32x32: f32,
+  /// A 16x16 block is split when its busiest part has this many times the
+  /// variance of its flattest.
+  pub contrast: f32,
+  /// How much the part of a luma sample's error that is above
+  /// `spared_error` steps of the quantizer adds, squared, to the error of
+  /// its block. An error that one sample carries alone shows on a mask, and
+  /// is lost in the sum over a block. Zero adds nothing, and saves the
+  /// reconstruction this needs.
+  pub excess_weight: f32,
+  /// How many steps of the quantizer an error may have before
+  /// `excess_weight` counts the rest.
+  pub spared_error: f32,
+}
+
+impl Default for ScreeningSettings {
+  fn default() -> Self {
+    ScreeningSettings {
+      luma_modes: 2,
+      luma_window: 1.05,
+      turned_modes: 1,
+      every_transform: false,
+      transform_window: None,
+      min_coefficients: 0.4,
+      split_8x8: None,
+      few_4x4_modes: false,
+      level_choice: 0.,
+      chroma_modes: 2,
+      chroma_window: 1.5,
+      more_chroma_modes: false,
+      flat_16x16: 0.05,
+      flat_32x32: 0.1,
+      contrast: 3.,
+      excess_weight: 0.,
+      spared_error: 1.,
+    }
+  }
 }
 
 /// Range of block sizes to use.
@@ -277,28 +361,6 @@ impl fmt::Display for PredictionModesSetting {
       match self {
         PredictionModesSetting::Simple => "Simple",
         PredictionModesSetting::ComplexAll => "Complex-All",
-      }
-    )
-  }
-}
-
-/// Search level for self guided restoration
-#[derive(Clone, Copy, Debug, PartialOrd, PartialEq, Eq, FromPrimitive)]
-pub enum SGRComplexityLevel {
-  /// Search all sgr parameters
-  Full,
-  /// Search a reduced set of sgr parameters
-  Reduced,
-}
-
-impl fmt::Display for SGRComplexityLevel {
-  fn fmt(&self, f: &mut fmt::Formatter) -> Result<(), fmt::Error> {
-    write!(
-      f,
-      "{}",
-      match self {
-        SGRComplexityLevel::Full => "Full",
-        SGRComplexityLevel::Reduced => "Reduced",
       }
     )
   }

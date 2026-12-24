@@ -187,10 +187,20 @@ impl Rav1dPictureDataComponent {
         }
     }
 
-    pub fn copy_from(&self, src: &Self) {
-        let dst = &mut *self.0.index_mut(..);
-        let src = &*src.0.index(..);
-        dst.clone_from_slice(src);
+    /// Copies `n` rows of `src` that start at row `from` to row `to`.
+    /// Both have the same stride.
+    pub fn copy_rows(&self, to: usize, src: &Self, from: usize, n: usize) {
+        assert_eq!(self.stride(), src.stride());
+        let stride = self.stride().unsigned_abs();
+        let dst = &mut *self.0.index_mut(to * stride..(to + n) * stride);
+        let src = &*src.0.index(from * stride..(from + n) * stride);
+        dst.copy_from_slice(src);
+    }
+
+    /// For borrows that give no access.
+    #[cfg(debug_assertions)]
+    pub(crate) fn samples(&self) -> &DisjointMut<Rav1dPictureDataComponentInner> {
+        &self.0
     }
 
     #[inline] // Inline to see bounds checks in order to potentially elide them.
@@ -370,6 +380,7 @@ pub struct Rav1dPicture {
 impl Rav1dPicture {
     /// A picture with samples of its own: those of the whole picture,
     /// or with `held_rows` of only so many rows of luma, an even number.
+    /// With 0 of them it has none until [`Self::take_samples`].
     pub fn new(
         w: c_int,
         h: c_int,
@@ -390,8 +401,12 @@ impl Rav1dPicture {
         let rows = held_rows
             .or_else(|| p.whole_rows())
             .ok_or(Rav1dError::OutOfMemory)?;
+        let data = match rows {
+            0 => None,
+            _ => Some(Arc::new(Rav1dPictureData::new(&p, stride, rows)?)),
+        };
         Ok(Self {
-            data: Some(Arc::new(Rav1dPictureData::new(&p, stride, rows)?)),
+            data,
             stride,
             p,
             seq_hdr: Some(seq_hdr),
@@ -401,12 +416,46 @@ impl Rav1dPicture {
         })
     }
 
+    /// Has the picture use the samples in `held`, which it takes, for `rows` rows of luma, an
+    /// even number. What they are does not matter. If there are none, or not for planes like
+    /// those of this picture, it gets samples of its own.
+    pub fn take_samples(
+        &mut self,
+        held: &mut Option<Arc<Rav1dPictureData>>,
+        rows: usize,
+    ) -> Rav1dResult {
+        let [y_len, uv_len] = (self.p.pic_len(self.stride, rows)).ok_or(Rav1dError::OutOfMemory)?;
+        let [y_stride, uv_stride] = self.stride;
+        let shape = [(y_len, y_stride), (uv_len, uv_stride), (uv_len, uv_stride)];
+        let fits = |held: &Arc<Rav1dPictureData>| {
+            let planes = held.data.iter();
+            (planes.map(|plane| (plane.byte_len(), plane.stride()))).eq(shape)
+        };
+        self.data = Some(match held.take().filter(fits) {
+            Some(held) => held,
+            None => Arc::new(Rav1dPictureData::new(&self.p, self.stride, rows)?),
+        });
+        Ok(())
+    }
+
     /// A picture like this one but `w` pixels wide, with samples of its own.
     pub fn new_like(&self, w: c_int) -> Rav1dResult<Self> {
+        self.with_samples(w, None)
+    }
+
+    /// A picture like this one, with samples of its own for only `held_rows` rows of luma,
+    /// an even number.
+    pub fn new_like_with_rows(&self, held_rows: usize) -> Rav1dResult<Self> {
+        self.with_samples(self.p.w, Some(held_rows))
+    }
+
+    /// A picture like this one but `w` pixels wide, with samples of its own: those of the
+    /// whole picture, or with `held_rows` of only so many rows of luma, an even number.
+    pub fn with_samples(&self, w: c_int, held_rows: Option<usize>) -> Rav1dResult<Self> {
         Self::new(
             w,
             self.p.h,
-            None,
+            held_rows,
             self.p.bpc,
             self.seq_hdr.clone().unwrap(),
             self.frame_hdr.clone(),
@@ -415,8 +464,24 @@ impl Rav1dPicture {
         )
     }
 
+    /// Copies `n` rows of luma of `src`, which is as wide and of the same layout, that start
+    /// at row `from` to row `to`, and the rows of chroma that go with them. `to` and `from`
+    /// are even, and so is `n` unless these are the last rows of the picture.
+    pub fn copy_rows(&self, to: usize, src: &Self, from: usize, n: usize) {
+        let layout = self.p.layout;
+        let [dst, src] = [self, src].map(|picture| &picture.data.as_ref().unwrap().data);
+        dst[0].copy_rows(to, &src[0], from, n);
+        if layout != Rav1dPixelLayout::I400 {
+            let ss_ver = (layout == Rav1dPixelLayout::I420) as usize;
+            for i in 1..3 {
+                dst[i].copy_rows(to >> ss_ver, &src[i], from >> ss_ver, n + ss_ver >> ss_ver);
+            }
+        }
+    }
+
     /// Moves `n` rows of luma that start at row `from` to the top of the plane,
-    /// and the rows of chroma that go with them. Both numbers are even.
+    /// and the rows of chroma that go with them. Both numbers are even,
+    /// and `from` is not less than `n`.
     pub fn move_rows_to_top(&self, from: usize, n: usize) {
         let layout = self.p.layout;
         let n_planes = if layout == Rav1dPixelLayout::I400 {
@@ -431,7 +496,11 @@ impl Rav1dPicture {
             let ss_ver = (layout == Rav1dPixelLayout::I420 && i != 0) as u8;
             let stride = plane.stride().unsigned_abs();
             let [from, n] = [from, n].map(|rows| (rows >> ss_ver) * stride);
-            plane.0.index_mut(..).copy_within(from..from + n, 0);
+            // Other threads may be using the rest of the plane.
+            plane
+                .0
+                .index_mut(..n)
+                .copy_from_slice(&plane.0.index(from..from + n));
         }
     }
 

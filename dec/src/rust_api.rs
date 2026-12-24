@@ -35,19 +35,20 @@ pub use av_data::pixel;
 
 use crate::bitdepth::BitDepth8;
 use crate::data::Data;
+use crate::decode::HeldRows;
 use crate::error::Rav1dError;
 pub use crate::headers::{
     Rav1dContentLightLevel as ContentLightLevel, Rav1dMasteringDisplay as MasteringDisplay,
     Rav1dPixelLayout as PixelLayout,
 };
 use crate::in_range::InRange;
-use crate::internal::{Rav1dContext, Rav1dState};
+use crate::internal::{Rav1dContext, Rav1dState, Rav1dTaskContext};
 use crate::picture::Rav1dPicture;
 pub use crate::picture::RAV1D_PICTURE_ALIGNMENT as PICTURE_ALIGNMENT;
 use crate::settings::Rav1dSettings;
 use crate::{
     rav1d_decode_picture, rav1d_decode_rows, rav1d_flush, rav1d_get_picture, rav1d_open,
-    rav1d_send_data,
+    rav1d_send_data, Rav1dRowDecoder,
 };
 
 /// Settings for creating a new [`Decoder`] instance.
@@ -66,10 +67,10 @@ impl Settings {
         Self::default()
     }
 
-    /// Sets how many threads decode the tiles of a frame, one of which is the calling one.
+    /// Sets how many threads decode a frame, one of which is the calling one.
     ///
     /// The default is 1, 0 is one per logical processor, and 256 is the most.
-    /// A frame never uses more threads than it has tiles.
+    /// A frame never uses more than two on top of one for each tile.
     ///
     /// Returns [`Rav1dError::InvalidArgument`], and changes nothing, for more than 256.
     pub fn set_n_threads(&mut self, n_threads: u32) -> Result<(), Rav1dError> {
@@ -198,10 +199,12 @@ pub(crate) type RowSink<'a> = dyn FnMut(&Rows<'_>) -> bool + 'a;
 /// Decodes the first picture of `data` and gives its rows to `sink`,
 /// from the top down, each of them once.
 ///
-/// The decoder keeps no more rows than it needs, so this takes much less memory
-/// than [`decode_picture`]. Only a picture with intra block copy,
-/// super-resolution or film grain, or one that is decoded on several threads,
-/// is held whole, and given to `sink` in one call.
+/// On one thread the decoder keeps no more rows than it needs, so this takes
+/// much less memory than [`decode_picture`]. On several it keeps the rows of
+/// one or two rows of tiles, or the whole picture if that is no larger.
+/// Only a picture with intra block copy is held whole on any number of threads.
+/// Film grain is applied to the rows on their way to `sink`.
+/// `sink` is called on the calling thread.
 ///
 /// When `sink` returns `false` it is not called again,
 /// and this returns [`Rav1dError::Stopped`].
@@ -215,17 +218,78 @@ pub fn decode_rows(
     rav1d_decode_rows(&rav1d_open(&settings.inner), data.into(), sink)
 }
 
+/// Decodes the first picture of its data one superblock row at a time, on the thread
+/// that calls [`Self::step`]. So one thread can take turns between several pictures,
+/// and several threads can have some each. It gives the rows [`decode_rows`] does on
+/// one thread, and holds no more of them.
+pub struct RowDecoder<'a>(Rav1dRowDecoder<'a>);
+
+/// What a thread needs to decode besides what is kept for each picture, with room for the
+/// samples of a superblock row. Any [`RowDecoder`] can use it for a step.
+pub struct Scratch {
+    task: Box<Rav1dTaskContext>,
+    held: HeldRows,
+}
+
+const _: () = assert_send_sync::<RowDecoder<'_>>();
+
+impl Scratch {
+    pub fn new() -> Result<Self, Rav1dError> {
+        Ok(Self {
+            task: Rav1dTaskContext::new()?,
+            held: HeldRows::default(),
+        })
+    }
+}
+
+impl<'a> RowDecoder<'a> {
+    /// Reads the headers in `data`. Threads in `settings` do not matter.
+    /// Returns [`Rav1dError::TryAgain`] when there is no picture in `data`.
+    pub fn new(data: &'a [u8], settings: &Settings) -> Result<Self, Rav1dError> {
+        Rav1dRowDecoder::new(&settings.inner, data.into()).map(Self)
+    }
+
+    /// Whether rows are given away as they are finished, and not all of them at the end.
+    pub fn gives_parts(&self) -> bool {
+        self.0.frame().gives_rows
+    }
+
+    /// How many tiles the picture has: how many threads can do most of the work of
+    /// [`decode_rows`] at the same time.
+    pub fn n_tiles(&self) -> usize {
+        let tiling = &self.0.frame().frame_hdr().tiling;
+        tiling.cols as usize * tiling.rows as usize
+    }
+
+    /// Decodes the next superblock row and gives the rows that are finished then to `sink`,
+    /// if there are any. Returns whether there is more to decode.
+    ///
+    /// When `sink` returns `false` it is not called again,
+    /// and this returns [`Rav1dError::Stopped`].
+    ///
+    /// # Panics
+    ///
+    /// May panic if it is called again after it returned `false` or an error.
+    pub fn step(
+        &mut self,
+        scratch: &mut Scratch,
+        sink: &mut dyn FnMut(&Rows<'_>) -> bool,
+    ) -> Result<bool, Rav1dError> {
+        (self.0).step(&mut scratch.task, &mut scratch.held, sink)
+    }
+}
+
 /// Some rows of a picture that is being decoded.
 pub struct Rows<'a> {
-    picture: &'a Rav1dPicture,
+    pub(crate) picture: &'a Rav1dPicture,
     /// The rows of luma.
-    rows: Range<c_int>,
+    pub(crate) rows: Range<c_int>,
     /// The row that is first in the luma plane.
-    top: c_int,
+    pub(crate) top: c_int,
 }
 
 impl<'a> Rows<'a> {
-    /// The decoder must not write to `picture` while this exists.
+    /// The decoder must not write to `rows` of `picture` while this exists.
     /// `rows.start` is even, and so is `rows.end` unless it is the height.
     pub(crate) fn new(picture: &'a Rav1dPicture, rows: Range<c_int>, top: c_int) -> Self {
         Self { picture, rows, top }
@@ -275,10 +339,11 @@ impl<'a> Rows<'a> {
         let stride = self.stride(component) as usize;
         let data = &self.picture.data.as_ref().unwrap().data[component.as_index()];
         let guard = data.slice::<BitDepth8, _>(start as usize * stride..end as usize * stride);
-        // SAFETY: `Self` is only made between two superblock rows, or after the last one,
-        // on the only thread that decodes the picture. The caller has it by reference
-        // for the length of one call, and the decoder goes on when that call returns.
-        // So nothing writes to the picture as long as the slice is borrowed from `self`,
+        // SAFETY: `Self` is only made after the last write to its rows, by the
+        // thread that decodes the frame. The caller has it by reference for the length of one
+        // call, and only after it returns can other rows take their place in the planes.
+        // Until then other threads write to other rows, which are not in the slice.
+        // So nothing writes to the slice as long as it is borrowed from `self`,
         // and there is no safe public way to have a `&mut` to it.
         unsafe { guard.get_unchecked() }
     }

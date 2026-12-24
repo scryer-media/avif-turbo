@@ -71,6 +71,12 @@ impl<T: Pixel> InterleavedFrame<T> {
     // The planes take less than the source did. An allocator that moves the
     // samples to give the rest back may break their alignment.
     samples.truncate(len);
+    #[cfg(any(
+      target_vendor = "apple",
+      target_os = "linux",
+      target_os = "android"
+    ))]
+    release_spare(&mut samples);
     samples.shrink_to_fit();
     let aligned = Self::alignment_offset(&samples).unwrap_or(start);
     samples.copy_within(start..start + rows * row_stride, aligned);
@@ -134,11 +140,59 @@ impl<T: Pixel> InterleavedFrame<T> {
   }
 }
 
+/// Tells the system that what is in the memory past the end of `samples` is no
+/// longer needed, where there is a way to say so of memory that stays with the
+/// allocator.
+///
+/// To shrink the vector is not enough. The allocator of macOS leaves the
+/// buffer where it is and keeps the pages of its tail. That of glibc unmaps the
+/// tail of a buffer that has a mapping of its own, but a program that has freed
+/// a large buffer before gets the next ones from the heap, where the tail stays
+/// as free memory whose pages are still in use.
+#[cfg(any(
+  target_vendor = "apple",
+  target_os = "linux",
+  target_os = "android"
+))]
+fn release_spare<T: Pixel>(samples: &mut Vec<T>) {
+  #[cfg(target_vendor = "apple")]
+  const UNUSED: libc::c_int = libc::MADV_FREE_REUSABLE;
+  #[cfg(not(target_vendor = "apple"))]
+  const UNUSED: libc::c_int = libc::MADV_DONTNEED;
+
+  // SAFETY: `sysconf` only reads a constant of the system.
+  let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+  if !page.is_power_of_two() {
+    return;
+  }
+  let spare = samples.spare_capacity_mut();
+  let bytes = size_of_val(spare);
+  let ptr = spare.as_mut_ptr().cast::<u8>();
+  let skipped = (ptr as usize).wrapping_neg() & (page - 1);
+  let len = bytes.saturating_sub(skipped) & !(page - 1);
+  if len != 0 {
+    // SAFETY: these are whole pages, and all of them are inside the spare
+    // capacity of the vector. So they are part of one live allocation, which
+    // the vector alone refers to: whatever the allocator is, it has nothing of
+    // its own in there, neither its records nor other blocks. The call may
+    // change what is in the pages (they read as zeros afterwards on Linux),
+    // and nothing relies on that: it is uninitialized memory. The pages stay
+    // mapped and writable, and the allocation stays as large as it was, so it
+    // is shrunk and freed like any other. If the call fails they are as they
+    // were, which makes no difference to the samples.
+    unsafe {
+      libc::madvise(ptr.add(skipped).cast(), len, UNUSED);
+    }
+  }
+}
+
 /// The picture to encode, whichever way its samples are stored.
 #[derive(Debug)]
 pub struct Picture<T: Pixel> {
   pub planes: [PicturePlane; MAX_PLANES],
   samples: Samples<T>,
+  /// The row of luma the samples start with.
+  first_row: usize,
 }
 
 /// The layout of one plane.
@@ -154,8 +208,34 @@ enum Samples<T: Pixel> {
 }
 
 impl<T: Pixel> Picture<T> {
+  /// Rows of a picture of `height` rows from `first_row` on, which starts a
+  /// superblock. No others can be read.
+  pub fn from_row(
+    frame: Arc<Frame<T>>, first_row: usize, height: usize,
+  ) -> Self {
+    let mut picture = Self { first_row, ..frame.into() };
+    // The layout is that of the whole picture, by which blocks at its end are
+    // told. A region is checked against the samples there are.
+    let height = height.align_power_of_two(3);
+    for PicturePlane { cfg } in &mut picture.planes {
+      if cfg.height != 0 {
+        cfg.height = height >> cfg.ydec;
+        cfg.alloc_height =
+          cfg.height.align_power_of_two(SB_SIZE_LOG2 - cfg.ydec) + 1;
+        cfg.ypad = cfg.alloc_height - cfg.height;
+      }
+    }
+    picture
+  }
+
+  /// A picture without samples.
+  pub fn empty() -> Self {
+    Arc::new(Frame::new(0, 0, ChromaSampling::Cs444)).into()
+  }
+
   /// The samples of a rectangle.
   pub fn tile(&self, luma_rect: TileRect) -> Tile<'_, T> {
+    let luma_rect = TileRect { y: luma_rect.y - self.first_row, ..luma_rect };
     let region = |pli: usize| {
       let cfg = &self.planes[pli].cfg;
       let rect = luma_rect.decimated(cfg.xdec, cfg.ydec).into();
@@ -179,7 +259,7 @@ impl<T: Pixel> From<Arc<Frame<T>>> for Picture<T> {
   fn from(frame: Arc<Frame<T>>) -> Self {
     let planes =
       frame.planes.each_ref().map(|p| PicturePlane { cfg: p.cfg.clone() });
-    Self { planes, samples: Samples::Planes(frame) }
+    Self { planes, samples: Samples::Planes(frame), first_row: 0 }
   }
 }
 
@@ -187,7 +267,7 @@ impl<T: Pixel> From<InterleavedFrame<T>> for Picture<T> {
   fn from(frame: InterleavedFrame<T>) -> Self {
     let planes =
       std::array::from_fn(|_| PicturePlane { cfg: frame.cfg.clone() });
-    Self { planes, samples: Samples::Interleaved(frame) }
+    Self { planes, samples: Samples::Interleaved(frame), first_row: 0 }
   }
 }
 
@@ -204,6 +284,31 @@ mod tests {
       for (out, px) in plane.iter_mut().zip(source.chunks_exact(4)) {
         *out = px[i];
       }
+    }
+  }
+
+  #[cfg(any(
+    target_vendor = "apple",
+    target_os = "linux",
+    target_os = "android"
+  ))]
+  #[test]
+  fn releasing_what_is_spare_leaves_the_samples() {
+    // Lengths on both sides of a page, down to no whole page to release
+    for (len, capacity) in
+      [(0, 0), (0, 100_000), (1, 100), (16_384, 200_000), (70_001, 300_000)]
+    {
+      let mut samples = Vec::<u16>::with_capacity(capacity);
+      samples.resize(capacity, 0xabcd);
+      samples.truncate(len);
+      release_spare(&mut samples);
+      assert!(samples.capacity() >= capacity);
+      assert_eq!(samples, vec![0xabcd; len]);
+      samples.resize(capacity, 7);
+      assert!(samples[len..].iter().all(|&sample| sample == 7));
+      samples.truncate(len);
+      samples.shrink_to_fit();
+      assert_eq!(samples, vec![0xabcd; len]);
     }
   }
 

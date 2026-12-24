@@ -1,19 +1,20 @@
 #![deny(unsafe_code)]
 
-use std::cmp;
 use std::ffi::{c_int, c_uint};
+use std::hint::select_unpredictable;
+use std::{array, cmp};
 
 use bitflags::bitflags;
 
 use crate::align::{Align16, AlignedVec64};
 use crate::bitdepth::{BitDepth, BPC};
-use crate::cdef::CdefEdgeFlags;
+use crate::cdef::{CdefBottom, CdefEdgeFlags};
 use crate::disjoint_mut::DisjointMut;
 use crate::headers::Rav1dPixelLayout;
-use crate::internal::{Rav1dFrameData, Rav1dTaskContext};
+use crate::internal::Rav1dFrameData;
 use crate::intops::ulog2;
 use crate::picture::Rav1dPictureDataComponentOffset;
-use crate::strided::Strided as _;
+use crate::strided::{Strided as _, WithStride};
 use crate::with_offset::WithOffset;
 
 bitflags! {
@@ -34,17 +35,21 @@ impl Backup2x8Flags {
     }
 }
 
+/// Keeps the last two rows of the 8 that `src` starts, or the two after them if `below` is set.
+///
 /// `dst_buf` is a buffer of [`BitDepth::Pixel`] elements.
 fn backup2lines<BD: BitDepth>(
     dst_buf: &DisjointMut<AlignedVec64<u8>>,
     dst_off: [usize; 3],
     src: [Rav1dPictureDataComponentOffset; 3],
     layout: Rav1dPixelLayout,
+    below: bool,
 ) {
+    let below = 2 * below as isize;
     let y_stride = src[0].pixel_stride::<BD>();
     let y_len = 2 * y_stride.unsigned_abs();
     let y_strides = if y_stride < 0 { 1 } else { 0 };
-    let y_src = src[0] + (6 + y_strides) * y_stride;
+    let y_src = src[0] + (6 + below + y_strides) * y_stride;
     let y_dst_offset = dst_off[0].wrapping_add_signed(y_strides * y_stride);
     BD::pixel_copy(
         &mut dst_buf.mut_slice_as((y_dst_offset.., ..y_len)),
@@ -64,7 +69,7 @@ fn backup2lines<BD: BitDepth>(
             Rav1dPixelLayout::I420 => 2,
             _ => 6,
         };
-        let uv_src = src[pl] + (uv_src_strides + uv_strides) * uv_stride;
+        let uv_src = src[pl] + (uv_src_strides + below + uv_strides) * uv_stride;
         let uv_dst_offset = dst_off[pl].wrapping_add_signed(uv_strides * uv_stride);
         BD::pixel_copy(
             &mut dst_buf.mut_slice_as((uv_dst_offset.., ..uv_len)),
@@ -85,8 +90,7 @@ fn backup_left<BD: BitDepth>(
     let stride = src.pixel_stride::<BD>() as usize;
     let src = (src - 2usize).slice::<BD>((rows - 1) * stride + 2);
     for (y, dst) in dst[..rows].iter_mut().enumerate() {
-        let src = &src[y * stride..][..2];
-        *dst = [src[0], src[1]];
+        *dst = [src[y * stride], src[y * stride + 1]];
     }
 }
 
@@ -114,23 +118,37 @@ fn backup2x8<BD: BitDepth>(
 }
 
 fn adjust_strength(strength: u8, var: c_uint) -> c_int {
-    if var == 0 {
-        return 0;
-    }
-
-    let i = if var >> 6 != 0 {
-        cmp::min(ulog2(var >> 6), 12 as c_int)
-    } else {
-        0
-    };
-
-    strength as c_int * (4 + i) + 8 >> 4
+    // The variance is different for each block, and a branch on it is hard to predict.
+    let i = cmp::min(ulog2(var >> 6 | 1), 12);
+    select_unpredictable(var == 0, 0, strength as c_int * (4 + i) + 8 >> 4)
 }
 
-pub(crate) fn rav1d_cdef_brow<BD: BitDepth>(
-    tc: &mut Rav1dTaskContext,
+/// Keeps the rows on both sides of the line, 8 rows above the end of superblock row `sby`,
+/// up to which CDEF goes with it. `p` is where the superblock row ends.
+///
+/// This is done as soon as these rows are deblocked, and it is all that CDEF on `sby` and on
+/// the superblock row below need of each other.
+pub(crate) fn rav1d_cdef_keep_rows<BD: BitDepth>(
     f: &Rav1dFrameData,
     p: [Rav1dPictureDataComponentOffset; 3],
+    sby: c_int,
+) {
+    let layout = f.cur.p.layout;
+    let ptrs = array::from_fn(|i| {
+        let ss_ver = (layout == Rav1dPixelLayout::I420 && i != 0) as u8;
+        p[i] - ((16 * p[i].pixel_stride::<BD>()) >> ss_ver)
+    });
+    let buf = &f.lf.cdef_line_buf;
+    // CDEF on the superblock row below starts with these above it.
+    backup2lines::<BD>(buf, f.cdef_lines::<BD>(sby + 1, 1), ptrs, layout, false);
+    backup2lines::<BD>(buf, f.cdef_lines::<BD>(sby, 2), ptrs, layout, true);
+}
+
+/// Runs CDEF on the 4x4 rows `by_start..by_end`, which start at `p`, with superblock row `sby`.
+pub(crate) fn rav1d_cdef_brow<'a, BD: BitDepth>(
+    f: &'a Rav1dFrameData,
+    p: [Rav1dPictureDataComponentOffset<'a>; 3],
+    sby: c_int,
     lflvl_offset: i32,
     by_start: c_int,
     by_end: c_int,
@@ -159,9 +177,6 @@ pub(crate) fn rav1d_cdef_brow<BD: BitDepth>(
     static UV_DIRS: [[u8; 8]; 2] = [[0, 1, 2, 3, 4, 5, 6, 7], [7, 0, 2, 4, 5, 6, 6, 6]];
     let uv_dir: &[u8; 8] = &UV_DIRS[(layout == Rav1dPixelLayout::I422) as usize];
 
-    let y_stride: isize = BD::pxstride(f.cur.stride[0]);
-    let uv_stride: isize = BD::pxstride(f.cur.stride[1]);
-
     let mut bit = false;
 
     // In C, this is declared uninitialized inside the loop,
@@ -170,17 +185,40 @@ pub(crate) fn rav1d_cdef_brow<BD: BitDepth>(
     let mut lr_bak = Align16([[[[0.into(); 2 /* x */]; 8 /* y */]; 3 /* plane */ ]; 2 /* idx */]);
 
     for by in (by_start..by_end).step_by(2) {
-        let tf = tc.top_pre_cdef_toggle != 0;
+        // The two sets of rows take turns.
+        let tf = by & 2 != 0;
+        let top_rows = f.cdef_lines::<BD>(sby, tf as usize);
         let by_idx = (by & 30) >> 1;
         if by + 2 >= f.bh {
             edges.remove(CdefEdgeFlags::HAVE_BOTTOM);
         }
 
-        if edges.contains(CdefEdgeFlags::HAVE_BOTTOM) {
+        // Another thread may be filtering the rows below these. The last superblock row has
+        // none below it, and filters its own rows to the end.
+        let bottom_rows = (f.lf.filter_sbrows > 1
+            && sby + 1 < f.sbh
+            && by + 2 == sby * f.sb_step + f.sb_step - 2
+            && edges.contains(CdefEdgeFlags::HAVE_BOTTOM))
+        .then(|| f.cdef_lines::<BD>(sby, 2));
+        if edges.contains(CdefEdgeFlags::HAVE_BOTTOM) && bottom_rows.is_none() {
             // backup pre-filter data for next iteration
-            let cdef_top_bak = f.lf.cdef_line[!tf as usize];
-            backup2lines::<BD>(&f.lf.cdef_line_buf, cdef_top_bak, ptrs, layout);
+            let cdef_top_bak = f.cdef_lines::<BD>(sby, !tf as usize);
+            backup2lines::<BD>(&f.lf.cdef_line_buf, cdef_top_bak, ptrs, layout, false);
         }
+        let bottom = |pl: usize, x: usize, dst: Rav1dPictureDataComponentOffset<'a>| {
+            let rows = if pl != 0 { 8 >> ss_ver } else { 8 };
+            let stride = dst.pixel_stride::<BD>();
+            match bottom_rows {
+                Some(rows) => CdefBottom::buf(WithOffset {
+                    data: WithStride {
+                        buf: &f.lf.cdef_line_buf,
+                        stride: dst.stride(),
+                    },
+                    offset: rows[pl] + x,
+                }),
+                None => CdefBottom::pic(dst + rows * stride),
+            }
+        };
 
         let mut iptrs = ptrs;
         edges.remove(CdefEdgeFlags::HAVE_LEFT);
@@ -254,14 +292,15 @@ pub(crate) fn rav1d_cdef_brow<BD: BitDepth>(
 
                         let top = WithOffset {
                             data: &f.lf.cdef_line_buf,
-                            offset: f.lf.cdef_line[tf as usize][0],
+                            offset: top_rows[0],
                         } + (bx * 4) as isize;
-                        let bot = bptrs[0] + (8 * y_stride);
+                        let bot = bottom(0, bx as usize * 4, bptrs[0]);
 
                         if y_pri_lvl != 0 {
                             let adj_y_pri_lvl = adjust_strength(y_pri_lvl, variance);
                             if adj_y_pri_lvl != 0 || y_sec_lvl != 0 {
-                                f.dsp.cdef.fb[0].call::<BD>(
+                                f.dsp.cdef.filter::<BD>(
+                                    0,
                                     bptrs[0],
                                     &lr_bak[bit as usize][0],
                                     top,
@@ -275,7 +314,8 @@ pub(crate) fn rav1d_cdef_brow<BD: BitDepth>(
                                 );
                             }
                         } else if y_sec_lvl != 0 {
-                            f.dsp.cdef.fb[0].call::<BD>(
+                            f.dsp.cdef.filter::<BD>(
+                                0,
                                 bptrs[0],
                                 &lr_bak[bit as usize][0],
                                 top,
@@ -300,11 +340,12 @@ pub(crate) fn rav1d_cdef_brow<BD: BitDepth>(
                             for pl in 1..=2 {
                                 let top = WithOffset {
                                     data: &f.lf.cdef_line_buf,
-                                    offset: f.lf.cdef_line[tf as usize][pl],
+                                    offset: top_rows[pl],
                                 } + (bx * 4 >> ss_hor) as isize;
-                                let bot = bptrs[pl] + ((8 >> ss_ver) * uv_stride);
+                                let bot = bottom(pl, bx as usize * 4 >> ss_hor, bptrs[pl]);
 
-                                f.dsp.cdef.fb[uv_idx as usize].call::<BD>(
+                                f.dsp.cdef.filter::<BD>(
+                                    uv_idx as usize,
                                     bptrs[pl],
                                     &lr_bak[bit as usize][pl],
                                     top,
@@ -335,7 +376,6 @@ pub(crate) fn rav1d_cdef_brow<BD: BitDepth>(
         ptrs[0] += 8 * ptrs[0].pixel_stride::<BD>();
         ptrs[1] += 8 * (ptrs[1].pixel_stride::<BD>() >> ss_ver);
         ptrs[2] += 8 * (ptrs[2].pixel_stride::<BD>() >> ss_ver);
-        tc.top_pre_cdef_toggle ^= 1 as c_int;
         edges.insert(CdefEdgeFlags::HAVE_TOP);
     }
 }

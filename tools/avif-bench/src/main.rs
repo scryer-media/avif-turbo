@@ -21,12 +21,21 @@
 //! The parent process reads the source and hands it to the child through a
 //! pipe, so the reading of a JPEG or PNG is in none of the figures. "peak MB"
 //! is the most memory the child held at any time, its input included; "added
-//! MB" is how far that is above what it held just before the operation.
+//! MB" is how far that is above what it held just before the operation. "instr
+//! M" and "cycles M" are the millions of instructions retired and of cycles, of
+//! all threads, where the system counts them (macOS): other programs disturb
+//! the instructions the least.
 //!
 //! Encoding is `dav1fe::encode_rgba8`: it takes 8-bit RGBA and ends with an
 //! AVIF file in memory. Decoding is `dav1fe::read` and `write_rgba`: it takes
 //! an AVIF file and ends with 8-bit RGBA in memory. "AV1 kB" is the AV1 data of
 //! the picture and its alpha; "file kB" is that and the container.
+//!
+//! `--feed rows` and `--feed reread` measure `encode_rgba8_rows` and
+//! `encode_rgba8_reread`. The child then reads the rows from a temporary file as
+//! the encoder asks for them and never holds the picture. With one thread the
+//! reading is left out of the figures; with more it is in them, because it goes
+//! on beside the encoding.
 //!
 //! # Comparing
 //!
@@ -34,8 +43,8 @@
 //! ratio is what the reference takes divided by what this repository's codec
 //! takes: above 1, this codec is better.
 //!
-//! `compare decode` also decodes each file with both and fails when a pixel
-//! differs. Its reference is `dav1d-c`, dav1d built without assembly, whose times
+//! `compare decode` also decodes each file with both, this repository's decoder
+//! on 1, 2, 4 and 8 threads, and fails when a pixel differs. Its reference is `dav1d-c`, dav1d built without assembly, whose times
 //! say nothing about dav1d as shipped. Built with `--features dav1d-asm` it is
 //! `dav1d-asm`, with assembly. The conversion of its planes to RGBA is this
 //! program's. It takes files of the format this repository's encoder writes.
@@ -49,12 +58,19 @@
 //! tiles as this repository's encoder chose for the image, because tiles cost
 //! bytes; `--tiles` sets another number.
 //!
+//! Left alone, libaom is tuned for PSNR and its tools for stills are off.
+//! `--tune iq` and `--tune ssimulacra2` are its own settings for stills.
+//!
 //! The table ends with the SSIMULACRA 2 score of what each wrote, the
 //! `cq-level` libaom ran at, and the tiles each wrote. The two quality
 //! scales differ, and so do the speeds: a size says little beside another
 //! score. `--match-quality` therefore searches, for each image, the level
 //! whose score is closest to that of this repository's encoder. What the
 //! search and the scoring take is in none of the figures.
+//!
+//! An image with a side under 113 samples is scored as mirrored copies of
+//! itself, because the program does not score such images like larger ones; a
+//! line says so. `curve` scores the same way.
 //!
 //! # Curves
 //!
@@ -175,14 +191,14 @@ fn run(options: &Options) -> Result<bool, String> {
     let mut complete = true;
     for file in &files {
         match measure(options, &implementations, scorer.as_ref(), file) {
-            Ok(entry) => entries.push(entry),
+            Ok(measured) => entries.extend(measured),
             Err(error) => {
                 eprintln!("avif-bench: {}: {error}", file.display());
                 complete = false;
             }
         }
     }
-    report::print(&implementations, &entries);
+    report::print(&implementations, &options.threads, &entries);
     if let Some(path) = &options.json {
         report::write_json(
             path,
@@ -194,18 +210,21 @@ fn run(options: &Options) -> Result<bool, String> {
     Ok(complete)
 }
 
-/// Measures one image with each implementation.
+/// Measures one image with each implementation, at each number of threads.
 fn measure(
     options: &Options,
     implementations: &[Implementation],
     scorer: Option<&Scorer>,
     file: &Path,
-) -> Result<Entry, String> {
+) -> Result<Vec<Entry>, String> {
     let input = source::read(file, options.operation)?;
     if options.compare && options.operation == Operation::Decode {
         child::verify(&input)?;
     }
     let source = scorer.map(|scorer| scorer.source(&input)).transpose()?;
+    if let Some(copies) = source.as_ref().and_then(score::Source::tiled) {
+        println!("{}", score::tiled_note(file, copies));
+    }
     let render = |encoded: Option<&Encoded>| -> Result<Rendered, String> {
         codec::render(encoded.ok_or("no encoded image")?).map_err(|error| error.to_string())
     };
@@ -225,67 +244,79 @@ fn measure(
         child::run(&request, &input).map_err(|error| format!("{}: {error}", implementation.name()))
     };
 
-    let mut samples: Vec<Vec<Sample>> = vec![Vec::new(); implementations.len()];
-    // An encoder writes the same bytes every time, so its first run is looked
-    // at.
-    let mut written = vec![Written::default(); implementations.len()];
-    // The implementations take turns, so that a machine that slows down slows
-    // all of them.
-    for round in 0..options.runs {
-        for (index, &implementation) in implementations.iter().enumerate() {
-            let (sample, encoded) = run(implementation, settings)?;
-            samples[index].push(sample);
-            if round > 0 {
-                continue;
-            }
-            if let (Some(directory), Some(Encoded::File(encoded))) = (&options.save, &encoded) {
-                report::save(directory, file, encoded)?;
-            }
-            if !options.compare || options.operation != Operation::Encode {
-                continue;
-            }
-            let rendered = render(encoded.as_ref())?;
-            let (own_score, tiles) = (score(&rendered)?, rendered.tiles);
-            drop(rendered);
-            written[index] = Written {
-                score: own_score,
-                tiles: Some([tiles.columns, tiles.rows]),
-            };
-            if implementation != Implementation::Dav1fe {
-                continue;
-            }
-            if options.match_tiles {
-                settings.tiles_log2 =
-                    [tiles.columns_log2, tiles.rows_log2].map(|log2| log2.clamp(0, 6) as u8);
-            }
-            if options.match_quality
-                && let Some(target) = own_score
-            {
-                settings.cq_level = matching::closest_level(target, |cq_level| {
-                    let settings = Settings {
-                        cq_level,
-                        ..settings
-                    };
-                    let (_, encoded) = run(Implementation::Libaom, settings)?;
-                    score(&render(encoded.as_ref())?)?.ok_or_else(|| "no score".to_owned())
-                })?;
+    let mut entries = Vec::new();
+    // The level does not depend on the threads.
+    let mut matched = false;
+    for &threads in &options.threads {
+        settings.threads = threads;
+        let mut samples: Vec<Vec<Sample>> = vec![Vec::new(); implementations.len()];
+        // An encoder writes the same bytes every time, so its first run is looked
+        // at.
+        let mut written = vec![Written::default(); implementations.len()];
+        // The implementations take turns, so that a machine that slows down slows
+        // all of them.
+        for round in 0..options.runs {
+            for (index, &implementation) in implementations.iter().enumerate() {
+                let (sample, encoded) = run(implementation, settings)?;
+                samples[index].push(sample);
+                if round > 0 {
+                    continue;
+                }
+                if let (Some(directory), Some(Encoded::File(encoded))) = (&options.save, &encoded)
+                    && entries.is_empty()
+                {
+                    report::save(directory, file, encoded)?;
+                }
+                if !options.compare || options.operation != Operation::Encode {
+                    continue;
+                }
+                let rendered = render(encoded.as_ref())?;
+                let (own_score, tiles) = (score(&rendered)?, rendered.tiles);
+                drop(rendered);
+                written[index] = Written {
+                    score: own_score,
+                    tiles: Some([tiles.columns, tiles.rows]),
+                };
+                if implementation != Implementation::Dav1fe {
+                    continue;
+                }
+                if options.match_tiles {
+                    settings.tiles_log2 =
+                        [tiles.columns_log2, tiles.rows_log2].map(|log2| log2.clamp(0, 6) as u8);
+                }
+                if options.match_quality
+                    && !matched
+                    && let Some(target) = own_score
+                {
+                    settings.cq_level = matching::closest_level(target, |cq_level| {
+                        let settings = Settings {
+                            cq_level,
+                            ..settings
+                        };
+                        let (_, encoded) = run(Implementation::Libaom, settings)?;
+                        score(&render(encoded.as_ref())?)?.ok_or_else(|| "no score".to_owned())
+                    })?;
+                    matched = true;
+                }
             }
         }
+        let measurements = implementations
+            .iter()
+            .zip(samples)
+            .zip(written)
+            .map(|((&implementation, samples), written)| {
+                Measurement::new(implementation, samples, written)
+            })
+            .collect::<Option<Vec<_>>>()
+            .ok_or("no runs")?;
+        entries.push(Entry {
+            file: file.display().to_string(),
+            threads,
+            measurements,
+            cq_level: implementations
+                .contains(&Implementation::Libaom)
+                .then_some(settings.cq_level),
+        });
     }
-    let measurements = implementations
-        .iter()
-        .zip(samples)
-        .zip(written)
-        .map(|((&implementation, samples), written)| {
-            Measurement::new(implementation, samples, written)
-        })
-        .collect::<Option<Vec<_>>>()
-        .ok_or("no runs")?;
-    Ok(Entry {
-        file: file.display().to_string(),
-        measurements,
-        cq_level: implementations
-            .contains(&Implementation::Libaom)
-            .then_some(settings.cq_level),
-    })
+    Ok(entries)
 }

@@ -26,6 +26,7 @@ use super::*;
 use crate::cpu_features::CpuFeatureLevel;
 use crate::ec::OD_BITRES;
 use crate::predict::PredictionMode;
+use arrayvec::ArrayVec;
 use std::mem::MaybeUninit;
 
 /// Fractional bits used for coefficient decisions, as in AV1_PROB_COST_SHIFT.
@@ -44,7 +45,8 @@ const PROB_COST: [u16; 128] = [
   6, 3,
 ];
 
-fn symbol_cost(cdf: &[u16], symbol: usize) -> u32 {
+/// What a symbol costs, in 1/512 bit.
+pub(crate) fn symbol_cost(cdf: &[u16], symbol: usize) -> u32 {
   // libaom: av1_cost_tokens_from_cdf. rav1e stores its adaptation counter in
   // the last entry; the last symbol ends at zero.
   let hi = if symbol == 0 { 32768 } else { cdf[symbol - 1] };
@@ -102,6 +104,135 @@ fn br_cost(level: usize, lps: &[u32; COEFF_BASE_RANGE + 1]) -> u32 {
   }
 }
 
+/// Where the entries of `level_costs` keep `min(level, 3)`. The costs of a
+/// whole block, at most 1023 times 16 bits' worth, stay below it.
+const LEVEL_SHIFT: u32 = 24;
+const _: () = assert!(
+  (MAX_CODED_TX_SQUARE as u32) * (16 << COEFF_RATE_BITS) <= 1 << LEVEL_SHIFT
+);
+
+/// The costs of the levels zero, one, two and above, each with the sign bit
+/// that a level other than zero takes and with the level itself on top.
+fn level_costs(cdf: &[u16; 4]) -> [u32; 4] {
+  let costs = cdf_costs(cdf);
+  std::array::from_fn(|level| {
+    let sign = if level == 0 { 0 } else { 1 << COEFF_RATE_BITS };
+    costs[level] + sign + ((level as u32) << LEVEL_SHIFT)
+  })
+}
+
+/// What `level_costs` says a level costs, without its sign.
+const fn level_cost(costs: &[u32; 4], level: usize) -> u32 {
+  let sign = if level == 0 { 0 } else { 1 << COEFF_RATE_BITS };
+  (costs[level] & ((1 << LEVEL_SHIFT) - 1)) - sign
+}
+
+/// Turns the contexts of a block into indices into its costs: four times the
+/// context plus `min(level, 3)`. `H` is the height of the coded block.
+#[inline(always)]
+fn level_indices<const H: usize>(contexts: &mut [u8], levels: &[u8]) {
+  for (contexts, levels) in
+    contexts.chunks_exact_mut(H).zip(levels.chunks_exact(H + TX_PAD_HOR))
+  {
+    for (context, &level) in contexts.iter_mut().zip(&levels[..H]) {
+      *context = (*context << 2) | level.min(3);
+    }
+  }
+}
+
+/// The pads before the rows and the columns of `LevelSums`.
+const SUMS_PAD: usize = 4;
+
+/// The most entries `LevelSums` takes.
+const MAX_LEVEL_SUMS: usize = (32 + SUMS_PAD) * (32 + SUMS_PAD) + SUMS_PAD;
+
+/// For each coefficient of a block that is gone through from its end, the sums
+/// over the levels after it that its contexts depend on: that of `get_nz_mag`
+/// in the low byte, and that of `get_br_ctx`, with levels up to 15, in the
+/// high one. The latter is at most 45, and any sum from 11 on gives the same
+/// context.
+///
+/// A level goes to the five coefficients that depend on it when it is known,
+/// so that a zero costs nothing.
+struct LevelSums<'a> {
+  sums: &'a mut [u16],
+  bhl: usize,
+  /// How far before a level the coefficients are that take it for both sums,
+  /// and those that take it for the first only.
+  both: [usize; 3],
+  first: [usize; 2],
+}
+
+impl<'a> LevelSums<'a> {
+  fn new(
+    buf: &'a mut [MaybeUninit<u16>; MAX_LEVEL_SUMS], coded: TxSize,
+    tx_class: TxClass,
+  ) -> Self {
+    // Coefficients are transposed from how they work in the spec.
+    let stride = coded.height() + SUMS_PAD;
+    let len = (coded.width() + SUMS_PAD) * stride + SUMS_PAD;
+    let (both, first) = match tx_class {
+      TX_CLASS_2D => ([1, stride, stride + 1], [2, 2 * stride]),
+      TX_CLASS_HORIZ => ([1, stride, 2 * stride], [3 * stride, 4 * stride]),
+      TX_CLASS_VERT => ([1, stride, 2], [3, 4]),
+    };
+    let sums = init_slice_repeat_mut(&mut buf[..len], 0);
+    Self { sums, bhl: coded.height_log2(), both, first }
+  }
+
+  /// Where the sums of a coefficient are. Everything a level reaches before
+  /// the first row or column lies in the pads.
+  #[inline(always)]
+  const fn index(&self, pos: usize) -> usize {
+    let stride = (1 << self.bhl) + SUMS_PAD;
+    SUMS_PAD * stride + SUMS_PAD + pos + (pos >> self.bhl) * SUMS_PAD
+  }
+
+  /// The sums of a coefficient.
+  ///
+  /// # Safety
+  ///
+  /// `pos` is less than the area of the coded block.
+  #[inline(always)]
+  unsafe fn at(&self, pos: usize) -> (usize, usize) {
+    let at = self.index(pos);
+    debug_assert!(at < self.sums.len());
+    // SAFETY: `new` made room for the pads and every coefficient of the block,
+    // and `pos` is one of them.
+    let sums = unsafe { *self.sums.get_unchecked(at) };
+    (usize::from(sums & 0xff), usize::from(sums >> 8))
+  }
+
+  #[inline(always)]
+  const fn shares(level: usize) -> (u16, u16) {
+    let base = if level < 3 { level } else { 3 };
+    let range = if level < 15 { level } else { 15 };
+    ((base | (range << 8)) as u16, base as u16)
+  }
+
+  #[inline(always)]
+  fn add(&mut self, pos: usize, level: usize) {
+    let (at, (both, first)) = (self.index(pos), Self::shares(level));
+    for back in self.both {
+      self.sums[at - back] += both;
+    }
+    for back in self.first {
+      self.sums[at - back] += first;
+    }
+  }
+
+  /// Takes back what `add` did.
+  fn remove(&mut self, pos: usize, level: usize) {
+    let (at, (both, first)) = (self.index(pos), Self::shares(level));
+    for back in self.both {
+      self.sums[at - back] -= both;
+    }
+    for back in self.first {
+      self.sums[at - back] -= first;
+    }
+  }
+}
+
 /// libaom: CoeffCosts, LV_MAP_COEFF_COST, and the transform type costs of
 /// ModeCosts. Filled from the CDFs once per superblock, as libaom does at
 /// INTERNAL_COST_UPD_SB.
@@ -112,7 +243,9 @@ pub(crate) struct CoeffCosts {
   eob_extra: [[[[u32; 2]; EOB_COEF_CONTEXTS]; PLANE_TYPES]; TxSize::TX_SIZES],
   base_eob:
     [[[[u32; 3]; SIG_COEF_CONTEXTS_EOB]; PLANE_TYPES]; TxSize::TX_SIZES],
-  base: [[[[u32; 4]; SIG_COEF_CONTEXTS]; PLANE_TYPES]; TxSize::TX_SIZES],
+  // `level_costs` of each context, with rows that no context reaches so that
+  // every byte is an index.
+  base: [[[[u32; 4]; 64]; PLANE_TYPES]; TxSize::TX_SIZES],
   lps: [[[[u32; COEFF_BASE_RANGE + 1]; LEVEL_CONTEXTS]; PLANE_TYPES];
     TxSize::TX_SIZES],
   dc_sign: [[[u32; 2]; DC_SIGN_CONTEXTS]; PLANE_TYPES],
@@ -120,63 +253,137 @@ pub(crate) struct CoeffCosts {
   // a type, as the inverse map does when libaom fills them by type.
   intra_tx_1: [[[u32; 7]; INTRA_MODES]; TX_SIZE_SQR_CONTEXTS],
   intra_tx_2: [[[u32; 5]; INTRA_MODES]; TX_SIZE_SQR_CONTEXTS],
+  /// The CDFs that the costs are from.
+  priced: CDFContext,
+}
+
+/// Prices the CDFs that are not those `priced`, or all of them.
+fn price_rows<const N: usize, R>(
+  costs: &mut [R], priced: &mut [[u16; N]], cdfs: &[[u16; N]], all: bool,
+  price: impl Fn(&[u16; N]) -> R,
+) {
+  for ((costs, priced), cdf) in costs.iter_mut().zip(priced).zip(cdfs) {
+    if all || priced != cdf {
+      *priced = *cdf;
+      *costs = price(cdf);
+    }
+  }
 }
 
 impl CoeffCosts {
+  fn new(fc: &CDFContext) -> Self {
+    let mut costs = Self {
+      txb_skip: Default::default(),
+      eob: Default::default(),
+      eob_extra: Default::default(),
+      base_eob: Default::default(),
+      base: [[[[0; 4]; 64]; PLANE_TYPES]; TxSize::TX_SIZES],
+      lps: [[[[0; COEFF_BASE_RANGE + 1]; LEVEL_CONTEXTS]; PLANE_TYPES];
+        TxSize::TX_SIZES],
+      dc_sign: Default::default(),
+      intra_tx_1: Default::default(),
+      intra_tx_2: Default::default(),
+      priced: *fc,
+    };
+    costs.price(fc, true);
+    costs
+  }
+
+  /// Fills the tables from `fc`. Without `all`, the rows whose CDF is the one
+  /// they are from stay.
+  ///
   /// libaom: av1_fill_coeff_costs, and the transform type part of
   /// av1_fill_mode_rates.
-  fn new(fc: &CDFContext) -> Self {
+  fn price(&mut self, fc: &CDFContext, all: bool) {
     fn eob_row<const N: usize>(cdf: &[u16; N]) -> [u32; 11] {
       let costs = cdf_costs(cdf);
       std::array::from_fn(|i| costs.get(i).copied().unwrap_or(0))
     }
-    // Sizes above 32x32 share the 32x32 range costs.
-    let br_size = |txs: usize| txs.min(TxSize::TX_32X32 as usize);
-    Self {
-      txb_skip: fc
-        .txb_skip_cdf
-        .each_ref()
-        .map(|t| t.each_ref().map(cdf_costs)),
-      eob: std::array::from_fn(|p| {
-        std::array::from_fn(|c| {
-          [
-            eob_row(&fc.eob_flag_cdf16[p][c]),
-            eob_row(&fc.eob_flag_cdf32[p][c]),
-            eob_row(&fc.eob_flag_cdf64[p][c]),
-            eob_row(&fc.eob_flag_cdf128[p][c]),
-            eob_row(&fc.eob_flag_cdf256[p][c]),
-            eob_row(&fc.eob_flag_cdf512[p][c]),
-            eob_row(&fc.eob_flag_cdf1024[p][c]),
-          ]
-        })
-      }),
-      eob_extra: fc
-        .eob_extra_cdf
-        .each_ref()
-        .map(|t| t.each_ref().map(|p| p.each_ref().map(cdf_costs))),
-      base_eob: fc
-        .coeff_base_eob_cdf
-        .each_ref()
-        .map(|t| t.each_ref().map(|p| p.each_ref().map(cdf_costs))),
-      base: fc
-        .coeff_base_cdf
-        .each_ref()
-        .map(|t| t.each_ref().map(|p| p.each_ref().map(cdf_costs))),
-      lps: std::array::from_fn(|txs| {
-        fc.coeff_br_cdf[br_size(txs)]
-          .each_ref()
-          .map(|p| p.each_ref().map(lps_costs))
-      }),
-      dc_sign: fc.dc_sign_cdf.each_ref().map(|p| p.each_ref().map(cdf_costs)),
-      intra_tx_1: fc
-        .intra_tx_1_cdf
-        .each_ref()
-        .map(|s| s.each_ref().map(cdf_costs)),
-      intra_tx_2: fc
-        .intra_tx_2_cdf
-        .each_ref()
-        .map(|s| s.each_ref().map(cdf_costs)),
+    let seen = &mut self.priced;
+    price_rows(
+      self.txb_skip.as_flattened_mut(),
+      seen.txb_skip_cdf.as_flattened_mut(),
+      fc.txb_skip_cdf.as_flattened(),
+      all,
+      cdf_costs,
+    );
+    for (p, eob) in self.eob.iter_mut().enumerate() {
+      for (c, eob) in eob.iter_mut().enumerate() {
+        let [eob16, eob32, eob64, eob128, eob256, eob512, eob1024] = eob;
+        macro_rules! price {
+          ($($row:ident: $cdf:ident),*) => {
+            $(price_rows(
+              std::slice::from_mut($row),
+              std::slice::from_mut(&mut seen.$cdf[p][c]),
+              std::slice::from_ref(&fc.$cdf[p][c]),
+              all,
+              eob_row,
+            );)*
+          };
+        }
+        price!(
+          eob16: eob_flag_cdf16,
+          eob32: eob_flag_cdf32,
+          eob64: eob_flag_cdf64,
+          eob128: eob_flag_cdf128,
+          eob256: eob_flag_cdf256,
+          eob512: eob_flag_cdf512,
+          eob1024: eob_flag_cdf1024
+        );
+      }
     }
+    price_rows(
+      self.eob_extra.as_flattened_mut().as_flattened_mut(),
+      seen.eob_extra_cdf.as_flattened_mut().as_flattened_mut(),
+      fc.eob_extra_cdf.as_flattened().as_flattened(),
+      all,
+      cdf_costs,
+    );
+    price_rows(
+      self.base_eob.as_flattened_mut().as_flattened_mut(),
+      seen.coeff_base_eob_cdf.as_flattened_mut().as_flattened_mut(),
+      fc.coeff_base_eob_cdf.as_flattened().as_flattened(),
+      all,
+      cdf_costs,
+    );
+    for ((costs, seen), cdfs) in (self.base.as_flattened_mut().iter_mut())
+      .zip(seen.coeff_base_cdf.as_flattened_mut())
+      .zip(fc.coeff_base_cdf.as_flattened())
+    {
+      price_rows(costs, seen, cdfs, all, level_costs);
+    }
+    // Sizes above 32x32 share the 32x32 range costs.
+    const SHARED: usize = TxSize::TX_32X32 as usize;
+    let (sizes, above) = self.lps.split_at_mut(SHARED + 1);
+    price_rows(
+      sizes.as_flattened_mut().as_flattened_mut(),
+      seen.coeff_br_cdf[..=SHARED].as_flattened_mut().as_flattened_mut(),
+      fc.coeff_br_cdf[..=SHARED].as_flattened().as_flattened(),
+      all,
+      lps_costs,
+    );
+    above.fill(sizes[SHARED]);
+    price_rows(
+      self.dc_sign.as_flattened_mut(),
+      seen.dc_sign_cdf.as_flattened_mut(),
+      fc.dc_sign_cdf.as_flattened(),
+      all,
+      cdf_costs,
+    );
+    price_rows(
+      self.intra_tx_1.as_flattened_mut(),
+      seen.intra_tx_1_cdf.as_flattened_mut(),
+      fc.intra_tx_1_cdf.as_flattened(),
+      all,
+      cdf_costs,
+    );
+    price_rows(
+      self.intra_tx_2.as_flattened_mut(),
+      seen.intra_tx_2_cdf.as_flattened_mut(),
+      fc.intra_tx_2_cdf.as_flattened(),
+      all,
+      cdf_costs,
+    );
   }
 
   /// libaom: get_tx_type_cost, for luma. The type is priced whenever
@@ -199,6 +406,7 @@ impl CoeffCosts {
   }
 
   /// libaom: get_eob_cost
+  #[inline]
   fn eob_cost(
     &self, eob: u16, tx_size: TxSize, tx_class: TxClass, txs_ctx: usize,
     plane_type: usize,
@@ -218,15 +426,23 @@ impl CoeffCosts {
   }
 }
 
+/// What `CoeffCosts` says the levels of a block cost.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LevelRate {
+  /// The end of block, the levels and the signs, in 1/512 bit.
+  cost: u32,
+  /// The sum of the magnitudes, exact while it is below 127.
+  sum: u32,
+}
+
 impl ContextWriter<'_> {
   /// libaom: av1_fill_coeff_costs and av1_fill_mode_rates at
   /// INTERNAL_COST_UPD_SB, from the CDFs as they stand at the start of the
   /// superblock.
   pub(crate) fn refresh_coeff_costs(&mut self) {
-    let costs = CoeffCosts::new(self.fc);
     match &mut self.coeff_costs {
-      Some(table) => **table = costs,
-      None => self.coeff_costs = Some(Box::new(costs)),
+      Some(costs) => costs.price(self.fc, false),
+      None => self.coeff_costs = Some(Box::new(CoeffCosts::new(self.fc))),
     }
   }
 
@@ -239,6 +455,34 @@ impl ContextWriter<'_> {
     eob: u16, pred_mode: PredictionMode, tx_size: TxSize, tx_type: TxType,
     plane_bsize: BlockSize, xdec: usize, ydec: usize,
     use_reduced_tx_set: bool, frame_clipped_txw: usize,
+    frame_clipped_txh: usize, cpu: CpuFeatureLevel,
+  ) -> Option<bool> {
+    self.count_priced_levels(
+      w,
+      plane,
+      bo,
+      qcoeffs,
+      eob,
+      None,
+      pred_mode,
+      tx_size,
+      tx_type,
+      plane_bsize,
+      xdec,
+      ydec,
+      use_reduced_tx_set,
+      frame_clipped_txw,
+      frame_clipped_txh,
+      cpu,
+    )
+  }
+
+  /// `count_coeffs_lv_map` for levels whose rate may be `known`.
+  pub(crate) fn count_priced_levels<T: Coefficient, W: Writer>(
+    &mut self, w: &mut W, plane: usize, bo: TileBlockOffset, qcoeffs: &[T],
+    eob: u16, known: Option<LevelRate>, pred_mode: PredictionMode,
+    tx_size: TxSize, tx_type: TxType, plane_bsize: BlockSize, xdec: usize,
+    ydec: usize, use_reduced_tx_set: bool, frame_clipped_txw: usize,
     frame_clipped_txh: usize, cpu: CpuFeatureLevel,
   ) -> Option<bool> {
     let costs = self.coeff_costs.as_deref()?;
@@ -261,19 +505,23 @@ impl ContextWriter<'_> {
         cost +=
           costs.tx_type_cost(tx_size, tx_type, pred_mode, use_reduced_tx_set);
       }
-      let (coeffs, sum) = self.coeffs_cost(
-        costs,
-        qcoeffs,
-        eob,
-        tx_size,
-        tx_type,
-        txs_ctx,
-        usize::from(plane != 0),
-        txb_ctx.dc_sign_ctx,
-        cpu,
-      );
-      cost += coeffs;
-      cul_level = sum.min(COEFF_CONTEXT_MASK as u32);
+      let price = || {
+        self.coeffs_cost(
+          costs,
+          qcoeffs,
+          eob,
+          tx_size,
+          tx_type,
+          txs_ctx,
+          usize::from(plane != 0),
+          txb_ctx.dc_sign_ctx,
+          cpu,
+        )
+      };
+      debug_assert!(known.is_none_or(|known| known == price()));
+      let rate = known.unwrap_or_else(price);
+      cost += rate.cost;
+      cul_level = rate.sum.min(COEFF_CONTEXT_MASK as u32);
       BlockContext::set_dc_sign(&mut cul_level, i32::cast_from(qcoeffs[0]));
     }
     // The counter keeps 1/8 bit (OD_BITRES); round the 1/512 sum once.
@@ -283,62 +531,299 @@ impl ContextWriter<'_> {
     Some(eob != 0)
   }
 
-  /// libaom: the end of block, level and sign costs of av1_cost_coeffs_txb,
-  /// in 1/512 bit, and the sum of the magnitudes. `eob` is not zero.
+  /// Lowers levels, or ends the block earlier, where the bits saved are worth
+  /// more than the error added. `magnitudes` are the coefficients over their
+  /// steps, `bit` what 1/512 bit is worth in squared steps, and `dc_weight`
+  /// the square of the DC step over that of the AC step. The levels from `eob`
+  /// on are zero.
+  ///
+  /// Returns the new end, and the rate of the levels up to it where it is not
+  /// zero: what `coeffs_cost` gives for them.
+  ///
+  /// libaom: av1_optimize_txb, in one form for all levels.
+  pub(crate) fn optimize_levels<T: Coefficient>(
+    &self, qcoeffs: &mut [T], magnitudes: &[f32], eob: u16, plane: usize,
+    bo: TileBlockOffset, tx_size: TxSize, tx_type: TxType,
+    plane_bsize: BlockSize, xdec: usize, ydec: usize, bit: f32,
+    dc_weight: f32, _cpu: CpuFeatureLevel,
+  ) -> (u16, Option<LevelRate>) {
+    let Some(costs) = self.coeff_costs.as_deref() else {
+      return (eob, None);
+    };
+    let txb_ctx = self.bc.get_txb_ctx(
+      plane_bsize,
+      tx_size,
+      plane,
+      bo,
+      xdec,
+      ydec,
+      tx_size.width(),
+      tx_size.height(),
+    );
+    // The loop over the coefficients is compiled for each class.
+    macro_rules! choose {
+      ($class:expr) => {
+        Self::choose_levels(
+          costs, qcoeffs, magnitudes, eob, plane, tx_size, tx_type, $class,
+          &txb_ctx, bit, dc_weight,
+        )
+      };
+    }
+    match tx_type_to_class[tx_type as usize] {
+      TX_CLASS_2D => choose!(TX_CLASS_2D),
+      TX_CLASS_HORIZ => choose!(TX_CLASS_HORIZ),
+      TX_CLASS_VERT => choose!(TX_CLASS_VERT),
+    }
+  }
+
+  /// `optimize_levels` for a transform type of the class `tx_class`.
+  #[inline(always)]
+  fn choose_levels<T: Coefficient>(
+    costs: &CoeffCosts, qcoeffs: &mut [T], magnitudes: &[f32], eob: u16,
+    plane: usize, tx_size: TxSize, tx_type: TxType, tx_class: TxClass,
+    txb_ctx: &TXB_CTX, bit: f32, dc_weight: f32,
+  ) -> (u16, Option<LevelRate>) {
+    let plane_type = usize::from(plane != 0);
+    let txs_ctx = Self::get_txsize_entropy_ctx(tx_size);
+    let scan = &av1_scan_orders[tx_size as usize][tx_type as usize].scan
+      [..usize::from(eob)];
+    let coded = av1_get_coded_tx_size(tx_size);
+    let (height, area) = (coded.height(), coded.area());
+    let bhl = Self::get_txb_bhl(tx_size);
+    let (qcoeffs, magnitudes) = (&mut qcoeffs[..area], &magnitudes[..area]);
+    let mut sums_buf = [MaybeUninit::uninit(); MAX_LEVEL_SUMS];
+    let mut sums = LevelSums::new(&mut sums_buf, coded, tx_class);
+    let nz_offsets = &av1_nz_map_ctx_offset[tx_size as usize];
+    // Contexts are below 64.
+    let base = |ctx: usize| &costs.base[txs_ctx][plane_type][ctx % 64];
+    let base_eob = &costs.base_eob[txs_ctx][plane_type];
+    let lps = &costs.lps[txs_ctx][plane_type];
+
+    let mut new_eob = eob;
+    let mut kept = ArrayVec::<(usize, usize), 4>::new();
+    let mut open = true;
+    // What the coefficients from here to the end cost, against none at all.
+    let mut total = f32::MAX;
+    // The same without the error, and exact. There is none before some
+    // coefficient is the last one.
+    let mut rate = LevelRate { cost: 0, sum: 0 };
+    let mut ended = false;
+    for (si, &pos) in scan.iter().enumerate().rev() {
+      let pos = usize::from(pos);
+      // Scan orders hold no other position, but `at` depends on it.
+      assert!(pos < area);
+      let (col, row) = (pos >> bhl, pos & (height - 1));
+      // SAFETY: `pos` was checked, and `sums` was made for the coded block,
+      // whose area it is below.
+      let (nz, br) = unsafe { sums.at(pos) };
+      let nz = ((nz + 1) >> 1).min(4);
+      // As in `get_nz_map_ctx_from_stats`.
+      let ctx = match tx_class {
+        TX_CLASS_2D if pos == 0 => 0,
+        TX_CLASS_2D => nz + nz_offsets[row.min(4)][col.min(4)] as usize,
+        TX_CLASS_HORIZ => nz + nz_map_ctx_offset_1d[col % 32],
+        TX_CLASS_VERT => nz + nz_map_ctx_offset_1d[row % 32],
+      };
+      let coeff = i32::cast_from(qcoeffs[pos]);
+      if coeff == 0 {
+        // As `level_cost` for zero
+        let cost = base(ctx)[0];
+        total += bit * cost as f32;
+        rate.cost += cost;
+        continue;
+      }
+      let level = coeff.unsigned_abs() as usize;
+      let first = si + 1 == scan.len();
+      let sign = if si == 0 {
+        costs.dc_sign[plane_type][txb_ctx.dc_sign_ctx][usize::from(coeff < 0)]
+      } else {
+        1 << COEFF_RATE_BITS
+      };
+      let x = magnitudes[pos];
+      let weight = if pos == 0 { dc_weight } else { 1. };
+      // The error against that of a zero.
+      let error = |l: usize| weight * l as f32 * (l as f32 - 2. * x);
+      let tail = |l: usize, ctx: usize| {
+        if l > NUM_BASE_LEVELS {
+          br_cost(l, &lps[ctx])
+        } else {
+          0
+        }
+      };
+      // As in `get_br_ctx`.
+      let near = match tx_class {
+        TX_CLASS_2D => row < 2 && col < 2,
+        TX_CLASS_HORIZ => col == 0,
+        TX_CLASS_VERT => row == 0,
+      };
+      let mut best = (f32::MAX, level, 0);
+      if !first {
+        let br_ctx = if level > NUM_BASE_LEVELS {
+          ((br + 1) >> 1).min(6)
+            + match () {
+              _ if pos == 0 => 0,
+              _ if near => 7,
+              _ => 14,
+            }
+        } else {
+          0
+        };
+        for l in [level, level - 1] {
+          let rate = level_cost(base(ctx), l.min(3))
+            + if l == 0 { 0 } else { sign + tail(l, br_ctx) };
+          let cost = total + bit * rate as f32 + error(l);
+          if cost < best.0 {
+            best = (cost, l, rate);
+          }
+        }
+      }
+      let mut ends = false;
+      if first || open {
+        let ctx = Self::eob_ctx(area, si);
+        let end = costs.eob_cost(
+          si as u16 + 1,
+          tx_size,
+          tx_class,
+          txs_ctx,
+          plane_type,
+        );
+        let br_ctx = match () {
+          _ if pos == 0 => 0,
+          _ if near => 7,
+          _ => 14,
+        };
+        for l in [level, level - 1] {
+          if l == 0 {
+            break;
+          }
+          let rate =
+            end + base_eob[ctx][l.min(3) - 1] + sign + tail(l, br_ctx);
+          let cost = bit * rate as f32 + error(l);
+          if cost < best.0 {
+            best = (cost, l, rate);
+            ends = true;
+          }
+        }
+      }
+      if ends {
+        for (pos, level) in kept.drain(..) {
+          qcoeffs[pos] = T::cast_from(0);
+          sums.remove(pos, level);
+        }
+        new_eob = si as u16 + 1;
+        ended = true;
+        rate = LevelRate { cost: 0, sum: 0 };
+      }
+      total = best.0;
+      rate.cost += best.2;
+      rate.sum = rate.sum.saturating_add(best.1 as u32);
+      let chosen = best.1;
+      if chosen != level {
+        let l = chosen as i32;
+        qcoeffs[pos] = T::cast_from(if coeff < 0 { -l } else { l });
+      }
+      if chosen != 0 {
+        sums.add(pos, chosen);
+        if open {
+          open = kept.try_push((pos, chosen)).is_ok();
+        }
+      }
+    }
+    let skip = &costs.txb_skip[txs_ctx][txb_ctx.txb_skip_ctx];
+    if open && total + bit * skip[0] as f32 > bit * skip[1] as f32 {
+      for (pos, _) in kept {
+        qcoeffs[pos] = T::cast_from(0);
+      }
+      return (0, None);
+    }
+    (new_eob, ended.then_some(rate))
+  }
+
+  /// libaom: the end of block, level and sign costs of av1_cost_coeffs_txb.
+  /// `eob` is not zero.
   fn coeffs_cost<T: Coefficient>(
     &self, costs: &CoeffCosts, qcoeffs: &[T], eob: u16, tx_size: TxSize,
     tx_type: TxType, txs_ctx: usize, plane_type: usize, dc_sign_ctx: usize,
     cpu: CpuFeatureLevel,
-  ) -> (u32, u32) {
+  ) -> LevelRate {
     let tx_class = tx_type_to_class[tx_type as usize];
+    let base_eob = &costs.base_eob[txs_ctx][plane_type];
+    let lps = &costs.lps[txs_ctx][plane_type];
+    let dc_sign = &costs.dc_sign[plane_type][dc_sign_ctx];
+    let magnitude = |pos: usize| i32::cast_from(qcoeffs[pos]).unsigned_abs();
+    let dc_negative = usize::from(i32::cast_from(qcoeffs[0]) < 0);
+    let mut cost = costs.eob_cost(eob, tx_size, tx_class, txs_ctx, plane_type);
+
+    if eob == 1 {
+      // Every neighbour is zero, and so is each context.
+      let level = magnitude(0) as usize;
+      cost += base_eob[0][level.clamp(1, 3) - 1] + dc_sign[dc_negative];
+      if level > NUM_BASE_LEVELS {
+        cost += br_cost(level, &lps[0]);
+      }
+      return LevelRate { cost, sum: level as u32 };
+    }
+
     let scan = &av1_scan_orders[tx_size as usize][tx_type as usize].scan
       [..usize::from(eob)];
-    let height = av1_get_coded_tx_size(tx_size).height();
+    let coded = av1_get_coded_tx_size(tx_size);
+    let height = coded.height();
     let mut levels_buf = [MaybeUninit::uninit(); TX_PAD_2D];
     let levels = Self::zeroed_levels(&mut levels_buf, tx_size);
     self.txb_init_levels(qcoeffs, height, levels, height + TX_PAD_HOR, cpu);
-    let mut contexts =
-      Aligned::<[MaybeUninit<i8>; MAX_CODED_TX_SQUARE]>::uninit_array();
-    let contexts = self.get_nz_map_contexts(
-      levels,
-      scan,
-      eob,
-      tx_size,
-      tx_class,
-      &mut contexts.data,
-      cpu,
+    let mut indices =
+      Aligned::<[MaybeUninit<u8>; MAX_CODED_TX_SQUARE]>::uninit_array();
+    let indices = init_slice_repeat_mut(&mut indices.data[..coded.area()], 0);
+    Self::nz_map_contexts_raster(
+      levels, scan, tx_size, tx_class, indices, cpu,
     );
-
-    let bhl = Self::get_txb_bhl(tx_size);
-    let base = &costs.base[txs_ctx][plane_type];
-    let lps = &costs.lps[txs_ctx][plane_type];
-    let mut cost = costs.eob_cost(eob, tx_size, tx_class, txs_ctx, plane_type);
-    let mut sum = 0u32;
-    for (si, (&pos, &ctx)) in scan.iter().zip(contexts.iter()).enumerate() {
-      let pos = usize::from(pos);
-      let ctx = ctx as usize;
-      let coeff = i32::cast_from(qcoeffs[pos]);
-      let level = coeff.unsigned_abs() as usize;
-      sum = sum.saturating_add(level as u32);
-      cost += if si + 1 == scan.len() {
-        // The last coefficient of a block is never zero.
-        costs.base_eob[txs_ctx][plane_type][ctx][level.clamp(1, 3) - 1]
-      } else {
-        base[ctx][level.min(3)]
-      };
-      if level != 0 {
-        cost += if si == 0 {
-          costs.dc_sign[plane_type][dc_sign_ctx][usize::from(coeff < 0)]
-        } else {
-          1 << COEFF_RATE_BITS
-        };
-        if level > NUM_BASE_LEVELS {
-          let ctx = Self::get_br_ctx(levels, pos, bhl, tx_class);
-          cost += br_cost(level, &lps[ctx]);
-        }
-      }
+    match height {
+      4 => level_indices::<4>(indices, levels),
+      8 => level_indices::<8>(indices, levels),
+      16 => level_indices::<16>(indices, levels),
+      _ => level_indices::<32>(indices, levels),
     }
-    (cost, sum)
+
+    // Costs below `LEVEL_SHIFT`, levels capped at three above it.
+    let base: &[u32; 256] = costs.base[txs_ctx][plane_type]
+      .as_flattened()
+      .try_into()
+      .expect("64 rows of four");
+    let mut total = 0u64;
+    // The positions of the levels above two, in scan order.
+    let mut large = [MaybeUninit::<u16>::uninit(); MAX_CODED_TX_SQUARE];
+    let mut n = 0;
+    let (&last, others) = scan.split_last().expect("eob is not zero");
+    for &pos in others {
+      let index = indices[usize::from(pos)];
+      total += u64::from(base[usize::from(index)]);
+      large[n % MAX_CODED_TX_SQUARE].write(pos);
+      n += usize::from(index & 3 == 3);
+    }
+    let last_level = magnitude(usize::from(last)) as usize;
+    // The last coefficient of a block is never zero.
+    let last_ctx = Self::eob_ctx(coded.area(), others.len());
+    cost += base_eob[last_ctx][last_level.clamp(1, 3) - 1];
+    cost += 1 << COEFF_RATE_BITS;
+    large[n % MAX_CODED_TX_SQUARE].write(last);
+    n += usize::from(last_level > NUM_BASE_LEVELS);
+
+    let mut sum = (total >> LEVEL_SHIFT) as u32 + last_level.min(3) as u32;
+    cost += (total & ((1 << LEVEL_SHIFT) - 1)) as u32;
+    if magnitude(0) != 0 {
+      cost = cost + dc_sign[dc_negative] - (1 << COEFF_RATE_BITS);
+    }
+
+    let br_contexts = BrContexts::new(Self::get_txb_bhl(tx_size), tx_class);
+    for pos in &large[..n] {
+      // SAFETY: each step of `n` followed a write to the element before it.
+      let pos = usize::from(unsafe { pos.assume_init() });
+      let level = magnitude(pos);
+      let ctx = br_contexts.get(levels, pos);
+      cost += br_cost(level as usize, &lps[ctx]);
+      sum = sum.saturating_add(level - 3);
+    }
+    LevelRate { cost, sum }
   }
 }
 
@@ -384,6 +869,14 @@ mod test {
     PredictionMode::SMOOTH_H_PRED,
     PredictionMode::PAETH_PRED,
   ];
+
+  /// The costs that `level_costs` was given, out of its entries.
+  fn base_costs(entries: [u32; 4]) -> [u32; 4] {
+    std::array::from_fn(|level| {
+      let sign = if level == 0 { 0 } else { 512 };
+      entries[level] - sign - ((level as u32) << LEVEL_SHIFT)
+    })
+  }
 
   // libaom: golomb_bits_cost
   const GOLOMB_BITS_COST: [u32; 32] = [
@@ -627,8 +1120,19 @@ mod test {
 
   #[test]
   fn coeff_costs_follow_fill_coeff_costs() {
-    for fc in cdf_sets() {
-      let costs = CoeffCosts::new(&fc);
+    // Filled anew for each set, and then taken from one set to the next.
+    let mut kept: Option<CoeffCosts> = None;
+    let sets = || cdf_sets().into_iter();
+    for (fc, again) in
+      sets().map(|fc| (fc, false)).chain(sets().map(|fc| (fc, true)))
+    {
+      let costs = if again {
+        let kept = kept.as_mut().unwrap();
+        kept.price(&fc, false);
+        &*kept
+      } else {
+        &*kept.insert(CoeffCosts::new(&fc))
+      };
       for txs in 0..TxSize::TX_SIZES {
         for ctx in 0..TXB_SKIP_CONTEXTS {
           assert_eq!(
@@ -651,8 +1155,12 @@ mod test {
           }
           for ctx in 0..SIG_COEF_CONTEXTS {
             assert_eq!(
-              costs.base[txs][p][ctx].to_vec(),
+              base_costs(costs.base[txs][p][ctx]).to_vec(),
               aom_cost_tokens(&fc.coeff_base_cdf[txs][p][ctx])
+            );
+            assert_eq!(
+              [0, 1, 2, 3].map(|l| level_cost(&costs.base[txs][p][ctx], l)),
+              base_costs(costs.base[txs][p][ctx])
             );
           }
           for ctx in 0..LEVEL_CONTEXTS {
@@ -792,7 +1300,7 @@ mod test {
           + c.base_eob[0][0][1][2]
           + 512
           + lps[7][1]
-          + c.base[0][0][0][3]
+          + base_costs(c.base[0][0][0])[3]
           + c.dc_sign[0][0][1]
           + lps[2][2]
       )
@@ -806,7 +1314,7 @@ mod test {
           + c.eob[0][0][0][1]
           + c.base_eob[0][0][1][0]
           + 512
-          + c.base[0][0][0][0]
+          + base_costs(c.base[0][0][0])[0]
       )
     );
   }
@@ -859,7 +1367,7 @@ mod test {
       cost += if last {
         costs.base_eob[txs][p][coeff_ctx][level.min(3) - 1]
       } else {
-        costs.base[txs][p][coeff_ctx][level.min(3)]
+        base_costs(costs.base[txs][p][coeff_ctx])[level.min(3)]
       };
       if level != 0 {
         cost += if c == 0 {
@@ -995,6 +1503,21 @@ mod test {
                     CpuFeatureLevel::default(),
                   );
                   assert_eq!(counted, Some(written), "{label}");
+                  for &cpu in CpuFeatureLevel::all() {
+                    if cpu > CpuFeatureLevel::default() || eob == 0 {
+                      break;
+                    }
+                    let price = |cpu| {
+                      let costs = cw.coeff_costs.as_deref().unwrap();
+                      let txs = ContextWriter::get_txsize_entropy_ctx(tx);
+                      cw.coeffs_cost(costs, &q, eob, tx, ty, txs, dec, 0, cpu)
+                    };
+                    assert_eq!(
+                      price(cpu),
+                      price(CpuFeatureLevel::RUST),
+                      "{cpu:?} {label}"
+                    );
+                  }
                   assert_eq!(
                     cw.bc.above_coeff_context, cw_w.bc.above_coeff_context,
                     "{label}"
@@ -1036,6 +1559,320 @@ mod test {
     assert!(!WriterEncoder::new().counts_only());
   }
 
+  impl ContextWriter<'_> {
+    /// `optimize_levels` with the contexts from `get_nz_map_ctx` and
+    /// `get_br_ctx`.
+    fn optimize_levels_by_gathering<T: Coefficient>(
+      &self, qcoeffs: &mut [T], magnitudes: &[f32], eob: u16, plane: usize,
+      bo: TileBlockOffset, tx_size: TxSize, tx_type: TxType,
+      plane_bsize: BlockSize, xdec: usize, ydec: usize, bit: f32,
+      dc_weight: f32, cpu: CpuFeatureLevel,
+    ) -> u16 {
+      let Some(costs) = self.coeff_costs.as_deref() else {
+        return eob;
+      };
+      let txb_ctx = self.bc.get_txb_ctx(
+        plane_bsize,
+        tx_size,
+        plane,
+        bo,
+        xdec,
+        ydec,
+        tx_size.width(),
+        tx_size.height(),
+      );
+      let plane_type = usize::from(plane != 0);
+      let txs_ctx = Self::get_txsize_entropy_ctx(tx_size);
+      let tx_class = tx_type_to_class[tx_type as usize];
+      let scan = &av1_scan_orders[tx_size as usize][tx_type as usize].scan
+        [..usize::from(eob)];
+      let coded = av1_get_coded_tx_size(tx_size);
+      let (height, area) = (coded.height(), coded.area());
+      let mut levels_buf = [MaybeUninit::uninit(); TX_PAD_2D];
+      let levels = Self::zeroed_levels(&mut levels_buf, tx_size);
+      self.txb_init_levels(qcoeffs, height, levels, height + TX_PAD_HOR, cpu);
+      let bhl = Self::get_txb_bhl(tx_size);
+      let base = &costs.base[txs_ctx][plane_type];
+      let base_cost =
+        |ctx: usize, level: usize| level_cost(&base[ctx], level.min(3));
+      let base_eob = &costs.base_eob[txs_ctx][plane_type];
+      let lps = &costs.lps[txs_ctx][plane_type];
+
+      let mut new_eob = eob;
+      let mut kept = ArrayVec::<usize, 4>::new();
+      let mut open = true;
+      // What the coefficients from here to the end cost, against none at all.
+      let mut total = f32::MAX;
+      for (si, &pos) in scan.iter().enumerate().rev() {
+        let pos = usize::from(pos);
+        let coeff = i32::cast_from(qcoeffs[pos]);
+        let level = coeff.unsigned_abs() as usize;
+        let first = si + 1 == scan.len();
+        let ctx = if first {
+          0
+        } else {
+          Self::get_nz_map_ctx(
+            levels, pos, bhl, area, si, false, tx_size, tx_class,
+          )
+        };
+        if level == 0 {
+          total += bit * base_cost(ctx, 0) as f32;
+          continue;
+        }
+        let sign = if si == 0 {
+          costs.dc_sign[plane_type][txb_ctx.dc_sign_ctx]
+            [usize::from(coeff < 0)]
+        } else {
+          1 << COEFF_RATE_BITS
+        };
+        let x = magnitudes[pos];
+        let weight = if pos == 0 { dc_weight } else { 1. };
+        // The error against that of a zero.
+        let error = |l: usize| weight * l as f32 * (l as f32 - 2. * x);
+        let tail = |l: usize, ctx: usize| {
+          if l > NUM_BASE_LEVELS {
+            br_cost(l, &lps[ctx])
+          } else {
+            0
+          }
+        };
+        let br_ctx = if level > NUM_BASE_LEVELS {
+          Self::get_br_ctx(levels, pos, bhl, tx_class)
+        } else {
+          0
+        };
+        let mut best = (f32::MAX, level);
+        if !first {
+          for l in [level, level - 1] {
+            let rate = base_cost(ctx, l)
+              + if l == 0 { 0 } else { sign + tail(l, br_ctx) };
+            let cost = total + bit * rate as f32 + error(l);
+            if cost < best.0 {
+              best = (cost, l);
+            }
+          }
+        }
+        let mut ends = false;
+        if first || open {
+          let ctx = Self::get_nz_map_ctx(
+            levels, pos, bhl, area, si, true, tx_size, tx_class,
+          );
+          let end = costs.eob_cost(
+            si as u16 + 1,
+            tx_size,
+            tx_class,
+            txs_ctx,
+            plane_type,
+          );
+          let br_ctx = match () {
+            _ if pos == 0 => 0,
+            _ if tx_class == TX_CLASS_HORIZ && pos >> bhl == 0 => 7,
+            _ if tx_class == TX_CLASS_VERT && pos & (height - 1) == 0 => 7,
+            _ if tx_class == TX_CLASS_2D
+              && pos >> bhl < 2
+              && pos & (height - 1) < 2 =>
+            {
+              7
+            }
+            _ => 14,
+          };
+          for l in [level, level - 1] {
+            if l == 0 {
+              break;
+            }
+            let rate =
+              end + base_eob[ctx][l.min(3) - 1] + sign + tail(l, br_ctx);
+            let cost = bit * rate as f32 + error(l);
+            if cost < best.0 {
+              best = (cost, l);
+              ends = true;
+            }
+          }
+        }
+        if ends {
+          for pos in kept.drain(..) {
+            qcoeffs[pos] = T::cast_from(0);
+            levels[pos + ((pos >> bhl) << TX_PAD_HOR_LOG2)] = 0;
+          }
+          new_eob = si as u16 + 1;
+        }
+        total = best.0;
+        if best.1 != level {
+          let l = best.1 as i32;
+          qcoeffs[pos] = T::cast_from(if coeff < 0 { -l } else { l });
+          levels[pos + ((pos >> bhl) << TX_PAD_HOR_LOG2)] = l.min(127) as u8;
+        }
+        if best.1 != 0 && open {
+          open = kept.try_push(pos).is_ok();
+        }
+      }
+      let skip = &costs.txb_skip[txs_ctx][txb_ctx.txb_skip_ctx];
+      if open && total + bit * skip[0] as f32 > bit * skip[1] as f32 {
+        for pos in kept {
+          qcoeffs[pos] = T::cast_from(0);
+        }
+        return 0;
+      }
+      new_eob
+    }
+  }
+
+  #[test]
+  fn level_sums_give_the_contexts_of_the_levels() {
+    let sizes = (0..TxSize::TX_SIZES_ALL).map(|i| {
+      // SAFETY: `TxSize` is a fieldless `u8` enum with `TX_SIZES_ALL`
+      // variants.
+      unsafe { std::mem::transmute::<u8, TxSize>(i as u8) }
+    });
+    let sizes: Vec<TxSize> = sizes.collect();
+    let mut rng = ChaChaRng::from_seed([11; 32]);
+    let (mut changed, mut ended, mut skipped) = (0, 0, 0);
+    for start in cdf_sets() {
+      let mut frame = FrameBlocks::new(32, 32);
+      let mut blocks = frame.as_tile_blocks_mut();
+      let mut fc = start;
+      let mut cw = ContextWriter::new(&mut fc, BlockContext::new(&mut blocks));
+      cw.refresh_coeff_costs();
+      let bo = TileBlockOffset(BlockOffset { x: 0, y: 0 });
+      for (&tx, &ty) in
+        sizes.iter().flat_map(|tx| TX_TYPE_LIST.iter().map(move |ty| (tx, ty)))
+      {
+        if !crate::transform::valid_av1_transform(tx, ty) {
+          continue;
+        }
+        let area = av1_get_coded_tx_size(tx).area();
+        let scan = av1_scan_orders[tx as usize][ty as usize].scan;
+        for round in 0..48 {
+          let end = match round % 3 {
+            0 => rng.random_range(1..=area.min(12)),
+            1 => rng.random_range(1..=area),
+            _ => area,
+          };
+          let most = [0.6f32, 1.6, 4., 20., 300.][round % 5];
+          let mut q = vec![0i16; area];
+          let mut magnitudes = vec![0f32; area];
+          for (si, &pos) in scan[..end].iter().enumerate() {
+            let pos = usize::from(pos);
+            let mut x = rng.random_range(0. ..most);
+            if si + 1 == end {
+              x += 0.5;
+            }
+            magnitudes[pos] = x;
+            let level = (x + 0.5) as i16;
+            q[pos] = if rng.random() { level } else { -level };
+          }
+          let bit = [1e-6f32, 3e-4, 1e-3, 3e-3][round / 5 % 4];
+          let plane = round % 2;
+          let mut expected = q.clone();
+          let eob = cw.optimize_levels_by_gathering(
+            &mut expected,
+            &magnitudes,
+            end as u16,
+            plane,
+            bo,
+            tx,
+            ty,
+            tx.block_size(),
+            0,
+            0,
+            bit,
+            0.8,
+            CpuFeatureLevel::default(),
+          );
+          let before = q.clone();
+          let ours = cw.optimize_levels(
+            &mut q,
+            &magnitudes,
+            end as u16,
+            plane,
+            bo,
+            tx,
+            ty,
+            tx.block_size(),
+            0,
+            0,
+            bit,
+            0.8,
+            CpuFeatureLevel::default(),
+          );
+          let (ours, rate) = ours;
+          assert_eq!((ours, &q), (eob, &expected), "{tx:?} {ty:?} {round}");
+          if ours != 0 {
+            let counted = cw.coeffs_cost(
+              cw.coeff_costs.as_deref().unwrap(),
+              &q,
+              ours,
+              tx,
+              ty,
+              ContextWriter::get_txsize_entropy_ctx(tx),
+              usize::from(plane != 0),
+              0,
+              CpuFeatureLevel::default(),
+            );
+            assert_eq!(rate, Some(counted), "{tx:?} {ty:?} {round}");
+          }
+          changed += usize::from(q != before);
+          ended += usize::from(ours != 0 && usize::from(ours) < end);
+          skipped += usize::from(ours == 0);
+        }
+      }
+    }
+    assert!(changed > 100 && ended > 100 && skipped > 100);
+  }
+
+  /// No level may change when a bit is worth so little that all the bits of
+  /// a block are worth less than one step of error, and all of them go when
+  /// a bit is worth more than any error.
+  #[test]
+  fn levels_are_chosen_by_the_worth_of_a_bit() {
+    for start in cdf_sets() {
+      let mut rng = ChaChaRng::from_seed([9; 32]);
+      let mut frame = FrameBlocks::new(32, 32);
+      let mut blocks = frame.as_tile_blocks_mut();
+      let mut fc = start;
+      let mut cw = ContextWriter::new(&mut fc, BlockContext::new(&mut blocks));
+      cw.refresh_coeff_costs();
+      let bo = TileBlockOffset(BlockOffset { x: 0, y: 0 });
+      let ty = TxType::DCT_DCT;
+      for tx in
+        [TxSize::TX_4X4, TxSize::TX_8X8, TxSize::TX_16X16, TxSize::TX_32X32]
+      {
+        let area = tx.area();
+        let scan = av1_scan_orders[tx as usize][ty as usize].scan;
+        let mut q = vec![0i16; area];
+        for &pos in scan {
+          q[usize::from(pos)] = rng.random_range(-4..=4);
+        }
+        q[usize::from(scan[area - 1])] = 1;
+        let magnitudes: Vec<f32> =
+          q.iter().map(|&q| f32::from(q.unsigned_abs())).collect();
+        let choose = |bit: f32| {
+          let mut chosen = q.clone();
+          let eob = cw.optimize_levels(
+            &mut chosen,
+            &magnitudes,
+            area as u16,
+            0,
+            bo,
+            tx,
+            ty,
+            tx.block_size(),
+            0,
+            0,
+            bit,
+            1.,
+            CpuFeatureLevel::default(),
+          );
+          (chosen, eob.0)
+        };
+        assert_eq!(choose(1e-7), (q.clone(), area as u16), "{tx:?}");
+        let (few, eob) = choose(10.);
+        assert!(few.iter().filter(|&&q| q != 0).count() <= 1, "{tx:?}");
+        assert!(usize::from(eob) < area, "{tx:?}");
+      }
+    }
+  }
+
   #[test]
   fn coeff_costs_refresh_follows_cdfs() {
     let mut frame = FrameBlocks::new(4, 4);
@@ -1053,7 +1890,7 @@ mod test {
     let after = cw.coeff_costs.as_deref().unwrap().base[0][0][1];
     assert_ne!(after, before);
     assert_eq!(
-      after.to_vec(),
+      base_costs(after).to_vec(),
       aom_cost_tokens(&cw.fc.coeff_base_cdf[0][0][1])
     );
   }

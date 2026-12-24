@@ -57,7 +57,6 @@ fn write_b_bench(b: &mut Bencher, tx_size: TxSize, qindex: usize) {
   let mut tb = fb.as_tile_blocks_mut();
   let bc = BlockContext::new(&mut tb);
   let mut fs = FrameState::new(&fi);
-  // For now, restoration unit size is locked to superblock size.
   let mut cw = ContextWriter::new(&mut fc, bc);
 
   fs.apply_tile_state_mut(|ts| {
@@ -178,7 +177,11 @@ fn cfl_rdo_bench(b: &mut Bencher, bsize: BlockSize) {
     let first_chroma = if bsize == BlockSize::BLOCK_4X4 { 1 } else { 0 };
     let offset =
       TileBlockOffset(BlockOffset { x: first_chroma, y: first_chroma });
-    b.iter(|| rdo_cfl_alpha(ts, offset, bsize, bsize.tx_size(), &fi))
+    let mut edges = BlockEdges::default();
+    b.iter(|| {
+      edges.clear();
+      rdo_cfl_alpha(ts, offset, bsize, bsize.tx_size(), &fi, &mut edges)
+    })
   });
 }
 

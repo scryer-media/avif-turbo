@@ -32,7 +32,7 @@ cfg_if::cfg_if! {
       #[inline(always)]
       pub fn nz_map_contexts_raster(
         _: &[u8], _: usize, _: TxSize, _: TxClass,
-        _: &mut [u8; MAX_CODED_TX_SQUARE], _: CpuFeatureLevel,
+        _: &mut [u8], _: CpuFeatureLevel,
       ) -> bool {
         false
       }
@@ -736,21 +736,26 @@ impl ContextWriter<'_> {
       }
   }
 
+  /// The context of the last coefficient, at `scan_idx` in scan order.
+  #[inline]
+  pub(crate) const fn eob_ctx(area: usize, scan_idx: usize) -> usize {
+    if scan_idx == 0 {
+      0
+    } else if scan_idx <= area / 8 {
+      1
+    } else if scan_idx <= area / 4 {
+      2
+    } else {
+      3
+    }
+  }
+
   pub(crate) fn get_nz_map_ctx(
     levels: &[u8], coeff_idx: usize, bhl: usize, area: usize, scan_idx: usize,
     is_eob: bool, tx_size: TxSize, tx_class: TxClass,
   ) -> usize {
     if is_eob {
-      if scan_idx == 0 {
-        return 0;
-      }
-      if scan_idx <= area / 8 {
-        return 1;
-      }
-      if scan_idx <= area / 4 {
-        return 2;
-      }
-      return 3;
+      return Self::eob_ctx(area, scan_idx);
     }
 
     // Levels are transposed from how they work in the spec
@@ -760,116 +765,76 @@ impl ContextWriter<'_> {
     Self::get_nz_map_ctx_from_stats(stats, coeff_idx, bhl, tx_size, tx_class)
   }
 
-  /// `coeff_contexts_no_scan` is not in the scan order.
-  /// Value for `pos = scan[i]` is at `coeff[i]`, not at `coeff[pos]`.
-  pub fn get_nz_map_contexts<'c>(
-    &self, levels: &mut [u8], scan: &[u16], eob: u16, tx_size: TxSize,
-    tx_class: TxClass, coeff_contexts_no_scan: &'c mut [MaybeUninit<i8>],
-    cpu: CpuFeatureLevel,
-  ) -> &'c mut [i8] {
-    let bhl = Self::get_txb_bhl(tx_size);
-    let area = av1_get_coded_tx_size(tx_size).area();
-
-    let scan = &scan[..usize::from(eob)];
-    let coeffs = &mut coeff_contexts_no_scan[..usize::from(eob)];
-
-    // The vector kernels fill contexts in raster order, as libaom stores
-    // them; they are gathered here into scan order. One or two 2D contexts
-    // are cheaper in scalar.
-    let last = scan.len().wrapping_sub(1);
-    if scan.len() > 2 || (scan.len() == 2 && tx_class != TX_CLASS_2D) {
-      let mut raster = Aligned::new([0u8; MAX_CODED_TX_SQUARE]);
-      if simd::nz_map_contexts_raster(
-        levels,
-        last,
-        tx_size,
-        tx_class,
-        &mut raster.data,
-        cpu,
-      ) {
-        for (coeff, &pos) in coeffs[..last].iter_mut().zip(&scan[..last]) {
-          coeff.write(raster.data[usize::from(pos)] as i8);
-        }
-        coeffs[last].write(Self::get_nz_map_ctx(
-          levels,
-          usize::from(scan[last]),
-          bhl,
-          area,
-          last,
-          true,
-          tx_size,
-          tx_class,
-        ) as i8);
-        // SAFETY: every element has been initialized
-        return unsafe { slice_assume_init_mut(coeffs) };
-      }
-    }
-
-    for (i, (coeff, pos)) in
-      coeffs.iter_mut().zip(scan.iter().copied()).enumerate()
+  /// Writes the contexts of the coefficients of `scan` but the last to their
+  /// raster positions in `contexts`, which holds the coded block. Other
+  /// positions may be written with values that are not contexts.
+  pub(crate) fn nz_map_contexts_raster(
+    levels: &[u8], scan: &[u16], tx_size: TxSize, tx_class: TxClass,
+    contexts: &mut [u8], cpu: CpuFeatureLevel,
+  ) {
+    let last = scan.len().saturating_sub(1);
+    // One or two 2D contexts are cheaper in scalar.
+    if (last > 1 || (last == 1 && tx_class != TX_CLASS_2D))
+      && simd::nz_map_contexts_raster(
+        levels, last, tx_size, tx_class, contexts, cpu,
+      )
     {
-      coeff.write(Self::get_nz_map_ctx(
-        levels,
-        pos as usize,
-        bhl,
-        area,
-        i,
-        i == usize::from(eob) - 1,
-        tx_size,
-        tx_class,
-      ) as i8);
+      return;
     }
-    // SAFETY: every element has been initialized
-    unsafe { slice_assume_init_mut(coeffs) }
+    let bhl = Self::get_txb_bhl(tx_size);
+    for &pos in &scan[..last] {
+      let pos = usize::from(pos);
+      contexts[pos] =
+        Self::get_nz_map_ctx(levels, pos, bhl, 0, 0, false, tx_size, tx_class)
+          as u8;
+    }
   }
 
+  /// The context of what a level is over the base levels, for the coefficient
+  /// at `coeff_idx` in raster order.
+  #[inline]
   pub fn get_br_ctx(
-    levels: &[u8],
-    coeff_idx: usize, // raster order
-    bhl: usize,
-    tx_class: TxClass,
+    levels: &[u8], coeff_idx: usize, bhl: usize, tx_class: TxClass,
   ) -> usize {
+    BrContexts::new(bhl, tx_class).get(levels, coeff_idx)
+  }
+}
+
+/// `ContextWriter::get_br_ctx` for the coefficients of one block
+#[derive(Clone, Copy)]
+pub(crate) struct BrContexts {
+  bhl: usize,
+  stride: usize,
+  /// How far on the third neighbour is, after those one row and one column on
+  third: usize,
+  /// How many rows and columns are near DC
+  near: (usize, usize),
+}
+
+impl BrContexts {
+  #[inline]
+  pub(crate) const fn new(bhl: usize, tx_class: TxClass) -> Self {
+    let stride = (1 << bhl) + TX_PAD_HOR;
+    let (third, near) = match tx_class {
+      TX_CLASS_2D => (stride + 1, (2, 2)),
+      TX_CLASS_HORIZ => (stride << 1, (usize::MAX, 1)),
+      TX_CLASS_VERT => (2, (1, usize::MAX)),
+    };
+    BrContexts { bhl, stride, third, near }
+  }
+
+  #[inline(always)]
+  pub(crate) fn get(&self, levels: &[u8], coeff_idx: usize) -> usize {
     // Coefficients and levels are transposed from how they work in the spec
-    let col: usize = coeff_idx >> bhl;
-    let row: usize = coeff_idx - (col << bhl);
-    let stride: usize = (1 << bhl) + TX_PAD_HOR;
-    let pos: usize = col * stride + row;
-    let mut mag: usize = (levels[pos + 1] + levels[pos + stride]) as usize;
-
-    match tx_class {
-      TX_CLASS_2D => {
-        mag += levels[pos + stride + 1] as usize;
-        mag = cmp::min((mag + 1) >> 1, 6);
-        if coeff_idx == 0 {
-          return mag;
-        }
-        if (row < 2) && (col < 2) {
-          return mag + 7;
-        }
-      }
-      TX_CLASS_HORIZ => {
-        mag += levels[pos + (stride << 1)] as usize;
-        mag = cmp::min((mag + 1) >> 1, 6);
-        if coeff_idx == 0 {
-          return mag;
-        }
-        if col == 0 {
-          return mag + 7;
-        }
-      }
-      TX_CLASS_VERT => {
-        mag += levels[pos + 2] as usize;
-        mag = cmp::min((mag + 1) >> 1, 6);
-        if coeff_idx == 0 {
-          return mag;
-        }
-        if row == 0 {
-          return mag + 7;
-        }
-      }
-    }
-
-    mag + 14
+    let col = coeff_idx >> self.bhl;
+    let row = coeff_idx - (col << self.bhl);
+    let pos = col * self.stride + row;
+    let mag = usize::from(levels[pos + 1])
+      + usize::from(levels[pos + self.stride])
+      + usize::from(levels[pos + self.third]);
+    let near = (row < self.near.0) & (col < self.near.1);
+    let first = if near { 7 } else { 14 };
+    ((mag + 1) >> 1).min(6) + if coeff_idx == 0 { 0 } else { first }
   }
 }
 
@@ -1053,14 +1018,18 @@ mod coef_kernel_tests {
             .collect();
           let first = if tx_class == TX_CLASS_2D { 2 } else { 1 };
           for last in first..area {
-            let mut raster = [0xeeu8; MAX_CODED_TX_SQUARE];
+            let mut raster = [0xeeu8; MAX_CODED_TX_SQUARE + 64];
             let ran = simd::nz_map_contexts_raster(
               levels,
               last,
               tx_size,
               tx_class,
-              &mut raster,
+              &mut raster[..area],
               cpu,
+            );
+            assert!(
+              raster[area..].iter().all(|&c| c == 0xee),
+              "{tx_size:?} {tx_type:?} last={last}: written past the block"
             );
             assert_eq!(ran, expect_ctx_kernel(cpu), "{tx_size:?}");
             if !ran {

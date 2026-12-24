@@ -15,6 +15,8 @@ cargo xtask ci <check>...
                decoder, with the assembly of this machine
   test-scalar  the same tests with the encoder and the decoder kept to their
                portable code
+  test-levels  the tests of the crate, the encoder and the decoder once for
+               each CPU level with assembly that this machine has, held to it
   tools        tests of the benchmark and the reference encoder, and of the
                reference decoder with its assembly
   fuzz         builds the fuzz targets, for which cargo-fuzz has to be
@@ -107,8 +109,9 @@ const TEST: &[Step] = &[
     ]),
 ];
 
-// The encoder chooses its code when it runs. The decoder has no such switch,
-// so its portable code is what a build without the `asm` feature has.
+// The encoder can be held to portable code when it runs. Some of the decoder's
+// functions are chosen when it is compiled, so its portable code is what a
+// build without the `asm` feature has.
 const TEST_SCALAR: &[Step] = &[
     Step {
         variable: Some(("RAV1E_CPU_TARGET", "rust")),
@@ -136,6 +139,25 @@ const TEST_SCALAR: &[Step] = &[
         "bitdepth_8,bitdepth_16",
         "--no-fail-fast",
     ]),
+];
+
+/// The variables that hold the encoder and the decoder to a CPU level. The
+/// decoder reads its own only with the `cpu-target` feature.
+const LEVEL_VARIABLES: [&str; 2] = ["RAV1E_CPU_TARGET", "RAV1D_CPU_TARGET"];
+
+const TEST_AT_LEVEL: &[&str] = &[
+    "nextest",
+    "run",
+    "--locked",
+    "-p",
+    "dav1fe",
+    "-p",
+    "rav1e",
+    "-p",
+    "rav1d",
+    "--features",
+    "rav1d/cpu-target",
+    "--no-fail-fast",
 ];
 
 const TOOLS: &[Step] = &[step(&[
@@ -175,6 +197,7 @@ pub fn ci(args: impl Iterator<Item = String>) -> ExitCode {
             "docs" => all(DOCS),
             "test" => all(TEST),
             "test-scalar" => all(TEST_SCALAR),
+            "test-levels" => test_levels(),
             "tools" => all(TOOLS),
             "fuzz" => fuzz(),
             other => {
@@ -208,6 +231,72 @@ fn all(steps: &[Step]) -> bool {
         passed &= run(&mut command, step.args);
     }
     passed
+}
+
+/// The CPU levels with assembly, from the oldest to the newest, and whether
+/// this CPU has each.
+fn cpu_levels() -> Vec<(&'static str, bool)> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::is_x86_feature_detected as has;
+        let avx512 = has!("avx512f")
+            && has!("avx512cd")
+            && has!("avx512bw")
+            && has!("avx512dq")
+            && has!("avx512vl");
+        let avx512icl = avx512
+            && has!("avx512vnni")
+            && has!("avx512ifma")
+            && has!("avx512vbmi")
+            && has!("avx512vbmi2")
+            && has!("avx512vpopcntdq")
+            && has!("avx512bitalg")
+            && has!("gfni")
+            && has!("vaes")
+            && has!("vpclmulqdq");
+        vec![
+            ("sse2", true),
+            ("ssse3", has!("ssse3")),
+            ("sse4_1", has!("sse4.1")),
+            ("avx2", has!("avx2")),
+            ("avx512", avx512),
+            ("avx512icl", avx512icl),
+        ]
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        vec![("neon", true)]
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        Vec::new()
+    }
+}
+
+/// Runs the tests once for each level, and says at the end which ones ran.
+fn test_levels() -> bool {
+    let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let mut results = Vec::new();
+    for (level, present) in cpu_levels() {
+        if !present {
+            results.push(format!("{level}: not run, this CPU has none"));
+            continue;
+        }
+        let mut command = Command::new(&cargo);
+        command.args(TEST_AT_LEVEL);
+        for name in LEVEL_VARIABLES {
+            println!("ci: {name}='{level}'");
+            command.env(name, level);
+        }
+        let result = if run(&mut command, TEST_AT_LEVEL) {
+            "passed"
+        } else {
+            "failed"
+        };
+        results.push(format!("{level}: {result}"));
+    }
+    println!("ci: test-levels: {}", results.join("; "));
+    !results.iter().any(|result| result.ends_with("failed"))
 }
 
 /// Builds the fuzz targets with the compiler `fuzz/rust-toolchain.toml` pins.

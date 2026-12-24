@@ -2,9 +2,13 @@
 //! AV1 decoder works, a few rows at a time, so that the planes are never
 //! there in full.
 
-use std::ops::Range;
+use std::{
+    ops::Range,
+    sync::{Mutex, MutexGuard, PoisonError},
+    thread,
+};
 
-use rav1d::Rows;
+use rav1d::{Rav1dError, RowDecoder, Rows, Scratch};
 
 use super::{
     AlphaOutput, CodedRows, Layer, Picture, adjustment, av1_failed, bands, check, check_planes,
@@ -33,6 +37,7 @@ pub struct Still<'a> {
     cicp: Cicp,
     matrix: Matrix,
     view: View,
+    threads: u16,
 }
 
 /// Reads the container of an AVIF still, without decoding the picture.
@@ -79,10 +84,34 @@ pub fn read(bytes: &[u8], max_pixels: u64) -> Result<Still<'_>, DecodeError> {
         cicp,
         matrix,
         view,
+        threads: 1,
     })
 }
 
 impl Still<'_> {
+    /// Decodes on up to `threads` threads, the caller's included, from 1, which
+    /// is the default and what 0 means too, to 256. The others are started for
+    /// each call that decodes and end with it.
+    ///
+    /// The pixels are the same for any number. The tiles of a picture are
+    /// decoded at the same time, and two more threads than there are tiles
+    /// find work in the filters and the conversion. The stills of a grid are
+    /// decoded at the same time too. Alpha comes after the colour.
+    ///
+    /// The second thread takes more memory, for the rows of about two rows of
+    /// tiles, and each one after it very little. On pictures of 2000x3000
+    /// and 3840x2160 with 4:4:4 colour and 8 bits, the second took 6 and 9 MB
+    /// when they had several tiles and 3 and 5 MB when they had one. All
+    /// threads from the third to the eighth took half a megabyte together.
+    /// One thread takes 30 and 40 MB for them, the RGBA pixels included.
+    /// Each thread that decodes a still of a grid took less than a megabyte with
+    /// stills of 512x512, 4:4:4 and 10 bits.
+    #[must_use]
+    pub fn with_threads(mut self, threads: u16) -> Self {
+        self.threads = threads;
+        self
+    }
+
     /// The width in pixels, after the file's crop and rotation.
     pub fn width(&self) -> u32 {
         self.view.width as u32
@@ -148,8 +177,7 @@ impl Still<'_> {
     }
 
     /// Decodes the picture and keeps its planes, to convert it more than once
-    /// or to read the samples as they are stored. The caller's thread does the
-    /// work.
+    /// or to read the samples as they are stored.
     ///
     /// # Errors
     ///
@@ -161,12 +189,12 @@ impl Still<'_> {
             icc: owned(self.icc_profile()),
             exif: owned(self.exif()),
             xmp: owned(self.xmp()),
-            color: Layer::decode(self.file.color, self.color)?,
+            color: Layer::decode(self.file.color, self.color, self.threads)?,
             alpha: self
                 .file
                 .alpha
                 .zip(self.alpha)
-                .map(|(image, header)| Layer::decode(image, header))
+                .map(|(image, header)| Layer::decode(image, header, self.threads))
                 .transpose()?,
             alpha_premultiplied: self.file.premultiplied,
             cicp: self.cicp,
@@ -177,8 +205,7 @@ impl Still<'_> {
     }
 
     /// Decodes the picture into `out` as RGBA8, [`Self::rgba_len`] bytes, the
-    /// same as [`Picture::write_rgba`] writes. The caller's thread does the
-    /// work.
+    /// same as [`Picture::write_rgba`] writes.
     ///
     /// # Errors
     ///
@@ -190,7 +217,7 @@ impl Still<'_> {
 
     /// Decodes the picture into `out` as RGBA of 16-bit samples in native byte
     /// order, [`Self::rgba_len`] of them, the same as
-    /// [`Picture::write_rgba16`] writes. The caller's thread does the work.
+    /// [`Picture::write_rgba16`] writes.
     ///
     /// # Errors
     ///
@@ -202,7 +229,7 @@ impl Still<'_> {
 
     /// Decodes the picture and hands `take` its samples as the file stores
     /// them, a few rows of every plane at a time, so that the planes need not
-    /// be there in full. The caller's thread does the work.
+    /// be there in full. `take` is called on the caller's thread.
     ///
     /// The rows of the colour come first, from the top down and each once,
     /// then those of the alpha in the same way when there is any
@@ -213,11 +240,12 @@ impl Still<'_> {
     ///
     /// How many rows come at a time is up to the decoder and may change from
     /// one call to the next. It is mostly one superblock row, 64 or 128 rows
-    /// of luma. A picture coded with intra block copy, super-resolution or film
-    /// grain is decoded in full first, as one decoded on several threads would
-    /// be (this crate uses one), and its rows then come in one call. Of a grid
-    /// with tiles side by side, one row of tiles is held at a time. `take`
-    /// need not tell these apart.
+    /// of luma. A picture coded with intra block copy is
+    /// decoded in full first, and its rows then come at once. Of a grid
+    /// with tiles side by side, the tiles of a row are decoded in turns, a
+    /// few rows of each, or if that takes no less memory one after the other,
+    /// and then a row of them is held at a time. `take` need not tell these
+    /// apart.
     ///
     /// ```
     /// use dav1fe::{Channel, DecodeError, EncodeOptions, Samples, Stop, encode_rgba8, read};
@@ -255,9 +283,21 @@ impl Still<'_> {
         mut take: impl FnMut(&CodedRows<'_>) -> Result<(), Stop>,
     ) -> Result<(), DecodeError> {
         let format = Format::color(&self.color, self.cicp.full_range);
-        bands::hand_out(&self.file.color, &self.color, format, &mut take)?;
+        bands::hand_out(
+            &self.file.color,
+            &self.color,
+            format,
+            self.threads,
+            &mut take,
+        )?;
         if let (Some(image), Some(header)) = (&self.file.alpha, &self.alpha) {
-            bands::hand_out(image, header, Format::alpha(header), &mut take)?;
+            bands::hand_out(
+                image,
+                header,
+                Format::alpha(header),
+                self.threads,
+                &mut take,
+            )?;
         }
         Ok(())
     }
@@ -272,22 +312,30 @@ impl Still<'_> {
         let image = &self.file.color;
         let mut canvas = Canvas::new(self.view, image.width as usize, out);
         let conversion = Conversion::of(self.color.bit_depth, self.cicp.full_range, self.matrix);
-        each_row(image, &self.color, |planes, y, at| {
-            canvas.replace(at, |row| T::convert_row(planes, &conversion, y, row));
-        })?;
+        let color = Writer {
+            image,
+            header: &self.color,
+            load: false,
+            convert: &|planes, y, row| T::convert_row(planes, &conversion, y, row),
+        };
+        color.write(self.threads, &mut canvas)?;
         // The colour is all there, so the alpha can be multiplied in as it
         // comes.
         if let (Some(image), Some(header)) = (&self.file.alpha, &self.alpha) {
             let scale = AlphaScale::new(header.bit_depth, header.cicp.full_range);
             let adjust = adjustment(self.file.premultiplied, output);
-            each_row(image, header, |planes, y, at| {
-                canvas.change(at, |row| {
+            let alpha = Writer {
+                image,
+                header,
+                load: true,
+                convert: &|planes, y, row| {
                     planes.alpha_row(&scale, y, row);
                     if let Some(adjust) = adjust {
                         adjust(row);
                     }
-                });
-            })?;
+                },
+            };
+            alpha.write(self.threads, &mut canvas)?;
         }
         Ok(())
     }
@@ -313,59 +361,264 @@ struct Span {
     len: usize,
 }
 
-/// Decodes the stills of `image` one after the other. Calls `convert` with
-/// each of their rows, as planes and a row in those, for each place in the
-/// picture that shows it.
-fn each_row(
-    image: &Image<'_>,
-    header: &SequenceHeader,
-    mut convert: impl FnMut(&Planes<'_>, usize, Span),
-) -> Result<(), DecodeError> {
-    let (width, height) = (image.width as usize, image.height as usize);
-    let columns = image.columns as usize;
-    // The cells, sorted by the still they show.
-    let mut cells: Vec<usize> = (0..image.cells.len()).collect();
-    cells.sort_by_key(|&cell| image.cells[cell]);
-    let mut cells = cells.as_slice();
-    for (index, still) in image.coded.iter().enumerate() {
-        let (tile_width, tile_height) = (still.width as usize, still.height as usize);
-        let count = cells.partition_point(|&cell| image.cells[cell] == index);
-        let (showing, others) = cells.split_at(count);
-        cells = others;
-        stream(still, |rows| {
-            let planes = Planes::of_rows(rows)?;
-            check_planes(&planes, rows.bit_depth(), header)?;
-            let first = rows.rows().start as usize;
-            for y in rows.rows() {
-                let y = y as usize;
-                for &cell in showing {
-                    let at = Span {
-                        x: cell % columns * tile_width,
-                        y: cell / columns * tile_height + y,
-                        len: tile_width,
-                    };
-                    // The picture is cut from the grid.
-                    if at.x < width && at.y < height {
-                        let len = at.len.min(width - at.x);
-                        convert(&planes, y - first, Span { len, ..at });
+/// How the colour or the alpha of a picture gets to the caller's buffer.
+struct Writer<'a, T> {
+    image: &'a Image<'a>,
+    header: &'a SequenceHeader,
+    /// Whether `convert` needs the pixels that are there.
+    load: bool,
+    /// Works on some pixels of a row, given planes and a row in those.
+    convert: &'a (dyn Fn(&Planes<'_>, usize, &mut [T]) + Sync),
+}
+
+/// A still, and the cells of the grid that show it.
+struct Shown<'a, 'o, T> {
+    still: &'a CodedImage<'a>,
+    cells: &'a [usize],
+    /// For each of `cells` the pixels it shows, row by row. Empty when the
+    /// canvas has to find the place of each pixel.
+    places: Vec<Vec<&'o mut [T]>>,
+}
+
+impl<T: Output> Writer<'_, T> {
+    /// Decodes the stills and converts their rows onto `canvas`.
+    fn write(&self, threads: u16, canvas: &mut Canvas<'_, T>) -> Result<(), DecodeError> {
+        // The cells, sorted by the still they show.
+        let mut sorted: Vec<usize> = (0..self.image.cells.len()).collect();
+        sorted.sort_by_key(|&cell| self.image.cells[cell]);
+        let mut rest = sorted.as_slice();
+        let mut stills = self.image.coded.iter().enumerate().map(|(index, still)| {
+            let count = rest.partition_point(|&cell| self.image.cells[cell] == index);
+            let (cells, others) = rest.split_at(count);
+            rest = others;
+            (still, cells)
+        });
+        let at_once = self.stills_at_once(threads);
+        if at_once > 1 {
+            return self.write_at_once(at_once, &mut stills, canvas);
+        }
+        let mut streams = Streams::new(self.image, threads);
+        for (still, cells) in stills {
+            streams.decode(still, |rows| self.put(rows, cells, canvas))?;
+        }
+        Ok(())
+    }
+
+    /// How many stills are to be decoded at the same time, each by a thread.
+    fn stills_at_once(&self, threads: u16) -> usize {
+        /// The rows of narrower ones are not worth a list of their own.
+        const NARROWEST: u32 = 64;
+        let threads = threads.clamp(1, 256).into();
+        let stills = &self.image.coded;
+        let at_once = stills.len().min(threads);
+        let Some(first) = stills.first().filter(|still| still.width >= NARROWEST) else {
+            return 1;
+        };
+        if at_once == threads {
+            return threads;
+        }
+        // More threads may find work in the tiles of one still. What is wrong
+        // with it shows when it is decoded.
+        let tiles = first.data.joined().and_then(|data| {
+            let decoder = RowDecoder::new(&data, &settings_for(first, 1)?).map_err(av1_failed)?;
+            Ok(decoder.n_tiles())
+        });
+        if tiles.is_ok_and(|tiles| tiles <= stills.len()) {
+            at_once
+        } else {
+            1
+        }
+    }
+
+    /// Has `threads` threads decode a still each until none is left.
+    fn write_at_once<'i>(
+        &self,
+        threads: usize,
+        stills: &mut dyn Iterator<Item = (&'i CodedImage<'i>, &'i [usize])>,
+        canvas: &mut Canvas<'_, T>,
+    ) -> Result<(), DecodeError> {
+        fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
+            of.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+        // Where the picture is not turned or cut each still gets its places in
+        // the caller's buffer, else they share the canvas.
+        let (mut places, mut shared) = (Vec::new(), None);
+        if canvas.scratch.is_empty() {
+            places = self.places(canvas.out);
+        } else {
+            shared = Some(Mutex::new(canvas));
+        }
+        let mut of = |&cell: &usize| places.get_mut(cell).map(std::mem::take);
+        let stills: Vec<Shown<'_, '_, T>> = stills
+            .map(|(still, cells)| Shown {
+                still,
+                cells,
+                places: cells.iter().filter_map(&mut of).collect(),
+            })
+            .collect();
+        let stills = Mutex::new(stills.into_iter().enumerate());
+        // The first still that is wrong, and what is.
+        let failed: Mutex<Option<(usize, DecodeError)>> = Mutex::new(None);
+        let work = || {
+            let mut streams = Streams::new(self.image, 1);
+            // Those before one that is wrong are taken already, and one of
+            // them may be wrong too.
+            while lock(&failed).is_none()
+                && let Some((index, mut shown)) = { lock(&stills).next() }
+            {
+                let result = streams.decode(shown.still, |rows| match &shared {
+                    Some(canvas) => self.put(rows, shown.cells, &mut lock(canvas)),
+                    None => self.put_in_places(rows, &mut shown.places),
+                });
+                if let Err(error) = result {
+                    let mut failed = lock(&failed);
+                    if failed.as_ref().is_none_or(|&(first, _)| index < first) {
+                        *failed = Some((index, error));
                     }
                 }
             }
-            Ok(())
-        })?;
+        };
+        thread::scope(|scope| {
+            for _ in 1..threads {
+                // Without the thread to help, the others do all of it.
+                if thread::Builder::new().spawn_scoped(scope, work).is_err() {
+                    break;
+                }
+            }
+            work();
+        });
+        match failed.into_inner().unwrap_or_else(PoisonError::into_inner) {
+            Some((_, error)) => Err(error),
+            None => Ok(()),
+        }
     }
-    Ok(())
+
+    /// Splits `out`, which is laid out like the picture, into the rows of each
+    /// cell of the grid.
+    fn places<'o>(&self, out: &'o mut [T]) -> Vec<Vec<&'o mut [T]>> {
+        let mut places: Vec<Vec<_>> = self.image.cells.iter().map(|_| Vec::new()).collect();
+        let Some(still) = self.image.coded.first() else {
+            return places;
+        };
+        let (tile_width, tile_height) = (still.width as usize, still.height as usize);
+        let (width, height) = (self.image.width as usize, self.image.height as usize);
+        for (y, row) in out.chunks_mut(width * 4).enumerate() {
+            let left = y / tile_height * self.image.columns as usize;
+            for (column, part) in row.chunks_mut(tile_width * 4).enumerate() {
+                if let Some(rows) = places.get_mut(left + column) {
+                    if rows.is_empty() {
+                        rows.reserve_exact(tile_height.min(height - y));
+                    }
+                    rows.push(part);
+                }
+            }
+        }
+        places
+    }
+
+    /// Converts `rows` of a still to each of its `places`.
+    fn put_in_places(
+        &self,
+        rows: &Rows<'_>,
+        places: &mut [Vec<&mut [T]>],
+    ) -> Result<(), DecodeError> {
+        let planes = Planes::of_rows(rows)?;
+        check_planes(&planes, rows.bit_depth(), self.header)?;
+        for (index, y) in rows.rows().enumerate() {
+            for place in &mut *places {
+                // The picture is cut from the grid.
+                if let Some(row) = place.get_mut(y as usize) {
+                    (self.convert)(&planes, index, row);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Converts `rows` of a still to each of the `cells` that show it.
+    fn put(
+        &self,
+        rows: &Rows<'_>,
+        cells: &[usize],
+        canvas: &mut Canvas<'_, T>,
+    ) -> Result<(), DecodeError> {
+        let (width, height) = (self.image.width as usize, self.image.height as usize);
+        let columns = self.image.columns as usize;
+        let (tile_width, tile_height) = (rows.width() as usize, rows.height() as usize);
+        let planes = Planes::of_rows(rows)?;
+        check_planes(&planes, rows.bit_depth(), self.header)?;
+        for (index, y) in rows.rows().enumerate() {
+            for &cell in cells {
+                let at = Span {
+                    x: cell % columns * tile_width,
+                    y: cell / columns * tile_height + y as usize,
+                    len: tile_width,
+                };
+                // The picture is cut from the grid.
+                if at.x < width && at.y < height {
+                    let len = at.len.min(width - at.x);
+                    canvas.with(Span { len, ..at }, self.load, |row| {
+                        (self.convert)(&planes, index, row);
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
-/// Decodes one still and calls `give` with its rows from the top down, until
-/// that fails.
-pub(super) fn stream(
+/// Decodes the stills of an image one after the other.
+pub(super) struct Streams {
+    threads: u16,
+    /// There is more than one still.
+    many: bool,
+    /// What one thread needs for a still, kept for the next one.
+    scratch: Option<Scratch>,
+}
+
+impl Streams {
+    pub(super) fn new(image: &Image<'_>, threads: u16) -> Self {
+        Self {
+            threads,
+            many: image.coded.len() > 1,
+            scratch: None,
+        }
+    }
+
+    /// Decodes one still and calls `give` with its rows from the top down,
+    /// until that fails.
+    pub(super) fn decode(
+        &mut self,
+        still: &CodedImage<'_>,
+        mut give: impl FnMut(&Rows<'_>) -> Result<(), DecodeError>,
+    ) -> Result<(), DecodeError> {
+        let data = still.data.joined()?;
+        let settings = settings_for(still, self.threads)?;
+        if self.threads > 1 || !self.many {
+            return rows_of(still, &mut give, |sink| {
+                rav1d::decode_rows(&data, &settings, sink)
+            });
+        }
+        let scratch = match &mut self.scratch {
+            Some(scratch) => scratch,
+            None => self.scratch.insert(Scratch::new().map_err(av1_failed)?),
+        };
+        let mut decoder = RowDecoder::new(&data, &settings).map_err(av1_failed)?;
+        rows_of(still, &mut give, |sink| {
+            while decoder.step(scratch, sink)? {}
+            Ok(())
+        })
+    }
+}
+
+/// Has `decode` give rows of `still` to `give`, until that fails.
+pub(super) fn rows_of<T>(
     still: &CodedImage<'_>,
-    mut give: impl FnMut(&Rows<'_>) -> Result<(), DecodeError>,
-) -> Result<(), DecodeError> {
-    let data = still.data.joined()?;
+    give: &mut dyn FnMut(&Rows<'_>) -> Result<(), DecodeError>,
+    decode: impl FnOnce(&mut dyn FnMut(&Rows<'_>) -> bool) -> Result<T, Rav1dError>,
+) -> Result<T, DecodeError> {
     let mut refused = None;
-    let result = rav1d::decode_rows(&data, &settings_for(still)?, &mut |rows| {
+    let result = decode(&mut |rows| {
         refused = if (rows.width(), rows.height()) == (still.width, still.height) {
             give(rows).err()
         } else {
@@ -398,16 +651,8 @@ impl<'a, T: Output> Canvas<'a, T> {
         Self { view, out, scratch }
     }
 
-    /// Has `write` set every sample of the pixels at `at`.
-    fn replace(&mut self, at: Span, write: impl FnOnce(&mut [T])) {
-        self.with(at, false, write);
-    }
-
-    /// Has `change` work on the pixels at `at`.
-    fn change(&mut self, at: Span, change: impl FnOnce(&mut [T])) {
-        self.with(at, true, change);
-    }
-
+    /// Has `write` work on the pixels at `at`, which has to set every sample
+    /// unless they are to `load`.
     fn with(&mut self, at: Span, load: bool, write: impl FnOnce(&mut [T])) {
         if self.scratch.is_empty() {
             let start = (at.y * self.view.width + at.x) * 4;

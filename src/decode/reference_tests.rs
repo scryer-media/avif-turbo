@@ -8,7 +8,7 @@ use super::*;
 use crate::{
     EncodeOptions,
     av1::SequenceHeader,
-    container::{Coded, DIMG, GRID},
+    container::{DIMG, GRID},
     encode_rgba8,
     plane::Samples,
     testing::{Item, Still, TestFile, grid, ispe},
@@ -208,6 +208,9 @@ streams! {
     lossless_420_12 "lossless-420-12",
     lossless_422_12 "lossless-422-12",
     lossless_444_12 "lossless-444-12",
+    lossless_400_8 "lossless-400-8",
+    lossless_420_10 "lossless-420-10",
+    lossless_422_10 "lossless-422-10",
     lossless_rgb_8 "lossless-rgb-8",
     lossless_page_444_8 "lossless-page-444-8",
     palette_400_8 "palette-400-8",
@@ -224,6 +227,14 @@ streams! {
     block_copy_420_12 "block-copy-420-12",
     block_copy_422_12 "block-copy-422-12",
     block_copy_444_12 "block-copy-444-12",
+    block_copy_400_8 "block-copy-400-8",
+    block_copy_444_10 "block-copy-444-10",
+    block_copy_odd_420_8 "block-copy-odd-420-8",
+    block_copy_odd_420_10 "block-copy-odd-420-10",
+    block_copy_odd_420_12 "block-copy-odd-420-12",
+    block_copy_odd_422_8 "block-copy-odd-422-8",
+    block_copy_odd_422_10 "block-copy-odd-422-10",
+    block_copy_odd_422_12 "block-copy-odd-422-12",
     filter_intra_420_8 "filter-intra-420-8",
     filter_intra_444_10 "filter-intra-444-10",
     chroma_from_luma_420_8 "chroma-from-luma-420-8",
@@ -235,6 +246,13 @@ streams! {
     superres_420_8 "superres-420-8",
     superres_444_10 "superres-444-10",
     superres_400_8 "superres-400-8",
+    superres_422_8 "superres-422-8",
+    superres_444_8 "superres-444-8",
+    superres_422_10 "superres-422-10",
+    superres_400_12 "superres-400-12",
+    superres_420_12 "superres-420-12",
+    superres_422_12 "superres-422-12",
+    superres_444_12 "superres-444-12",
     restoration_420_8 "restoration-420-8",
     restoration_420_10 "restoration-420-10",
     restoration_444_8 "restoration-444-8",
@@ -242,8 +260,24 @@ streams! {
     restoration_420_12 "restoration-420-12",
     restoration_422_12 "restoration-422-12",
     restoration_444_12 "restoration-444-12",
+    restoration_400_10 "restoration-400-10",
+    restoration_64_400_8 "restoration-64-400-8",
+    restoration_64_422_8 "restoration-64-422-8",
+    restoration_64_444_8 "restoration-64-444-8",
+    restoration_64_422_10 "restoration-64-422-10",
+    restoration_64_444_10 "restoration-64-444-10",
+    restoration_64_400_12 "restoration-64-400-12",
+    restoration_64_420_12 "restoration-64-420-12",
+    restoration_64_422_12 "restoration-64-422-12",
+    restoration_5x5_400_8 "restoration-5x5-400-8",
+    restoration_5x5_422_8 "restoration-5x5-422-8",
+    restoration_5x5_444_8 "restoration-5x5-444-8",
+    restoration_3x3_422_12 "restoration-3x3-422-12",
     cdef_420_8 "cdef-420-8",
     cdef_422_10 "cdef-422-10",
+    cdef_422_8 "cdef-422-8",
+    cdef_400_10 "cdef-400-10",
+    cdef_400_12 "cdef-400-12",
     grain_400_10 "grain-400-10",
     grain_420_8 "grain-420-8",
     grain_420_10 "grain-420-10",
@@ -253,12 +287,26 @@ streams! {
     grain_420_12 "grain-420-12",
     grain_422_12 "grain-422-12",
     grain_444_12 "grain-444-12",
+    grain_422_10 "grain-422-10",
+    grain_444_10 "grain-444-10",
+    grain_from_luma_422_8 "grain-from-luma-422-8",
+    grain_from_luma_444_8 "grain-from-luma-444-8",
+    grain_from_luma_422_10 "grain-from-luma-422-10",
+    grain_from_luma_444_10 "grain-from-luma-444-10",
+    grain_from_luma_420_12 "grain-from-luma-420-12",
+    grain_from_luma_422_12 "grain-from-luma-422-12",
+    grain_from_luma_444_12 "grain-from-luma-444-12",
     delta_q_420_8 "delta-q-420-8",
     delta_q_444_10 "delta-q-444-10",
     segments_420_8 "segments-420-8",
     segments_444_10 "segments-444-10",
     matrices_420_8 "matrices-420-8",
     matrices_444_10 "matrices-444-10",
+    matrices_422_8 "matrices-422-8",
+    matrices_444_8 "matrices-444-8",
+    matrices_422_10 "matrices-422-10",
+    matrices_420_12 "matrices-420-12",
+    matrices_422_12 "matrices-422-12",
     superblock_128_420_10 "superblock-128-420-10",
     superblock_128_444_8 "superblock-128-444-8",
     tiles_420_8 "tiles-420-8",
@@ -275,17 +323,19 @@ fn streams_dir() -> std::path::PathBuf {
 /// description of its sequence header.
 fn written(av1: &[u8], width: u32, height: u32, case: &str) -> Vec<u8> {
     let header = SequenceHeader::find(av1).expect(case);
-    let color = Coded { data: av1, header };
-    let file = container::write(&container::Still {
-        width,
-        height,
-        color,
-        alpha: None,
-        cicp: Some(header.cicp),
-        icc: None,
-        exif: None,
-        xmp: None,
-    })
+    let file = container::write(
+        &container::Still {
+            width,
+            height,
+            color: header,
+            alpha: None,
+            cicp: Some(header.cicp),
+            icc: None,
+            exif: None,
+            xmp: None,
+        },
+        av1.to_vec(),
+    )
     .expect(case);
     let read = container::read(&file).expect(case);
     let channels = if header.monochrome { 1 } else { 3 };
@@ -330,6 +380,25 @@ fn decode_stream(name: &str) -> Vec<u8> {
         .write_rgba(&mut pixels, AlphaOutput::Straight)
         .expect(name);
     pixels
+}
+
+/// The stills that `rav1d`'s tests decode on several threads.
+#[test]
+fn stills_of_all_sizes_decode_to_the_samples_dav1d_gives() {
+    let file = streams_dir().with_file_name("sizes.obus");
+    let file = std::fs::read(file).unwrap();
+    let mut rest = &file[..];
+    let mut count = 0;
+    while let Some((len, more)) = rest.split_first_chunk() {
+        let (av1, more) = more.split_at(u32::from_le_bytes(*len) as usize);
+        let case = format!("still {count}");
+        let expected = dav1d_oracle::decode(av1, &Options::default()).expect(&case);
+        let (width, height) = (expected.width() as u32, expected.height() as u32);
+        decode_like_dav1d(&written(av1, width, height, &case), &case);
+        count += 1;
+        rest = more;
+    }
+    assert_eq!(count, 256);
 }
 
 #[test]

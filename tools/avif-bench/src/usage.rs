@@ -25,6 +25,41 @@ fn rusage() -> Option<libc::rusage> {
     (status == 0).then(|| unsafe { usage.assume_init() })
 }
 
+/// What the processor counted for all threads of this process.
+#[derive(Clone, Copy, Debug)]
+pub struct Counters {
+    /// Instructions retired. The least disturbed by what else runs.
+    pub instructions: u64,
+    pub cycles: u64,
+}
+
+/// The counts so far.
+#[cfg(target_vendor = "apple")]
+pub fn counters() -> Option<Counters> {
+    let mut info = std::mem::MaybeUninit::<libc::rusage_info_v4>::zeroed();
+    // SAFETY: the buffer is a `struct rusage_info_v4`, which is what the
+    // flavor asks for, and asking a process about itself is always allowed.
+    let status = unsafe {
+        libc::proc_pid_rusage(
+            libc::getpid(),
+            libc::RUSAGE_INFO_V4,
+            info.as_mut_ptr().cast(),
+        )
+    };
+    // SAFETY: the structure is numbers only, so zeroes are a valid one.
+    let info = (status == 0).then(|| unsafe { info.assume_init() })?;
+    // A processor that is not counted, as in a virtual machine, gives zeroes.
+    (info.ri_instructions > 0).then_some(Counters {
+        instructions: info.ri_instructions,
+        cycles: info.ri_cycles,
+    })
+}
+
+#[cfg(not(target_vendor = "apple"))]
+pub fn counters() -> Option<Counters> {
+    None
+}
+
 /// The most memory resident at once so far, in bytes.
 #[cfg(target_vendor = "apple")]
 pub fn peak_memory() -> Option<u64> {

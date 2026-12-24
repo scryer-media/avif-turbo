@@ -1,6 +1,6 @@
-use std::cmp;
 use std::ffi::c_int;
 use std::sync::RwLock;
+use std::{array, cmp};
 
 use zerocopy::FromBytes;
 
@@ -58,6 +58,32 @@ pub struct Av1Filter {
     pub noskip_mask: [[RelaxedAtomic<u16>; 2]; 16],
 }
 
+impl Av1Filter {
+    /// Sets everything to what it is by default.
+    pub fn clear(&self) {
+        let Self {
+            filter_y,
+            filter_uv,
+            cdef_idx,
+            noskip_mask,
+        } = self;
+        filter_y
+            .iter()
+            .flatten()
+            .flatten()
+            .flatten()
+            .for_each(|it| it.set(0));
+        filter_uv
+            .iter()
+            .flatten()
+            .flatten()
+            .flatten()
+            .for_each(|it| it.set(0));
+        cdef_idx.iter().for_each(|it| it.set(0));
+        noskip_mask.iter().flatten().for_each(|it| it.set(0));
+    }
+}
+
 /// each struct describes one 128x128 area (1 or 4 SBs), post-superres-scaling
 #[derive(Default)]
 pub struct Av1Restoration {
@@ -75,23 +101,57 @@ fn add_to_mask(mask: &[RelaxedAtomic<u16>; 2], bits: u32, half: usize) {
     }
 }
 
-/// The masks of an edge from bit `start` on, one for each filter size.
-///
-/// The size is that of the smaller transform next to the edge,
-/// `tx` on one side and `neighbors` on the other.
+/// Bit 0 and bit 1 of each of `sizes`, of which there are at most 32 and none is above 2.
 #[inline]
-fn edge_masks<const N: usize>(neighbors: &[u8], tx: u8, start: usize) -> [u32; N] {
-    let tx = cmp::min(tx, N as u8 - 1);
-    let mut masks = [0; N];
-    for (i, &neighbor) in neighbors.iter().enumerate() {
-        // Every mask is written, not only the one for this size, so that the masks stay in
-        // registers: reading back what was just stored a part at a time is slow.
-        let size = cmp::min(tx, neighbor);
-        for (mask_size, mask) in masks.iter_mut().enumerate() {
-            *mask |= u32::from(size == mask_size as u8) << (start + i);
+fn size_bits(sizes: &[u8]) -> [u32; 2] {
+    // The bits of 8 bytes, 8 bits apart, end up next to each other in the top byte.
+    let gather = |bytes: u64| {
+        ((bytes & 0x0101_0101_0101_0101).wrapping_mul(0x0102_0408_1020_4080) >> 56) as u32
+    };
+    let of_bytes = |bytes: u64| [gather(bytes), gather(bytes >> 1)];
+    match *sizes {
+        [a] => of_bytes(a.into()),
+        [a, b] => of_bytes(u16::from_le_bytes([a, b]).into()),
+        [a, b, c, d] => of_bytes(u32::from_le_bytes([a, b, c, d]).into()),
+        _ => {
+            let mut bits = [0; 2];
+            for (i, sizes) in sizes.chunks(8).enumerate() {
+                let bytes = match <[u8; 8]>::try_from(sizes) {
+                    Ok(bytes) => u64::from_le_bytes(bytes),
+                    // At the edge of the picture a block can end anywhere.
+                    Err(_) => sizes
+                        .iter()
+                        .rev()
+                        .fold(0, |bytes, &size| bytes << 8 | u64::from(size)),
+                };
+                for (bits, new) in bits.iter_mut().zip(of_bytes(bytes)) {
+                    *bits |= new << (8 * i);
+                }
+            }
+            bits
         }
     }
-    masks
+}
+
+/// The masks of an edge from bit `start` on, one for each of `N` filter sizes, 2 or 3.
+///
+/// The size is that of the smaller transform next to the edge,
+/// `tx` on one side and `neighbors` on the other. All are less than `N`.
+#[inline]
+fn edge_masks<const N: usize>(neighbors: &[u8], tx: u8, start: usize) -> [u32; N] {
+    const { assert!(N == 2 || N == 3) };
+    debug_assert!(neighbors
+        .iter()
+        .chain([&tx])
+        .all(|&size| usize::from(size) < N));
+    let all = ((1u64 << neighbors.len()) - 1) as u32;
+    let [one, two] = size_bits(neighbors);
+    let masks = match tx {
+        0 => [all, 0, 0],
+        1 => [all & !(one | two), one | two, 0],
+        _ => [all & !(one | two), one, two],
+    };
+    array::from_fn(|size| masks[size] << start)
 }
 
 #[inline]
@@ -211,15 +271,21 @@ fn mask_edges_chroma(
     );
 }
 
+/// The filter level of a block and where it goes.
+pub(crate) struct BlockLevels<'a> {
+    pub cache: &'a DisjointMut<AlignedVec2<u8>>,
+    /// The rows of `cache` that are for the first row of the block, in luma and in chroma.
+    pub rows: [usize; 2],
+    pub b4_stride: usize,
+    pub level: [u8; 4],
+}
+
 // not inline in C, and inlining in Rust doesn't seem to improve performance
 #[inline(never)]
 pub(crate) fn rav1d_create_lf_mask_intra(
     lflvl: &Av1Filter,
-    level_cache: &DisjointMut<AlignedVec2<u8>>,
-    // The rows of `level_cache` that are for the first row of the block, in luma and in chroma.
-    [level_row, level_row_uv]: [usize; 2],
-    b4_stride: isize,
-    filter_level: &[u8; 4],
+    // `None` if the levels are there already.
+    levels: Option<BlockLevels>,
     b: Bxy,
     iw: c_int,
     ih: c_int,
@@ -231,7 +297,6 @@ pub(crate) fn rav1d_create_lf_mask_intra(
     ly: &mut [u8],
     aluv: Option<(&mut [u8], &mut [u8])>,
 ) {
-    let b4_stride = b4_stride as usize;
     let [bx, by, iw, ih] = [b.x, b.y, iw, ih].map(|it| it as usize);
 
     let b_dim = bs.dimensions();
@@ -241,11 +306,6 @@ pub(crate) fn rav1d_create_lf_mask_intra(
     let bx4 = bx & 31;
     let by4 = by & 31;
 
-    // `filter_level` need not be aligned for a `u16`, so it is copied out.
-    let [y0, y1, uv0, uv1] = *filter_level;
-    let filter_level_y = u16::from_ne_bytes([y0, y1]);
-    let filter_level_uv = u16::from_ne_bytes([uv0, uv1]);
-
     // Without subsampling, luma and chroma use the same entries of `level_cache`,
     // and these belong to this block alone, so they can be written a row at a time.
     // Otherwise the chroma levels are among the luma levels of other blocks,
@@ -253,20 +313,24 @@ pub(crate) fn rav1d_create_lf_mask_intra(
     let is_subsampled = matches!(layout, Rav1dPixelLayout::I420 | Rav1dPixelLayout::I422);
 
     if bw4 != 0 && bh4 != 0 {
-        let mut level_cache_off = level_row * b4_stride + bx;
-        for _y in 0..bh4 {
-            if is_subsampled {
-                for x in 0..bw4 {
-                    let idx = 4 * (level_cache_off + x);
-                    // `0.., ..2` is for Y
-                    let lvl = &mut *level_cache.index_mut((idx + 0.., ..2));
-                    *u16::mut_from(lvl).unwrap() = filter_level_y;
+        if let Some(levels) = &levels {
+            let [y0, y1, ..] = levels.level;
+            let level_y = u16::from_ne_bytes([y0, y1]);
+            let mut level_cache_off = levels.rows[0] * levels.b4_stride + bx;
+            for _y in 0..bh4 {
+                if is_subsampled {
+                    for x in 0..bw4 {
+                        let idx = 4 * (level_cache_off + x);
+                        // `0.., ..2` is for Y
+                        let lvl = &mut *levels.cache.index_mut((idx + 0.., ..2));
+                        *u16::mut_from(lvl).unwrap() = level_y;
+                    }
+                } else {
+                    let row = &mut *levels.cache.index_mut((4 * level_cache_off.., ..4 * bw4));
+                    <[u8; 4]>::mut_slice_from(row).unwrap().fill(levels.level);
                 }
-            } else {
-                let row = &mut *level_cache.index_mut((4 * level_cache_off.., ..4 * bw4));
-                <[u8; 4]>::mut_slice_from(row).unwrap().fill(*filter_level);
+                level_cache_off += levels.b4_stride;
             }
-            level_cache_off += b4_stride;
         }
 
         mask_edges_intra(&lflvl.filter_y, by4, bx4, bw4, bh4, ytx, ay, ly);
@@ -295,16 +359,18 @@ pub(crate) fn rav1d_create_lf_mask_intra(
     let cbx4 = bx4 >> ss_hor;
     let cby4 = by4 >> ss_ver;
 
-    if is_subsampled {
-        let mut level_cache_off = level_row_uv * b4_stride + (bx >> ss_hor);
+    if let Some(levels) = levels.filter(|_| is_subsampled) {
+        let [.., uv0, uv1] = levels.level;
+        let level_uv = u16::from_ne_bytes([uv0, uv1]);
+        let mut level_cache_off = levels.rows[1] * levels.b4_stride + (bx >> ss_hor);
         for _y in 0..cbh4 {
             for x in 0..cbw4 {
                 let idx = 4 * (level_cache_off + x);
                 // `2.., ..2` is for UV
-                let lvl = &mut *level_cache.index_mut((idx + 2.., ..2));
-                *u16::mut_from(lvl).unwrap() = filter_level_uv;
+                let lvl = &mut *levels.cache.index_mut((idx + 2.., ..2));
+                *u16::mut_from(lvl).unwrap() = level_uv;
             }
-            level_cache_off += b4_stride;
+            level_cache_off += levels.b4_stride;
         }
     }
 
@@ -405,5 +471,44 @@ pub(crate) fn rav1d_calc_lf_values(
             chroma(lf.level_u, lf_delta[2], segd.delta_lf_u),
             chroma(lf.level_v, lf_delta[3], segd.delta_lf_v),
         ];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// [`edge_masks`], an entry at a time.
+    fn one_at_a_time<const N: usize>(neighbors: &[u8], tx: u8, start: usize) -> [u32; N] {
+        let mut masks = [0; N];
+        for (i, &neighbor) in neighbors.iter().enumerate() {
+            masks[usize::from(cmp::min(tx, neighbor))] |= 1 << (start + i);
+        }
+        masks
+    }
+
+    #[test]
+    fn edge_masks_have_the_smaller_transform() {
+        let mut seed = 1u32;
+        for len in 1..=32 {
+            for start in 0..=32 - len {
+                for _ in 0..4 {
+                    let sizes: [u8; 32] = array::from_fn(|_| {
+                        seed = seed.wrapping_mul(0x915f_77f5).wrapping_add(1);
+                        (seed >> 24) as u8
+                    });
+                    let luma = &sizes.map(|size| size % 3)[..len];
+                    for tx in 0..3 {
+                        let expected = one_at_a_time::<3>(luma, tx, start);
+                        assert_eq!(edge_masks(luma, tx, start), expected, "{luma:?} {tx}");
+                    }
+                    let chroma = &sizes.map(|size| size % 2)[..len];
+                    for tx in 0..2 {
+                        let expected = one_at_a_time::<2>(chroma, tx, start);
+                        assert_eq!(edge_masks(chroma, tx, start), expected, "{chroma:?} {tx}");
+                    }
+                }
+            }
+        }
     }
 }

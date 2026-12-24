@@ -20,7 +20,6 @@ use crate::transform::TxSize;
 use crate::util::*;
 use thiserror::Error;
 
-use std::mem::transmute;
 use std::mem::MaybeUninit;
 
 use std::fmt;
@@ -106,31 +105,29 @@ impl BlockSize {
   pub fn from_width_and_height_opt(
     w: usize, h: usize,
   ) -> Result<BlockSize, InvalidBlockSize> {
-    match (w, h) {
-      (4, 4) => Ok(BLOCK_4X4),
-      (4, 8) => Ok(BLOCK_4X8),
-      (4, 16) => Ok(BLOCK_4X16),
-      (8, 4) => Ok(BLOCK_8X4),
-      (8, 8) => Ok(BLOCK_8X8),
-      (8, 16) => Ok(BLOCK_8X16),
-      (8, 32) => Ok(BLOCK_8X32),
-      (16, 4) => Ok(BLOCK_16X4),
-      (16, 8) => Ok(BLOCK_16X8),
-      (16, 16) => Ok(BLOCK_16X16),
-      (16, 32) => Ok(BLOCK_16X32),
-      (16, 64) => Ok(BLOCK_16X64),
-      (32, 8) => Ok(BLOCK_32X8),
-      (32, 16) => Ok(BLOCK_32X16),
-      (32, 32) => Ok(BLOCK_32X32),
-      (32, 64) => Ok(BLOCK_32X64),
-      (64, 16) => Ok(BLOCK_64X16),
-      (64, 32) => Ok(BLOCK_64X32),
-      (64, 64) => Ok(BLOCK_64X64),
-      (64, 128) => Ok(BLOCK_64X128),
-      (128, 64) => Ok(BLOCK_128X64),
-      (128, 128) => Ok(BLOCK_128X128),
-      _ => Err(InvalidBlockSize),
+    const NONE: Option<BlockSize> = None;
+    // By the binary logarithms of the width and the height, less two.
+    #[rustfmt::skip]
+    static SIZES: [[Option<BlockSize>; 6]; 6] = [
+      [Some(BLOCK_4X4), Some(BLOCK_4X8), Some(BLOCK_4X16), NONE, NONE, NONE],
+      [Some(BLOCK_8X4), Some(BLOCK_8X8), Some(BLOCK_8X16), Some(BLOCK_8X32),
+        NONE, NONE],
+      [Some(BLOCK_16X4), Some(BLOCK_16X8), Some(BLOCK_16X16),
+        Some(BLOCK_16X32), Some(BLOCK_16X64), NONE],
+      [NONE, Some(BLOCK_32X8), Some(BLOCK_32X16), Some(BLOCK_32X32),
+        Some(BLOCK_32X64), NONE],
+      [NONE, NONE, Some(BLOCK_64X16), Some(BLOCK_64X32), Some(BLOCK_64X64),
+        Some(BLOCK_64X128)],
+      [NONE, NONE, NONE, NONE, Some(BLOCK_128X64), Some(BLOCK_128X128)],
+    ];
+    if !w.is_power_of_two() || !h.is_power_of_two() {
+      return Err(InvalidBlockSize);
     }
+    let index = |v: usize| (v.trailing_zeros() as usize).wrapping_sub(2);
+    SIZES
+      .get(index(w))
+      .and_then(|row| row.get(index(h)).copied().flatten())
+      .ok_or(InvalidBlockSize)
   }
 
   /// # Panics
@@ -468,7 +465,8 @@ fn supersample_chroma_bsize(
   }
 }
 
-type IntraEdgeBuffer<T> = Aligned<[MaybeUninit<T>; 4 * MAX_TX_SIZE + 1]>;
+pub(crate) type IntraEdgeBuffer<T> =
+  Aligned<[MaybeUninit<T>; 4 * MAX_TX_SIZE + 1]>;
 
 #[cfg(any(test, feature = "bench"))]
 type IntraEdgeMock<T> = Aligned<[T; 4 * MAX_TX_SIZE + 1]>;
@@ -511,6 +509,147 @@ impl<'a, T: Pixel> IntraEdge<'a, T> {
     let (left, top_left) = left.split_at(2 * MAX_TX_SIZE);
     let (top_left, above) = top_left.split_at(1);
     Self(left, top_left, above).aligned()
+  }
+}
+
+/// The edges of a block that is one transform block in each plane, read once
+/// for all the modes tried on it.
+///
+/// They lie outside the block, so coding the block in one mode does not change
+/// what the next one is predicted from.
+#[derive(Debug)]
+pub struct BlockEdges<T: Pixel>([PlaneEdge<T>; MAX_PLANES]);
+
+struct PlaneEdge<T: Pixel> {
+  buf: IntraEdgeBuffer<T>,
+  /// The transform size `buf` was filled for, if it was.
+  tx_size: Option<TxSize>,
+  /// The top-left sample as it is, and filtered.
+  corners: [T; 2],
+}
+
+impl<T: Pixel> fmt::Debug for PlaneEdge<T> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("PlaneEdge")
+      .field("tx_size", &self.tx_size)
+      .finish_non_exhaustive()
+  }
+}
+
+impl<T: Pixel> Default for BlockEdges<T> {
+  fn default() -> Self {
+    BlockEdges(std::array::from_fn(|_| PlaneEdge {
+      buf: Aligned::uninit_array(),
+      tx_size: None,
+      corners: [T::cast_from(0); 2],
+    }))
+  }
+}
+
+impl<T: Pixel> BlockEdges<T> {
+  /// Forgets the edges, before those of another block are read.
+  pub fn clear(&mut self) {
+    for plane in &mut self.0 {
+      plane.tx_size = None;
+    }
+  }
+
+  /// What `get_intra_edges` gives for the first transform block of plane `p`,
+  /// with the parts that `mode` does not need as well.
+  pub fn get(
+    &mut self, p: usize, dst: &PlaneRegion<'_, T>,
+    partition_bo: TileBlockOffset, partition_size: BlockSize, po: PlaneOffset,
+    tx_size: TxSize, bit_depth: usize, mode: Option<PredictionMode>,
+    intra_param: IntraParam,
+  ) -> IntraEdge<'_, T> {
+    let plane = &mut self.0[p];
+    let (w, h) = (tx_size.width(), tx_size.height());
+    if plane.tx_size != Some(tx_size) {
+      let IntraEdge(left, top_left, above) = get_intra_edges(
+        &mut plane.buf,
+        dst,
+        partition_bo,
+        0,
+        0,
+        partition_size,
+        po,
+        tx_size,
+        bit_depth,
+        None,
+        IntraParam::None,
+      );
+      assert!(left.len() == w + h && above.len() == w + h);
+      let corner = top_left[0];
+      plane.corners =
+        [corner, filter_corner(left[w + h - 1], corner, above[0])];
+      plane.tx_size = Some(tx_size);
+    }
+    let filtered = w + h >= 24
+      && mode.is_some_and(|mode| {
+        let delta = match intra_param {
+          IntraParam::AngleDelta(delta) => (delta * ANGLE_STEP) as isize,
+          _ => 0,
+        };
+        let angle = intra_mode_to_angle(mode) + delta;
+        angle > 90 && angle < 180
+      });
+    plane.buf.data[2 * MAX_TX_SIZE].write(plane.corners[filtered as usize]);
+    // `get_intra_edges` has initialized this much, as asserted above.
+    IntraEdge::new(&mut plane.buf, w + h, w + h)
+  }
+}
+
+/// The top-left sample that directional modes between 90 and 180 degrees
+/// predict large blocks from.
+fn filter_corner<T: Pixel>(left: T, top_left: T, above: T) -> T {
+  let (l, a, tl): (u32, u32, u32) =
+    (left.into(), above.into(), top_left.into());
+  T::cast_from((l * 5 + tl * 6 + a * 5 + (1 << 3)) >> 4)
+}
+
+/// Fills `out`, last element first, from the samples of `region` at `x` and
+/// `y` down.
+#[inline(always)]
+fn read_column<T: Pixel>(
+  out: &mut [MaybeUninit<T>], region: &PlaneRegion<'_, T>, x: usize, y: usize,
+) {
+  let rect = region.rect();
+  assert!(x < rect.width && y <= rect.height);
+  assert!(out.len() <= rect.height - y);
+  let stride = region.plane_cfg.stride;
+  // SAFETY: the asserts keep every row and the column inside the region, whose
+  // rows lie `stride` apart from `data_ptr` on. `wrapping_add` allows the last
+  // step, past the samples that are read.
+  unsafe {
+    let mut from = region.data_ptr().wrapping_add(y * stride + x);
+    for v in out.iter_mut().rev() {
+      v.write(*from);
+      from = from.wrapping_add(stride);
+    }
+  }
+}
+
+/// Copies `from`, most often a power of two of samples, without a call.
+#[inline(always)]
+fn copy_edge<T: Pixel>(out: &mut [MaybeUninit<T>], from: &[T]) {
+  #[inline(always)]
+  fn copy<T: Pixel, const N: usize>(out: &mut [MaybeUninit<T>], from: &[T]) {
+    let from: &[T; N] = from.try_into().expect("the length is matched");
+    let out: &mut [MaybeUninit<T>; N] =
+      out.try_into().expect("the lengths are equal");
+    *out = from.map(MaybeUninit::new);
+  }
+  assert_eq!(out.len(), from.len());
+  match from.len() {
+    4 => copy::<T, 4>(out, from),
+    8 => copy::<T, 8>(out, from),
+    16 => copy::<T, 16>(out, from),
+    32 => copy::<T, 32>(out, from),
+    _ => {
+      for (out, &from) in out.iter_mut().zip(from) {
+        out.write(from);
+      }
+    }
   }
 }
 
@@ -591,10 +730,7 @@ pub fn get_intra_edges<'a, T: Pixel>(
         tx_size.height()
       };
       if x != 0 {
-        for i in 0..txh {
-          debug_assert!(y + i < rect_h);
-          left[2 * MAX_TX_SIZE - 1 - i].write(dst[y + i][x - 1]);
-        }
+        read_column(&mut left[2 * MAX_TX_SIZE - txh..], dst, x - 1, y);
         if txh < tx_size.height() {
           let val = dst[y + txh - 1][x - 1];
           for i in txh..tx_size.height() {
@@ -618,12 +754,7 @@ pub fn get_intra_edges<'a, T: Pixel>(
         tx_size.width()
       };
       if y != 0 {
-        above[..txw].copy_from_slice(
-          // SAFETY: &[T] and &[MaybeUninit<T>] have the same layout
-          unsafe {
-            transmute::<&[T], &[MaybeUninit<T>]>(&dst[y - 1][x..x + txw])
-          },
-        );
+        copy_edge(&mut above[..txw], &dst[y - 1][x..x + txw]);
         if txw < tx_size.width() {
           let val = dst[y - 1][x + txw - 1];
           for i in txw..tx_size.width() {
@@ -682,13 +813,9 @@ pub fn get_intra_edges<'a, T: Pixel>(
         0
       };
       if num_avail > 0 {
-        above[tx_size.width()..][..num_avail].copy_from_slice(
-          // SAFETY: &[T] and &[MaybeUninit<T>] have the same layout
-          unsafe {
-            transmute::<&[T], &[MaybeUninit<T>]>(
-              &dst[y - 1][x + tx_size.width()..][..num_avail],
-            )
-          },
+        copy_edge(
+          &mut above[tx_size.width()..][..num_avail],
+          &dst[y - 1][x + tx_size.width()..][..num_avail],
         );
       }
       if num_avail < tx_size.height() {
@@ -727,10 +854,13 @@ pub fn get_intra_edges<'a, T: Pixel>(
         0
       };
       if num_avail > 0 {
-        for i in 0..num_avail {
-          left[2 * MAX_TX_SIZE - tx_size.height() - 1 - i]
-            .write(dst[y + tx_size.height() + i][x - 1]);
-        }
+        let end = 2 * MAX_TX_SIZE - tx_size.height();
+        read_column(
+          &mut left[end - num_avail..end],
+          dst,
+          x - 1,
+          y + tx_size.height(),
+        );
       }
       if num_avail < tx_size.width() {
         let val = left[2 * MAX_TX_SIZE - tx_size.height() - num_avail];
@@ -760,11 +890,7 @@ pub fn get_intra_edges<'a, T: Pixel>(
 
       let (w, h) = (tx_size.width(), tx_size.height());
       if needs_topleft_filter && w + h >= 24 {
-        let (l, a, tl): (u32, u32, u32) =
-          (left[left.len() - 1].into(), above[0].into(), (*top_left).into());
-        let s = l * 5 + tl * 6 + a * 5;
-
-        *top_left = T::cast_from((s + (1 << 3)) >> 4);
+        *top_left = filter_corner(left[left.len() - 1], *top_left, above[0]);
       }
     } else {
       top_left[0].write(T::cast_from(base));

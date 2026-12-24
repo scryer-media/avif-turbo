@@ -8,5 +8,6 @@
 // PATENTS file, you can obtain it at www.aomedia.org/license/patent.
 
 pub mod forward;
+mod forward_narrow;
 mod forward_sse4;
 pub mod inverse;

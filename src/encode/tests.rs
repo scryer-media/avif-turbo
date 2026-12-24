@@ -1,7 +1,7 @@
 use rav1e::prelude::*;
 
 use super::{
-    clean::{Cleaner, reference::reference_clean},
+    clean::{Background, Cleaner, Pixels, Samples, reference::reference_clean},
     tuning::{quality_to_quantizer, speed_settings},
     *,
 };
@@ -462,11 +462,15 @@ fn description_tiff(text: &[u8]) -> Vec<u8> {
 /// quality used below. The cards carry 5 bits of noise per channel, so
 /// these sit well under what a photograph reaches. A card of a few pixels
 /// whose alpha leaves only one or two opaque reaches less at quality 60.
+/// Quality 85 is used at speed 4 and quality 60 at speed 10. Their
+/// quantization matrices spend less on such noise: at speed 10 and quality
+/// 60 a card takes half the bytes it takes without them. At equal size it
+/// scores better with them by SSIMULACRA 2 and Butteraugli.
 fn least_psnr(quality: u8, few_opaque_pixels: bool) -> f64 {
     match (quality, few_opaque_pixels) {
-        (85, _) => 31.0,
+        (85, _) => 30.0,
         (75, _) => 28.0,
-        (60, false) => 27.0,
+        (60, false) => 26.0,
         (60, true) => 23.0,
         _ => unreachable!("no bound for quality {quality}"),
     }
@@ -535,27 +539,27 @@ fn sequence_headers_describe_the_picture() {
 }
 
 /// Each speed's filter choices show in the sequence header: above quality
-/// 55, CDEF runs up to speed 9 and loop restoration up to speed 3; at 55
-/// or below neither runs. A side under 32 pixels turns both off.
+/// 55, CDEF runs at every speed, and at 55 or below it does not, nor with a
+/// side under 32 pixels. Loop restoration never runs.
 #[test]
 fn speed_and_quality_choose_the_loop_filters() {
     let (w, h) = (64, 48);
     let rgba = test_card(w, h, 2);
     let cases = [
-        // (speed, quality, CDEF, loop restoration)
-        (3, 85, true, true),
-        (4, 85, true, false),
-        (9, 85, true, false),
-        (10, 85, false, false),
-        (4, 40, false, false),
-        (10, 40, false, false),
+        // (speed, quality, CDEF)
+        (1, 85, true),
+        (4, 85, true),
+        (9, 85, true),
+        (10, 85, true),
+        (4, 40, false),
+        (10, 40, false),
     ];
-    for (speed, quality, cdef, restoration) in cases {
+    for (speed, quality, cdef) in cases {
         let file = pool(1).install(|| encode(&rgba, w, h, speed, quality, None).unwrap());
         let seq = sequence(&item_bytes(&file, COLOR_ID));
         assert_eq!(
             (seq.cdef, seq.restoration),
-            (cdef, restoration),
+            (cdef, false),
             "speed {speed} quality {quality}"
         );
     }
@@ -624,12 +628,13 @@ fn quality_maps_to_these_quantizers() {
 
 /// The base quantizer index some encodes write for this card. It is lower
 /// than the configured quantizer because rav1e lowers a key frame's quantizer and, under psychovisual
-/// tuning, scales it by the picture's activity; speed does not change it.
+/// tuning, scales it by the picture's activity, and because the speeds that
+/// weight the quantizer make it finer.
 #[test]
 fn encodes_write_these_base_quantizers() {
     let (w, h) = (96, 64);
     let rgba = test_card(w, h, 12);
-    let cases: [(u8, u8, u8, u32); 3] = [(4, 85, 99, 68), (6, 85, 99, 68), (7, 80, 121, 97)];
+    let cases: [(u8, u8, u8, u32); 3] = [(4, 85, 99, 62), (6, 85, 99, 62), (7, 80, 121, 91)];
     for (speed, quality, quantizer, base_q_idx) in cases {
         assert_eq!(quality_to_quantizer(f32::from(quality)), quantizer);
         let file = pool(1).install(|| encode(&rgba, w, h, speed, quality, None).unwrap());
@@ -647,18 +652,7 @@ fn settings_fields(s: &SpeedSettings) -> Vec<(&'static str, String)> {
     vec![
         ("fast_deblock", format!("{:?}", s.fast_deblock)),
         ("cdef", format!("{:?}", s.cdef)),
-        ("lrf", format!("{:?}", s.lrf)),
-        ("lru_on_skip", format!("{:?}", s.lru_on_skip)),
-        ("sgr_complexity", format!("{:?}", s.sgr_complexity)),
         ("segmentation", format!("{:?}", s.segmentation)),
-        (
-            "encode_bottomup",
-            format!("{:?}", s.partition.encode_bottomup),
-        ),
-        (
-            "bound_split_search",
-            format!("{:?}", s.partition.bound_split_search),
-        ),
         (
             "non_square_partition_max_threshold",
             format!("{:?}", s.partition.non_square_partition_max_threshold),
@@ -699,14 +693,28 @@ fn settings_fields(s: &SpeedSettings) -> Vec<(&'static str, String)> {
             "fine_directional_intra",
             format!("{:?}", s.prediction.fine_directional_intra),
         ),
+        ("screening", format!("{:?}", s.screening.is_some())),
+        ("direct", format!("{:?}", s.direct)),
     ]
 }
 
-/// The still-picture settings of three speeds, field by field, and the smallest tile side each allows. Any change to a
+#[test]
+fn speed_1_is_speed_2() {
+    for quality in [40_u8, 70, 85] {
+        let settings = |speed| {
+            let (settings, min_tile) =
+                speed_settings(speed, quality_to_quantizer(f32::from(quality)));
+            (settings_fields(&settings), min_tile)
+        };
+        assert_eq!(settings(1), settings(2), "quality {quality}");
+    }
+}
+
+/// The still-picture settings of four speeds, field by field, and the smallest tile side each allows. Any change to a
 /// per-speed setting changes the output, so it must change this table too.
 #[test]
 fn speeds_use_these_settings() {
-    let cases: [(u8, u8, usize, [&str; 18]); 3] = [
+    let cases: [(u8, u8, usize, [&str; 15]); 4] = [
         (
             4,
             85,
@@ -714,22 +722,19 @@ fn speeds_use_these_settings() {
             [
                 "false",
                 "true",
-                "false",
-                "false",
-                "Reduced",
                 "Simple",
-                "false",
-                "true",
                 "BLOCK_8X8",
-                "PartitionRange { min: BLOCK_4X4, max: BLOCK_16X16 }",
-                "true",
-                "true",
+                "PartitionRange { min: BLOCK_8X8, max: BLOCK_32X32 }",
                 "false",
                 "true",
-                "true",
+                "false",
+                "false",
+                "false",
                 "true",
                 "Simple",
                 "true",
+                "true",
+                "None",
             ],
         ),
         (
@@ -739,14 +744,9 @@ fn speeds_use_these_settings() {
             [
                 "false",
                 "true",
-                "false",
-                "false",
-                "Reduced",
                 "Simple",
-                "false",
-                "true",
                 "BLOCK_8X8",
-                "PartitionRange { min: BLOCK_8X8, max: BLOCK_16X16 }",
+                "PartitionRange { min: BLOCK_8X8, max: BLOCK_32X32 }",
                 "false",
                 "true",
                 "false",
@@ -755,6 +755,8 @@ fn speeds_use_these_settings() {
                 "true",
                 "Simple",
                 "true",
+                "true",
+                "None",
             ],
         ),
         (
@@ -764,22 +766,41 @@ fn speeds_use_these_settings() {
             [
                 "true",
                 "true",
+                "Simple",
+                "BLOCK_8X8",
+                "PartitionRange { min: BLOCK_8X8, max: BLOCK_32X32 }",
+                "false",
+                "true",
                 "false",
                 "false",
-                "Reduced",
+                "false",
+                "true",
                 "Simple",
                 "false",
                 "true",
+                "None",
+            ],
+        ),
+        (
+            9,
+            80,
+            128,
+            [
+                "true",
+                "true",
+                "Simple",
                 "BLOCK_8X8",
                 "PartitionRange { min: BLOCK_8X8, max: BLOCK_16X16 }",
-                "false",
+                "true",
                 "true",
                 "false",
                 "false",
                 "false",
-                "true",
+                "false",
                 "Simple",
                 "false",
+                "false",
+                "Some(DirectSettings { flat: 800, close_layouts: 10, flatter_chroma: 2 })",
             ],
         ),
     ];
@@ -983,12 +1004,44 @@ fn streamed_clean_up_matches_the_whole_image_passes() {
             let rgba = translucent_card(w, h, 9, shape);
             let (w, h) = (w as usize, h as usize);
             let expected = reference_clean(&rgba, w, h);
-            let got = Cleaner::new(&rgba, w, h).map(|mut cleaner| {
-                (0..h)
-                    .flat_map(|y| cleaner.row(y).to_vec())
-                    .collect::<Vec<_>>()
+            let mut planes: [Vec<u8>; 4] =
+                std::array::from_fn(|c| rgba.iter().skip(c).step_by(4).copied().collect());
+            fn pixels(planes: &[Vec<u8>; 4], width: usize) -> Pixels<'_> {
+                Pixels {
+                    samples: Samples::Planes(planes.each_ref().map(|plane| (&plane[..], width))),
+                    first: 0,
+                }
+            }
+            let mut background = Background::default();
+            (0..h).for_each(|y| background.add_row(&pixels(&planes, w), y, w, h));
+            // Each row is overwritten as soon as the clean-up gave it.
+            let got = background.color().map(|background| {
+                let mut cleaner = Cleaner::new(&pixels(&planes, w), background, w, h);
+                let mut got = Vec::new();
+                for y in 0..h {
+                    let row = cleaner.row(&pixels(&planes, w), y);
+                    got.extend(row.iter().map(|&[r, g, b, _]| [r, g, b]));
+                    for plane in &mut planes[..3] {
+                        plane[y * w..][..w].fill(0x55);
+                    }
+                }
+                got
             });
             assert_eq!(got, expected, "{shape:?} {w}x{h}");
+
+            let pixels = Pixels {
+                samples: Samples::Rgba(&rgba),
+                first: 0,
+            };
+            let mut background = Background::default();
+            (0..h).for_each(|y| background.add_row(&pixels, y, w, h));
+            let got: Option<Vec<_>> = background.color().map(|background| {
+                let mut cleaner = Cleaner::new(&pixels, background, w, h);
+                let mut row = |y| cleaner.row(&pixels, y).to_vec();
+                let cleaned = (0..h).flat_map(&mut row);
+                cleaned.map(|[r, g, b, _]| [r, g, b]).collect()
+            });
+            assert_eq!(got, expected, "RGBA8, {shape:?} {w}x{h}");
             if (w, h) == (31, 17) {
                 let cleaned = expected.expect("the colour is cleaned");
                 let source = rgba.as_chunks::<4>().0;

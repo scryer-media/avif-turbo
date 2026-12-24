@@ -7,6 +7,7 @@
 // Media Patent License 1.0 was not distributed with this source code in the
 // PATENTS file, you can obtain it at www.aomedia.org/license/patent.
 
+use super::forward_narrow::forward_transform_narrow;
 use crate::asm::shared::transform::forward::*;
 use crate::cpu_features::CpuFeatureLevel;
 use crate::transform::forward::rust;
@@ -451,9 +452,13 @@ pub fn forward_transform<T: Coefficient>(
 ) {
   assert!(valid_av1_transform(tx_size, tx_type));
   if cpu >= CpuFeatureLevel::NEON {
-    // SAFETY: Calls Assembly code.
+    // SAFETY: the CPU has NEON and the transform is valid. Both kernels check
+    // the lengths of `input` and `output`.
     unsafe {
-      forward_transform_neon(input, output, stride, tx_size, tx_type, bd);
+      if !forward_transform_narrow(input, output, stride, tx_size, tx_type, bd)
+      {
+        forward_transform_neon(input, output, stride, tx_size, tx_type, bd);
+      }
     }
   } else {
     rust::forward_transform(input, output, stride, tx_size, tx_type, bd, cpu);

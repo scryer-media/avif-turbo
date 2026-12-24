@@ -5,6 +5,7 @@ use rav1e::prelude::*;
 
 use super::{
     planar::Sample,
+    screening::{base_quantizer, quantizer_fit, weighted_quantizer},
     small::for_size,
     still::{Format, StillRole, encoder, finish_av1, prepare_av1},
     tuning::{quality_to_quantizer, speed_settings},
@@ -55,10 +56,13 @@ fn check<T: Sample>(size: (usize, usize), tiles: usize, speed: u8, quality: u8, 
     );
     let paint = |frame: &mut Frame<T>| fill(frame, size, format.bit_depth);
     let ctx = encoder::<T>(width, height, speed, quality, tiles, format).expect(&case);
-    let written = finish_av1(prepare_av1(ctx, &paint).expect(&case)).expect(&case);
+    let mut frame = ctx.new_frame();
+    paint(&mut frame);
+    let written = finish_av1(prepare_av1(ctx, frame).expect(&case)).expect(&case);
 
     let quantizer = quality_to_quantizer(f32::from(quality));
     let colour = !matches!(format.role, StillRole::AlphaPlane);
+    let weighted = weighted_quantizer(speed, format.role);
     let config = Config::new().with_encoder_config(EncoderConfig {
         width,
         height,
@@ -71,10 +75,19 @@ fn check<T: Sample>(size: (usize, usize), tiles: usize, speed: u8, quality: u8, 
             color_primaries: format.primaries,
             matrix_coefficients: format.matrix,
         }),
-        quantizer: quantizer.into(),
+        quantizer: base_quantizer(quantizer, speed, format.role).into(),
+        fit_quantizer: quantizer_fit(speed, format.role),
         tune: Tune::Psychovisual,
         tiles,
-        speed_settings: for_size(speed_settings(speed, quantizer).0, width, height),
+        speed_settings: for_size(
+            speed_settings(speed, quantizer).0,
+            speed,
+            width,
+            height,
+            format,
+        ),
+        quant_matrices: weighted,
+        shared_dc_quantizer: weighted,
         reconstruction: true,
         ..EncoderConfig::with_speed_preset(speed)
     });
@@ -122,7 +135,7 @@ fn dav1d_decodes_to_the_encoders_reconstruction() {
         chroma_sampling,
         ..rgba8
     };
-    for speed in [4, 6, 7, 9] {
+    for speed in [2, 3, 4, 5, 6, 7, 8, 9, 10] {
         // The quality decides whether transforms are searched.
         for quality in [60, 85] {
             // Less than a superblock, less than a block, and several tiles in
@@ -131,6 +144,7 @@ fn dav1d_decodes_to_the_encoders_reconstruction() {
                 check::<u8>(size, tiles, speed, quality, rgba8);
                 check::<u8>(size, tiles, speed, quality, rgba8.alpha());
                 check::<u16>(size, tiles, speed, quality, deep(10, ChromaSampling::Cs420));
+                check::<u16>(size, tiles, speed, quality, deep(10, ChromaSampling::Cs422));
                 check::<u16>(size, tiles, speed, quality, deep(12, ChromaSampling::Cs444));
             }
         }

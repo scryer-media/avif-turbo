@@ -1,4 +1,5 @@
 use std::alloc::{alloc, Layout};
+use std::array;
 use std::ffi::{c_int, c_uint};
 use std::mem;
 use std::ops::{Deref, Range};
@@ -14,6 +15,7 @@ use crate::cdef::Rav1dCdefDSPContext;
 use crate::cdf::CdfContext;
 use crate::cpu::{rav1d_get_cpu_flags, CpuFlags};
 use crate::data::Data;
+use crate::decode::FrameSteps;
 use crate::disjoint_mut::DisjointMut;
 use crate::env::BlockContext;
 use crate::error::{Rav1dError, Rav1dResult};
@@ -35,9 +37,9 @@ use crate::pal::Rav1dPalDSPContext;
 use crate::picture::Rav1dPicture;
 use crate::recon::{
     rav1d_backup_ipred_edge, rav1d_copy_pal_block_uv, rav1d_copy_pal_block_y, rav1d_filter_sbrow,
-    rav1d_read_pal_plane, rav1d_read_pal_uv, rav1d_recon_b_inter, rav1d_recon_b_intra,
-    BackupIpredEdgeFn, CopyPalBlockFn, FilterSbrowFn, ReadPalPlaneFn, ReadPalUVFn, ReconBInterFn,
-    ReconBIntraFn,
+    rav1d_filter_sbrow_deblock_cols, rav1d_filter_sbrow_deblock_rows, rav1d_read_pal_plane,
+    rav1d_read_pal_uv, rav1d_recon_b_inter, rav1d_recon_b_intra, BackupIpredEdgeFn, CopyPalBlockFn,
+    FilterSbrowFn, ReadPalPlaneFn, ReadPalUVFn, ReconBInterFn, ReconBIntraFn,
 };
 use crate::refmvs::{RefMvsFrame, RefmvsTile};
 use crate::relaxed_atomic::RelaxedAtomic;
@@ -191,6 +193,9 @@ pub(crate) struct Rav1dState<'a> {
     pub out: Option<Rav1dPicture>,
     /// The rows of [`Self::out`] were given away while it was decoded.
     pub rows_given: bool,
+    /// Do not decode the first frame, but leave it in [`Self::frame`].
+    pub stop_at_frame: bool,
+    pub frame: Option<FrameSteps<'a>>,
 
     /// The layers of the first operating point. OBUs of others are skipped.
     pub operating_point_idc: c_uint,
@@ -200,7 +205,7 @@ pub(crate) struct Rav1dState<'a> {
 pub(crate) struct Rav1dContext {
     pub dsp: &'static Rav1dDSPContext,
 
-    /// How many threads decode the tiles of a frame. At least 1.
+    /// The most threads that decode a frame. At least 1.
     pub n_threads: u16,
     pub apply_grain: bool,
     pub frame_size_limit: c_uint,
@@ -209,6 +214,8 @@ pub(crate) struct Rav1dContext {
 pub(crate) struct Rav1dFrameContextBdFn {
     pub recon_b_intra: ReconBIntraFn,
     pub recon_b_inter: ReconBInterFn,
+    pub deblock_cols: FilterSbrowFn,
+    pub deblock_rows: FilterSbrowFn,
     pub filter_sbrow: FilterSbrowFn,
     pub backup_ipred_edge: BackupIpredEdgeFn,
     pub copy_pal_block_y: CopyPalBlockFn,
@@ -222,6 +229,8 @@ impl Rav1dFrameContextBdFn {
         Self {
             recon_b_inter: rav1d_recon_b_inter::<BD>,
             recon_b_intra: rav1d_recon_b_intra::<BD>,
+            deblock_cols: rav1d_filter_sbrow_deblock_cols::<BD>,
+            deblock_rows: rav1d_filter_sbrow_deblock_rows::<BD>,
             filter_sbrow: rav1d_filter_sbrow::<BD>,
             backup_ipred_edge: rav1d_backup_ipred_edge::<BD>,
             copy_pal_block_y: rav1d_copy_pal_block_y::<BD>,
@@ -287,15 +296,19 @@ impl TxLpfRightEdge {
 #[derive(Default)]
 pub struct Rav1dFrameContextLf {
     /// The filter levels of each 4x4 block, luma and chroma: see [`Rav1dFrameData::level_row`].
+    /// With [`Self::by_sbrow`] or [`Self::same_levels`] they are for one superblock
+    /// row and the row above it, which comes first.
     pub level: DisjointMut<AlignedVec2<u8>>,
-    /// The first 4x4 row [`Self::level`] is for, not counting the row above it,
-    /// which it starts with when [`Self::by_sbrow`] is set.
+    /// [`Self::level`] is the same for all blocks, and is not written for each of them.
+    pub same_levels: bool,
+    /// The first 4x4 row [`Self::level`] is for, not counting the row above it.
+    /// It has no meaning with [`Self::same_levels`].
     pub level_start: c_int,
-    /// See [`Rav1dFrameData::mask_row`].
+    /// See [`Rav1dFrameData::mask_row`]. With [`Self::by_sbrow`] this is for two rows of
+    /// 128x128 blocks, and with [`Rav1dFrameData::ring`] for as many as that says.
+    /// Otherwise it is for the whole frame.
     pub mask: Vec<Av1Filter>,
-    /// Superblock rows are decoded and filtered in turn, so [`Self::level`] is
-    /// for one of them, and [`Self::mask`] for two rows of 128x128 blocks.
-    /// Otherwise both are for the whole frame.
+    /// Superblock rows are decoded and filtered in turn.
     pub by_sbrow: bool,
     pub lr_mask: Vec<Av1Restoration>,
     pub lim_lut: Align16<Av1FilterLUT>,
@@ -306,8 +319,14 @@ pub struct Rav1dFrameContextLf {
     // backup2lines.
     pub cdef_line_buf: DisjointMut<AlignedVec64<u8>>, /* AlignedVec32<DynPixel> */
     pub lr_line_buf: DisjointMut<AlignedVec64<u8>>,
-    pub cdef_line: [[usize; 3]; 2], /* [2 pre/post][3 plane] */
-    pub lr_lpf_line: [usize; 3],    /* plane */
+    /// See [`Rav1dFrameData::cdef_lines`].
+    pub cdef_line: [usize; 3], /* [3 plane] */
+    /// For how many superblock rows [`Self::cdef_line_buf`] and [`Self::lr_line_buf`] have
+    /// room, a power of two. With more than one, any number of them go through the filters
+    /// that come after the loop filter at the same time.
+    pub filter_sbrows: c_int,
+    /// See [`Rav1dFrameData::lr_lines`].
+    pub lr_lpf_line: [usize; 3], /* plane */
 
     // in-loop filter per-frame state keeping
     pub start_of_tile_row: Vec<u8>,
@@ -320,6 +339,10 @@ pub(crate) struct Rav1dFrameData<'a> {
     pub frame_hdr: Option<Arc<Rav1dFrameHeader>>,
     // during block coding / reconstruction
     pub cur: Rav1dPicture,
+    /// How many threads decode this frame.
+    pub n_threads: usize,
+    /// The rows of [`Self::cur`] are given away as they are finished.
+    pub gives_rows: bool,
     /// The planes of [`Self::cur`] have room for one superblock row and the 8
     /// rows of luma above it, which the filters still change. Finished rows are
     /// given away before the next superblock row takes their place.
@@ -328,6 +351,13 @@ pub(crate) struct Rav1dFrameData<'a> {
     /// It is 0 unless [`Self::windowed`] is set, and negative for the first
     /// superblock row, which has nothing above it.
     pub top: c_int,
+    /// With several threads, the planes of [`Self::cur`] may have room for only this
+    /// many superblock rows, a power of two, which they take in turn. Above the
+    /// first of them, 8 rows of luma are left for those that end the last one.
+    pub ring: Option<c_int>,
+    /// Which bits of a 4x4 row count in [`Self::plane_row`]:
+    /// all of them unless there is a [`Self::ring`].
+    pub row_mask: c_int,
     // after super-resolution upscaling
     pub sr_cur: Rav1dPicture,
     /// The segment of each 4x4 block, when the frame has segmentation.
@@ -338,6 +368,8 @@ pub(crate) struct Rav1dFrameData<'a> {
     pub resize_step: [c_int; 2],  /* y, uv */
     pub resize_start: [c_int; 2], /* y, uv */
 
+    /// The tiles that are being decoded: all of the frame,
+    /// or those of one tile row when one thread decodes them.
     pub ts: Vec<Rav1dTileState<'a>>,
     pub dsp: &'static Rav1dBitDepthDSPContext,
 
@@ -392,12 +424,15 @@ impl Rav1dFrameData<'_> {
     /// in luma or in a plane that is subsampled by `ss_ver`.
     #[inline(always)]
     pub fn plane_row(&self, by: c_int, ss_ver: c_int) -> isize {
-        (4 * (by >> ss_ver) - (self.top >> ss_ver)) as isize
+        (4 * ((by & self.row_mask) >> ss_ver) - (self.top >> ss_ver)) as isize
     }
 
     /// The row of [`Rav1dFrameContextLf::level`] for the 4x4 row `by` of luma,
     /// or of a chroma plane that is subsampled by `ss_ver`.
     pub fn level_row(&self, by: c_int, ss_ver: c_int) -> usize {
+        if self.lf.same_levels {
+            return 1 + ((by & self.sb_step - 1) >> ss_ver) as usize;
+        }
         let lead = self.lf.by_sbrow as c_int;
         (lead + (by >> ss_ver) - (self.lf.level_start >> ss_ver)) as usize
     }
@@ -405,8 +440,61 @@ impl Rav1dFrameData<'_> {
     /// Index in [`Rav1dFrameContextLf::mask`] of the first block of the row
     /// `sb128y` of 128x128 blocks.
     pub fn mask_row(&self, sb128y: c_int) -> c_int {
-        let row = if self.lf.by_sbrow { sb128y & 1 } else { sb128y };
+        let row = match self.ring {
+            _ if self.lf.by_sbrow => sb128y & 1,
+            Some(ring) => sb128y & ring - 1,
+            None => sb128y,
+        };
         row * self.sb128w
+    }
+
+    /// Clears the masks of the last superblock row that can be decoded once `sby` is given away.
+    ///
+    /// With a [`Self::ring`] there are as many rows of masks as it has superblock rows.
+    /// No thread uses these masks at that time: the row they were for before is at least
+    /// as far up as `sby - 1`, whose masks the filters read last for `sby`.
+    pub fn clear_next_masks(&self, sby: c_int) {
+        let Some(ring) = self.ring else { return };
+        let by = sby + ring - 1 << self.sb_shift;
+        if by & 31 == 0 && by < self.bh {
+            let start = self.mask_row(by >> 5) as usize;
+            for mask in &self.lf.mask[start..][..self.sb128w as usize] {
+                mask.clear();
+            }
+        }
+    }
+
+    /// Offsets in [`Rav1dFrameContextLf::cdef_line_buf`], in pixels, of two rows of each
+    /// plane as they were before CDEF. Superblock row `sby` has two such sets, which take
+    /// turns as the rows above the blocks being filtered. If it is filtered at the same
+    /// time as the superblock row below, set 2 has the first two rows that go with that one.
+    pub fn cdef_lines<BD: BitDepth>(&self, sby: c_int, set: usize) -> [usize; 3] {
+        let slot = (sby & self.lf.filter_sbrows - 1) as usize;
+        let rows = 2 * (slot * self.cdef_sets() + set);
+        array::from_fn(|pl| {
+            let stride = BD::pxstride(self.cur.stride[(pl != 0) as usize]).unsigned_abs();
+            self.lf.cdef_line[pl] + rows * stride
+        })
+    }
+
+    /// How many sets of rows [`Self::cdef_lines`] has for each superblock row.
+    pub fn cdef_sets(&self) -> usize {
+        2 + (self.lf.filter_sbrows > 1) as usize
+    }
+
+    /// Offset in [`Rav1dFrameContextLf::lr_line_buf`], in pixels, of the rows of plane `pl`
+    /// that loop restoration of superblock row `sby` needs as they were before CDEF.
+    /// These are 4 rows for the line where its first stripe starts, 2 on each side,
+    /// and then 4 for each line where one of its stripes ends.
+    pub fn lr_lines<BD: BitDepth>(&self, sby: c_int, pl: usize) -> usize {
+        let slot = (sby & self.lf.filter_sbrows - 1) as usize;
+        let stride = BD::pxstride(self.sr_cur.stride[(pl != 0) as usize]).unsigned_abs();
+        self.lf.lr_lpf_line[pl] + slot * self.lr_rows() * stride
+    }
+
+    /// How many rows [`Self::lr_lines`] has for each superblock row.
+    pub fn lr_rows(&self) -> usize {
+        4 + (4 << self.seq_hdr().sb128)
     }
 
     /// Makes room for superblock row `sby`, which is decoded next,
@@ -426,7 +514,7 @@ impl Rav1dFrameData<'_> {
         }
         if self.has_deblocking() {
             self.lf.level_start = by;
-            if sby != 0 {
+            if sby != 0 && !self.lf.same_levels {
                 self.keep_last_levels();
             }
         }
@@ -571,26 +659,10 @@ impl ScratchEmuEdge {
     }
 }
 
+/// The levels of the coefficients of a block, with a border.
 #[derive(FromZeroes, FromBytes, AsBytes)]
 #[repr(C, align(64))]
-pub struct ScratchPal {
-    pub pal_order: [[u8; 8]; 64],
-    pub pal_ctx: [u8; 64],
-}
-
-#[derive(FromZeroes, FromBytes, AsBytes)]
-#[repr(C, align(64))]
-pub struct ScratchLevelsPal([u8; 32 * 34]);
-
-impl ScratchLevelsPal {
-    pub fn levels_mut(&mut self) -> &mut [u8; 32 * 34] {
-        &mut self.0
-    }
-
-    pub fn pal_mut(&mut self) -> &mut ScratchPal {
-        FromBytes::mut_from_prefix(&mut self.0).unwrap()
-    }
-}
+pub struct ScratchLevels(pub [u8; 32 * 34]);
 
 pub const SCRATCH_EDGE_LEN: usize = 257;
 
@@ -640,7 +712,7 @@ impl ScratchAcTxtpMap {
 
 #[derive(FromZeroes)]
 pub struct TaskContextScratch {
-    pub levels_pal: ScratchLevelsPal,
+    pub levels: ScratchLevels,
     pub ac_txtp_map: ScratchAcTxtpMap,
     pub pal_idx_y: [u8; 32 * 64],
     pub pal_idx_uv: [u8; 64 * 64], // also used as pre-pack scratch buffer
@@ -668,7 +740,6 @@ pub(crate) struct Rav1dTaskContext {
 
     /// Index into the relevant `Rav1dFrameData::lf.mask` array.
     pub lf_mask: Option<usize>,
-    pub top_pre_cdef_toggle: c_int,
     pub cur_sb_cdef_idx: usize, // index into `Rav1dFrameData::lf.mask.cdef_idx`
 }
 
@@ -685,7 +756,6 @@ impl Rav1dTaskContext {
             pal_sz_uv: Default::default(),
             scratch: FromZeroes::new_zeroed(),
             lf_mask: Default::default(),
-            top_pre_cdef_toggle: Default::default(),
             cur_sb_cdef_idx: Default::default(),
         };
         const { assert!(mem::size_of::<Rav1dTaskContext>() != 0) };

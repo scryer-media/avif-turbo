@@ -18,7 +18,6 @@ pub const PALETTE_Y_MODE_CONTEXTS: usize = 3;
 pub const PALETTE_UV_MODE_CONTEXTS: usize = 2;
 pub const PALETTE_COLOR_INDEX_CONTEXTS: usize = 5;
 pub const PALETTE_SIZES: usize = 7;
-const RESTORE_SWITCHABLE_TYPES: usize = 3;
 pub const TX_SIZE_CONTEXTS: usize = 3;
 
 // from seg_common.h
@@ -609,13 +608,6 @@ pub static default_palette_color_8_cdf: [[[u16; 8];
 
 pub static default_skip_cdfs: [[u16; 2]; SKIP_CONTEXTS] =
   cdf_2d([[31671], [16515], [4576]]);
-
-pub static default_switchable_restore_cdf: [u16; RESTORE_SWITCHABLE_TYPES] =
-  cdf([9413, 22581]);
-
-pub static default_wiener_restore_cdf: [u16; 2] = cdf([11570]);
-
-pub static default_sgrproj_restore_cdf: [u16; 2] = cdf([16855]);
 
 pub static default_spatial_pred_seg_tree_cdf: [[u16; MAX_SEGMENTS];
   SPATIAL_PREDICTION_PROBS] = cdf_2d([

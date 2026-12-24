@@ -16,6 +16,8 @@ pub const CDF_LEN_MAX: usize = 16;
 pub struct CDFContextCheckpoint {
   small: usize,
   large: usize,
+  #[cfg(debug_assertions)]
+  left_out: usize,
 }
 
 /// Fields are ordered by CDF length. `CDFContextLog` always saves and restores
@@ -27,8 +29,6 @@ pub struct CDFContext {
   pub dc_sign_cdf: [[[u16; 2]; DC_SIGN_CONTEXTS]; PLANE_TYPES],
   pub eob_extra_cdf:
     [[[[u16; 2]; EOB_COEF_CONTEXTS]; PLANE_TYPES]; TxSize::TX_SIZES],
-  pub lrf_sgrproj_cdf: [u16; 2],
-  pub lrf_wiener_cdf: [u16; 2],
   pub palette_uv_mode_cdfs: [[u16; 2]; PALETTE_UV_MODE_CONTEXTS],
   pub palette_y_mode_cdfs:
     [[[u16; 2]; PALETTE_Y_MODE_CONTEXTS]; PALETTE_BSIZE_CTXS],
@@ -40,7 +40,6 @@ pub struct CDFContext {
 
   pub coeff_base_eob_cdf:
     [[[[u16; 3]; SIG_COEF_CONTEXTS_EOB]; PLANE_TYPES]; TxSize::TX_SIZES],
-  pub lrf_switchable_cdf: [u16; 3],
   pub tx_size_cdf: [[[u16; MAX_TX_DEPTH + 1]; TX_SIZE_CONTEXTS]; BIG_TX_CATS],
   pub palette_color_3_cdf:
     [[[u16; 3]; PALETTE_COLOR_INDEX_CONTEXTS]; PLANE_TYPES],
@@ -99,6 +98,7 @@ const _: () = assert!(
       == mem::size_of::<CDFContext>()
 );
 
+#[derive(Clone, Copy)]
 pub struct CDFOffset<const CDF_LEN: usize> {
   offset: usize,
   phantom: PhantomData<[u16; CDF_LEN]>,
@@ -137,9 +137,6 @@ impl CDFContext {
       palette_color_7_cdf: default_palette_color_7_cdf,
       palette_color_8_cdf: default_palette_color_8_cdf,
       spatial_segmentation_cdfs: default_spatial_pred_seg_tree_cdf,
-      lrf_switchable_cdf: default_switchable_restore_cdf,
-      lrf_sgrproj_cdf: default_sgrproj_restore_cdf,
-      lrf_wiener_cdf: default_wiener_restore_cdf,
 
       // lv_map
       txb_skip_cdf: av1_default_txb_skip_cdfs[qctx],
@@ -218,9 +215,6 @@ impl CDFContext {
     reset_3d!(self.palette_color_7_cdf);
     reset_3d!(self.palette_color_8_cdf);
     reset_2d!(self.spatial_segmentation_cdfs);
-    reset_1d!(self.lrf_switchable_cdf);
-    reset_1d!(self.lrf_sgrproj_cdf);
-    reset_1d!(self.lrf_wiener_cdf);
 
     // lv_map
     reset_3d!(self.txb_skip_cdf);
@@ -335,16 +329,31 @@ const CDF_LEN_SMALL: usize = 4;
 
 /// The log of a superblock. It has room for a busy one at the slower speeds,
 /// grows if that is not enough and keeps its size for the superblocks after it.
+///
+/// Nothing needs to go in while what is coded is certain to stay. The encoder
+/// says so with [`Self::hold`], [`Self::keep`] and [`Self::settle`]; without
+/// them everything is kept.
 pub struct CDFContextLog {
   small: CDFContextLogPartition<{ CDF_LEN_SMALL + 1 }>,
   large: CDFContextLogPartition<{ CDF_LEN_MAX + 1 }>,
+  /// Whether the next symbol goes in.
+  keeps: bool,
+  /// Whether all symbols go in, whatever is settled.
+  held: bool,
+  /// How many symbols did not go in.
+  #[cfg(debug_assertions)]
+  left_out: usize,
 }
 
 impl Default for CDFContextLog {
   fn default() -> Self {
     Self {
       small: CDFContextLogPartition::new(1 << 14),
-      large: CDFContextLogPartition::new(1 << 9),
+      large: CDFContextLogPartition::new(1 << 11),
+      keeps: true,
+      held: true,
+      #[cfg(debug_assertions)]
+      left_out: 0,
     }
   }
 }
@@ -354,7 +363,43 @@ impl CDFContextLog {
     CDFContextCheckpoint {
       small: self.small.data.len(),
       large: self.large.data.len(),
+      #[cfg(debug_assertions)]
+      left_out: self.left_out,
     }
+  }
+  /// Says whether everything from here on may be taken back, and returns what
+  /// was said before.
+  pub fn hold(&mut self, held: bool) -> bool {
+    self.keeps = held;
+    std::mem::replace(&mut self.held, held)
+  }
+  /// What follows may be taken back, up to the next `settle`.
+  pub fn keep(&mut self) {
+    self.keeps = true;
+  }
+  /// What was coded since `keep` stays, unless the log is held.
+  #[inline(always)]
+  pub fn settle(&mut self) {
+    self.keeps = self.held;
+  }
+  #[inline(always)]
+  pub(crate) const fn keeps(&self) -> bool {
+    self.keeps
+  }
+  /// The CDF, for a symbol that stays.
+  #[inline(always)]
+  pub(crate) fn pass<'a, const CDF_LEN: usize>(
+    &mut self, fc: &'a mut CDFContext, cdf: CDFOffset<CDF_LEN>,
+  ) -> &'a mut [u16; CDF_LEN] {
+    debug_assert!(!self.keeps);
+    #[cfg(debug_assertions)]
+    {
+      self.left_out += 1;
+    }
+    let base = fc as *mut _ as *mut u8;
+    // SAFETY: `CDFContext::offset` made the offset from a CDF of this length
+    // within a `CDFContext`, which `fc` is.
+    unsafe { &mut *base.add(cdf.offset).cast::<[u16; CDF_LEN]>() }
   }
   #[inline(always)]
   pub fn push<const CDF_LEN: usize>(
@@ -370,6 +415,9 @@ impl CDFContextLog {
   pub fn rollback(
     &mut self, fc: &mut CDFContext, checkpoint: &CDFContextCheckpoint,
   ) {
+    // Symbols that were let through cannot be taken back.
+    #[cfg(debug_assertions)]
+    assert!(self.left_out == checkpoint.left_out);
     self.small.rollback(fc, checkpoint.small);
     self.large.rollback(fc, checkpoint.large);
   }

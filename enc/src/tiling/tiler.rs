@@ -95,18 +95,8 @@ impl TilingInfo {
     let tile_width_sb_pre =
       sb_cols.align_power_of_two_and_shift(tile_cols_log2);
 
-    // If this is 4:2:2, our UV horizontal is subsampled but not our
-    // vertical.  Loop Restoration Units must be square, so they
-    // will always have an even number of horizontal superblocks. For
-    // tiles and LRUs to align, tile_width_sb must be even in 4:2:2
-    // video.
-
-    // This is only relevant when doing loop restoration RDO inline
-    // with block/superblock encoding, that is, where tiles are
-    // relevant.  If (when) we introduce optionally delaying loop-filter
-    // encode to after the partitioning loop, we won't need to make
-    // any 4:2:2 adjustment.
-
+    // Tiles of 4:2:2 are an even number of superblocks wide, so that their
+    // chroma is whole superblocks too.
     let tile_width_sb = if is_422_p {
       (tile_width_sb_pre + 1) >> 1 << 1
     } else {
@@ -180,6 +170,50 @@ impl TilingInfo {
       phantom: PhantomData,
     }
   }
+
+  /// The tiles of `fs` alone, for a frame whose blocks are not kept.
+  pub fn tile_states_mut<'a, T: Pixel>(
+    &self, fs: &'a mut FrameState<T>,
+  ) -> Vec<TileStateMut<'a, T>> {
+    let fs: *mut FrameState<T> = fs;
+    (0..self.tile_count())
+      // SAFETY: `fs` comes from a borrow that lasts as long as the views, and
+      // each tile is made once.
+      .map(|tile| unsafe { self.tile_state(fs, tile) })
+      .collect()
+  }
+
+  /// The view of one tile, by its place in raster order.
+  ///
+  /// # Safety
+  ///
+  /// `fs` is valid for `'a`, and borrowed by nothing but views made here.
+  /// While one view of a tile exists, no other is made of the same tile.
+  unsafe fn tile_state<'a, T: Pixel>(
+    &self, fs: *mut FrameState<T>, tile: usize,
+  ) -> TileStateMut<'a, T> {
+    // SAFETY: The caller keeps `fs` valid. Multiple tiles mutably access this
+    // struct. The dimensions must be configured correctly to ensure the tiles
+    // do not overlap.
+    self.tile_state_mut(unsafe { &mut *fs }, tile)
+  }
+
+  /// The view of one tile, by its place in raster order.
+  pub fn tile_state_mut<'a, T: Pixel>(
+    &self, fs: &'a mut FrameState<T>, tile: usize,
+  ) -> TileStateMut<'a, T> {
+    let sbo = PlaneSuperBlockOffset(SuperBlockOffset {
+      x: tile % self.cols * self.tile_width_sb,
+      y: tile / self.cols * self.tile_height_sb,
+    });
+    let x = sbo.0.x << self.sb_size_log2;
+    let y = sbo.0.y << self.sb_size_log2;
+    let tile_width = self.tile_width_sb << self.sb_size_log2;
+    let tile_height = self.tile_height_sb << self.sb_size_log2;
+    let width = tile_width.min(self.frame_width - x);
+    let height = tile_height.min(self.frame_height - y);
+    TileStateMut::new(fs, sbo, self.sb_size_log2, width, height)
+  }
 }
 
 /// Container for all tiled views
@@ -205,23 +239,9 @@ impl<'a, T: Pixel> Iterator for TileContextIterMut<'a, T> {
       let tile_col = self.next % self.ti.cols;
       let tile_row = self.next / self.ti.cols;
       let ctx = TileContextMut {
-        ts: {
-          // SAFETY: Multiple tiles mutably access this struct.
-          // The dimensions must be configured correctly to ensure
-          // the tiles do not overlap.
-          let fs = unsafe { &mut *self.fs };
-          let sbo = PlaneSuperBlockOffset(SuperBlockOffset {
-            x: tile_col * self.ti.tile_width_sb,
-            y: tile_row * self.ti.tile_height_sb,
-          });
-          let x = sbo.0.x << self.ti.sb_size_log2;
-          let y = sbo.0.y << self.ti.sb_size_log2;
-          let tile_width = self.ti.tile_width_sb << self.ti.sb_size_log2;
-          let tile_height = self.ti.tile_height_sb << self.ti.sb_size_log2;
-          let width = tile_width.min(self.ti.frame_width - x);
-          let height = tile_height.min(self.ti.frame_height - y);
-          TileStateMut::new(fs, sbo, self.ti.sb_size_log2, width, height)
-        },
+        // SAFETY: The iterator borrows the frame for as long as the views
+        // live, and `next` passes over every tile once.
+        ts: unsafe { self.ti.tile_state(self.fs, self.next) },
         tb: {
           // SAFETY: Multiple tiles mutably access this struct.
           // The dimensions must be configured correctly to ensure
@@ -258,7 +278,6 @@ impl<T: Pixel> FusedIterator for TileContextIterMut<'_, T> {}
 pub mod test {
   use super::*;
   use crate::api::*;
-  use crate::lrf::*;
   use crate::predict::PredictionMode;
   use std::sync::Arc;
 
@@ -355,8 +374,6 @@ pub mod test {
       chroma_sampling,
       ..Default::default()
     });
-    // These tests assume restoration units the size of a superblock, which the
-    // default quantizer selects.
     let sequence = Sequence::new(&config);
     let frame_rate = config.frame_rate();
     let fi = FrameInvariants::new(config, Arc::new(sequence));
@@ -620,104 +637,6 @@ pub mod test {
   }
 
   #[test]
-  fn test_tile_restoration_edges() {
-    let (fi, mut fs, mut fb, frame_rate) = setup(64, 80);
-
-    let ti = TilingInfo::from_target_tiles(
-      fi.sb_size_log2(),
-      fi.width,
-      fi.height,
-      frame_rate,
-      2,
-      2,
-      false,
-    );
-    let iter = ti.tile_iter_mut(&mut fs, &mut fb);
-    let mut tile_states = iter.map(|ctx| ctx.ts).collect::<Vec<_>>();
-
-    assert_eq!(tile_states.len(), 2);
-
-    {
-      let trs = &mut tile_states[0].restoration;
-      let units = &trs.planes[0].units;
-      assert_eq!(units.x(), 0);
-      assert_eq!(units.y(), 0);
-      assert_eq!(units.cols(), 1);
-      assert_eq!(units.rows(), 1);
-    }
-
-    {
-      let trs = &mut tile_states[1].restoration;
-      let units = &trs.planes[0].units;
-      assert_eq!(units.x(), 0);
-      assert_eq!(units.y(), 1);
-      // no units, the tile is too small (less than 1/2 super-block)
-      assert_eq!(units.cols() * units.rows(), 0);
-    }
-  }
-
-  #[test]
-  fn test_tile_restoration_write() {
-    let (fi, mut fs, mut fb, frame_rate) = setup(256, 256);
-
-    {
-      // 2x2 tiles, each one containing 2×2 restoration units (1 super-block per restoration unit)
-      let ti = TilingInfo::from_target_tiles(
-        fi.sb_size_log2(),
-        fi.width,
-        fi.height,
-        frame_rate,
-        1,
-        1,
-        false,
-      );
-      let iter = ti.tile_iter_mut(&mut fs, &mut fb);
-      let mut tile_states = iter.map(|ctx| ctx.ts).collect::<Vec<_>>();
-
-      {
-        // unit (1, 0) of Y-plane of the top-left tile
-        let units = &mut tile_states[0].restoration.planes[0].units;
-        units[0][1].filter =
-          RestorationFilter::Wiener { coeffs: [[1, 2, 3], [4, 5, 6]] };
-      }
-
-      {
-        // unit (0, 1) of U-plane of the bottom-right tile
-        let units = &mut tile_states[3].restoration.planes[1].units;
-        units[1][0].filter =
-          RestorationFilter::Sgrproj { set: 42, xqd: [10, 20] };
-      }
-
-      {
-        // unit (1, 1) of V-plane of the bottom-left tile
-        let units = &mut tile_states[2].restoration.planes[2].units;
-        units[1][1].filter =
-          RestorationFilter::Sgrproj { set: 5, xqd: [1, 2] };
-      }
-    }
-
-    // check that writes on tiles correctly affected the underlying restoration units
-
-    let units = &mut fs.restoration.planes[0].units;
-    assert_eq!(
-      units[0][1].filter,
-      RestorationFilter::Wiener { coeffs: [[1, 2, 3], [4, 5, 6]] }
-    );
-
-    let units = &mut fs.restoration.planes[1].units;
-    assert_eq!(
-      units[3][2].filter,
-      RestorationFilter::Sgrproj { set: 42, xqd: [10, 20] }
-    );
-
-    let units = &mut fs.restoration.planes[2].units;
-    assert_eq!(
-      units[3][1].filter,
-      RestorationFilter::Sgrproj { set: 5, xqd: [1, 2] }
-    );
-  }
-
-  #[test]
   fn test_tile_blocks_write() {
     let (fi, mut fs, mut fb, frame_rate) = setup(160, 144);
 
@@ -748,9 +667,9 @@ pub mod test {
         // middle-right tile
         let tb = &mut tbs[5];
         // block (0, 1)
-        tb[1][0].cdef_index = 11;
+        tb[1][0].segmentation_idx = 11;
         // block (7, 5)
-        tb[5][7].cdef_index = 3;
+        tb[5][7].segmentation_idx = 3;
       }
 
       {
@@ -768,8 +687,8 @@ pub mod test {
     assert_eq!(42, fb[3][4].segmentation_idx);
     assert_eq!(14, fb[5][8].segmentation_idx);
 
-    assert_eq!(11, fb[17][32].cdef_index);
-    assert_eq!(3, fb[21][39].cdef_index);
+    assert_eq!(11, fb[17][32].segmentation_idx);
+    assert_eq!(3, fb[21][39].segmentation_idx);
 
     assert_eq!(PredictionMode::PAETH_PRED, fb[34][19].mode);
     assert_eq!(8, fb[33][17].segmentation_idx);

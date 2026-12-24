@@ -1,0 +1,1309 @@
+// Copyright (c) 2026, The dav1fe contributors. All rights reserved
+//
+// This source code is subject to the terms of the BSD 2 Clause License and
+// the Alliance for Open Media Patent License 1.0. If the BSD 2 Clause License
+// was not distributed with this source code in the LICENSE file, you can
+// obtain it at www.aomedia.org/license/software. If the Alliance for Open
+// Media Patent License 1.0 was not distributed with this source code in the
+// PATENTS file, you can obtain it at www.aomedia.org/license/patent.
+
+//! The screened search for the prediction of a block.
+//!
+//! Every mode, angle and chroma-from-luma scale is ranked by what its
+//! residual transforms to (SATD) and what its syntax costs; only the few that
+//! rank first are transformed, quantized and weighed. Luma is decided before
+//! chroma. The coefficients and samples of the choice are kept, so that
+//! coding the block afterwards only writes them.
+
+use arrayvec::ArrayVec;
+use std::mem::MaybeUninit;
+
+use crate::api::ChromaSampling;
+use crate::context::*;
+use crate::dist::get_satd;
+use crate::ec::{Writer, WriterCounter, OD_BITRES};
+use crate::encoder::{
+  diff, encode_block_pre_cdef, get_qidx, write_block_modes, FrameInvariants,
+};
+use crate::frame::*;
+use crate::partition::*;
+use crate::predict::{
+  luma_ac, IntraEdgeFilterParameters, IntraParam, PredictionMode,
+  RAV1E_INTRA_MODES,
+};
+use crate::quantize::{
+  coeff_error, dequantize, dequantize_with_matrix, quant_matrix,
+  QuantizationContext,
+};
+use crate::rdo::{
+  distortion_scale, spatiotemporal_scale, DistortionScale, PartitionParameters,
+};
+use crate::segmentation::select_segment;
+use crate::tiling::*;
+use crate::transform::{
+  forward_transform, inverse_transform_add, TxSize, TxType,
+};
+use crate::util::{slice_assume_init_mut, Aligned, CastFromPrimitive, Pixel};
+
+/// How much of its SATD a bit is worth when candidates are ranked, against
+/// the square root of lambda.
+const RANK_BIT_WEIGHT: f32 = 0.8;
+
+/// A directional mode is turned only when it ranks within this factor of the
+/// best mode.
+const TURN_WINDOW: f32 = 1.25;
+
+const MAX_AREA: usize = 32 * 32;
+
+/// How much more a block may cost while its levels are only rounded than in
+/// the end.
+const ROUNDED_EXCESS: f64 = 1.06;
+
+/// Every luma mode, and four angles more for each of the eight that have one.
+const MAX_RANKED: usize = INTRA_MODES + 8 * 4;
+
+/// The most luma modes that are weighed.
+const MAX_LUMA_TRIES: usize = 8;
+
+/// The transform types besides the DCT that the best of them is weighed with.
+const MORE_TRANSFORMS: usize = 7;
+
+/// A transform block as it was weighed.
+struct Unit<T: Pixel> {
+  qcoeffs: Aligned<[T::Coeff; MAX_AREA]>,
+  samples: Aligned<[T; MAX_AREA]>,
+  eob: u16,
+}
+
+// SAFETY: samples and coefficients are plain integers; the traits only do not
+// say so of the coefficients.
+unsafe impl<T: Pixel> Send for Unit<T> {}
+
+impl<T: Pixel> Unit<T> {
+  fn new() -> Box<Self> {
+    Box::new(Unit {
+      qcoeffs: Aligned::new([T::Coeff::cast_from(0); MAX_AREA]),
+      samples: Aligned::new([T::cast_from(0); MAX_AREA]),
+      eob: 0,
+    })
+  }
+}
+
+/// The choice made last for a block of one size.
+struct Slot<T: Pixel> {
+  bo: Option<TileBlockOffset>,
+  mode: PredictionMode,
+  units: [Box<Unit<T>>; 3],
+}
+
+/// What the search keeps between the choice for a block and its coding.
+pub(crate) struct QuickState<T: Pixel> {
+  slots: [Slot<T>; 4],
+  spare: [Box<Unit<T>>; 2],
+}
+
+impl<T: Pixel> std::fmt::Debug for QuickState<T> {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.write_str("QuickState")
+  }
+}
+
+impl<T: Pixel> QuickState<T> {
+  pub fn new() -> Box<Self> {
+    let slot = || Slot {
+      mode: PredictionMode::DC_PRED,
+      bo: None,
+      units: [Unit::new(), Unit::new(), Unit::new()],
+    };
+    Box::new(QuickState {
+      slots: std::array::from_fn(|_| slot()),
+      spare: [Unit::new(), Unit::new()],
+    })
+  }
+
+  /// How many luma coefficients, in scan order, the choice made last for a
+  /// block of this size has.
+  pub fn luma_eob(&self, bsize: BlockSize) -> u16 {
+    slot_of(bsize).map_or(0, |i| self.slots[i].units[0].eob)
+  }
+
+  /// Forgets the choice for a block.
+  pub fn forget(&mut self, bsize: BlockSize) {
+    if let Some(i) = slot_of(bsize) {
+      self.slots[i].bo = None;
+    }
+  }
+}
+
+fn slot_of(bsize: BlockSize) -> Option<usize> {
+  match bsize {
+    BlockSize::BLOCK_4X4 => Some(3),
+    BlockSize::BLOCK_8X8 => Some(0),
+    BlockSize::BLOCK_16X16 => Some(1),
+    BlockSize::BLOCK_32X32 => Some(2),
+    _ => None,
+  }
+}
+
+/// Whether the screened search decides blocks of this size.
+pub(crate) fn applies<T: Pixel>(
+  fi: &FrameInvariants<T>, bsize: BlockSize,
+) -> bool {
+  let s = &fi.config.speed_settings;
+  s.screening.is_some()
+    && slot_of(bsize).is_some()
+    && (bsize >= BlockSize::BLOCK_8X8
+      || matches!(
+        fi.sequence.chroma_sampling,
+        ChromaSampling::Cs444 | ChromaSampling::Cs400
+      ))
+    && s.transform.coeff_rate_tables
+    && !s.transform.rdo_tx_decision
+    && !fi.use_tx_domain_distortion
+}
+
+#[derive(Copy, Clone)]
+struct Candidate {
+  cost: f32,
+  mode: PredictionMode,
+  delta: i8,
+  cfl: CFLParams,
+}
+
+/// Block, plane and transform of the unit being tried.
+#[derive(Copy, Clone)]
+struct Place {
+  bo: TileBlockOffset,
+  bsize: BlockSize,
+  plane: usize,
+  tx_size: TxSize,
+  xdec: usize,
+  ydec: usize,
+}
+
+impl Place {
+  const fn area(&self) -> Area {
+    Area::BlockRect {
+      bo: self.bo.0,
+      width: self.tx_size.width(),
+      height: self.tx_size.height(),
+    }
+  }
+}
+
+fn edge_filter<T: Pixel>(
+  ts: &TileStateMut<'_, T>, at: &Place, mode: PredictionMode,
+) -> Option<IntraEdgeFilterParameters> {
+  mode.is_directional().then(|| {
+    IntraEdgeFilterParameters::new(
+      at.plane,
+      ts.above_block_info(at.bo, at.xdec, at.ydec),
+      ts.left_block_info(at.bo, at.xdec, at.ydec),
+    )
+  })
+}
+
+/// The edge of a unit, which is read once for all that is tried on its block.
+fn edge_of<'a, T: Pixel>(
+  fi: &FrameInvariants<T>, ts: &TileStateMut<'_, T>,
+  edges: &'a mut BlockEdges<T>, at: &Place, mode: Option<PredictionMode>,
+  param: IntraParam,
+) -> IntraEdge<'a, T> {
+  let rec = ts.rec.planes[at.plane].as_const();
+  let po = at.bo.plane_offset(rec.plane_cfg);
+  let depth = fi.sequence.bit_depth;
+  edges
+    .get(at.plane, &rec, at.bo, at.bsize, po, at.tx_size, depth, mode, param)
+}
+
+fn predict<T: Pixel>(
+  fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>, at: &Place,
+  mode: PredictionMode, param: IntraParam, ac: &[i16],
+  filter: Option<IntraEdgeFilterParameters>, edge: &IntraEdge<'_, T>,
+) {
+  let tile_rect = ts.tile_rect().decimated(at.xdec, at.ydec);
+  mode.predict_intra(
+    tile_rect,
+    &mut ts.rec.planes[at.plane].subregion_mut(at.area()),
+    at.tx_size,
+    fi.sequence.bit_depth,
+    ac,
+    param,
+    filter,
+    edge,
+    fi.cpu_feature_level,
+  );
+}
+
+fn satd<T: Pixel>(
+  fi: &FrameInvariants<T>, ts: &TileStateMut<'_, T>, at: &Place,
+) -> u32 {
+  get_satd(
+    &ts.input_tile.planes[at.plane].subregion(at.area()),
+    &ts.rec.planes[at.plane].subregion(at.area()),
+    at.tx_size.width(),
+    at.tx_size.height(),
+    fi.sequence.bit_depth,
+    fi.cpu_feature_level,
+  )
+}
+
+/// Quantizes with a matrix, and chooses each level between two. Gives the end
+/// of the block, and the rate of the levels where that is known.
+fn weigh_levels<T: Pixel>(
+  fi: &FrameInvariants<T>, qc: &QuantizationContext, cw: &ContextWriter,
+  at: &Place, coeffs: &[T::Coeff], qcoeffs: &mut [T::Coeff], tx_type: TxType,
+  qidx: u8, scale: f32, matrix: &[u8],
+) -> (u16, Option<LevelRate>) {
+  let tx_size = at.tx_size;
+  let mut magnitudes = [MaybeUninit::uninit(); MAX_AREA];
+  // The nearest levels, to choose from
+  let (eob, magnitudes) = qc.round_with_matrix(
+    coeffs,
+    qcoeffs,
+    &mut magnitudes,
+    tx_size,
+    tx_type,
+    matrix,
+    fi.cpu_feature_level,
+  );
+  if eob == 0 {
+    return (0, None);
+  }
+  let screening = fi.config.speed_settings.screening.unwrap_or_default();
+  let depth = fi.sequence.bit_depth;
+  let ac = f32::from(
+    crate::quantize::ac_q(qidx, fi.ac_delta_q[at.plane], depth).get(),
+  );
+  let dc = f32::from(
+    crate::quantize::dc_q(qidx, fi.dc_delta_q[at.plane], depth).get(),
+  );
+  let bit = screening.level_choice * fi.lambda as f32 * 64.
+    / (scale * scale * ac * ac * 512.);
+  cw.optimize_levels(
+    qcoeffs,
+    magnitudes,
+    eob,
+    at.plane,
+    at.bo,
+    tx_size,
+    tx_type,
+    at.bsize.subsampled_size(at.xdec, at.ydec).unwrap(),
+    at.xdec,
+    at.ydec,
+    bit,
+    (dc / ac).powi(2),
+    fi.cpu_feature_level,
+  )
+}
+
+/// Puts the prediction of one unit where it will be reconstructed.
+fn predict_unit<T: Pixel>(
+  fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
+  edges: &mut BlockEdges<T>, at: &Place, mode: PredictionMode,
+  param: IntraParam, ac: &[i16],
+) {
+  let edge = edge_of(fi, ts, edges, at, Some(mode), param);
+  let filter = edge_filter(ts, at, mode);
+  predict(fi, ts, at, mode, param, ac, filter, &edge);
+}
+
+/// What the prediction that is in place leaves of the source.
+fn take_residual<T: Pixel>(
+  ts: &TileStateMut<'_, T>, at: &Place, residual: &mut [i16; MAX_AREA],
+) {
+  let residual = &mut residual[..at.tx_size.area()];
+  // SAFETY: a `MaybeUninit` is laid out as what it holds, and `diff` only
+  // writes values.
+  let residual = unsafe {
+    std::slice::from_raw_parts_mut(
+      residual.as_mut_ptr().cast::<MaybeUninit<i16>>(),
+      residual.len(),
+    )
+  };
+  diff(
+    residual,
+    &ts.input_tile.planes[at.plane].subregion(at.area()),
+    &ts.rec.planes[at.plane].subregion(at.area()),
+  );
+}
+
+/// Transforms and quantizes the residual of one unit, counts its bits, and
+/// gives its error, weighted by the square of `scale`. Nothing is
+/// reconstructed.
+///
+/// With `least`, the least sum of the coefficients so far, a transform that
+/// is outside the window of the settings is given up with an endless error.
+fn weigh_unit<T: Pixel>(
+  fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
+  cw: &mut ContextWriter, w: &mut impl Writer, at: &Place,
+  mode: PredictionMode, residual: &[i16; MAX_AREA], tx_type: TxType, qidx: u8,
+  scale: f32, choose_levels: bool, unit: &mut Unit<T>,
+  least: Option<&mut f32>,
+) -> f64 {
+  let tx_size = at.tx_size;
+  let area = tx_size.area();
+  let coded = av1_get_coded_tx_size(tx_size).area();
+  let residual = &residual[..area];
+  let mut coeffs =
+    Aligned::<[MaybeUninit<T::Coeff>; MAX_AREA]>::uninit_array();
+  let mut rcoeffs =
+    Aligned::<[MaybeUninit<T::Coeff>; MAX_AREA]>::uninit_array();
+  let coeffs = &mut coeffs.data[..area];
+  forward_transform(
+    residual,
+    coeffs,
+    tx_size.width(),
+    tx_size,
+    tx_type,
+    fi.sequence.bit_depth,
+    fi.cpu_feature_level,
+  );
+  // SAFETY: forward_transform initialized coeffs
+  let coeffs = unsafe { slice_assume_init_mut(coeffs) };
+  let screening = fi.config.speed_settings.screening.unwrap_or_default();
+  if let (Some(least), Some(window)) = (least, screening.transform_window) {
+    let sizes = coeffs[..coded].iter().map(|&c| i32::cast_from(c).abs());
+    let sum = sizes.sum::<i32>() as f32;
+    if sum > *least * window {
+      return f64::INFINITY;
+    }
+    *least = least.min(sum);
+  }
+  let qcoeffs = &mut unit.qcoeffs.data[..coded];
+  qcoeffs.fill(T::Coeff::cast_from(0));
+  let matrix = matrix_of(fi, at, tx_type);
+  let cpu = fi.cpu_feature_level;
+  let mut rate = None;
+  let eob = match matrix {
+    Some(m) if choose_levels => {
+      let eob;
+      (eob, rate) = weigh_levels(
+        fi, &ts.qc, cw, at, coeffs, qcoeffs, tx_type, qidx, scale, m,
+      );
+      eob
+    }
+    Some(m) => {
+      ts.qc.quantize_with_matrix(coeffs, qcoeffs, tx_size, tx_type, m, cpu)
+    }
+    None => ts.qc.quantize(coeffs, qcoeffs, tx_size, tx_type, cpu),
+  };
+  unit.eob = eob;
+
+  cw.count_priced_levels(
+    w,
+    at.plane,
+    at.bo,
+    qcoeffs,
+    eob,
+    rate,
+    mode,
+    tx_size,
+    tx_type,
+    at.bsize.subsampled_size(at.xdec, at.ydec).unwrap(),
+    at.xdec,
+    at.ydec,
+    fi.use_reduced_tx_set,
+    tx_size.width(),
+    tx_size.height(),
+    fi.cpu_feature_level,
+  );
+
+  let error = if eob == 0 {
+    coeff_error(&coeffs[..coded], None, matrix, cpu)
+  } else {
+    let rcoeffs = &mut rcoeffs.data[..coded];
+    let rcoeffs = dequantize_unit(fi, at, qidx, qcoeffs, eob, matrix, rcoeffs);
+    coeff_error(&coeffs[..coded], Some(rcoeffs), matrix, cpu)
+  };
+  let shift = 2 * (3 - crate::quantize::get_log_tx_scale(tx_size));
+  f64::from(error) / f64::from(1u32 << shift) * f64::from(scale * scale)
+}
+
+fn matrix_of<T: Pixel>(
+  fi: &FrameInvariants<T>, at: &Place, tx_type: TxType,
+) -> Option<&'static [u8]> {
+  quant_matrix(fi.qm_levels[at.plane], at.plane != 0, at.tx_size)
+    .filter(|_| tx_type < TxType::IDTX)
+}
+
+fn dequantize_unit<'a, T: Pixel>(
+  fi: &FrameInvariants<T>, at: &Place, qidx: u8, qcoeffs: &[T::Coeff],
+  eob: u16, matrix: Option<&[u8]>, rcoeffs: &'a mut [MaybeUninit<T::Coeff>],
+) -> &'a mut [T::Coeff] {
+  let depth = fi.sequence.bit_depth;
+  let (dc, ac) = (fi.dc_delta_q[at.plane], fi.ac_delta_q[at.plane]);
+  let cpu = fi.cpu_feature_level;
+  match matrix {
+    Some(m) => dequantize_with_matrix(
+      qidx, qcoeffs, rcoeffs, at.tx_size, depth, dc, ac, m, cpu,
+    ),
+    None => {
+      dequantize(qidx, qcoeffs, eob, rcoeffs, at.tx_size, depth, dc, ac, cpu)
+    }
+  }
+  // SAFETY: both initialize every coefficient.
+  unsafe { slice_assume_init_mut(rcoeffs) }
+}
+
+/// Adds the residual a unit codes to its prediction, which is in place.
+fn reconstruct_unit<T: Pixel>(
+  fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>, at: &Place,
+  tx_type: TxType, qidx: u8, unit: &Unit<T>,
+) {
+  if unit.eob == 0 {
+    return;
+  }
+  let coded = av1_get_coded_tx_size(at.tx_size).area();
+  let mut rcoeffs =
+    Aligned::<[MaybeUninit<T::Coeff>; MAX_AREA]>::uninit_array();
+  let rcoeffs = dequantize_unit(
+    fi,
+    at,
+    qidx,
+    &unit.qcoeffs.data[..coded],
+    unit.eob,
+    matrix_of(fi, at, tx_type),
+    &mut rcoeffs.data[..coded],
+  );
+  inverse_transform_add(
+    rcoeffs,
+    &mut ts.rec.planes[at.plane].subregion_mut(at.area()),
+    unit.eob,
+    at.tx_size,
+    tx_type,
+    fi.sequence.bit_depth,
+    fi.cpu_feature_level,
+  );
+}
+
+fn keep_samples<T: Pixel>(
+  ts: &TileStateMut<'_, T>, at: &Place, unit: &mut Unit<T>,
+) {
+  let region = ts.rec.planes[at.plane].subregion(at.area());
+  let w = at.tx_size.width();
+  for (to, from) in unit.samples.data[..at.tx_size.area()]
+    .chunks_exact_mut(w)
+    .zip(region.rows_iter())
+  {
+    to.copy_from_slice(&from[..w]);
+  }
+}
+
+fn put_samples<T: Pixel>(
+  ts: &mut TileStateMut<'_, T>, at: &Place, unit: &Unit<T>,
+) {
+  let mut region = ts.rec.planes[at.plane].subregion_mut(at.area());
+  let w = at.tx_size.width();
+  for (from, to) in unit.samples.data[..at.tx_size.area()]
+    .chunks_exact(w)
+    .zip(region.rows_iter_mut())
+  {
+    to[..w].copy_from_slice(from);
+  }
+}
+
+/// The scale that takes the AC of the reconstructed luma nearest to the
+/// source of a chroma plane, which `ts.rec` holds the DC prediction of.
+fn fit_alpha<T: Pixel>(
+  ts: &TileStateMut<'_, T>, at: &Place, ac: &[i16], energy: i64,
+) -> i16 {
+  if energy == 0 {
+    return 0;
+  }
+  let src = ts.input_tile.planes[at.plane].subregion(at.area());
+  let dc = i32::cast_from(ts.rec.planes[at.plane].subregion(at.area())[0][0]);
+  let w = at.tx_size.width();
+  let mut dot = 0i64;
+  for (ac, src) in ac.chunks_exact(w).zip(src.rows_iter()) {
+    // A sum of 32 bits does not hold a row at 12 bits a sample.
+    dot += ac
+      .iter()
+      .zip(&src[..w])
+      .map(|(&a, &s)| i64::from(i32::from(a) * (i32::cast_from(s) - dc)))
+      .sum::<i64>();
+  }
+  // The prediction is `dc + alpha * ac / 64`.
+  let alpha = (dot * 64) as f32 / energy as f32;
+  alpha.round().clamp(-16., 16.) as i16
+}
+
+/// The squares of what the errors of the reconstructed samples have above
+/// `spared`.
+fn excess_error<T: Pixel>(
+  ts: &TileStateMut<'_, T>, at: &Place, spared: f32,
+) -> f32 {
+  let src = ts.input_tile.planes[at.plane].subregion(at.area());
+  let rec = ts.rec.planes[at.plane].subregion(at.area());
+  let (width, height) = (at.tx_size.width(), at.tx_size.height());
+  let mut sum = 0.;
+  for (src, rec) in src.rows_iter().zip(rec.rows_iter()).take(height) {
+    for (&s, &r) in src[..width].iter().zip(&rec[..width]) {
+      let error = (i32::cast_from(s) - i32::cast_from(r)).abs();
+      sum += (error as f32 - spared).max(0.).powi(2);
+    }
+  }
+  sum
+}
+
+/// `compute_rd_cost` of an error that `weigh_unit` gave.
+fn weighted_cost<T: Pixel>(
+  fi: &FrameInvariants<T>, rate: u32, error: f64,
+) -> f64 {
+  fi.lambda.mul_add(f64::from(rate) / f64::from(1 << OD_BITRES), error)
+}
+
+const fn eighths(cost: u32) -> u32 {
+  (cost + (1 << (8 - OD_BITRES))) >> (9 - OD_BITRES)
+}
+
+fn root(scale: DistortionScale) -> f32 {
+  (scale.0 as f32 * (1. / 16384.)).sqrt()
+}
+
+/// Decides how to predict a block, and keeps its coefficients and samples.
+///
+/// As `rdo_mode_decision`: when nothing costs less than `budget`, the cost
+/// returned is not below it.
+pub(crate) fn decide<T: Pixel>(
+  fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
+  cw: &mut ContextWriter, bsize: BlockSize, tile_bo: TileBlockOffset,
+  budget: f64,
+) -> PartitionParameters {
+  let mut state = ts.quick.take().unwrap_or_else(QuickState::new);
+  let checkpoint = cw.checkpoint(&tile_bo, fi.sequence.chroma_sampling);
+  let best =
+    decide_with(fi, ts, cw, bsize, tile_bo, budget, &mut state, &checkpoint);
+  cw.rollback(&checkpoint);
+  ts.quick = Some(state);
+  best
+}
+
+fn decide_with<T: Pixel>(
+  fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
+  cw: &mut ContextWriter, bsize: BlockSize, tile_bo: TileBlockOffset,
+  budget: f64, state: &mut QuickState<T>,
+  checkpoint: &ContextWriterCheckpoint,
+) -> PartitionParameters {
+  let screening = fi.config.speed_settings.screening.unwrap_or_default();
+  // The mode of the 8x8 block that a 4x4 block is part of.
+  let parent = state.slots[0].mode;
+  let slot = &mut state.slots[slot_of(bsize).unwrap()];
+  let spare = &mut state.spare;
+  slot.bo = None;
+  let mut best =
+    PartitionParameters { rd_cost: budget, ..PartitionParameters::default() };
+  let choose = screening.level_choice > 0. && fi.config.quant_matrices;
+  // Choosing the levels takes something off the cost of rounded ones.
+  let loose = if choose { budget * ROUNDED_EXCESS } else { budget };
+
+  let sidx = *select_segment(fi, ts, tile_bo, bsize, false).start();
+  cw.bc.blocks.set_segmentation_idx(tile_bo, bsize, sidx);
+  cw.bc.set_palette(tile_bo, bsize, &best.palette);
+  let qidx = get_qidx(fi, ts, cw, tile_bo);
+
+  let frame_bo = ts.to_frame_block_offset(tile_bo);
+  let per_bit = RANK_BIT_WEIGHT * (fi.lambda as f32).sqrt() / 512.;
+
+  // What every choice costs alike.
+  let w = &mut WriterCounter::new();
+  if bsize.is_sqr() && bsize >= BlockSize::BLOCK_8X8 {
+    cw.write_partition(w, tile_bo, PartitionType::PARTITION_NONE, bsize);
+  }
+  encode_block_pre_cdef(&fi.sequence, ts, cw, w, bsize, tile_bo, false);
+  let common = w.tell_frac();
+  cw.rollback(checkpoint);
+
+  // Luma: rank.
+  let tx_size = max_txsize_rect_lookup[bsize as usize];
+  let at = Place { bo: tile_bo, bsize, plane: 0, tx_size, xdec: 0, ydec: 0 };
+  let mode_cost: [u32; INTRA_MODES] = {
+    let cdf = cw.get_cdf_intra_mode_kf(tile_bo);
+    std::array::from_fn(|m| symbol_cost(cdf, m))
+  };
+  let scale =
+    root(spatiotemporal_scale(fi, frame_bo, bsize)) * root(fi.dist_scale[0]);
+  let mut edges = BlockEdges::default();
+  let mut ranked = ArrayVec::<Candidate, MAX_RANKED>::new();
+  {
+    let edge = edge_of(fi, ts, &mut edges, &at, None, IntraParam::None);
+    let filter = edge_filter(ts, &at, PredictionMode::V_PRED);
+    let mut rank = |ts: &mut TileStateMut<'_, T>,
+                    cw: &ContextWriter,
+                    mode: PredictionMode,
+                    delta: i8| {
+      predict(
+        fi,
+        ts,
+        &at,
+        mode,
+        IntraParam::AngleDelta(delta),
+        &[0; 2],
+        filter.filter(|_| mode.is_directional()),
+        &edge,
+      );
+      let mut bits = mode_cost[mode as usize];
+      if mode.is_directional() {
+        bits += angle_cost(cw, bsize, mode, delta);
+      }
+      let cost = satd(fi, ts, &at) as f32 * scale + bits as f32 * per_bit;
+      ranked.push(Candidate { cost, mode, delta, cfl: CFLParams::default() });
+      cost
+    };
+    let mut least = f32::MAX;
+    let mut turned = ArrayVec::<(f32, PredictionMode), 8>::new();
+    for &mode in RAV1E_INTRA_MODES {
+      if screening.few_4x4_modes
+        && bsize == BlockSize::BLOCK_4X4
+        && !matches!(
+          mode,
+          PredictionMode::DC_PRED
+            | PredictionMode::V_PRED
+            | PredictionMode::H_PRED
+            | PredictionMode::PAETH_PRED
+            | PredictionMode::SMOOTH_PRED
+        )
+        && mode != parent
+      {
+        continue;
+      }
+      let cost = rank(ts, cw, mode, 0);
+      least = least.min(cost);
+      if mode.is_directional() {
+        turned.push((cost, mode));
+      }
+    }
+    turned.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for &(cost, mode) in turned.iter().take(if bsize < BlockSize::BLOCK_8X8 {
+      0
+    } else {
+      screening.turned_modes
+    }) {
+      if cost > least * TURN_WINDOW {
+        break;
+      }
+      let mut at_best = (cost, 0i8);
+      for step in [2i8, 1] {
+        let from = at_best.1;
+        for delta in [from - step, from + step] {
+          let c = rank(ts, cw, mode, delta);
+          if c < at_best.0 {
+            at_best = (c, delta);
+          }
+        }
+      }
+    }
+  }
+  ranked.sort_unstable_by(|a, b| a.cost.total_cmp(&b.cost));
+
+  // Luma: weigh.
+  ts.qc.update(
+    qidx,
+    tx_size,
+    fi.sequence.bit_depth,
+    fi.dc_delta_q[0],
+    fi.ac_delta_q[0],
+  );
+  let mut luma: Option<(f64, u32, f64)> = None;
+  let mut limit = loose;
+  let mut residual = Aligned::new([0i16; MAX_AREA]);
+  // The mode whose prediction is in place, and whose residual is at hand.
+  let mut in_place = None;
+  let mut more = false;
+  let mut least = f32::INFINITY;
+  let tries = ranked
+    .iter()
+    .take(screening.luma_modes.clamp(1, MAX_LUMA_TRIES))
+    .filter(|c| c.cost <= ranked[0].cost * screening.luma_window)
+    .map(|c| (*c, TxType::DCT_DCT));
+  let mut tries: ArrayVec<_, { MAX_LUMA_TRIES + 1 + MORE_TRANSFORMS }> =
+    tries.collect();
+  // DC prediction takes one coefficient from the source, and a source that
+  // was a JPEG has few in the 8x8 blocks of its own grid. The rank, from
+  // another transform, does not see that.
+  let is_dc = |c: &Candidate| c.mode == PredictionMode::DC_PRED;
+  if !tries.iter().any(|(c, _)| is_dc(c)) {
+    let dc = ranked.iter().find(|c| is_dc(c));
+    tries.extend(dc.map(|c| (*c, TxType::DCT_DCT)));
+  }
+  let mut i = 0;
+  while i < tries.len() {
+    let (c, tx_type) = tries[i];
+    i += 1;
+    let mut rate = common + eighths(mode_cost[c.mode as usize]);
+    if c.mode.is_directional() {
+      rate += eighths(angle_cost(cw, bsize, c.mode, c.delta));
+    }
+    if in_place != Some((c.mode, c.delta)) {
+      predict_unit(
+        fi,
+        ts,
+        &mut edges,
+        &at,
+        c.mode,
+        IntraParam::AngleDelta(c.delta),
+        &[],
+      );
+      take_residual(ts, &at, &mut residual.data);
+      in_place = Some((c.mode, c.delta));
+    }
+    let w = &mut WriterCounter::new();
+    let none = w.tell_frac();
+    let mut distortion = weigh_unit(
+      fi,
+      ts,
+      cw,
+      w,
+      &at,
+      c.mode,
+      &residual.data,
+      tx_type,
+      qidx,
+      scale,
+      false,
+      &mut spare[0],
+      Some(&mut least),
+    );
+    rate += w.tell_frac() - none;
+    cw.rollback(checkpoint);
+    let mut rd = weighted_cost(fi, rate, distortion);
+    if rd < limit && screening.excess_weight > 0. {
+      reconstruct_unit(fi, ts, &at, tx_type, qidx, &spare[0]);
+      in_place = None;
+      let step = f32::from(
+        crate::quantize::ac_q(qidx, fi.ac_delta_q[0], fi.sequence.bit_depth)
+          .get(),
+      ) / 8.;
+      distortion += f64::from(
+        excess_error(ts, &at, step * screening.spared_error)
+          * screening.excess_weight
+          * scale
+          * scale,
+      );
+      rd = weighted_cost(fi, rate, distortion);
+    }
+    if rd < limit {
+      std::mem::swap(&mut spare[0], &mut slot.units[0]);
+      limit = rd;
+      luma = Some((rd, rate, distortion));
+      best.pred_mode_luma = c.mode;
+      best.angle_delta.y = c.delta;
+      best.tx_type = tx_type;
+    }
+    if i == tries.len()
+      && !more
+      && bsize != BlockSize::BLOCK_32X32
+      && luma.is_some()
+    {
+      more = true;
+      let c = Candidate {
+        mode: best.pred_mode_luma,
+        delta: best.angle_delta.y,
+        ..c
+      };
+      let natural = uv_intra_mode_to_tx_type_context(best.pred_mode_luma);
+      let enough = f32::from(slot.units[0].eob)
+        >= screening.min_coefficients * tx_size.area() as f32;
+      let straight =
+        enough && !fi.use_reduced_tx_set && bsize <= BlockSize::BLOCK_8X8;
+      let every = screening.every_transform && enough;
+      for (wanted, tx) in [
+        (true, natural),
+        (every, TxType::ADST_ADST),
+        (every, TxType::ADST_DCT),
+        (every, TxType::DCT_ADST),
+        (every, TxType::IDTX),
+        (straight, TxType::V_DCT),
+        (straight, TxType::H_DCT),
+      ] {
+        if wanted && tx != TxType::DCT_DCT && !tries.iter().any(|t| t.1 == tx)
+        {
+          tries.push((c, tx));
+        }
+      }
+    }
+  }
+  let Some((_, mut luma_rate, mut luma_distortion)) = luma else {
+    return best;
+  };
+  if choose && slot.units[0].eob != 0 {
+    let (mode, delta) = (best.pred_mode_luma, best.angle_delta.y);
+    if in_place != Some((mode, delta)) {
+      predict_unit(
+        fi,
+        ts,
+        &mut edges,
+        &at,
+        mode,
+        IntraParam::AngleDelta(delta),
+        &[],
+      );
+      take_residual(ts, &at, &mut residual.data);
+      in_place = Some((mode, delta));
+    }
+    luma_rate = common + eighths(mode_cost[mode as usize]);
+    if mode.is_directional() {
+      luma_rate += eighths(angle_cost(cw, bsize, mode, delta));
+    }
+    let w = &mut WriterCounter::new();
+    let none = w.tell_frac();
+    luma_distortion = weigh_unit(
+      fi,
+      ts,
+      cw,
+      w,
+      &at,
+      mode,
+      &residual.data,
+      best.tx_type,
+      qidx,
+      scale,
+      true,
+      &mut slot.units[0],
+      None,
+    );
+    luma_rate += w.tell_frac() - none;
+    cw.rollback(checkpoint);
+    limit = weighted_cost(fi, luma_rate, luma_distortion);
+  }
+  if limit >= budget {
+    return best;
+  }
+  best.tx_size = tx_size;
+  best.sidx = sidx;
+  best.has_coeff = slot.units[0].eob != 0;
+  if in_place != Some((best.pred_mode_luma, best.angle_delta.y)) {
+    let param = IntraParam::AngleDelta(best.angle_delta.y);
+    predict_unit(fi, ts, &mut edges, &at, best.pred_mode_luma, param, &[]);
+  }
+  reconstruct_unit(fi, ts, &at, best.tx_type, qidx, &slot.units[0]);
+  keep_samples(ts, &at, &mut slot.units[0]);
+
+  if fi.sequence.chroma_sampling == ChromaSampling::Cs400 {
+    best.rd_cost = limit;
+    finish(cw, &mut best, slot, tile_bo, bsize);
+    return best;
+  }
+
+  // Chroma: rank.
+  let PlaneConfig { xdec, ydec, .. } = ts.input.planes[1].cfg;
+  let uv_tx_size = bsize.largest_chroma_tx_size(xdec, ydec);
+  let place = |plane| Place {
+    bo: tile_bo,
+    bsize,
+    plane,
+    tx_size: uv_tx_size,
+    xdec,
+    ydec,
+  };
+  let mut ac_buf = Aligned::<[MaybeUninit<i16>; MAX_AREA]>::uninit_array();
+  let ac = &*luma_ac(&mut ac_buf.data, ts, tile_bo, bsize, tx_size, fi);
+  let energy: i64 =
+    ac.iter().map(|&a| i64::from(i32::from(a) * i32::from(a))).sum();
+  let luma_mode = best.pred_mode_luma;
+  let uv_cost = |cw: &ContextWriter, m: PredictionMode| {
+    if bsize.cfl_allowed() {
+      symbol_cost(&cw.fc.uv_mode_cfl_cdf[luma_mode as usize], m as usize)
+    } else {
+      symbol_cost(&cw.fc.uv_mode_cdf[luma_mode as usize], m as usize)
+    }
+  };
+  let mut chroma = ArrayVec::<Candidate, 8>::new();
+  let push = |chroma: &mut ArrayVec<Candidate, 8>, mode, delta| {
+    if !chroma.iter().any(|c| c.mode == mode) {
+      let cfl = CFLParams::default();
+      chroma.push(Candidate { cost: 0., mode, delta, cfl });
+    }
+  };
+  push(&mut chroma, PredictionMode::DC_PRED, 0);
+  push(&mut chroma, luma_mode, best.angle_delta.y);
+  if screening.more_chroma_modes {
+    push(&mut chroma, PredictionMode::SMOOTH_PRED, 0);
+    push(&mut chroma, PredictionMode::PAETH_PRED, 0);
+    push(&mut chroma, PredictionMode::V_PRED, 0);
+    push(&mut chroma, PredictionMode::H_PRED, 0);
+  }
+  let mut alphas = [0i16; 2];
+  let mut cfl_cost = 0.;
+  for p in 1..3 {
+    let at = place(p);
+    let scale = root(distortion_scale(fi, BlockSize::BLOCK_8X8))
+      * root(fi.dist_scale[p]);
+    let edge = edge_of(fi, ts, &mut edges, &at, None, IntraParam::None);
+    let filter = edge_filter(ts, &at, PredictionMode::V_PRED);
+    for c in &mut chroma {
+      predict(
+        fi,
+        ts,
+        &at,
+        c.mode,
+        IntraParam::AngleDelta(c.delta),
+        &[0; 2],
+        filter.filter(|_| c.mode.is_directional()),
+        &edge,
+      );
+      let s = satd(fi, ts, &at) as f32 * scale;
+      c.cost += s;
+      if c.mode == PredictionMode::DC_PRED && bsize.cfl_allowed() {
+        // The first of them.
+        let alpha = fit_alpha(ts, &at, ac, energy);
+        alphas[p - 1] = alpha;
+        if alpha == 0 {
+          cfl_cost += s;
+        } else {
+          predict(
+            fi,
+            ts,
+            &at,
+            PredictionMode::UV_CFL_PRED,
+            IntraParam::Alpha(alpha),
+            ac,
+            None,
+            &edge,
+          );
+          cfl_cost += satd(fi, ts, &at) as f32 * scale;
+        }
+      }
+    }
+  }
+  for c in &mut chroma {
+    let mut bits = uv_cost(cw, c.mode);
+    if c.mode.is_directional() {
+      bits += angle_cost(cw, bsize, c.mode, c.delta);
+    }
+    c.cost += bits as f32 * per_bit;
+  }
+  if alphas != [0; 2] {
+    let cfl = CFLParams::from_alpha(alphas[0], alphas[1]);
+    let mode = PredictionMode::UV_CFL_PRED;
+    let bits = uv_cost(cw, mode) + cfl_cost_of(cw, cfl);
+    let cost = cfl_cost + bits as f32 * per_bit;
+    chroma.push(Candidate { cost, mode, delta: 0, cfl });
+  }
+  chroma.sort_unstable_by(|a, b| a.cost.total_cmp(&b.cost));
+
+  // Chroma: weigh.
+  let mut limit = loose;
+  let luma_coeff = best.has_coeff;
+  let mut in_place = None;
+  let param_of = |c: &Candidate, p: usize| {
+    if c.mode.is_cfl() {
+      (IntraParam::Alpha(c.cfl.alpha(p - 1)), ac)
+    } else {
+      (IntraParam::AngleDelta(c.delta), [].as_slice())
+    }
+  };
+  let tx_type_of = |mode| {
+    if uv_tx_size.width() >= 32 || uv_tx_size.height() >= 32 {
+      TxType::DCT_DCT
+    } else {
+      uv_intra_mode_to_tx_type_context(mode)
+    }
+  };
+  let mut chosen = None;
+  let window = chroma[0].cost * screening.chroma_window;
+  let tried = chroma.iter().take(screening.chroma_modes.max(1));
+  for (i, c) in tried.take_while(|c| c.cost <= window).enumerate() {
+    let mut bits = uv_cost(cw, c.mode);
+    if c.mode.is_directional() {
+      bits += angle_cost(cw, bsize, c.mode, c.delta);
+    }
+    if c.mode.is_cfl() {
+      bits += cfl_cost_of(cw, c.cfl);
+    }
+    let mut rate = luma_rate + eighths(bits);
+    let tx_type = tx_type_of(c.mode);
+    let w = &mut WriterCounter::new();
+    let none = w.tell_frac();
+    let mut distortion = luma_distortion;
+    in_place = Some(i);
+    for p in 1..3 {
+      ts.qc.update(
+        qidx,
+        uv_tx_size,
+        fi.sequence.bit_depth,
+        fi.dc_delta_q[p],
+        fi.ac_delta_q[p],
+      );
+      let (param, ac) = param_of(c, p);
+      predict_unit(fi, ts, &mut edges, &place(p), c.mode, param, ac);
+      take_residual(ts, &place(p), &mut residual.data);
+      distortion += weigh_unit(
+        fi,
+        ts,
+        cw,
+        w,
+        &place(p),
+        c.mode,
+        &residual.data,
+        tx_type,
+        qidx,
+        root(distortion_scale(fi, BlockSize::BLOCK_8X8))
+          * root(fi.dist_scale[p]),
+        false,
+        &mut spare[p - 1],
+        None,
+      );
+    }
+    rate += w.tell_frac() - none;
+    cw.rollback(checkpoint);
+    let rd = weighted_cost(fi, rate, distortion);
+    if rd < limit {
+      limit = rd;
+      chosen = Some(i);
+      for p in 1..3 {
+        std::mem::swap(&mut spare[p - 1], &mut slot.units[p]);
+      }
+      best.pred_mode_chroma = c.mode;
+      best.angle_delta.uv = c.delta;
+      best.pred_cfl_params = c.cfl;
+      best.has_coeff =
+        luma_coeff || slot.units[1].eob != 0 || slot.units[2].eob != 0;
+    }
+  }
+  if let Some(i) = chosen {
+    let c = &chroma[i];
+    if choose && (slot.units[1].eob != 0 || slot.units[2].eob != 0) {
+      let mut bits = uv_cost(cw, c.mode);
+      if c.mode.is_directional() {
+        bits += angle_cost(cw, bsize, c.mode, c.delta);
+      }
+      if c.mode.is_cfl() {
+        bits += cfl_cost_of(cw, c.cfl);
+      }
+      let mut rate = luma_rate + eighths(bits);
+      let mut distortion = luma_distortion;
+      let w = &mut WriterCounter::new();
+      let none = w.tell_frac();
+      for p in 1..3 {
+        ts.qc.update(
+          qidx,
+          uv_tx_size,
+          fi.sequence.bit_depth,
+          fi.dc_delta_q[p],
+          fi.ac_delta_q[p],
+        );
+        if in_place != chosen {
+          let (param, ac) = param_of(c, p);
+          predict_unit(fi, ts, &mut edges, &place(p), c.mode, param, ac);
+        }
+        take_residual(ts, &place(p), &mut residual.data);
+        distortion += weigh_unit(
+          fi,
+          ts,
+          cw,
+          w,
+          &place(p),
+          c.mode,
+          &residual.data,
+          tx_type_of(c.mode),
+          qidx,
+          root(distortion_scale(fi, BlockSize::BLOCK_8X8))
+            * root(fi.dist_scale[p]),
+          true,
+          &mut slot.units[p],
+          None,
+        );
+      }
+      rate += w.tell_frac() - none;
+      cw.rollback(checkpoint);
+      in_place = chosen;
+      limit = weighted_cost(fi, rate, distortion);
+      best.has_coeff =
+        luma_coeff || slot.units[1].eob != 0 || slot.units[2].eob != 0;
+    }
+    if limit >= budget {
+      return best;
+    }
+    for p in 1..3 {
+      let at = place(p);
+      if in_place != chosen {
+        let (param, ac) = param_of(c, p);
+        predict_unit(fi, ts, &mut edges, &at, c.mode, param, ac);
+      }
+      let unit = &mut slot.units[p];
+      reconstruct_unit(fi, ts, &at, tx_type_of(c.mode), qidx, unit);
+      keep_samples(ts, &at, unit);
+    }
+    best.rd_cost = limit;
+    finish(cw, &mut best, slot, tile_bo, bsize);
+  }
+  best
+}
+
+fn finish<T: Pixel>(
+  cw: &mut ContextWriter, best: &mut PartitionParameters, slot: &mut Slot<T>,
+  tile_bo: TileBlockOffset, bsize: BlockSize,
+) {
+  best.bo = tile_bo;
+  best.bsize = bsize;
+  slot.bo = Some(tile_bo);
+  slot.mode = best.pred_mode_luma;
+  cw.bc.blocks.set_mode(tile_bo, bsize, best.pred_mode_luma);
+}
+
+fn angle_cost(
+  cw: &ContextWriter, bsize: BlockSize, mode: PredictionMode, delta: i8,
+) -> u32 {
+  // Smaller blocks code no angle.
+  if bsize < BlockSize::BLOCK_8X8 {
+    return 0;
+  }
+  symbol_cost(
+    &cw.fc.angle_delta_cdf[mode as usize - PredictionMode::V_PRED as usize],
+    (delta + 3) as usize,
+  )
+}
+
+fn cfl_cost_of(cw: &ContextWriter, cfl: CFLParams) -> u32 {
+  let mut bits = symbol_cost(&cw.fc.cfl_sign_cdf, cfl.joint_sign() as usize);
+  for uv in 0..2 {
+    if cfl.sign[uv] != CFLSign::CFL_SIGN_ZERO {
+      bits += symbol_cost(
+        &cw.fc.cfl_alpha_cdf[cfl.context(uv)],
+        cfl.index(uv) as usize,
+      );
+    }
+  }
+  bits
+}
+
+/// Codes a block as `decide` left it. Returns false, with nothing done, when
+/// the choice is not at hand.
+pub(crate) fn code<T: Pixel, W: Writer>(
+  fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
+  cw: &mut ContextWriter, w_pre_cdef: &mut W, w_post_cdef: &mut W,
+  bsize: BlockSize, tile_bo: TileBlockOffset, mode: &PartitionParameters,
+) -> bool {
+  let Some(index) = slot_of(bsize) else {
+    return false;
+  };
+  let Some(state) = ts.quick.take() else {
+    return false;
+  };
+  let slot = &state.slots[index];
+  if slot.bo != Some(tile_bo) {
+    ts.quick = Some(state);
+    return false;
+  }
+  cw.bc.blocks.set_segmentation_idx(tile_bo, bsize, mode.sidx);
+  cw.bc.set_palette(tile_bo, bsize, &mode.palette);
+  let skip = !mode.has_coeff;
+  let w = if cw.bc.cdef_coded { &mut *w_post_cdef } else { &mut *w_pre_cdef };
+  let cdef_coded =
+    encode_block_pre_cdef(&fi.sequence, ts, cw, w, bsize, tile_bo, skip);
+  let w = if cdef_coded { w_post_cdef } else { w_pre_cdef };
+  write_block_modes(
+    fi,
+    ts,
+    cw,
+    w,
+    mode.pred_mode_luma,
+    mode.pred_mode_chroma,
+    mode.angle_delta,
+    bsize,
+    tile_bo,
+    skip,
+    mode.pred_cfl_params,
+    mode.tx_size,
+  );
+  let mono = fi.sequence.chroma_sampling == ChromaSampling::Cs400;
+  let PlaneConfig { xdec, ydec, .. } = ts.input.planes[1].cfg;
+  for plane in 0..if mono { 1 } else { 3 } {
+    let (xdec, ydec) = if plane == 0 { (0, 0) } else { (xdec, ydec) };
+    let (tx_size, pred) = if plane == 0 {
+      (mode.tx_size, mode.pred_mode_luma)
+    } else {
+      (bsize.largest_chroma_tx_size(xdec, ydec), mode.pred_mode_chroma)
+    };
+    let tx_type = if plane == 0 {
+      mode.tx_type
+    } else if tx_size.width() >= 32 || tx_size.height() >= 32 {
+      TxType::DCT_DCT
+    } else {
+      uv_intra_mode_to_tx_type_context(pred)
+    };
+    let at = Place { bo: tile_bo, bsize, plane, tx_size, xdec, ydec };
+    let unit = &slot.units[plane];
+    put_samples(ts, &at, unit);
+    if !skip {
+      let coded = av1_get_coded_tx_size(tx_size).area();
+      cw.write_coeffs_lv_map(
+        w,
+        plane,
+        tile_bo,
+        &unit.qcoeffs.data[..coded],
+        unit.eob,
+        pred,
+        tx_size,
+        tx_type,
+        bsize.subsampled_size(xdec, ydec).unwrap(),
+        xdec,
+        ydec,
+        fi.use_reduced_tx_set,
+        tx_size.width(),
+        tx_size.height(),
+        fi.cpu_feature_level,
+      );
+    }
+  }
+  ts.quick = Some(state);
+  true
+}
+
+/// How a block is to be divided, as far as its source tells.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(crate) enum Shape {
+  Whole,
+  Split,
+  Open,
+}
+
+/// Looks at the variance of the source in blocks of 8x8. A flat block stays
+/// whole, and one with flat and busy parts is split; the rest is searched.
+pub(crate) fn shape<T: Pixel>(
+  fi: &FrameInvariants<T>, ts: &TileStateMut<'_, T>, bsize: BlockSize,
+  tile_bo: TileBlockOffset,
+) -> Shape {
+  let Some(screening) = &fi.config.speed_settings.screening else {
+    return Shape::Open;
+  };
+  if bsize < BlockSize::BLOCK_16X16 {
+    return Shape::Open;
+  }
+  let n = bsize.width() / 8;
+  let src =
+    ts.input_tile.planes[0].subregion(Area::BlockStartingAt { bo: tile_bo.0 });
+  let (mut most, mut least) = (0u32, u32::MAX);
+  for y in 0..n {
+    for x in 0..n {
+      let v = crate::activity::variance_8x8(&src.subregion(Area::Rect {
+        x: 8 * x as isize,
+        y: 8 * y as isize,
+        width: 8,
+        height: 8,
+      }));
+      most = most.max(v);
+      least = least.min(v);
+    }
+  }
+  // The step of the quantizer in samples, squared, over a block of 64.
+  let step = f32::from(
+    crate::quantize::ac_q(fi.base_q_idx, 0, fi.sequence.bit_depth).get(),
+  ) / 8.;
+  let unit = step * step * 64.;
+  if bsize == BlockSize::BLOCK_32X32 {
+    return if most as f32 <= screening.flat_32x32 * unit {
+      Shape::Whole
+    } else {
+      Shape::Split
+    };
+  }
+  if most as f32 <= screening.flat_16x16 * unit {
+    return Shape::Whole;
+  }
+  if most as f32 > (least as f32 + unit) * screening.contrast {
+    return Shape::Split;
+  }
+  Shape::Open
+}

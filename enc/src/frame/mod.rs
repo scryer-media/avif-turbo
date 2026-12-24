@@ -108,7 +108,6 @@ impl<T: Pixel> FramePad for Frame<T> {
 /// Public Trait for new Tile of a frame
 pub(crate) trait AsTile<T: Pixel> {
   fn as_tile(&self) -> Tile<'_, T>;
-  fn as_tile_mut(&mut self) -> TileMut<'_, T>;
 }
 
 impl<T: Pixel> AsTile<T> for Frame<T> {
@@ -116,10 +115,5 @@ impl<T: Pixel> AsTile<T> for Frame<T> {
   fn as_tile(&self) -> Tile<'_, T> {
     let PlaneConfig { width, height, .. } = self.planes[0].cfg;
     Tile::new(self, TileRect { x: 0, y: 0, width, height })
-  }
-  #[inline(always)]
-  fn as_tile_mut(&mut self) -> TileMut<'_, T> {
-    let PlaneConfig { width, height, .. } = self.planes[0].cfg;
-    TileMut::new(self, TileRect { x: 0, y: 0, width, height })
   }
 }

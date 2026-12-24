@@ -28,3 +28,9 @@ pub unsafe fn slice_assume_init_mut<T: Copy>(
 ) -> &'_ mut [T] {
   &mut *(slice as *mut [MaybeUninit<T>] as *mut [T])
 }
+
+/// Assume all the elements are initialized.
+#[inline(always)]
+pub unsafe fn slice_assume_init<T: Copy>(slice: &[MaybeUninit<T>]) -> &[T] {
+  &*(slice as *const [MaybeUninit<T>] as *const [T])
+}

@@ -16,6 +16,8 @@ pub mod config;
 pub mod context;
 /// Internal implementation
 pub(crate) mod internal;
+/// Encoding a picture that is never held as a whole
+pub mod streamed;
 
 mod util;
 
@@ -26,4 +28,5 @@ pub use color::*;
 pub use config::*;
 pub use context::*;
 pub(crate) use internal::*;
+pub use streamed::*;
 pub use util::*;

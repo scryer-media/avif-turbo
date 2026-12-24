@@ -80,11 +80,15 @@ mod test {
     for &tx_size in &tx_sizes {
       let area = tx_size.area();
 
-      let inputs: [Vec<i16>; 3] = [
+      let small = max / 8;
+      let inputs: [Vec<i16>; 5] = [
         (0..area).map(|_| rng.random_range(-max..=max)).collect(),
         // The largest residuals, with random signs and all alike
         (0..area).map(|_| if rng.random() { max } else { -max }).collect(),
         vec![-max; area],
+        // What 16-bit lanes hold at every size
+        (0..area).map(|_| rng.random_range(-small..=small)).collect(),
+        vec![small; area],
       ];
 
       for &tx_type in get_valid_txfm_types(tx_size) {

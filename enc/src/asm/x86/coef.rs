@@ -34,8 +34,8 @@
 //! produces.
 
 use crate::context::{
-  av1_get_coded_tx_size, TxClass, MAX_CODED_TX_SQUARE, TX_CLASS_2D,
-  TX_CLASS_HORIZ, TX_PAD_BOTTOM, TX_PAD_HOR,
+  av1_get_coded_tx_size, TxClass, TX_CLASS_2D, TX_CLASS_HORIZ, TX_PAD_BOTTOM,
+  TX_PAD_HOR,
 };
 use crate::cpu_features::CpuFeatureLevel;
 use crate::transform::TxSize;
@@ -1103,7 +1103,7 @@ unsafe fn get_16x16_2d(levels: *const u8, last_idx: usize, cc_out: *mut u8) {
 #[inline(always)]
 pub fn nz_map_contexts_raster(
   levels: &[u8], last_idx: usize, tx_size: TxSize, tx_class: TxClass,
-  coeff_contexts: &mut [u8; MAX_CODED_TX_SQUARE], cpu: CpuFeatureLevel,
+  coeff_contexts: &mut [u8], cpu: CpuFeatureLevel,
 ) -> bool {
   if cpu < CpuFeatureLevel::SSE2 {
     return false;
@@ -1112,6 +1112,7 @@ pub fn nz_map_contexts_raster(
   let width = coded.width();
   let height = coded.height();
   assert!(levels.len() >= levels_len(width, height));
+  assert!(coeff_contexts.len() >= width * height);
   assert!(last_idx >= 1 && last_idx < width * height);
   assert!(tx_class != TX_CLASS_2D || last_idx >= 2);
   let ls = levels.as_ptr();

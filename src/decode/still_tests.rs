@@ -249,6 +249,79 @@ fn grids_are_the_same() {
     }
 }
 
+/// The stills of a grid are converted at the same time, each to its places.
+#[test]
+fn grids_are_the_same_on_threads() {
+    let tile = |id, depth, layout| Item::av1(id, &coded(64, 128, depth, layout), 64, 128);
+    for (name, properties) in views([3, 2, 2, 1]) {
+        let mut color = Item::new(1, GRID, &grid(2, 3, 150, 200)).with(ispe(150, 200), false);
+        for property in properties {
+            color = color.with(property, true);
+        }
+        let mut items = vec![color];
+        items.extend((2..6).map(|id| tile(id, 8, ChromaSampling::Cs420)));
+        let alpha = Item::new(6, GRID, &grid(2, 3, 150, 200))
+            .with(ispe(150, 200), false)
+            .with(alpha_type(), true);
+        items.push(alpha);
+        items.extend((7..10).map(|id| tile(id, 10, ChromaSampling::Cs400)));
+        let file = TestFile {
+            items,
+            references: Vec::new(),
+        }
+        .refer(DIMG, 1, &[3, 2, 5, 2, 4, 3])
+        .refer(DIMG, 6, &[7, 8, 9, 9, 8, 7])
+        .refer(AUXL, 6, &[1])
+        .build();
+        let picture = decode(&file, u64::MAX).unwrap();
+        for alpha in [AlphaOutput::Straight, AlphaOutput::Premultiplied] {
+            let mut expected = vec![2; picture.rgba_len()];
+            picture.write_rgba(&mut expected, alpha).unwrap();
+            for threads in [1, 2, 3, 4, 8] {
+                let still = read(&file, u64::MAX).unwrap().with_threads(threads);
+                let mut actual = vec![1; still.rgba_len()];
+                still.write_rgba(&mut actual, alpha).unwrap();
+                assert!(actual == expected, "{name}, {alpha:?}, {threads} threads");
+            }
+        }
+    }
+}
+
+/// Of several stills that are wrong the first one counts.
+#[test]
+fn the_same_grids_are_refused_on_threads() {
+    let good = coded(64, 128, 8, ChromaSampling::Cs420);
+    let small = coded(64, 64, 8, ChromaSampling::Cs420);
+    let short = &good[..good.len() / 2];
+    let cases: [([&[u8]; 4], DecodeError); 3] = [
+        ([&good, short, &small, &good], Av1Error::Bitstream.into()),
+        ([&good, &small, short, &good], Malformed::ImageSize.into()),
+        ([&good, &good, &good, short], Av1Error::Bitstream.into()),
+    ];
+    for (at, (stills, expected)) in cases.into_iter().enumerate() {
+        let mut items = vec![Item::new(1, GRID, &grid(2, 2, 128, 256)).with(ispe(128, 256), false)];
+        items.extend(
+            (2..)
+                .zip(stills)
+                .map(|(id, av1)| Item::av1(id, av1, 64, 128)),
+        );
+        let file = TestFile {
+            items,
+            references: Vec::new(),
+        }
+        .refer(DIMG, 1, &[2, 3, 4, 5])
+        .build();
+        for threads in [1, 2, 3, 4, 8] {
+            let still = read(&file, u64::MAX).unwrap().with_threads(threads);
+            for _ in 0..5 {
+                let mut out = vec![0; still.rgba_len()];
+                let result = still.write_rgba(&mut out, AlphaOutput::Straight);
+                assert_eq!(result, Err(expected), "case {at}, {threads} threads");
+            }
+        }
+    }
+}
+
 #[test]
 fn files_of_the_encoder_are_the_same() {
     let rgba: Vec<u8> = (0..300 * 200)
@@ -347,6 +420,79 @@ fn rows_of_a_grid_join_like_its_planes() {
     }
 }
 
+/// A last superblock row that is whole has no rows below it that were kept.
+#[test]
+fn whole_superblock_rows_are_the_same_on_threads() {
+    for layout in [ChromaSampling::Cs420, ChromaSampling::Cs444] {
+        for (depth, height) in [(8, 128), (8, 192), (10, 250), (10, 300), (10, 320)] {
+            let av1 = coded(200, height, depth, layout);
+            let file = TestFile::single(Item::av1(1, &av1, 200, height as u32)).build();
+            let expected = planes_joined(&decode(&file, u64::MAX).unwrap());
+            for threads in [1, 2, 4] {
+                let case = format!("{layout:?}, {depth} bits, {height} rows, {threads} threads");
+                let still = read(&file, u64::MAX).unwrap().with_threads(threads);
+                assert!(rows_joined(&still, &case) == expected, "{case}");
+            }
+        }
+    }
+}
+
+/// Tiles that are tall enough are decoded in turns, on one thread or several.
+#[test]
+fn tiles_in_turns_give_the_same_rows() {
+    const HEIGHT: usize = 700;
+    for layout in [ChromaSampling::Cs420, ChromaSampling::Cs444] {
+        let tile = |id: u32| {
+            let coded = Coded {
+                width: 64,
+                height: HEIGHT,
+                depth: 10,
+                layout,
+                range: PixelRange::Full,
+                matrix: MatrixCoefficients::BT601,
+            };
+            let shift = 40 * id as usize;
+            // Some of them take longer than others.
+            let scale = 1 + id as usize % 2 * 7;
+            let av1 = coded.encode_at(90, |x, y| busy((x + shift) * scale % 200, y / scale, 10));
+            Item::av1(id, &av1, 64, HEIGHT as u32)
+        };
+        // The second row has one still in it, and the first one twice.
+        let shown = [2, 3, 2, 4, 5, 6, 3, 3, 3, 3, 3, 3];
+        let file = TestFile {
+            items: vec![
+                Item::new(1, GRID, &grid(2, 6, 371, 1111)).with(ispe(371, 1111), false),
+                tile(2),
+                tile(3),
+                tile(4),
+                tile(5),
+                tile(6),
+            ],
+            references: Vec::new(),
+        }
+        .refer(DIMG, 1, &shown)
+        .build();
+        let picture = decode(&file, u64::MAX).unwrap();
+        let expected = planes_joined(&picture);
+        for threads in [1, 2, 3, 4, 8] {
+            let still = read(&file, u64::MAX).unwrap().with_threads(threads);
+            for round in 0..5 {
+                let case = format!("{layout:?}, {threads} threads, round {round}");
+                assert!(rows_joined(&still, &case) == expected, "{case}");
+            }
+            for last in [1, 3, 11, 12, 18] {
+                let mut calls = 0;
+                let result = still.decode_rows(|_| {
+                    calls += 1;
+                    if calls == last { Err(Stop(9)) } else { Ok(()) }
+                });
+                assert_eq!(result, Err(DecodeError::Stopped(Stop(9))));
+                assert_eq!(calls, last);
+            }
+        }
+    }
+}
+
 /// The caller's reason comes back, and it is not asked again.
 #[test]
 fn the_caller_can_stop_at_any_rows() {
@@ -408,4 +554,43 @@ fn streams_of_another_encoder_are_the_same() {
         count += 1;
     }
     assert!(count > 60, "only {count} streams");
+}
+
+/// Any number of threads gives the pixels that one does, and stops when asked.
+#[test]
+fn threads_do_not_change_the_pixels() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/streams");
+    let mut files = vec![(
+        "grid".into(),
+        tiled(2, 2, 130, ChromaSampling::Cs420, (120, 201)),
+    )];
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        let av1 = std::fs::read(&path).unwrap();
+        let header = SequenceHeader::find(&av1).unwrap();
+        let item = Item::av1(1, &av1, header.width, header.height);
+        let file = TestFile::single(item).build();
+        files.push((path.display().to_string(), file));
+    }
+    for (name, file) in files {
+        let still = read(&file, u64::MAX).unwrap();
+        let mut expected = vec![0; still.rgba_len()];
+        still
+            .write_rgba(&mut expected, AlphaOutput::Straight)
+            .unwrap();
+        let rows = rows_joined(&still, &name).unwrap();
+        let mut still = still;
+        for threads in [0, 2, 3, u16::MAX] {
+            still = still.with_threads(threads);
+            let mut actual = vec![1; still.rgba_len()];
+            still
+                .write_rgba(&mut actual, AlphaOutput::Straight)
+                .unwrap();
+            assert!(actual == expected, "{name}, {threads} threads");
+            let joined = rows_joined(&still, &name).unwrap();
+            assert!(joined == rows, "{name}, {threads} threads: other planes");
+            let stopped = still.decode_rows(|_| Err(Stop(threads.into())));
+            assert_eq!(stopped, Err(DecodeError::Stopped(Stop(threads.into()))));
+        }
+    }
 }

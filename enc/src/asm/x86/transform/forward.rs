@@ -7,6 +7,7 @@
 // Media Patent License 1.0 was not distributed with this source code in the
 // PATENTS file, you can obtain it at www.aomedia.org/license/patent.
 
+use super::forward_narrow::forward_transform_narrow;
 use super::forward_sse4::forward_transform_sse4;
 use crate::asm::shared::transform::forward::*;
 use crate::cpu_features::CpuFeatureLevel;
@@ -453,6 +454,16 @@ pub fn forward_transform<T: Coefficient>(
   tx_size: TxSize, tx_type: TxType, bd: usize, cpu: CpuFeatureLevel,
 ) {
   assert!(valid_av1_transform(tx_size, tx_type));
+  if cpu >= CpuFeatureLevel::SSE4_1 {
+    // SAFETY: the CPU level was checked and the transform is valid. The kernel
+    // checks the lengths of `input` and `output`.
+    let done = unsafe {
+      forward_transform_narrow(input, output, stride, tx_size, tx_type, bd)
+    };
+    if done {
+      return;
+    }
+  }
   if cpu >= CpuFeatureLevel::AVX2 {
     // SAFETY: Calls Assembly code.
     unsafe {

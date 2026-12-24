@@ -6,6 +6,8 @@ use std::{cmp, ptr};
 use bitflags::bitflags;
 
 use crate::align::AlignedVec64;
+#[cfg(debug_assertions)]
+use crate::asm_borrows::AsmBorrows;
 #[cfg(feature = "asm")]
 use crate::bitdepth::bd_fn;
 #[cfg(all(feature = "asm", target_arch = "x86_64"))]
@@ -17,6 +19,7 @@ use crate::cpu::CpuFlags;
 use crate::disjoint_mut::DisjointMut;
 use crate::ffi_safe::FFISafe;
 use crate::intops::{apply_sign, iclip};
+use crate::pic_or_buf::PicOrBuf;
 use crate::picture::{FFISafeRav1dPictureDataComponentOffset, Rav1dPictureDataComponentOffset};
 use crate::strided::Strided as _;
 use crate::tables::DAV1D_CDEF_DIRECTIONS;
@@ -48,11 +51,11 @@ wrap_fn_ptr!(pub unsafe extern "C" fn cdef(
     bitdepth_max: c_int,
     _dst: FFISafeRav1dPictureDataComponentOffset,
     _top: WithOffset<*const FFISafe<DisjointMut<AlignedVec64<u8>>>>,
-    _bottom: FFISafeRav1dPictureDataComponentOffset,
+    _bottom: WithOffset<*const FFISafe<PicOrBuf<AlignedVec64<u8>>>>,
 ) -> ());
 
 pub type CdefTop<'a> = WithOffset<&'a DisjointMut<AlignedVec64<u8>>>;
-pub type CdefBottom<'a> = Rav1dPictureDataComponentOffset<'a>;
+pub type CdefBottom<'a> = WithOffset<PicOrBuf<'a, AlignedVec64<u8>>>;
 
 impl cdef::Fn {
     /// CDEF operates entirely on pre-filter data.
@@ -60,8 +63,11 @@ impl cdef::Fn {
     /// then the pre-filter data is located in `dst`.
     /// However, the edge pixels above `dst` may be post-filter,
     /// so in order to get access to pre-filter top pixels, use `top`.
-    pub fn call<BD: BitDepth>(
+    /// So may those below it when another thread filters them: they are in `bottom`,
+    /// which is part of the picture or a copy with the same stride.
+    fn call<BD: BitDepth>(
         &self,
+        #[cfg(debug_assertions)] size: [usize; 2],
         dst: Rav1dPictureDataComponentOffset,
         left: &[LeftPixelRow2px<BD::Pixel>; 8],
         top: CdefTop,
@@ -73,6 +79,10 @@ impl cdef::Fn {
         edges: CdefEdgeFlags,
         bd: BD,
     ) {
+        #[cfg(debug_assertions)]
+        let _borrows = self
+            .is_assembly()
+            .then(|| borrows::<BD>(dst, top, bottom, size, edges));
         let dst_ptr = dst.as_mut_ptr::<BD>().cast();
         let stride = dst.stride();
         let left = ptr::from_ref(left).cast();
@@ -84,7 +94,7 @@ impl cdef::Fn {
 
         let dst = dst.into_ffi_safe();
         let top = top.into_ffi_safe();
-        let bottom = bottom.into_ffi_safe();
+        let bottom = bottom.as_ref().into_ffi_safe();
 
         // SAFETY: Rust fallback is safe, asm is assumed to do the same.
         unsafe {
@@ -108,6 +118,30 @@ impl cdef::Fn {
     }
 }
 
+/// What the filter of a block of `[w, h]` samples reads and changes.
+#[cfg(debug_assertions)]
+fn borrows<'a, BD: BitDepth>(
+    dst: Rav1dPictureDataComponentOffset<'a>,
+    top: CdefTop<'a>,
+    bottom: CdefBottom<'a>,
+    [w, h]: [usize; 2],
+    edges: CdefEdgeFlags,
+) -> AsmBorrows<'a> {
+    let left = 2 * edges.contains(CdefEdgeFlags::HAVE_LEFT) as usize;
+    let right = 2 * edges.contains(CdefEdgeFlags::HAVE_RIGHT) as usize;
+    let mut borrows = AsmBorrows::default()
+        .write::<BD>(dst, w, h)
+        .read::<BD>(dst + w, right, h);
+    if edges.contains(CdefEdgeFlags::HAVE_TOP) {
+        let stride = dst.pixel_stride::<BD>();
+        borrows = borrows.read_buf::<BD>(top - left, stride, left + w + right, 2);
+    }
+    if edges.contains(CdefEdgeFlags::HAVE_BOTTOM) {
+        borrows = borrows.either::<BD>(bottom - left, left + w + right, 2, false);
+    }
+    borrows
+}
+
 wrap_fn_ptr!(pub unsafe extern "C" fn cdef_dir(
     dst_ptr: *const DynPixel,
     dst_stride: isize,
@@ -123,6 +157,10 @@ impl cdef_dir::Fn {
         variance: &mut c_uint,
         bd: BD,
     ) -> c_int {
+        #[cfg(debug_assertions)]
+        let _borrows = self
+            .is_assembly()
+            .then(|| AsmBorrows::default().read::<BD>(dst, 8, 8));
         let dst_ptr = dst.as_ptr::<BD>().cast();
         let dst_stride = dst.stride();
         let bd = bd.into_c();
@@ -136,7 +174,40 @@ pub struct Rav1dCdefDSPContext {
     pub dir: cdef_dir::Fn,
 
     /// 444/luma, 422, 420
-    pub fb: [cdef::Fn; 3],
+    fb: [cdef::Fn; 3],
+}
+
+impl Rav1dCdefDSPContext {
+    /// Calls the filter for blocks of 8x8 (`0`), 4x8 (`1`) or 4x4 samples (`2`).
+    pub fn filter<BD: BitDepth>(
+        &self,
+        block: usize,
+        dst: Rav1dPictureDataComponentOffset,
+        left: &[LeftPixelRow2px<BD::Pixel>; 8],
+        top: CdefTop,
+        bottom: CdefBottom,
+        pri_strength: c_int,
+        sec_strength: u8,
+        dir: c_int,
+        damping: u8,
+        edges: CdefEdgeFlags,
+        bd: BD,
+    ) {
+        self.fb[block].call::<BD>(
+            #[cfg(debug_assertions)]
+            [[8, 8], [4, 8], [4, 4]][block],
+            dst,
+            left,
+            top,
+            bottom,
+            pri_strength,
+            sec_strength,
+            dir,
+            damping,
+            edges,
+            bd,
+        );
+    }
 }
 
 #[inline]
@@ -198,9 +269,12 @@ fn padding<BD: BitDepth>(
 
     for (i, y) in (y_start..2).enumerate() {
         let top = top + i as isize * stride;
-        let top = top.data.slice_as::<_, BD::Pixel>((top.offset.., ..x_end));
-        for x in x_start..x_end {
-            tmp[x + y * TMP_STRIDE] = top[x].as_::<i16>();
+        // Another thread may be writing to the row before this one, up to where this starts.
+        let top = top
+            .data
+            .slice_as::<_, BD::Pixel>((top.offset + x_start.., ..x_end - x_start));
+        for (x, &px) in (x_start..x_end).zip(&*top) {
+            tmp[x + y * TMP_STRIDE] = px.as_::<i16>();
         }
     }
     for y in 0..h {
@@ -218,12 +292,17 @@ fn padding<BD: BitDepth>(
     }
     for (i, y) in (h + 2..y_end).enumerate() {
         let tmp = &mut tmp[y * TMP_STRIDE..];
-        let bottom = bottom + i as isize * stride;
+        let bottom = bottom + i as isize * stride + x_start;
         // This is a fallback `fn`, so perf is not as important here, so an extra branch
         // here should be okay.
-        let bottom = &*bottom.slice::<BD>(x_end);
-        for x in x_start..x_end {
-            tmp[x] = bottom[x].as_::<i16>();
+        let mut pad = |bottom: &[BD::Pixel]| {
+            for (x, &px) in (x_start..x_end).zip(bottom) {
+                tmp[x] = px.as_::<i16>();
+            }
+        };
+        match bottom.data {
+            PicOrBuf::Pic(pic) => pad(&pic.slice::<BD, _>((bottom.offset.., ..x_end - x_start))),
+            PicOrBuf::Buf(buf) => pad(&buf.slice_as((bottom.offset.., ..x_end - x_start))),
         }
     }
 }
@@ -378,7 +457,7 @@ unsafe extern "C" fn cdef_filter_block_c_erased<BD: BitDepth, const W: usize, co
     bitdepth_max: c_int,
     dst: FFISafeRav1dPictureDataComponentOffset,
     top: WithOffset<*const FFISafe<DisjointMut<AlignedVec64<u8>>>>,
-    bottom: FFISafeRav1dPictureDataComponentOffset,
+    bottom: WithOffset<*const FFISafe<PicOrBuf<AlignedVec64<u8>>>>,
 ) {
     // SAFETY: Was passed as `WithOffset::into_ffi_safe(_)` in `cdef::Fn::call`.
     let dst = unsafe { FFISafe::from_with_offset(dst) };
@@ -391,6 +470,7 @@ unsafe extern "C" fn cdef_filter_block_c_erased<BD: BitDepth, const W: usize, co
 
     // SAFETY: Was passed as `WithOffset::into_ffi_safe(_)` in `cdef::Fn::call`.
     let bottom = unsafe { FFISafe::from_with_offset(bottom) };
+    let bottom = bottom.map(|data| *data);
 
     let bd = BD::from_c(bitdepth_max);
     cdef_filter_block_rust(
@@ -630,7 +710,7 @@ mod neon {
         bitdepth_max: c_int,
         _dst: FFISafeRav1dPictureDataComponentOffset,
         _top: WithOffset<*const FFISafe<DisjointMut<AlignedVec64<u8>>>>,
-        _bottom: FFISafeRav1dPictureDataComponentOffset,
+        _bottom: WithOffset<*const FFISafe<PicOrBuf<AlignedVec64<u8>>>>,
     ) {
         use crate::align::Align16;
 
@@ -737,9 +817,9 @@ impl Rav1dCdefDSPContext {
         }
 
         self.dir = bd_fn!(cdef_dir::decl_fn, BD, cdef_find_dir, neon);
-        self.fb[0] = cdef::Fn::new(cdef_filter_neon_erased::<BD, 8, 8, 16, { 12 * 16 + 8 }>);
-        self.fb[1] = cdef::Fn::new(cdef_filter_neon_erased::<BD, 4, 8, 8, { 12 * 8 + 8 }>);
-        self.fb[2] = cdef::Fn::new(cdef_filter_neon_erased::<BD, 4, 4, 8, { 12 * 8 + 8 }>);
+        self.fb[0] = cdef::Fn::assembly(cdef_filter_neon_erased::<BD, 8, 8, 16, { 12 * 16 + 8 }>);
+        self.fb[1] = cdef::Fn::assembly(cdef_filter_neon_erased::<BD, 4, 8, 8, { 12 * 8 + 8 }>);
+        self.fb[2] = cdef::Fn::assembly(cdef_filter_neon_erased::<BD, 4, 4, 8, { 12 * 8 + 8 }>);
 
         self
     }
@@ -767,5 +847,37 @@ impl Rav1dCdefDSPContext {
 
     pub const fn new<BD: BitDepth>(flags: CpuFlags) -> Self {
         Self::default::<BD>().init::<BD>(flags)
+    }
+}
+
+#[cfg(all(test, debug_assertions))]
+mod tests {
+    use std::panic::{self, AssertUnwindSafe};
+
+    use super::*;
+    use crate::align::Align64;
+    use crate::bitdepth::BitDepth16;
+    use crate::picture::Rav1dPictureDataComponent;
+
+    /// Assembly that reads a block another thread writes is found, at every CPU level.
+    #[test]
+    fn assembly_reads_only_what_nothing_else_writes() {
+        const STRIDE: usize = 64;
+        let dir = Rav1dCdefDSPContext::new::<BitDepth16>(crate::cpu::rav1d_get_cpu_flags()).dir;
+        if !dir.is_assembly() {
+            // The portable function borrows the samples itself.
+            return;
+        }
+        let mut pixels = Align64([0u16; STRIDE * 16]);
+        let picture = Rav1dPictureDataComponent::wrap_buf::<BitDepth16>(&mut pixels.0, STRIDE);
+        let row = |y: usize| picture.with_offset::<BitDepth16>() + y * STRIDE;
+        for y in 0..16 {
+            let written = row(y).slice_mut::<BitDepth16>(8);
+            let result = panic::catch_unwind(AssertUnwindSafe(|| {
+                dir.call::<BitDepth16>(row(0), &mut 0, BitDepth16::new(0x3ff))
+            }));
+            drop(written);
+            assert_eq!(result.is_err(), y < 8, "row {y}");
+        }
     }
 }

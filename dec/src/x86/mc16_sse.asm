@@ -40,8 +40,8 @@ pd_64:            times 4 dd 64
 
 put_bilin_h_rnd:  times 4 dw 8
                   times 4 dw 10
-pw_16:            times 4 dw 16
-pw_2048:          times 4 dw 2048
+pw_16:            times 8 dw 16
+pw_2048:          times 8 dw 2048
 
 %macro BASE_JMP_TABLE 3-*
     %xdefine %1_%2_table (%%table - %3)

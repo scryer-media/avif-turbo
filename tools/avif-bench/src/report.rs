@@ -14,6 +14,7 @@ use crate::{
 #[derive(Serialize)]
 pub struct Entry {
     pub file: String,
+    pub threads: u16,
     /// One for each implementation, this repository's codec first.
     pub measurements: Vec<Measurement>,
     /// The `cq-level` libaom ran at.
@@ -54,6 +55,8 @@ impl Measurement {
             file_bytes: median(&runs, |run| run.file_bytes),
             wall_ns: median(&runs, |run| Some(run.wall_ns))?,
             cpu_ns: median(&runs, |run| run.cpu_ns),
+            instructions: median(&runs, |run| run.instructions),
+            cycles: median(&runs, |run| run.cycles),
             peak_bytes: median(&runs, |run| run.peak_bytes),
             added_bytes: median(&runs, |run| run.added_bytes),
         };
@@ -81,6 +84,8 @@ struct Figures {
     pixels: u64,
     wall_ns: u64,
     cpu_ns: Option<u64>,
+    instructions: Option<u64>,
+    cycles: Option<u64>,
     peak_bytes: Option<u64>,
     added_bytes: Option<u64>,
     av1_bytes: Option<u64>,
@@ -93,6 +98,8 @@ impl Figures {
             pixels: u64::from(sample.width) * u64::from(sample.height),
             wall_ns: sample.wall_ns,
             cpu_ns: sample.cpu_ns,
+            instructions: sample.instructions,
+            cycles: sample.cycles,
             peak_bytes: sample.peak_bytes,
             added_bytes: sample.added_bytes,
             av1_bytes: sample.av1_bytes,
@@ -107,6 +114,8 @@ impl Figures {
             pixels: self.pixels + other.pixels,
             wall_ns: self.wall_ns + other.wall_ns,
             cpu_ns: sum(self.cpu_ns, other.cpu_ns),
+            instructions: sum(self.instructions, other.instructions),
+            cycles: sum(self.cycles, other.cycles),
             peak_bytes: self.peak_bytes.max(other.peak_bytes),
             added_bytes: self.added_bytes.max(other.added_bytes),
             av1_bytes: sum(self.av1_bytes, other.av1_bytes),
@@ -115,11 +124,13 @@ impl Figures {
     }
 
     /// The columns after the size of the image, in the order of [`COLUMNS`].
-    fn columns(&self) -> [Option<f64>; 6] {
+    fn columns(&self) -> [Option<f64>; 8] {
         let scaled = |value: Option<u64>, scale: f64| value.map(|value| value as f64 / scale);
         [
             scaled(Some(self.wall_ns), 1e6),
             scaled(self.cpu_ns, 1e6),
+            scaled(self.instructions, 1e6),
+            scaled(self.cycles, 1e6),
             scaled(self.peak_bytes, 1e6),
             scaled(self.added_bytes, 1e6),
             scaled(self.av1_bytes, 1e3),
@@ -128,8 +139,8 @@ impl Figures {
     }
 }
 
-const COLUMNS: [&str; 6] = [
-    "wall ms", "CPU ms", "peak MB", "added MB", "AV1 kB", "file kB",
+const COLUMNS: [&str; 8] = [
+    "wall ms", "CPU ms", "instr M", "cycles M", "peak MB", "added MB", "AV1 kB", "file kB",
 ];
 
 fn cell(value: Option<f64>) -> String {
@@ -195,9 +206,20 @@ impl Quality {
     }
 }
 
-/// Prints a line for each image and one for all of them. With a reference,
-/// every figure is followed by the reference's and by their ratio.
-pub fn print(implementations: &[Implementation], entries: &[Entry]) {
+/// Prints a table for each number of threads: a line for each image and one
+/// for all of them. With a reference, every figure is followed by the
+/// reference's and by their ratio.
+pub fn print(implementations: &[Implementation], threads: &[u16], entries: &[Entry]) {
+    for &count in threads {
+        if threads.len() > 1 {
+            println!("threads: {count}");
+        }
+        let entries: Vec<&Entry> = entries.iter().filter(|one| one.threads == count).collect();
+        print_table(implementations, &entries);
+    }
+}
+
+fn print_table(implementations: &[Implementation], entries: &[&Entry]) {
     let lines: Vec<(Vec<Figures>, &str)> = entries
         .iter()
         .map(|entry| {
@@ -229,7 +251,7 @@ pub fn print(implementations: &[Implementation], entries: &[Entry]) {
             heading += &format!(" {:>9} {:>6}", reference.name(), "ratio");
         }
     }
-    let qualities: Vec<Quality> = entries.iter().map(Quality::of).collect();
+    let qualities: Vec<Quality> = entries.iter().map(|entry| Quality::of(entry)).collect();
     let encoders = reference.filter(|&&reference| reference == Implementation::Libaom);
     let columns = |quality: &Quality| encoders.map_or(String::new(), |_| quality.columns());
     let mean = Quality::mean(&qualities).map_or(String::new(), |mean| columns(&mean));
@@ -375,6 +397,8 @@ mod tests {
             file_bytes: Some(wall_ns),
             wall_ns,
             cpu_ns,
+            instructions: Some(wall_ns * 3),
+            cycles: None,
             peak_bytes: Some(wall_ns * 2),
             added_bytes: Some(1),
         }
@@ -387,6 +411,8 @@ mod tests {
             Measurement::new(Implementation::Dav1fe, runs, Written::default()).expect("three runs");
         assert_eq!(measurement.median.wall_ns, 5);
         assert_eq!(measurement.median.cpu_ns, Some(3));
+        assert_eq!(measurement.median.instructions, Some(15));
+        assert_eq!(measurement.median.cycles, None);
         assert_eq!(measurement.median.peak_bytes, Some(10));
         assert_eq!(measurement.median.av1_bytes, None);
         assert_eq!(measurement.median.file_bytes, Some(5));

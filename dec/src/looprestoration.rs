@@ -8,6 +8,8 @@ use bitflags::bitflags;
 use zerocopy::{AsBytes, FromBytes, FromZeroes};
 
 use crate::align::AlignedVec64;
+#[cfg(debug_assertions)]
+use crate::asm_borrows::AsmBorrows;
 #[cfg(all(feature = "asm", any(target_arch = "x86_64", target_arch = "aarch64")))]
 use crate::bitdepth::bd_fn;
 #[cfg(all(feature = "asm", target_arch = "x86_64"))]
@@ -129,6 +131,26 @@ impl loop_restoration_filter::Fn {
         edges: LrEdgeFlags,
         bd: BD,
     ) {
+        #[cfg(debug_assertions)]
+        let _borrows = self.is_assembly().then(|| {
+            let right = 3 * edges.contains(LrEdgeFlags::RIGHT) as usize;
+            let borrows = AsmBorrows::default()
+                .write::<BD>(dst, w as usize, h as usize)
+                .read::<BD>(dst + w as usize, right, h as usize);
+            // The rows above and below, two of each.
+            let left = 3 * edges.contains(LrEdgeFlags::LEFT) as usize;
+            let rows = [(LrEdgeFlags::TOP, 0), (LrEdgeFlags::BOTTOM, 6)];
+            let rows = rows.into_iter().filter(|&(edge, _)| edges.contains(edge));
+            rows.fold(borrows, |borrows, (_, row)| {
+                let stride = dst.pixel_stride::<BD>();
+                let start = lpf_off - left as isize + row * stride;
+                let at = crate::with_offset::WithOffset {
+                    data: lpf,
+                    offset: start as usize,
+                };
+                borrows.read_buf::<BD>(at, stride, left + w as usize + right, 2)
+            })
+        });
         let dst_ptr = dst.as_mut_ptr::<BD>().cast();
         let dst_stride = dst.stride();
         let left = left[..h as usize].as_ptr().cast();
@@ -2878,9 +2900,9 @@ impl Rav1dLoopRestorationDSPContext {
         if matches!(BD::BPC, BPC::BPC8) || bpc == 10 {
             use neon_erased::*;
 
-            self.sgr[0] = loop_restoration_filter::Fn::new(sgr_filter_5x5_neon_erased::<BD>);
-            self.sgr[1] = loop_restoration_filter::Fn::new(sgr_filter_3x3_neon_erased::<BD>);
-            self.sgr[2] = loop_restoration_filter::Fn::new(sgr_filter_mix_neon_erased::<BD>);
+            self.sgr[0] = loop_restoration_filter::Fn::assembly(sgr_filter_5x5_neon_erased::<BD>);
+            self.sgr[1] = loop_restoration_filter::Fn::assembly(sgr_filter_3x3_neon_erased::<BD>);
+            self.sgr[2] = loop_restoration_filter::Fn::assembly(sgr_filter_mix_neon_erased::<BD>);
         }
 
         self

@@ -61,15 +61,49 @@ changes that lower its memory use on still pictures), under `enc/`, and
   filter sets, and loop filters are skipped when neither a restoration
   search nor the reconstruction needs them. None of this changes the bytes
   written.
-- New encoder settings: `prune_tx_search` (prunes the transform search,
-  ported from libaom at `ff56526e`) and `partition.bound_split_search` (stops
-  searching a split once it costs more than the whole block).
+- New encoder setting: `prune_tx_search` (prunes the transform search,
+  ported from libaom at `ff56526e`).
+- The encoder has two searches of its own. The screened search ranks every
+  mode by the SATD of its residual and the cost of its syntax, transforms
+  only the few that rank first and keeps the coefficients of its choice. The
+  direct search decides blocks and modes from the source. The top-down
+  partition search, the whole-frame CDEF strength search and loop restoration
+  are removed from the encoder, with their settings; the decoder keeps both
+  filters.
+- The encoder can weight its quantizer with the AV1 quantization matrices,
+  quantize the DC of chroma as finely as that of luma, and fit the quantizer
+  to the texture of the picture (`EncoderConfig::fit_quantizer`, `Texture`).
+  The matrix levels follow libaom at `ff56526e`, with chroma two levels
+  flatter. The quantizer, level choice and error kernels take the matrices in
+  NEON, SSE4.1 and AVX2 code.
+- The encoder does not code the winning block a second time, writes
+  superblocks as they are coded, keeps block data per tile, chooses levels
+  from running sums and reprices cost tables only where the CDFs moved. None
+  of this changes the bytes written.
+- The decoder decodes in a window of rows at every thread count, with the
+  loop filters, CDEF, loop restoration, super-resolution and film grain in the
+  row schedule, and hands finished rows out (`rav1d::decode_rows`, `Rows`,
+  `RowDecoder`). A free thread goes on with the tile furthest behind.
+- Decoder fixes: 10 and 12-bit intra block copy with subsampled chroma read
+  two constants as full vectors on x86-64 without AVX2 and gave wrong chroma;
+  a picture of 16 columns or fewer that asks for super-resolution was treated
+  as scaled; the portable loop filter borrowed a row it only reads; intra
+  predictors reached before a pointer made from part of the edge.
+- The `rav1d/cpu-target` feature and `cargo xtask ci test-levels` run the
+  tests at each x86-64 level the CPU has. Reference streams made with libaom
+  cover every coding tool of an intra frame, and damaged streams and files
+  are decoded through every entry point at one and four threads.
 - On x86-64 the encoder's quantizer, dequantizer, forward transforms, SATD,
   weighted squared error, CDEF distortion, 8-bit CDEF filter, deblocking
   edge filter and level search, and self-guided restoration rows have SSE4.1
   kernels where they had none, and AVX2 kernels for the quantizer, the
   high-bit-depth dequantizer, weighted squared error and box statistics, and
   the deblocking edges. They write the same bytes as the portable code.
+- `StreamedEncoder` in `enc/` codes a picture a row of tiles at a time, from
+  rows its caller gives it twice: once for the quantizer, then for the tiles.
+  Finished tiles go straight into the buffer the file is made in, the borders
+  between tiles are freed once both sides are there, and the activity of each
+  8x8 block takes two bytes.
 - The licence is `BSD-2-Clause AND BSD-3-Clause`. The still-picture encoder
   settings come from the ravif crate, whose `LICENSE-BSD-3-Clause` ships
   beside the BSD 2-Clause text.
@@ -87,20 +121,34 @@ changes that lower its memory use on still pictures), under `enc/`, and
 - `decode` no longer copies the AV1 data out of the file.
 - The conversion to RGBA has NEON kernels for 4:2:0 and 4:2:2, and SSE4.1
   and AVX2 kernels on x86-64.
-- Encoding at speeds 4 to 9 takes less time: coefficient rates come from
-  cost tables, speed 4 prunes the transform search as libaom does, and
-  speeds 4 to 8 stop searching a split once it costs more than the whole
-  block (not for pictures of 40,000 pixels or fewer). Speed 4 searches every
-  transform type for pictures of up to 120,000 pixels. This changes the
-  bytes written at those speeds; sizes at equal SSIMULACRA 2 stayed within
-  0.5% on the posters and backdrops measured.
-- Loop restoration is used up to speed 3 instead of speed 8. Files at speeds
-  4 to 8 change and were 0.1% to 0.2% smaller at equal SSIMULACRA 2 on the
-  pictures measured.
+- The speeds are set anew and every file changes. Speeds 3 to 7 use the
+  screened search, speeds 8 to 10 the direct one; speed 2 weighs every mode
+  and transform, and speed 1 is the same as speed 2. Speed 3 searches as
+  speed 4 does up to 512x768 pixels.
+- Every speed weights the quantizer with quantization matrices and fits it to
+  the texture of the picture, so that a quality number gives about the same
+  SSIMULACRA 2 score as before in a smaller file. Alpha is not weighted.
+- `Still::with_threads`: decode on several threads. `Still::write_rgba` and
+  `Still::write_rgba16` decode the stills of a grid at the same time.
+- Fixed: 10 and 12-bit pictures that use intra block copy with subsampled
+  chroma decoded with wrong chroma on x86-64 CPUs without AVX2, and pictures
+  of 16 columns or fewer that ask for super-resolution now decode as dav1d
+  decodes them.
 
 - `encode_planes`: encode planes of 8, 10 or 12 bits in 4:4:4, 4:2:2, 4:2:0
   or 4:0:0, with an optional alpha plane, a colour description and optional
   ICC, Exif and XMP data.
+- `encode_rgba8_rows` and `encode_planes_rows`: encode a picture whose rows
+  are asked for up to 64 at a time, so that the caller need not hold all of
+  it. The files are those of `encode_rgba8` and `encode_planes`.
+- `encode_rgba8_reread`: as `encode_rgba8_rows`, but the rows are asked for
+  two or three times, and at speeds 4 to 10 only the planes of the tiles being
+  coded are held. `encode_planes_reread` does the same for planes. `encode_rgba8`
+  with borrowed or translucent pixels and `encode_planes` hold no more either,
+  besides the pixels of the caller.
+- The clean-up of colour under transparent pixels takes less time.
+- RGBA8 is turned into planes by NEON code, and by SSE4.1 and AVX2 code on
+  x86-64. The bytes written are the same.
 - `Picture::color_planes` and `Picture::alpha_plane`: the decoded planes as
   the file stores them, with `Picture::transforms` listing the crop, turn
   and mirror to apply.

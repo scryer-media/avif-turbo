@@ -2,12 +2,13 @@
 //! not opaque that is not quite so: the crate first smooths the colour under
 //! transparent pixels.
 
-use aom_oracle::{Color, Error, Layout, Options, Picture, Samples};
+use aom_oracle::{Color, Error, Layout, Options, Picture, Samples, Tools};
 
-use super::{Av1, Settings, bt601::ycbcr};
+use super::{Av1, Settings, Tune, bt601::ycbcr};
 
 /// Encodes RGBA with 8 bits a channel. Alpha is encoded, at the same level,
-/// when a pixel is not opaque.
+/// when a pixel is not opaque; what the colour is tuned for does not apply to
+/// it.
 pub fn encode(rgba: Vec<u8>, width: u32, height: u32, settings: &Settings) -> Result<Av1, Error> {
     let options = Options {
         // More threads than fit are more than libaom takes, which it says.
@@ -17,7 +18,16 @@ pub fn encode(rgba: Vec<u8>, width: u32, height: u32, settings: &Settings) -> Re
         tile_columns_log2: settings.tiles_log2[0],
         tile_rows_log2: settings.tiles_log2[1],
     };
-    let encode = |layout, planes: &[&[u8]], color| {
+    let tuned = Tools {
+        tune: match settings.tune {
+            Tune::Psnr => None,
+            Tune::Ssim => Some(aom_oracle::Tune::Ssim),
+            Tune::Iq => Some(aom_oracle::Tune::Iq),
+            Tune::Ssimulacra2 => Some(aom_oracle::Tune::Ssimulacra2),
+        },
+        ..Tools::default()
+    };
+    let encode = |layout, planes: &[&[u8]], color, tools: &Tools<'_>| {
         let picture = Picture {
             width,
             height,
@@ -25,7 +35,7 @@ pub fn encode(rgba: Vec<u8>, width: u32, height: u32, settings: &Settings) -> Re
             samples: Samples::Eight(planes),
             color,
         };
-        aom_oracle::encode(&picture, &options)
+        aom_oracle::encode_with(&picture, &options, tools)
     };
 
     let (pixels, _) = rgba.as_chunks::<4>();
@@ -50,10 +60,14 @@ pub fn encode(rgba: Vec<u8>, width: u32, height: u32, settings: &Settings) -> Re
         matrix: 6,
         full_range: true,
     };
-    let color = encode(Layout::I444, &planes.each_ref().map(Vec::as_slice), color)?;
+    let planes_of = planes.each_ref().map(Vec::as_slice);
+    let color = encode(Layout::I444, &planes_of, color, &tuned)?;
     drop(planes);
     let alpha = alpha
-        .map(|alpha| encode(Layout::I400, &[&alpha], Color::default()))
+        .map(|alpha| {
+            let plain = Tools::default();
+            encode(Layout::I400, &[&alpha], Color::default(), &plain)
+        })
         .transpose()?;
     Ok(Av1 { color, alpha })
 }

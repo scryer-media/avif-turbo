@@ -8,6 +8,7 @@
 // PATENTS file, you can obtain it at www.aomedia.org/license/patent.
 
 pub mod forward;
+pub mod forward_narrow;
 pub mod inverse;
 
 use crate::transform::*;

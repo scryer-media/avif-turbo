@@ -192,18 +192,6 @@ impl<T: Pixel> Tile<'_, T> {
       ],
     }
   }
-
-  /// Returns a copy of this tile's contents in a new backing frame.
-  #[inline(always)]
-  pub(crate) fn scratch_copy(&self) -> Frame<T> {
-    Frame {
-      planes: [
-        self.planes[0].scratch_copy(),
-        self.planes[1].scratch_copy(),
-        self.planes[2].scratch_copy(),
-      ],
-    }
-  }
 }
 
 impl<T: Pixel> TileMut<'_, T> {

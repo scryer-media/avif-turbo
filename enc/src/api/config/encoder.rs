@@ -9,12 +9,17 @@
 
 use itertools::*;
 
+use crate::activity::Texture;
 use crate::api::color::*;
 use crate::api::config::GrainTableSegment;
 use crate::api::{Rational, SpeedSettings};
 use crate::encoder::Tune;
 
 use std::fmt;
+
+/// Gives the quantizer of a picture from the one asked for and what the
+/// picture is made of.
+pub type QuantizerFit = fn(u8, Texture) -> u8;
 
 /// Encoder settings which impact the produced bitstream.
 #[derive(Clone, Debug)]
@@ -54,8 +59,9 @@ pub struct EncoderConfig {
   // encoder configuration
   /// The base quantizer to use.
   pub quantizer: usize,
-  /// Search frame-level CDEF strengths and damping on the deblocked picture.
-  pub cdef_search: bool,
+  /// Adjusts the quantizer to the picture, where `tune` is
+  /// [`Tune::Psychovisual`]. Off by default.
+  pub fit_quantizer: Option<QuantizerFit>,
   /// Whether the packet returns the decoded picture.
   ///
   /// The encoded bytes are the same without it, and the encoder then skips
@@ -64,6 +70,9 @@ pub struct EncoderConfig {
   /// Weighs the quantizer step of each coefficient by a matrix chosen from
   /// the quantizer, coarser for the higher frequencies. Off by default.
   pub quant_matrices: bool,
+  /// Quantizes the DC of chroma as finely as the DC of luma at 4:4:4, where
+  /// chroma otherwise takes a coarser step. Off by default.
+  pub shared_dc_quantizer: bool,
   /// Searches for blocks that few colours describe better than the other
   /// modes do, as in screenshots and drawings. Off by default. The search
   /// needs measured rates, so `tx_domain_rate` leaves it out.
@@ -133,9 +142,10 @@ impl EncoderConfig {
       level_idx: None,
 
       quantizer: 100,
-      cdef_search: false,
+      fit_quantizer: None,
       reconstruction: true,
       quant_matrices: false,
+      shared_dc_quantizer: false,
       palette: false,
       tune: Tune::default(),
       film_grain_params: None,
@@ -213,7 +223,6 @@ impl fmt::Display for EncoderConfig {
       ("tune", self.tune.to_string()),
       ("fast_deblock", self.speed_settings.fast_deblock.to_string()),
       ("cdef", self.speed_settings.cdef.to_string()),
-      ("lrf", self.speed_settings.lrf.to_string()),
       (
         "min_block_size",
         self.speed_settings.partition.partition_range.min.to_string(),
@@ -221,10 +230,6 @@ impl fmt::Display for EncoderConfig {
       (
         "max_block_size",
         self.speed_settings.partition.partition_range.max.to_string(),
-      ),
-      (
-        "encode_bottomup",
-        self.speed_settings.partition.encode_bottomup.to_string(),
       ),
       (
         "non_square_partition_max_threshold",
@@ -266,6 +271,7 @@ impl fmt::Display for EncoderConfig {
         "fine_directional_intra",
         self.speed_settings.prediction.fine_directional_intra.to_string(),
       ),
+      ("direct", format!("{:?}", self.speed_settings.direct)),
     ];
     write!(
       f,

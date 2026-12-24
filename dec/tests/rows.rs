@@ -9,10 +9,14 @@ mod vectors;
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::Mutex;
+use std::thread;
+use std::time::Duration;
 
 use rav1d::{
     decode_picture, decode_rows, Decoder, Picture, PixelLayout, PlanarImageComponent, Rav1dError,
-    Rows, Settings,
+    RowDecoder, Rows, Scratch, Settings,
 };
 
 use crate::vectors::VECTORS;
@@ -119,6 +123,165 @@ fn rows_are_those_of_the_picture() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     assert!(in_parts > 500, "only {in_parts} pictures came in parts");
+}
+
+/// Pictures of several tiles, by rows and as a whole, on more and on fewer threads
+/// than there are tiles, many times: threads meet in another order each time.
+#[test]
+fn threads_give_the_samples_of_one_however_they_meet() {
+    /// What holds the calling thread up now and then, so that the others have
+    /// to wait for rows to be given away.
+    const PAUSE: Duration = Duration::from_micros(200);
+    const ROUNDS: u32 = 12;
+    let one_thread = Settings::new();
+    for (path, unit) in [
+        // Tiles across by tiles down, and what superblock rows they have.
+        ("8-bit/features/section5.obu", 0), // 3x3, 5 in a ring of 4
+        ("8-bit/features/non_uniform_tiling.ivf", 0), // 1x4, 5 in a ring of 4
+        ("8-bit/data/00000079.ivf", 0),     // 6x5, 5 in a ring of 4
+        ("8-bit/data/00000237.ivf", 0),     // 5x4, 4
+        ("8-bit/data/00000071.ivf", 0),     // 6x2, 5
+        ("10-bit/argon/test5606.obu", 0),   // 1x6, 6 in a ring of 4
+        ("12-bit/argon/test15549_5522_4902.obu", 0), // 2x2, 3
+        ("multi-bit/argon/test10100_579_8614.obu", 12), // 2x4, 12
+        // With loop restoration, the last one also with super-resolution.
+        ("8-bit/data/00000017.ivf", 0), // 1x1, 5 in a ring of 4
+        ("10-bit/film_grain/av1-1-b10-23-film_grain-50.ivf", 0), // 1x1, 5 in a ring of 4
+        ("8-bit/data/00000846.ivf", 0), // 3x1, 4
+    ] {
+        let file = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/dav1d-test-data")
+            .join(path);
+        let data = &streams::temporal_units(path, &std::fs::read(file).unwrap())[unit];
+        let picture = &decode(data, &one_thread);
+        // All at the same time, so that threads also lose the processor.
+        thread::scope(|scope| {
+            for n_threads in [2, 3, 4, 8] {
+                scope.spawn(move || {
+                    let mut settings = Settings::new();
+                    settings.set_n_threads(n_threads).unwrap();
+                    for round in 0..ROUNDS {
+                        let name = format!("{path}, {n_threads} threads, round {round}");
+                        let (mut next, mut same) = (0, true);
+                        let result = decode_rows(data, &settings, &mut |rows| {
+                            same &= rows.rows().start == next && same_samples(rows, picture);
+                            next = rows.rows().end;
+                            if round % 3 == 2 {
+                                thread::sleep(PAUSE);
+                            }
+                            true
+                        });
+                        assert_eq!((result, next), (Ok(()), picture.height()), "{name}");
+                        assert!(same, "{name}");
+                    }
+                    let whole = decode(data, &settings);
+                    for component in COMPONENTS {
+                        let kind = (whole.width(), whole.bit_depth(), whole.pixel_layout());
+                        let (len, _) = shape(component, kind.0, kind.1, kind.2);
+                        if len == 0 {
+                            continue;
+                        }
+                        let rows = |picture: &Picture| {
+                            let stride = picture.stride(component) as usize;
+                            let plane = picture.plane(component);
+                            let rows = plane.chunks(stride).map(|row| row[..len].to_vec());
+                            rows.collect::<Vec<_>>()
+                        };
+                        assert!(rows(&whole) == rows(picture), "{path}, {n_threads} threads");
+                    }
+                });
+            }
+        });
+    }
+}
+
+/// Small stills whose sides end at every place in a superblock that the filters treat
+/// differently, with CDEF, loop restoration, super-resolution or all of them on.
+/// The first of them have few superblock rows, which are all held,
+/// and the others more than that.
+#[test]
+fn stills_of_all_sizes_are_the_same_on_threads() {
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/sizes.obus");
+    let file = std::fs::read(file).unwrap();
+    let mut rest = &file[..];
+    let mut stills = Vec::new();
+    while let Some((len, more)) = rest.split_first_chunk() {
+        let (still, more) = more.split_at(u32::from_le_bytes(*len) as usize);
+        stills.push(still);
+        rest = more;
+    }
+    assert_eq!(stills.len(), 256);
+
+    let wrong = Mutex::new(Vec::new());
+    let next = AtomicUsize::new(0);
+    thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                while let Some(data) = stills.get(next.fetch_add(1, Relaxed)) {
+                    let picture = decode(data, &Settings::new());
+                    for n_threads in [1, 2, 3, 4, 8] {
+                        let mut settings = Settings::new();
+                        settings.set_n_threads(n_threads).unwrap();
+                        let (mut next, mut same) = (0, true);
+                        let result = decode_rows(data, &settings, &mut |rows| {
+                            same &= rows.rows().start == next && same_samples(rows, &picture);
+                            next = rows.rows().end;
+                            true
+                        });
+                        if result.is_err() || next != picture.height() || !same {
+                            wrong.lock().unwrap().push(format!(
+                                "{}x{}, {} bits, {:?}, {n_threads} threads",
+                                picture.width(),
+                                picture.height(),
+                                picture.bit_depth(),
+                                picture.pixel_layout(),
+                            ));
+                        }
+                    }
+                }
+            });
+        }
+    });
+    let wrong = wrong.into_inner().unwrap();
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+/// Pictures of different kinds, decoded in turns with one [`Scratch`].
+#[test]
+fn pictures_decoded_in_turns_are_those_decoded_alone() {
+    let settings = Settings::new();
+    // Every fifth, for time.
+    let units: Vec<_> = units().step_by(5).collect();
+    let mut in_parts = 0;
+    for units in units.chunks(6) {
+        let mut scratch = Scratch::new().unwrap();
+        let mut decoders: Vec<_> = (units.iter())
+            .map(|(name, data)| {
+                let decoder = RowDecoder::new(data, &settings).unwrap();
+                in_parts += u32::from(decoder.gives_parts());
+                (name, decoder, decode(data, &settings), 0)
+            })
+            .collect();
+        while !decoders.is_empty() {
+            decoders.retain_mut(|(name, decoder, picture, next)| {
+                let more = decoder.step(&mut scratch, &mut |rows| {
+                    assert_eq!(rows.rows().start, *next, "{name}");
+                    assert!(same_samples(rows, picture), "{name}");
+                    *next = rows.rows().end;
+                    true
+                });
+                let more = more.unwrap();
+                assert_eq!(more, *next != picture.height(), "{name}");
+                more
+            });
+        }
+    }
+    assert!(in_parts > 50, "only {in_parts} pictures came in parts");
 }
 
 #[test]

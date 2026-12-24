@@ -742,7 +742,6 @@ impl From<Rav1dFilmGrainData> for Dav1dFilmGrainData {
 #[derive(Clone, Default)]
 pub struct Rav1dFrameHeaderSuperRes {
     pub width_scale_denominator: u8,
-    pub enabled: bool,
 }
 
 #[derive(Clone)]

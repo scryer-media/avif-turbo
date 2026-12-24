@@ -90,18 +90,13 @@ impl PredictionVariant {
   }
 }
 
+/// The angle of a directional mode, and 0 for the others.
+#[inline]
 pub const fn intra_mode_to_angle(mode: PredictionMode) -> isize {
-  match mode {
-    PredictionMode::V_PRED => 90,
-    PredictionMode::H_PRED => 180,
-    PredictionMode::D45_PRED => 45,
-    PredictionMode::D135_PRED => 135,
-    PredictionMode::D113_PRED => 113,
-    PredictionMode::D157_PRED => 157,
-    PredictionMode::D203_PRED => 203,
-    PredictionMode::D67_PRED => 67,
-    _ => 0,
-  }
+  // By mode, as which mode comes next is hard to predict
+  const ANGLES: [u8; PredictionMode::UV_CFL_PRED as usize + 1] =
+    [0, 90, 180, 45, 135, 113, 157, 203, 67, 0, 0, 0, 0, 0];
+  ANGLES[mode as usize] as isize
 }
 
 impl PredictionMode {
@@ -338,6 +333,146 @@ pub fn luma_ac<'ac, T: Pixel>(
 
   // SAFETY: it relies on individual pred_cfl_ac implementations to initialize the ac
   unsafe { slice_assume_init_mut(ac) }
+}
+
+/// The errors of predicting a chroma block from luma, for any scale, found
+/// without predicting it: what a sample differs from the DC prediction by is
+/// matched against its share of luma, and the sums give both signs of a scale.
+pub(crate) struct CflFit<'a> {
+  /// Magnitudes of the luma part, with 3 bits of fraction, by row. Zero where
+  /// the error does not count.
+  luma: &'a [i16],
+  /// The source less the DC prediction, negated where luma was negative.
+  diff: &'a [i16],
+  /// The largest magnitude of the luma part.
+  peak: i32,
+  /// How far the DC prediction is from the nearer end of the sample range.
+  room: i32,
+  /// The error with a scale of zero.
+  flat: u64,
+}
+
+/// Room for the samples of a `CflFit`.
+pub(crate) type CflFitBuffer = Aligned<[MaybeUninit<i16>; 2 * 32 * 32]>;
+
+impl<'a> CflFit<'a> {
+  /// `dc` is the DC prediction and `ac` the luma part of a `width` wide
+  /// block. The error counts in the whole 4x4 blocks among the first
+  /// `visible.0` columns and `visible.1` rows of `source`, as in
+  /// `get_weighted_sse`.
+  pub(crate) fn new<T: Pixel>(
+    buffer: &'a mut CflFitBuffer, source: &PlaneRegion<'_, T>, ac: &[i16],
+    dc: T, width: usize, visible: (usize, usize), bit_depth: usize,
+  ) -> Self {
+    let area = ac.len();
+    assert!(area % 16 == 0 && area % width == 0);
+    let columns = (visible.0 & !3).min(width).min(source.rect().width);
+    let rows = (visible.1 & !3).min(area / width).min(source.rect().height);
+    let (luma, diff) = buffer.data.split_at_mut(32 * 32);
+    let (all_luma, all_diff) = (&mut luma[..area], &mut diff[..area]);
+    let (luma, diff) = (&mut *all_luma, &mut *all_diff);
+    // Nothing counts below, nor to the right.
+    init_slice_repeat_mut(&mut luma[rows * width..], 0);
+    init_slice_repeat_mut(&mut diff[rows * width..], 0);
+    let dc = i16::cast_from(dc);
+    let mut peak = 0;
+    let mut total = 0;
+    let mut written = 0;
+    for (((luma, diff), ac), source) in luma
+      .chunks_exact_mut(width)
+      .zip(diff.chunks_exact_mut(width))
+      .zip(ac.chunks_exact(width))
+      .zip(source.rows_iter())
+      .take(rows)
+    {
+      let mut flat = 0;
+      let (luma, luma_rest) = luma.split_at_mut(columns);
+      let (diff, diff_rest) = diff.split_at_mut(columns);
+      if columns < width {
+        init_slice_repeat_mut(luma_rest, 0);
+        init_slice_repeat_mut(diff_rest, 0);
+      }
+      let (ac, source) = (&ac[..columns], &source[..columns]);
+      written += 1;
+      for (((luma, diff), &ac), &source) in
+        luma.iter_mut().zip(diff).zip(ac).zip(source)
+      {
+        let d = i16::cast_from(source) - dc;
+        luma.write(ac.abs());
+        diff.write(if ac < 0 { -d } else { d });
+        peak = peak.max(ac.abs());
+        flat += (i32::from(d) * i32::from(d)) as u32;
+      }
+      total += u64::from(flat);
+    }
+    assert_eq!(written, rows);
+    let dc = i32::from(dc);
+    Self {
+      // SAFETY: the loop has written the first `rows` rows of both, as
+      // asserted, and the rows below were cleared before it.
+      luma: unsafe { slice_assume_init(all_luma) },
+      // SAFETY: as above.
+      diff: unsafe { slice_assume_init(all_diff) },
+      peak: i32::from(peak),
+      room: dc.min((1 << bit_depth) - 1 - dc),
+      flat: total,
+    }
+  }
+
+  /// The error with a scale of zero.
+  pub(crate) const fn flat(&self) -> u64 {
+    self.flat
+  }
+
+  /// The errors with the scales `alpha` and `-alpha`, for an `alpha` of 1 to
+  /// 16, or `None` if a predicted sample may have to be clipped.
+  pub(crate) fn errors(&self, alpha: i16) -> Option<(u64, u64)> {
+    /// The sums of `s * s` and of `s * diff`, `s` being the scaled luma.
+    fn sums(luma: &[i16], diff: &[i16], alpha: i16) -> (i64, i64) {
+      let (mut squares, mut products) = (0, 0);
+      for (luma, diff) in luma.chunks_exact(16).zip(diff.chunks_exact(16)) {
+        let (mut square, mut product) = (0, 0);
+        for (&luma, &diff) in luma.iter().zip(diff) {
+          let s = (i32::from(luma) * i32::from(alpha) + 32) >> 6;
+          square += s * s;
+          product += s * i32::from(diff);
+        }
+        squares += i64::from(square);
+        products += i64::from(product);
+      }
+      (squares, products)
+    }
+
+    /// The same where the scaled luma, before its shift, fits 16 bits.
+    fn sums_narrow(luma: &[i16], diff: &[i16], alpha: i16) -> (i64, i64) {
+      let (mut squares, mut products) = (0, 0);
+      for (luma, diff) in luma.chunks_exact(16).zip(diff.chunks_exact(16)) {
+        for (&luma, &diff) in luma.iter().zip(diff) {
+          let s = luma.wrapping_mul(alpha).wrapping_add(32) >> 6;
+          squares += i32::from(s) * i32::from(s);
+          products += i32::from(s) * i32::from(diff);
+        }
+      }
+      (i64::from(squares), i64::from(products))
+    }
+
+    debug_assert!((1..=16).contains(&alpha));
+    let largest = self.peak * i32::from(alpha) + 32;
+    if largest >> 6 > self.room {
+      return None;
+    }
+    let (luma, diff) = (self.luma, self.diff);
+    // With `s` below 512, the sums over a block fit 32 bits if the samples
+    // have 8 bits, which `room` tells.
+    let (squares, products) =
+      if largest <= i32::from(i16::MAX) && self.room < 256 {
+        sums_narrow(luma, diff, alpha)
+      } else {
+        sums(luma, diff, alpha)
+      };
+    let even = self.flat as i64 + squares;
+    Some(((even - 2 * products) as u64, (even + 2 * products) as u64))
+  }
 }
 
 pub(crate) mod rust {
@@ -907,36 +1042,53 @@ pub(crate) mod rust {
     }
   }
 
+  /// The step along the edge per row or column, by the angle in degrees; 0
+  /// for what is no angle of a mode.
+  const DR_INTRA_DERIVATIVE: [u16; 90] = {
+    const STEPS: [(usize, u16); 27] = [
+      (3, 1023),
+      (6, 547),
+      (9, 372),
+      (14, 273),
+      (17, 215),
+      (20, 178),
+      (23, 151),
+      (26, 132),
+      (29, 116),
+      (32, 102),
+      (36, 90),
+      (39, 80),
+      (42, 71),
+      (45, 64),
+      (48, 57),
+      (51, 51),
+      (54, 45),
+      (58, 40),
+      (61, 35),
+      (64, 31),
+      (67, 27),
+      (70, 23),
+      (73, 19),
+      (76, 15),
+      (81, 11),
+      (84, 7),
+      (87, 3),
+    ];
+    let mut table = [0; 90];
+    let mut i = 0;
+    while i < STEPS.len() {
+      table[STEPS[i].0] = STEPS[i].1;
+      i += 1;
+    }
+    table
+  };
+
+  #[inline]
   pub(crate) const fn dr_intra_derivative(p_angle: usize) -> usize {
-    match p_angle {
-      3 => 1023,
-      6 => 547,
-      9 => 372,
-      14 => 273,
-      17 => 215,
-      20 => 178,
-      23 => 151,
-      26 => 132,
-      29 => 116,
-      32 => 102,
-      36 => 90,
-      39 => 80,
-      42 => 71,
-      45 => 64,
-      48 => 57,
-      51 => 51,
-      54 => 45,
-      58 => 40,
-      61 => 35,
-      64 => 31,
-      67 => 27,
-      70 => 23,
-      73 => 19,
-      76 => 15,
-      81 => 11,
-      84 => 7,
-      87 => 3,
-      _ => 0,
+    if p_angle < DR_INTRA_DERIVATIVE.len() {
+      DR_INTRA_DERIVATIVE[p_angle] as usize
+    } else {
+      0
     }
   }
 
@@ -1152,6 +1304,74 @@ mod test {
   use super::*;
   use crate::predict::rust::*;
   use num_traits::*;
+  use rand::{Rng, SeedableRng};
+  use rand_chacha::ChaChaRng;
+
+  fn cfl_fit_matches<T: Pixel>(bit_depth: usize) {
+    use crate::dist::rust::get_weighted_sse;
+    use crate::rdo::DistortionScale;
+
+    let mut rng = ChaChaRng::seed_from_u64(bit_depth as u64);
+    let top = (1i32 << bit_depth) - 1;
+    let scale = [DistortionScale::default().0; 64];
+    let mut fitted = 0;
+    for round in 0..400 {
+      let (w, h) =
+        [(4, 4), (4, 16), (8, 8), (16, 4), (16, 16), (32, 32)][round % 6];
+      let visible = if round % 4 == 0 {
+        (rng.random_range(1..=w), rng.random_range(1..=h))
+      } else {
+        (w, h)
+      };
+      let swing = (top * 8) >> (round % 7);
+      let ac: Vec<i16> =
+        (0..w * h).map(|_| rng.random_range(-swing..=swing) as i16).collect();
+      let source: Vec<T> =
+        (0..w * h).map(|_| T::cast_from(rng.random_range(0..=top))).collect();
+      let source = Plane::from_slice(&source, w);
+      let source = source.as_region();
+      let dc = T::cast_from(rng.random_range(0..=top));
+      let mut buffer = Aligned::uninit_array();
+      let fit =
+        CflFit::new(&mut buffer, &source, &ac, dc, w, visible, bit_depth);
+      let error = |alpha| {
+        let mut output = Plane::from_slice(&vec![dc; w * h], w);
+        pred_cfl_inner(
+          &mut output.as_region_mut(),
+          &ac,
+          alpha,
+          w,
+          h,
+          bit_depth,
+        );
+        get_weighted_sse(
+          &source,
+          &output.as_region(),
+          &scale,
+          8,
+          visible.0,
+          visible.1,
+          bit_depth,
+          CpuFeatureLevel::RUST,
+        )
+      };
+      assert_eq!(fit.flat(), error(0));
+      for alpha in 1..=16 {
+        if let Some(errors) = fit.errors(alpha) {
+          assert_eq!(errors, (error(alpha), error(-alpha)), "{alpha}");
+          fitted += 1;
+        }
+      }
+    }
+    assert!(fitted > 500, "{fitted}");
+  }
+
+  #[test]
+  fn cfl_fit_gives_the_errors_of_the_predictions() {
+    cfl_fit_matches::<u8>(8);
+    cfl_fit_matches::<u16>(10);
+    cfl_fit_matches::<u16>(12);
+  }
 
   #[test]
   fn pred_matches_u8() {
