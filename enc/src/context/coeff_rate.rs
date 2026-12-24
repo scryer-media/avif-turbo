@@ -244,64 +244,137 @@ pub(crate) struct CoeffCosts {
   // a type, as the inverse map does when libaom fills them by type.
   intra_tx_1: [[[u32; 7]; INTRA_MODES]; TX_SIZE_SQR_CONTEXTS],
   intra_tx_2: [[[u32; 5]; INTRA_MODES]; TX_SIZE_SQR_CONTEXTS],
+  /// The CDFs that the costs are from.
+  priced: CDFContext,
+}
+
+/// Prices the CDFs that are not those `priced`, or all of them.
+fn price_rows<const N: usize, R>(
+  costs: &mut [R], priced: &mut [[u16; N]], cdfs: &[[u16; N]], all: bool,
+  price: impl Fn(&[u16; N]) -> R,
+) {
+  for ((costs, priced), cdf) in costs.iter_mut().zip(priced).zip(cdfs) {
+    if all || priced != cdf {
+      *priced = *cdf;
+      *costs = price(cdf);
+    }
+  }
 }
 
 impl CoeffCosts {
+  fn new(fc: &CDFContext) -> Self {
+    let mut costs = Self {
+      txb_skip: Default::default(),
+      eob: Default::default(),
+      eob_extra: Default::default(),
+      base_eob: Default::default(),
+      base: [[[[0; 4]; 64]; PLANE_TYPES]; TxSize::TX_SIZES],
+      lps: [[[[0; COEFF_BASE_RANGE + 1]; LEVEL_CONTEXTS]; PLANE_TYPES];
+        TxSize::TX_SIZES],
+      dc_sign: Default::default(),
+      intra_tx_1: Default::default(),
+      intra_tx_2: Default::default(),
+      priced: *fc,
+    };
+    costs.price(fc, true);
+    costs
+  }
+
+  /// Fills the tables from `fc`. Without `all`, the rows whose CDF is the one
+  /// they are from stay.
+  ///
   /// libaom: av1_fill_coeff_costs, and the transform type part of
   /// av1_fill_mode_rates.
-  fn new(fc: &CDFContext) -> Self {
+  fn price(&mut self, fc: &CDFContext, all: bool) {
     fn eob_row<const N: usize>(cdf: &[u16; N]) -> [u32; 11] {
       let costs = cdf_costs(cdf);
       std::array::from_fn(|i| costs.get(i).copied().unwrap_or(0))
     }
-    // Sizes above 32x32 share the 32x32 range costs.
-    let br_size = |txs: usize| txs.min(TxSize::TX_32X32 as usize);
-    Self {
-      txb_skip: fc
-        .txb_skip_cdf
-        .each_ref()
-        .map(|t| t.each_ref().map(cdf_costs)),
-      eob: std::array::from_fn(|p| {
-        std::array::from_fn(|c| {
-          [
-            eob_row(&fc.eob_flag_cdf16[p][c]),
-            eob_row(&fc.eob_flag_cdf32[p][c]),
-            eob_row(&fc.eob_flag_cdf64[p][c]),
-            eob_row(&fc.eob_flag_cdf128[p][c]),
-            eob_row(&fc.eob_flag_cdf256[p][c]),
-            eob_row(&fc.eob_flag_cdf512[p][c]),
-            eob_row(&fc.eob_flag_cdf1024[p][c]),
-          ]
-        })
-      }),
-      eob_extra: fc
-        .eob_extra_cdf
-        .each_ref()
-        .map(|t| t.each_ref().map(|p| p.each_ref().map(cdf_costs))),
-      base_eob: fc
-        .coeff_base_eob_cdf
-        .each_ref()
-        .map(|t| t.each_ref().map(|p| p.each_ref().map(cdf_costs))),
-      base: fc.coeff_base_cdf.each_ref().map(|t| {
-        t.each_ref().map(|p| {
-          std::array::from_fn(|ctx| p.get(ctx).map_or([0; 4], level_costs))
-        })
-      }),
-      lps: std::array::from_fn(|txs| {
-        fc.coeff_br_cdf[br_size(txs)]
-          .each_ref()
-          .map(|p| p.each_ref().map(lps_costs))
-      }),
-      dc_sign: fc.dc_sign_cdf.each_ref().map(|p| p.each_ref().map(cdf_costs)),
-      intra_tx_1: fc
-        .intra_tx_1_cdf
-        .each_ref()
-        .map(|s| s.each_ref().map(cdf_costs)),
-      intra_tx_2: fc
-        .intra_tx_2_cdf
-        .each_ref()
-        .map(|s| s.each_ref().map(cdf_costs)),
+    let seen = &mut self.priced;
+    price_rows(
+      self.txb_skip.as_flattened_mut(),
+      seen.txb_skip_cdf.as_flattened_mut(),
+      fc.txb_skip_cdf.as_flattened(),
+      all,
+      cdf_costs,
+    );
+    for (p, eob) in self.eob.iter_mut().enumerate() {
+      for (c, eob) in eob.iter_mut().enumerate() {
+        let [eob16, eob32, eob64, eob128, eob256, eob512, eob1024] = eob;
+        macro_rules! price {
+          ($($row:ident: $cdf:ident),*) => {
+            $(price_rows(
+              std::slice::from_mut($row),
+              std::slice::from_mut(&mut seen.$cdf[p][c]),
+              std::slice::from_ref(&fc.$cdf[p][c]),
+              all,
+              eob_row,
+            );)*
+          };
+        }
+        price!(
+          eob16: eob_flag_cdf16,
+          eob32: eob_flag_cdf32,
+          eob64: eob_flag_cdf64,
+          eob128: eob_flag_cdf128,
+          eob256: eob_flag_cdf256,
+          eob512: eob_flag_cdf512,
+          eob1024: eob_flag_cdf1024
+        );
+      }
     }
+    price_rows(
+      self.eob_extra.as_flattened_mut().as_flattened_mut(),
+      seen.eob_extra_cdf.as_flattened_mut().as_flattened_mut(),
+      fc.eob_extra_cdf.as_flattened().as_flattened(),
+      all,
+      cdf_costs,
+    );
+    price_rows(
+      self.base_eob.as_flattened_mut().as_flattened_mut(),
+      seen.coeff_base_eob_cdf.as_flattened_mut().as_flattened_mut(),
+      fc.coeff_base_eob_cdf.as_flattened().as_flattened(),
+      all,
+      cdf_costs,
+    );
+    for ((costs, seen), cdfs) in (self.base.as_flattened_mut().iter_mut())
+      .zip(seen.coeff_base_cdf.as_flattened_mut())
+      .zip(fc.coeff_base_cdf.as_flattened())
+    {
+      price_rows(costs, seen, cdfs, all, level_costs);
+    }
+    // Sizes above 32x32 share the 32x32 range costs.
+    const SHARED: usize = TxSize::TX_32X32 as usize;
+    let (sizes, above) = self.lps.split_at_mut(SHARED + 1);
+    price_rows(
+      sizes.as_flattened_mut().as_flattened_mut(),
+      seen.coeff_br_cdf[..=SHARED].as_flattened_mut().as_flattened_mut(),
+      fc.coeff_br_cdf[..=SHARED].as_flattened().as_flattened(),
+      all,
+      lps_costs,
+    );
+    above.fill(sizes[SHARED]);
+    price_rows(
+      self.dc_sign.as_flattened_mut(),
+      seen.dc_sign_cdf.as_flattened_mut(),
+      fc.dc_sign_cdf.as_flattened(),
+      all,
+      cdf_costs,
+    );
+    price_rows(
+      self.intra_tx_1.as_flattened_mut(),
+      seen.intra_tx_1_cdf.as_flattened_mut(),
+      fc.intra_tx_1_cdf.as_flattened(),
+      all,
+      cdf_costs,
+    );
+    price_rows(
+      self.intra_tx_2.as_flattened_mut(),
+      seen.intra_tx_2_cdf.as_flattened_mut(),
+      fc.intra_tx_2_cdf.as_flattened(),
+      all,
+      cdf_costs,
+    );
   }
 
   /// libaom: get_tx_type_cost, for luma. The type is priced whenever
@@ -348,10 +421,9 @@ impl ContextWriter<'_> {
   /// INTERNAL_COST_UPD_SB, from the CDFs as they stand at the start of the
   /// superblock.
   pub(crate) fn refresh_coeff_costs(&mut self) {
-    let costs = CoeffCosts::new(self.fc);
     match &mut self.coeff_costs {
-      Some(table) => **table = costs,
-      None => self.coeff_costs = Some(Box::new(costs)),
+      Some(costs) => costs.price(self.fc, false),
+      None => self.coeff_costs = Some(Box::new(CoeffCosts::new(self.fc))),
     }
   }
 
@@ -959,8 +1031,19 @@ mod test {
 
   #[test]
   fn coeff_costs_follow_fill_coeff_costs() {
-    for fc in cdf_sets() {
-      let costs = CoeffCosts::new(&fc);
+    // Filled anew for each set, and then taken from one set to the next.
+    let mut kept: Option<CoeffCosts> = None;
+    let sets = || cdf_sets().into_iter();
+    for (fc, again) in
+      sets().map(|fc| (fc, false)).chain(sets().map(|fc| (fc, true)))
+    {
+      let costs = if again {
+        let kept = kept.as_mut().unwrap();
+        kept.price(&fc, false);
+        &*kept
+      } else {
+        &*kept.insert(CoeffCosts::new(&fc))
+      };
       for txs in 0..TxSize::TX_SIZES {
         for ctx in 0..TXB_SKIP_CONTEXTS {
           assert_eq!(
