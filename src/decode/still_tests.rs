@@ -249,6 +249,79 @@ fn grids_are_the_same() {
     }
 }
 
+/// The stills of a grid are converted at the same time, each to its places.
+#[test]
+fn grids_are_the_same_on_threads() {
+    let tile = |id, depth, layout| Item::av1(id, &coded(64, 128, depth, layout), 64, 128);
+    for (name, properties) in views([3, 2, 2, 1]) {
+        let mut color = Item::new(1, GRID, &grid(2, 3, 150, 200)).with(ispe(150, 200), false);
+        for property in properties {
+            color = color.with(property, true);
+        }
+        let mut items = vec![color];
+        items.extend((2..6).map(|id| tile(id, 8, ChromaSampling::Cs420)));
+        let alpha = Item::new(6, GRID, &grid(2, 3, 150, 200))
+            .with(ispe(150, 200), false)
+            .with(alpha_type(), true);
+        items.push(alpha);
+        items.extend((7..10).map(|id| tile(id, 10, ChromaSampling::Cs400)));
+        let file = TestFile {
+            items,
+            references: Vec::new(),
+        }
+        .refer(DIMG, 1, &[3, 2, 5, 2, 4, 3])
+        .refer(DIMG, 6, &[7, 8, 9, 9, 8, 7])
+        .refer(AUXL, 6, &[1])
+        .build();
+        let picture = decode(&file, u64::MAX).unwrap();
+        for alpha in [AlphaOutput::Straight, AlphaOutput::Premultiplied] {
+            let mut expected = vec![2; picture.rgba_len()];
+            picture.write_rgba(&mut expected, alpha).unwrap();
+            for threads in [1, 2, 3, 4, 8] {
+                let still = read(&file, u64::MAX).unwrap().with_threads(threads);
+                let mut actual = vec![1; still.rgba_len()];
+                still.write_rgba(&mut actual, alpha).unwrap();
+                assert!(actual == expected, "{name}, {alpha:?}, {threads} threads");
+            }
+        }
+    }
+}
+
+/// Of several stills that are wrong the first one counts.
+#[test]
+fn the_same_grids_are_refused_on_threads() {
+    let good = coded(64, 128, 8, ChromaSampling::Cs420);
+    let small = coded(64, 64, 8, ChromaSampling::Cs420);
+    let short = &good[..good.len() / 2];
+    let cases: [([&[u8]; 4], DecodeError); 3] = [
+        ([&good, short, &small, &good], Av1Error::Bitstream.into()),
+        ([&good, &small, short, &good], Malformed::ImageSize.into()),
+        ([&good, &good, &good, short], Av1Error::Bitstream.into()),
+    ];
+    for (at, (stills, expected)) in cases.into_iter().enumerate() {
+        let mut items = vec![Item::new(1, GRID, &grid(2, 2, 128, 256)).with(ispe(128, 256), false)];
+        items.extend(
+            (2..)
+                .zip(stills)
+                .map(|(id, av1)| Item::av1(id, av1, 64, 128)),
+        );
+        let file = TestFile {
+            items,
+            references: Vec::new(),
+        }
+        .refer(DIMG, 1, &[2, 3, 4, 5])
+        .build();
+        for threads in [1, 2, 3, 4, 8] {
+            let still = read(&file, u64::MAX).unwrap().with_threads(threads);
+            for _ in 0..5 {
+                let mut out = vec![0; still.rgba_len()];
+                let result = still.write_rgba(&mut out, AlphaOutput::Straight);
+                assert_eq!(result, Err(expected), "case {at}, {threads} threads");
+            }
+        }
+    }
+}
+
 #[test]
 fn files_of_the_encoder_are_the_same() {
     let rgba: Vec<u8> = (0..300 * 200)

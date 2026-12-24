@@ -44,7 +44,7 @@ impl Matrix {
 }
 
 /// A sample of the converted picture.
-pub(super) trait Output: Copy + Default {
+pub(super) trait Output: Copy + Default + Send + Sync {
     /// The largest value, which is opaque.
     const LARGEST: u32;
 
