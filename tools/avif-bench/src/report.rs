@@ -241,7 +241,7 @@ fn print_table(implementations: &[Implementation], entries: &[&Entry]) {
         println!(
             "ratio: {} / {}; above 1, {1} takes less",
             reference.name(),
-            Implementation::Dav1fe.name()
+            Implementation::AvifTurbo.name()
         );
     }
     let mut heading = format!("{:>8}", "MP");
@@ -407,8 +407,8 @@ mod tests {
     #[test]
     fn takes_the_median_of_each_figure() {
         let runs = vec![sample(9, Some(1)), sample(1, Some(7)), sample(5, Some(3))];
-        let measurement =
-            Measurement::new(Implementation::Dav1fe, runs, Written::default()).expect("three runs");
+        let measurement = Measurement::new(Implementation::AvifTurbo, runs, Written::default())
+            .expect("three runs");
         assert_eq!(measurement.median.wall_ns, 5);
         assert_eq!(measurement.median.cpu_ns, Some(3));
         assert_eq!(measurement.median.instructions, Some(15));
@@ -418,11 +418,13 @@ mod tests {
         assert_eq!(measurement.median.file_bytes, Some(5));
 
         let runs = vec![sample(9, Some(1)), sample(1, None)];
-        let measurement =
-            Measurement::new(Implementation::Dav1fe, runs, Written::default()).expect("two runs");
+        let measurement = Measurement::new(Implementation::AvifTurbo, runs, Written::default())
+            .expect("two runs");
         assert_eq!(measurement.median.wall_ns, 9);
         assert_eq!(measurement.median.cpu_ns, None);
-        assert!(Measurement::new(Implementation::Dav1fe, Vec::new(), Written::default()).is_none());
+        assert!(
+            Measurement::new(Implementation::AvifTurbo, Vec::new(), Written::default()).is_none()
+        );
     }
 
     #[test]

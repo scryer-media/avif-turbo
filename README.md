@@ -1,6 +1,6 @@
-# dav1fe
+# avif-turbo
 
-[![ci](https://github.com/scryer-media/dav1fe/actions/workflows/ci.yml/badge.svg)](https://github.com/scryer-media/dav1fe/actions/workflows/ci.yml)
+[![ci](https://github.com/scryer-media/avif-turbo/actions/workflows/ci.yml/badge.svg)](https://github.com/scryer-media/avif-turbo/actions/workflows/ci.yml)
 
 AVIF still pictures for Rust: encode and decode, with no C in the build.
 
@@ -19,7 +19,7 @@ are refused with an error that says so.
 
 ```toml
 [dependencies]
-dav1fe = "0.1"
+avif-turbo = "0.1"
 ```
 
 The build needs Rust 1.97.1 or newer, NASM 2.14 or newer on x86-64, and clang
@@ -28,21 +28,21 @@ on ARM64, for the assembly. There are no feature flags.
 Encode:
 
 ```rust
-use dav1fe::{EncodeOptions, encode_rgba8};
+use avif_turbo::{EncodeOptions, encode_rgba8};
 
 // 64x48 pixels of RGBA, row by row.
 let pixels = [200, 40, 40, 255].repeat(64 * 48);
 let options = EncodeOptions::new(6, 85); // speed 1 to 10, quality 1 to 100
 let file: Vec<u8> = encode_rgba8(pixels, 64, 48, &options)?;
-# Ok::<(), dav1fe::EncodeError>(())
+# Ok::<(), avif_turbo::EncodeError>(())
 ```
 
 Decode:
 
 ```rust
-use dav1fe::{AlphaOutput, DecodeLimits, read};
+use avif_turbo::{AlphaOutput, DecodeLimits, read};
 
-# let file = dav1fe::encode_rgba8(&[9; 64 * 48 * 4], 64, 48, &dav1fe::EncodeOptions::new(9, 80))?;
+# let file = avif_turbo::encode_rgba8(&[9; 64 * 48 * 4], 64, 48, &avif_turbo::EncodeOptions::new(9, 80))?;
 let still = read(&file, DecodeLimits::default())?;
 println!("{}x{}, {} bits", still.width(), still.height(), still.bit_depth());
 let rgba: Vec<u8> = still.to_rgba8(AlphaOutput::Straight)?;
@@ -127,10 +127,10 @@ either way. [docs/webassembly.md](docs/webassembly.md) has timings.
 
 Against [libaom](https://aomedia.googlesource.com/aom) 3.15.3 in its all-intra
 mode with `tune=iq`, its setting for stills, and with its quality matched to
-each `dav1fe` file on SSIMULACRA 2. One thread, 8 pictures a set. CPU time and
+each `avif-turbo` file on SSIMULACRA 2. One thread, 8 pictures a set. CPU time and
 file size are summed over the set, and peak memory is the largest.
 
-| Pictures | dav1fe | libaom | CPU s, dav1fe | CPU s, libaom | Peak MB, dav1fe | Peak MB, libaom | kB, dav1fe | kB, libaom |
+| Pictures | avif-turbo | libaom | CPU s, avif-turbo | CPU s, libaom | Peak MB, avif-turbo | Peak MB, libaom | kB, avif-turbo | kB, libaom |
 | --- | --- | --- | --: | --: | --: | --: | --: | --: |
 | posters, 250 wide | speed 4, quality 85 | cpu-used 4 | 0.161 | 1.103 | 5.5 | 15.0 | 113.4 | 106.2 |
 | thumbnails, 70 wide | speed 4, quality 85 | cpu-used 4 | 0.022 | 0.135 | 4.9 | 9.3 | 15.65 | 15.15 |
@@ -140,15 +140,15 @@ file size are summed over the set, and peak memory is the largest.
 | posters, 2000x3000 | speed 6, quality 85 | cpu-used 6 | 2.327 | 4.608 | 30.6 | 179.8 | 3316 | 3324 |
 | backdrops, 3840x2160 | speed 10, quality 80 | cpu-used 9 | 1.135 | 1.250 | 41.3 | 241.6 | 4110 | 4212 |
 
-`dav1fe` takes less CPU time and memory in every row. At speeds 4 and 7
-libaom's files are 3% to 6% smaller; at speeds 6 and 10 those of `dav1fe` are
+`avif-turbo` takes less CPU time and memory in every row. At speeds 4 and 7
+libaom's files are 3% to 6% smaller; at speeds 6 and 10 those of `avif-turbo` are
 the smaller ones.
 
 Decoding to RGBA8, one thread, against
 [dav1d](https://code.videolan.org/videolan/dav1d), the C library with its
 assembly:
 
-| Pictures | CPU s, dav1fe | CPU s, dav1d | Peak MB, dav1fe | Peak MB, dav1d |
+| Pictures | CPU s, avif-turbo | CPU s, dav1d | Peak MB, avif-turbo | Peak MB, dav1d |
 | --- | --: | --: | --: | --: |
 | posters, 2000x3000 | 0.338 | 0.355 | 29.7 | 52.2 |
 | backdrops, 3840x2160 | 0.506 | 0.537 | 39.8 | 69.1 |
@@ -160,7 +160,7 @@ comparison with libaom's default tuning.
 
 ## Where the code comes from
 
-`dav1fe` is a hard fork of two projects:
+`avif-turbo` is a hard fork of two projects:
 
 - **[rav1e](https://github.com/xiph/rav1e)**, the AV1 encoder (BSD 2-Clause),
   taken at `d37e52a0`, in [`src/av1/enc/`](src/av1/enc).
@@ -171,7 +171,7 @@ comparison with libaom's default tuning.
 Both are video codecs. An AVIF still is a single AV1 intra frame, and needs
 none of what a codec carries for the frames in between: motion search and
 compensation, reference frames, rate control, lookahead, frame threading.
-`dav1fe` removes all of it, along with the command-line tools and C
+`avif-turbo` removes all of it, along with the command-line tools and C
 interfaces, and tunes what is left for still pictures. It is not rebased onto
 either project. Both histories are kept.
 

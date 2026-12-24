@@ -2,7 +2,7 @@
 //!
 //! AV1 decoding is exact, so for a still this crate decodes, the decoder in
 //! this repository has to give the same samples. Only tests, fuzzing and the
-//! benchmark use this crate. It is never published, and the `dav1fe` crate
+//! benchmark use this crate. It is never published, and the `avif-turbo` crate
 //! never depends on it.
 //!
 //! ```no_run

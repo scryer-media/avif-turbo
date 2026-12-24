@@ -4,7 +4,7 @@
 //! one:
 //!
 //! ```
-//! use dav1fe::{AlphaOutput, DecodeLimits, EncodeOptions, encode_rgba8, read};
+//! use avif_turbo::{AlphaOutput, DecodeLimits, EncodeOptions, encode_rgba8, read};
 //!
 //! let pixels = [200, 40, 40, 255].repeat(16 * 16);
 //! let file = encode_rgba8(&pixels, 16, 16, &EncodeOptions::new(8, 80))?;
@@ -179,7 +179,7 @@ fn the_build_uses_assembly_where_there_is_some() {
             target_arch = "aarch64",
             all(target_arch = "wasm32", target_feature = "simd128")
         ),
-        not(any(dav1fe_portable, miri))
+        not(any(avif_turbo_portable, miri))
     ));
     assert_eq!(uses_assembly(), expected);
 }

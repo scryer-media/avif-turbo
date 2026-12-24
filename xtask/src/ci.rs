@@ -63,7 +63,7 @@ const CLIPPY: &[Step] = &[
         "clippy",
         "--locked",
         "-p",
-        "dav1fe",
+        "avif-turbo",
         "-p",
         "xtask",
         "-p",
@@ -95,7 +95,7 @@ const CLIPPY: &[Step] = &[
 
 const DOCS: &[Step] = &[Step {
     variable: Some(("RUSTDOCFLAGS", "-D warnings")),
-    args: &["doc", "--locked", "--no-deps", "-p", "dav1fe"],
+    args: &["doc", "--locked", "--no-deps", "-p", "avif-turbo"],
 }];
 
 const TEST: &[Step] = &[
@@ -104,7 +104,7 @@ const TEST: &[Step] = &[
         "run",
         "--locked",
         "-p",
-        "dav1fe",
+        "avif-turbo",
         "-p",
         "dav1d-oracle",
         "--no-fail-fast",
@@ -114,7 +114,7 @@ const TEST: &[Step] = &[
         "--doc",
         "--locked",
         "-p",
-        "dav1fe",
+        "avif-turbo",
         "--no-fail-fast",
     ]),
 ];
@@ -130,20 +130,20 @@ const TEST_SCALAR: &[Step] = &[
             "run",
             "--locked",
             "-p",
-            "dav1fe",
+            "avif-turbo",
             "-p",
             "dav1d-oracle",
             "--no-fail-fast",
         ],
     },
     Step {
-        variable: Some(("RUSTFLAGS", "--cfg dav1fe_portable")),
+        variable: Some(("RUSTFLAGS", "--cfg avif_turbo_portable")),
         args: &[
             "nextest",
             "run",
             "--locked",
             "-p",
-            "dav1fe",
+            "avif-turbo",
             "--no-fail-fast",
         ],
     },
@@ -153,14 +153,14 @@ const TEST_SCALAR: &[Step] = &[
 /// decoder reads its own only in a build with `CPU_TARGET`.
 const LEVEL_VARIABLES: [&str; 2] = ["RAV1E_CPU_TARGET", "RAV1D_CPU_TARGET"];
 
-const CPU_TARGET: (&str, &str) = ("RUSTFLAGS", "--cfg dav1fe_cpu_target");
+const CPU_TARGET: (&str, &str) = ("RUSTFLAGS", "--cfg avif_turbo_cpu_target");
 
 const TEST_AT_LEVEL: &[&str] = &[
     "nextest",
     "run",
     "--locked",
     "-p",
-    "dav1fe",
+    "avif-turbo",
     "--no-fail-fast",
 ];
 
@@ -192,7 +192,7 @@ const MIRI: &[(&str, &[&str])] = &[
             "test",
             "--locked",
             "-p",
-            "dav1fe",
+            "avif-turbo",
             "--lib",
             "--",
             "av1::dec::align",
@@ -217,7 +217,7 @@ const MIRI: &[(&str, &[&str])] = &[
             "test",
             "--locked",
             "-p",
-            "dav1fe",
+            "avif-turbo",
             "--test",
             "round_trip",
             "--",
@@ -233,7 +233,7 @@ const MIRI: &[(&str, &[&str])] = &[
             "test",
             "--locked",
             "-p",
-            "dav1fe",
+            "avif-turbo",
             "--lib",
             "--",
             "av1::enc::tiling::tiler::test::test_tile_write",
@@ -252,14 +252,14 @@ const ASAN: &[&str] = &[
     "run",
     "--locked",
     "-p",
-    "dav1fe",
+    "avif-turbo",
     "--no-fail-fast",
     "-E",
     "not binary(memory)",
     "--target",
 ];
 const ASAN_FLAGS: &[&str] = &[
-    "-Zsanitizer=address --cfg dav1fe_portable",
+    "-Zsanitizer=address --cfg avif_turbo_portable",
     "-Zsanitizer=address",
 ];
 
@@ -270,7 +270,7 @@ const BUILD_WASM: &[&str] = &[
     "build",
     "--locked",
     "-p",
-    "dav1fe",
+    "avif-turbo",
     "--target",
     "wasm32-unknown-unknown",
 ];
@@ -280,7 +280,7 @@ const TEST_WASM: &[&str] = &[
     "run",
     "--locked",
     "-p",
-    "dav1fe",
+    "avif-turbo",
     "--target",
     "wasm32-wasip1",
     "--no-fail-fast",

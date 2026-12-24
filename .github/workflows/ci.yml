@@ -8,7 +8,7 @@ on:
       - main
 
 concurrency:
-  group: dav1fe-ci-${{ github.ref }}
+  group: avif-turbo-ci-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:

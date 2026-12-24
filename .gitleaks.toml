@@ -1,4 +1,4 @@
-title = "dav1fe gitleaks config"
+title = "avif-turbo gitleaks config"
 
 [allowlist]
 description = "allow obvious examples and test placeholders"

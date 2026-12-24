@@ -15,7 +15,7 @@ dav1d-asm = ["dav1d-oracle/asm"]
 [dependencies]
 aom-oracle = { path = "../aom-oracle" }
 dav1d-oracle = { path = "../dav1d-oracle" }
-dav1fe = { path = "../.." }
+avif-turbo = { path = "../.." }
 
 # Readers of the source images; PNG is also what the scoring program reads.
 png = "0.17.16"

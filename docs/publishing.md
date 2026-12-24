@@ -25,8 +25,8 @@ ways:
    then pushes the tag. The workflow sees the version on crates.io, skips its
    own upload and creates the GitHub release.
 2. **Turn on trusted publishing** at
-   `https://crates.io/crates/dav1fe/settings/new-trusted-publisher`:
-   repository owner `scryer-media`, repository `dav1fe`, workflow
+   `https://crates.io/crates/avif-turbo/settings/new-trusted-publisher`:
+   repository owner `scryer-media`, repository `avif-turbo`, workflow
    `release.yml`, environment `crates-io`.
 3. **Create the `crates-io` environment** in the GitHub repository settings.
    If it is restricted to refs, allow both the branch `main` (dispatched

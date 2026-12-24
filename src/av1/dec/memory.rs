@@ -2,7 +2,7 @@
 //!
 //! This follows what `rav1d_submit_frame`, `rav1d_decode_frame_init` and the
 //! functions that call them allocate, and has to change with them. The test
-//! `tests/memory.rs` of the `dav1fe` crate holds it to what is measured.
+//! `tests/memory.rs` of the `avif-turbo` crate holds it to what is measured.
 
 #![forbid(unsafe_code)]
 

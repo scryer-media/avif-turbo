@@ -8,7 +8,7 @@ mod vectors;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use dav1fe::dec::{Decoder, Picture, PixelLayout, PlanarImageComponent, Rav1dError, Settings};
+use avif_turbo::dec::{Decoder, Picture, PixelLayout, PlanarImageComponent, Rav1dError, Settings};
 
 use crate::md5::Md5;
 use crate::vectors::{VECTORS, Vector};

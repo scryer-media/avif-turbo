@@ -185,7 +185,7 @@ impl CpuFlags {
 /// each adds to the one before it.
 ///
 /// The names are those that the encoder has for them.
-#[cfg(any(test, dav1fe_cpu_target))]
+#[cfg(any(test, avif_turbo_cpu_target))]
 const CPU_LEVELS: &[(&str, CpuFlags)] = &[
     #[cfg(target_arch = "x86_64")]
     ("sse2", CpuFlags::SSE2),
@@ -206,7 +206,7 @@ const CPU_LEVELS: &[(&str, CpuFlags)] = &[
     ("simd128", CpuFlags::SIMD128),
 ];
 
-#[cfg(any(test, dav1fe_cpu_target))]
+#[cfg(any(test, avif_turbo_cpu_target))]
 impl CpuFlags {
     /// What is left of these flags on a CPU of the level that is called `name`.
     ///
@@ -248,13 +248,13 @@ impl CpuFlags {
 
 /// What the code was compiled for and what the CPU was found to have.
 ///
-/// In a build with `--cfg dav1fe_cpu_target`, `RAV1D_CPU_TARGET` takes away what the CPU level it
+/// In a build with `--cfg avif_turbo_cpu_target`, `RAV1D_CPU_TARGET` takes away what the CPU level it
 /// names does not have. Functions that are chosen when compiling stay as they are.
 pub(crate) fn rav1d_get_cpu_flags() -> CpuFlags {
     static CPU_FLAGS: OnceLock<CpuFlags> = OnceLock::new();
     *CPU_FLAGS.get_or_init(|| {
         let flags = CpuFlags::run_time_detect() | CpuFlags::compile_time_detect();
-        #[cfg(dav1fe_cpu_target)]
+        #[cfg(avif_turbo_cpu_target)]
         if let Some(name) = std::env::var_os("RAV1D_CPU_TARGET") {
             return flags.held_to(&name.to_string_lossy());
         }
@@ -310,7 +310,7 @@ mod tests {
     }
 
     /// Were the variable not read, every level would pass by running the code of the last.
-    #[cfg(dav1fe_cpu_target)]
+    #[cfg(avif_turbo_cpu_target)]
     #[test]
     fn the_variable_holds_the_decoder_to_a_level() {
         let Some(name) = std::env::var_os("RAV1D_CPU_TARGET") else {

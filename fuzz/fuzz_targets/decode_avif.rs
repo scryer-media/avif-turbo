@@ -7,7 +7,7 @@
 
 use std::hint::black_box;
 
-use dav1fe::{
+use avif_turbo::{
     AlphaOutput, CodedPlanes, CodedRows, DecodeError, Picture, Samples, Still, decode, read,
 };
 use libfuzzer_sys::fuzz_target;

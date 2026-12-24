@@ -5,7 +5,7 @@ What encoding and decoding cost beside the C libraries, measured on
 
 ## What was measured
 
-- `dav1fe` at commit `f804bc33e` (tree `7d710456`).
+- `avif-turbo` at commit `f804bc33e` (tree `7d710456`).
 - libaom 3.15.3 at `ff56526e`, with its assembly, in its all-intra mode.
 - dav1d, the C library, with its assembly.
 - Machine: an Apple M-series Mac, AArch64, with other programs running.
@@ -40,16 +40,16 @@ tuning.
 
 **Encoding.** Both encoders start from the same RGBA8 pixels in memory and
 encode the same YCbCr samples, on one thread. libaom gets as many tiles as
-`dav1fe` chose for the picture. The speeds of the two are not on one scale; the
+`avif-turbo` chose for the picture. The speeds of the two are not on one scale; the
 tables name the pair that was compared.
 
-**Matched quality.** `dav1fe` encodes at the quality in the table. For each
+**Matched quality.** `avif-turbo` encodes at the quality in the table. For each
 picture, libaom then runs at the `cq-level` whose
 [SSIMULACRA 2](https://github.com/cloudinary/ssimulacra2) score is closest to
-that of the `dav1fe` file. The search and the scoring are in none of the
+that of the `avif-turbo` file. The search and the scoring are in none of the
 figures.
 
-**Decoding.** Each decoder takes an AVIF file that `dav1fe` wrote and ends with
+**Decoding.** Each decoder takes an AVIF file that `avif-turbo` wrote and ends with
 RGBA8 pixels in memory, on one thread. The conversion of dav1d's planes to RGBA
 is that of `avif-bench`.
 
@@ -57,7 +57,7 @@ is that of `avif-bench`.
 
 `tune=iq` is libaom's own setting for still pictures.
 
-| Set | dav1fe | libaom | CPU s, dav1fe | CPU s, libaom | Peak MB, dav1fe | Peak MB, libaom | kB, dav1fe | kB, libaom |
+| Set | avif-turbo | libaom | CPU s, avif-turbo | CPU s, libaom | Peak MB, avif-turbo | Peak MB, libaom | kB, avif-turbo | kB, libaom |
 | --- | --- | --- | --: | --: | --: | --: | --: | --: |
 | posters | speed 4, quality 85 | cpu-used 4 | 0.161 | 1.103 | 5.5 | 15.0 | 113.4 | 106.2 |
 | thumbnails | speed 4, quality 85 | cpu-used 4 | 0.022 | 0.135 | 4.9 | 9.3 | 15.65 | 15.15 |
@@ -68,13 +68,13 @@ is that of `avif-bench`.
 | large backdrops | speed 10, quality 80 | cpu-used 9 | 1.135 | 1.250 | 41.3 | 241.6 | 4110 | 4212 |
 
 At speeds 4 and 7 libaom's files are 3% to 6% smaller. At speeds 6 and 10 those
-of `dav1fe` are the smaller ones.
+of `avif-turbo` are the smaller ones.
 
 ## Encoding, libaom with its default tuning
 
 The same sets and speeds, against libaom's all-intra mode with no `tune` given.
 
-| Set | dav1fe | libaom | CPU s, dav1fe | CPU s, libaom | kB, dav1fe | kB, libaom |
+| Set | avif-turbo | libaom | CPU s, avif-turbo | CPU s, libaom | kB, avif-turbo | kB, libaom |
 | --- | --- | --- | --: | --: | --: | --: |
 | posters | speed 4, quality 85 | cpu-used 4 | 0.178 | 1.270 | 113.4 | 123.5 |
 | thumbnails | speed 4, quality 85 | cpu-used 4 | 0.020 | 0.133 | 15.65 | 16.18 |
@@ -84,18 +84,18 @@ The same sets and speeds, against libaom's all-intra mode with no `tune` given.
 | large posters | speed 6, quality 85 | cpu-used 6 | 2.186 | 4.056 | 3316 | 3651 |
 | large backdrops | speed 10, quality 80 | cpu-used 9 | 0.900 | 0.971 | 4110 | 4646 |
 
-The files of `dav1fe` are the smaller ones in every row.
+The files of `avif-turbo` are the smaller ones in every row.
 
 ## Decoding
 
-| Set | CPU s, dav1fe | CPU s, dav1d | Peak MB, dav1fe | Peak MB, dav1d |
+| Set | CPU s, avif-turbo | CPU s, dav1d | Peak MB, avif-turbo | Peak MB, dav1d |
 | --- | --: | --: | --: | --: |
 | large posters | 0.338 | 0.355 | 29.7 | 52.2 |
 | large backdrops | 0.506 | 0.537 | 39.8 | 69.1 |
 
 ## Reading the figures
 
-- The machine was doing other work, and the times of the same `dav1fe` encode
+- The machine was doing other work, and the times of the same `avif-turbo` encode
   differ between the two encoding tables. The ratio in a row is more reliable
   than its seconds.
 - Eight pictures are a small sample, and all of them are posters and backdrops.

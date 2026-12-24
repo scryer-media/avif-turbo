@@ -132,7 +132,7 @@ fn main() {
     // Miri runs no assembly, and docs.rs has no use for it. The variables
     // named CARGO_CFG_* are the `--cfg` flags of the build.
     println!("cargo:rerun-if-env-changed=DOCS_RS");
-    if ["CARGO_CFG_DAV1FE_PORTABLE", "CARGO_CFG_MIRI", "DOCS_RS"]
+    if ["CARGO_CFG_AVIF_TURBO_PORTABLE", "CARGO_CFG_MIRI", "DOCS_RS"]
         .iter()
         .any(|name| env::var_os(name).is_some())
     {

@@ -210,7 +210,7 @@ impl Kernel {
         special
             .into_iter()
             .flatten()
-            .filter(|_| !cfg!(any(dav1fe_portable, miri)))
+            .filter(|_| !cfg!(any(avif_turbo_portable, miri)))
             .chain([Self::Portable])
     }
 

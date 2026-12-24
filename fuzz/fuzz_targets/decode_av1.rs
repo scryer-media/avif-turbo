@@ -5,8 +5,8 @@
 
 use std::hint::black_box;
 
-use dav1fe::dec::PixelLayout;
-use dav1fe_fuzz::{decode, row};
+use avif_turbo::dec::PixelLayout;
+use avif_turbo_fuzz::{decode, row};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|obus: &[u8]| {

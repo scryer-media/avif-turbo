@@ -10,10 +10,10 @@
 //!
 //! These variables make a longer run of the tests, or of one file:
 //!
-//! - `DAV1FE_HOSTILE_COUNT`: how many files each test makes;
-//! - `DAV1FE_HOSTILE_FIRST`: the number of the first;
-//! - `DAV1FE_HOSTILE_LANES`: how many are decoded at the same time;
-//! - `DAV1FE_HOSTILE_KEEP`: a directory for the files that fail, and for the
+//! - `AVIF_TURBO_HOSTILE_COUNT`: how many files each test makes;
+//! - `AVIF_TURBO_HOSTILE_FIRST`: the number of the first;
+//! - `AVIF_TURBO_HOSTILE_LANES`: how many are decoded at the same time;
+//! - `AVIF_TURBO_HOSTILE_KEEP`: a directory for the files that fail, and for the
 //!   one each lane is at, in case the process ends.
 
 // It takes dav1d, threads and panics that can be caught.
@@ -36,8 +36,8 @@ use std::{
     time::Duration,
 };
 
-use dav1fe::dec::{PlanarImageComponent, Rav1dError, RowDecoder, Rows, Scratch, Settings};
-use dav1fe::{
+use avif_turbo::dec::{PlanarImageComponent, Rav1dError, RowDecoder, Rows, Scratch, Settings};
+use avif_turbo::{
     AlphaOutput, CodedPlanes, DecodeError, DecodeOutput, EncodeOptions, Samples, encode_rgba8, read,
 };
 
@@ -288,7 +288,7 @@ struct Damaged {
 }
 
 fn setting(name: &str) -> Option<u64> {
-    let value = env::var(format!("DAV1FE_HOSTILE_{name}")).ok()?;
+    let value = env::var(format!("AVIF_TURBO_HOSTILE_{name}")).ok()?;
     Some(value.parse().expect("a number"))
 }
 
@@ -297,7 +297,7 @@ fn run(test: &str, count: u64, make: impl Fn(&mut Random) -> Damaged + Sync) {
     let first = setting("FIRST").unwrap_or(0);
     let end = first + setting("COUNT").unwrap_or(count);
     let lanes = setting("LANES").unwrap_or(2) as usize;
-    let keep = env::var_os("DAV1FE_HOSTILE_KEEP").map(PathBuf::from);
+    let keep = env::var_os("AVIF_TURBO_HOSTILE_KEEP").map(PathBuf::from);
     let salt = test.bytes().fold(0xCBF2_9CE4_8422_2325, |hash: u64, byte| {
         (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01B3)
     });

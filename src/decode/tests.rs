@@ -662,7 +662,7 @@ fn empty_metadata_reads_as_none() {
 /// NEON.
 #[cfg(all(
     any(target_arch = "x86_64", target_arch = "aarch64"),
-    not(any(dav1fe_portable, miri))
+    not(any(avif_turbo_portable, miri))
 ))]
 #[test]
 fn the_decoder_dispatches_to_assembly() {

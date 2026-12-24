@@ -8,7 +8,7 @@
 // Changes made here:
 // - Only 8-bit input, and only the BT.601 matrix.
 
-//! Full-range BT.601, with the arithmetic of the `dav1fe` crate's encoder
+//! Full-range BT.601, with the arithmetic of the `avif-turbo` crate's encoder
 //! (`src/encode/still.rs`): another way to compute it rounds a few colours
 //! differently, and libaom would be given other samples.
 

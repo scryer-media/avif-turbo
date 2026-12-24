@@ -1,10 +1,10 @@
 //! The oracle against the encoder: what that says it reconstructed is what dav1d
 //! has to decode, for every bit depth and chroma layout.
 
+use avif_turbo::enc::prelude::*;
 use dav1d_oracle::{
     COMMIT, Error, Layout, Options, Tiles, VERSION, decode, has_assembly, library_version,
 };
-use dav1fe::enc::prelude::*;
 
 const WIDTH: usize = 75;
 const HEIGHT: usize = 53;

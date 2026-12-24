@@ -13,7 +13,7 @@ use std::{borrow::Cow, fmt, ops::Range};
 
 use dav1d_oracle::Tiles;
 
-use dav1fe::{AlphaOutput, DecodeError, EncodeError, EncodeOptions};
+use avif_turbo::{AlphaOutput, DecodeError, EncodeError, EncodeOptions};
 use serde::{Deserialize, Serialize};
 
 use crate::source::Input;
@@ -43,8 +43,10 @@ impl Operation {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Implementation {
-    /// The codec of this repository.
-    Dav1fe,
+    /// The codec of this repository. Files of before it was renamed have the
+    /// other name.
+    #[serde(rename = "avif-turbo", alias = "dav1fe")]
+    AvifTurbo,
     /// The C decoder, with its assembly only in a `dav1d-asm` build.
     Dav1d,
     /// The C encoder, with its assembly.
@@ -54,7 +56,7 @@ pub enum Implementation {
 impl Implementation {
     pub fn name(self) -> &'static str {
         match self {
-            Implementation::Dav1fe => "dav1fe",
+            Implementation::AvifTurbo => "avif-turbo",
             Implementation::Dav1d if dav1d_oracle::has_assembly() => "dav1d-asm",
             Implementation::Dav1d => "dav1d-c",
             Implementation::Libaom => "libaom",
@@ -258,17 +260,20 @@ impl fmt::Display for Error {
                 write!(f, "{} does not {}", implementation.name(), operation.name())
             }
             Error::Container(error) => write!(f, "cannot read the AVIF file: {error}"),
-            Error::Encode(error) => write!(f, "dav1fe: {error}"),
-            Error::Decode(error) => write!(f, "dav1fe: {error}"),
+            Error::Encode(error) => write!(f, "avif-turbo: {error}"),
+            Error::Decode(error) => write!(f, "avif-turbo: {error}"),
             Error::Input => f.write_str("cannot read the rows to encode"),
             Error::Dav1d(error) => write!(f, "dav1d: {error}"),
             Error::Libaom(error) => write!(f, "libaom: {error}"),
             Error::NotConverted => f.write_str(
                 "the picture is not 4:4:4 full-range BT.601, all the reference converts",
             ),
-            Error::DifferentSize => f.write_str("dav1fe and dav1d decode different sizes"),
+            Error::DifferentSize => f.write_str("avif-turbo and dav1d decode different sizes"),
             Error::DifferentPixels { row } => {
-                write!(f, "dav1fe and dav1d decode different pixels in row {row}")
+                write!(
+                    f,
+                    "avif-turbo and dav1d decode different pixels in row {row}"
+                )
             }
         }
     }
@@ -324,7 +329,7 @@ pub fn run(
         encoded,
     };
     match (implementation, operation) {
-        (Implementation::Dav1fe, Operation::Encode) => {
+        (Implementation::AvifTurbo, Operation::Encode) => {
             encode(input, settings).map(Encoded::File).map(done)
         }
         (Implementation::Libaom, Operation::Encode) => {
@@ -333,7 +338,7 @@ pub fn run(
                 .map(done)
                 .map_err(Error::Libaom)
         }
-        (Implementation::Dav1fe, Operation::Decode) => {
+        (Implementation::AvifTurbo, Operation::Decode) => {
             decode(&input.bytes, settings.threads).map(Done::Decoded)
         }
         (Implementation::Dav1d, Operation::Decode) => {
@@ -355,8 +360,8 @@ pub fn encode_rows(
     let options =
         EncodeOptions::new(settings.speed, settings.quality).with_threads(settings.threads);
     let file = match settings.feed {
-        Feed::Reread => dav1fe::encode_rgba8_reread(width, height, &options, fill)?,
-        _ => dav1fe::encode_rgba8_rows(width, height, &options, fill)?,
+        Feed::Reread => avif_turbo::encode_rgba8_reread(width, height, &options, fill)?,
+        _ => avif_turbo::encode_rgba8_rows(width, height, &options, fill)?,
     };
     Ok(Done::Encoded {
         width,
@@ -370,15 +375,15 @@ fn encode(input: Input, settings: &Settings) -> Result<Vec<u8>, Error> {
         EncodeOptions::new(settings.speed, settings.quality).with_threads(settings.threads);
     let (width, height) = (input.width, input.height);
     let file = match settings.feed {
-        Feed::Borrowed => dav1fe::encode_rgba8(&input.bytes[..], width, height, &options)?,
+        Feed::Borrowed => avif_turbo::encode_rgba8(&input.bytes[..], width, height, &options)?,
         // The pixels are given away, so that the crate can free them early.
-        _ => dav1fe::encode_rgba8(input.bytes, width, height, &options)?,
+        _ => avif_turbo::encode_rgba8(input.bytes, width, height, &options)?,
     };
     Ok(file)
 }
 
 fn decode(file: &[u8], threads: u16) -> Result<Input, Error> {
-    let picture = dav1fe::read(file, dav1fe::MAX_PIXELS)
+    let picture = avif_turbo::read(file, avif_turbo::MAX_PIXELS)
         .map_err(Error::Decode)?
         .with_threads(threads);
     let mut bytes = vec![0; picture.rgba_len()];
@@ -415,7 +420,7 @@ fn render_av1(av1: &Av1, threads: u16) -> Result<Rendered, Error> {
     })
 }
 
-/// Decodes a file with both decoders and compares every pixel, for `dav1fe` on
+/// Decodes a file with both decoders and compares every pixel, for `avif-turbo` on
 /// one thread and on several.
 pub fn verify(file: &[u8]) -> Result<(), Error> {
     let expected = decode_with_dav1d(file, 1)?;
@@ -463,7 +468,7 @@ mod tests {
             ..Settings::default()
         };
         let done = run(
-            Implementation::Dav1fe,
+            Implementation::AvifTurbo,
             Operation::Encode,
             input(alpha),
             &settings,
@@ -482,7 +487,7 @@ mod tests {
                 panic!("the encoder writes a file");
             };
             assert_eq!(verify(file), Ok(()));
-            for implementation in [Implementation::Dav1fe, Implementation::Dav1d] {
+            for implementation in [Implementation::AvifTurbo, Implementation::Dav1d] {
                 let input = Input {
                     width: 0,
                     height: 0,
@@ -518,7 +523,7 @@ mod tests {
     #[test]
     fn encoders_give_back_the_picture() {
         for alpha in [false, true] {
-            for implementation in [Implementation::Dav1fe, Implementation::Libaom] {
+            for implementation in [Implementation::AvifTurbo, Implementation::Libaom] {
                 let settings = Settings {
                     speed: 9,
                     quality: 95,

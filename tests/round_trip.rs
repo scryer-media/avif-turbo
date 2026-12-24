@@ -1,7 +1,7 @@
 //! The public calls against each other, and the exact bytes the encoder
 //! writes for a few fixed pictures.
 
-use dav1fe::{AlphaOutput, EncodeOptions, decode, encode_rgba8};
+use avif_turbo::{AlphaOutput, EncodeOptions, decode, encode_rgba8};
 
 /// Gradients with seeded noise, and the alpha `alpha` gives.
 fn card(width: u32, height: u32, alpha: impl Fn(u32, u32) -> u8) -> Vec<u8> {

@@ -2,7 +2,7 @@
 
 use std::{env, error::Error, fs, path::Path};
 
-use dav1fe::{EncodeOptions, decode, encode_rgba8};
+use avif_turbo::{EncodeOptions, decode, encode_rgba8};
 
 fn main() -> Result<(), Box<dyn Error>> {
     let directory = env::args_os().nth(1).ok_or("usage: avif_seeds DIRECTORY")?;

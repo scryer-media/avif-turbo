@@ -37,7 +37,7 @@ impl<T: Pixel> Context<T> {
   /// # Examples
   ///
   /// ```ignore
-  /// use dav1fe::enc::prelude::*;
+  /// use avif_turbo::enc::prelude::*;
   ///
   /// # fn main() -> Result<(), InvalidConfig> {
   /// let cfg = Config::default();
@@ -74,7 +74,7 @@ impl<T: Pixel> Context<T> {
   /// # Examples
   ///
   /// ```ignore
-  /// use dav1fe::enc::prelude::*;
+  /// use avif_turbo::enc::prelude::*;
   ///
   /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
   /// # if false {
@@ -138,7 +138,7 @@ impl<T: Pixel> Context<T> {
   /// # Examples
   ///
   /// ```ignore
-  /// use dav1fe::enc::prelude::*;
+  /// use avif_turbo::enc::prelude::*;
   ///
   /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
   /// # if false {

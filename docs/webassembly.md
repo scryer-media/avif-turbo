@@ -48,10 +48,10 @@ Decoding to RGBA8, from 8-bit 4:2:0 files of about 0.34 to 1.1 MB:
 | --- | --: | --: | --: | --: |
 | poster, by libaom | 254 | 236 | 107 | 42 |
 | backdrop, by libaom | 416 | 388 | 188 | 87 |
-| poster, by `dav1fe` | 204 | 182 | 98 | 41 |
-| backdrop, by `dav1fe` | 355 | 346 | 179 | 81 |
+| poster, by `avif-turbo` | 204 | 182 | 98 | 41 |
+| backdrop, by `avif-turbo` | 355 | 346 | 179 | 81 |
 
-The files by libaom use loop restoration, those by `dav1fe` do not.
+The files by libaom use loop restoration, those by `avif-turbo` do not.
 
 Encoding RGBA8 at quality 80:
 

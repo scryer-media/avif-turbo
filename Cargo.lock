@@ -115,13 +115,48 @@ name = "avif-bench"
 version = "0.0.0"
 dependencies = [
  "aom-oracle",
+ "avif-turbo",
  "dav1d-oracle",
- "dav1fe",
  "libc",
  "png",
  "serde",
  "serde_json",
  "zune-jpeg",
+]
+
+[[package]]
+name = "avif-turbo"
+version = "0.1.0"
+dependencies = [
+ "arg_enum_proc_macro",
+ "arrayvec",
+ "atomig",
+ "av-data",
+ "av1-grain",
+ "bitflags 2.13.2",
+ "bitstream-io",
+ "blake3",
+ "cc",
+ "cfg-if",
+ "dav1d-oracle",
+ "interpolate_name",
+ "itertools",
+ "libc",
+ "nasm-rs",
+ "new_debug_unreachable",
+ "num-derive",
+ "num-traits",
+ "paste",
+ "quickcheck",
+ "rand 0.9.5",
+ "rand_chacha",
+ "raw-cpuid",
+ "rayon",
+ "simd_helpers",
+ "strum",
+ "thiserror",
+ "v_frame",
+ "zerocopy 0.7.35",
 ]
 
 [[package]]
@@ -256,43 +291,8 @@ checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 name = "dav1d-oracle"
 version = "0.0.0"
 dependencies = [
+ "avif-turbo",
  "cc",
- "dav1fe",
-]
-
-[[package]]
-name = "dav1fe"
-version = "0.1.0"
-dependencies = [
- "arg_enum_proc_macro",
- "arrayvec",
- "atomig",
- "av-data",
- "av1-grain",
- "bitflags 2.13.2",
- "bitstream-io",
- "blake3",
- "cc",
- "cfg-if",
- "dav1d-oracle",
- "interpolate_name",
- "itertools",
- "libc",
- "nasm-rs",
- "new_debug_unreachable",
- "num-derive",
- "num-traits",
- "paste",
- "quickcheck",
- "rand 0.9.5",
- "rand_chacha",
- "raw-cpuid",
- "rayon",
- "simd_helpers",
- "strum",
- "thiserror",
- "v_frame",
- "zerocopy 0.7.35",
 ]
 
 [[package]]

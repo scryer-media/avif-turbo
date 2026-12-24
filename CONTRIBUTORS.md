@@ -1,6 +1,6 @@
 # Contributors
 
-`dav1fe` is a fork. Most of the code in this repository was written by other
+`avif-turbo` is a fork. Most of the code in this repository was written by other
 people, and their copyright and licences carry over unchanged.
 
 ## rav1e

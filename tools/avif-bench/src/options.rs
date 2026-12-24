@@ -52,7 +52,7 @@ compare encode, whose reference is libaom:
 curve, which encodes each image once at each of several qualities; --json,
 --tune and --ssimulacra2 are as above, and --threads takes one number:
 
-  --encoder NAME    dav1fe (the default) or libaom
+  --encoder NAME    avif-turbo (the default) or libaom
   --speed S         on the scale of the encoder: --speed or --cpu-used above
                     (default 6)
   --levels A,B,...  the qualities on the scale of the encoder, --quality or

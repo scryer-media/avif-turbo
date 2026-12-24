@@ -282,7 +282,7 @@ macro_rules! plane_region_common {
       /// # Example
       ///
       /// ``` ignore
-      /// # use dav1fe::enc::tiling::*;
+      /// # use avif_turbo::enc::tiling::*;
       /// # fn f(region: &PlaneRegion<'_, u16>) {
       /// // a subregion from (10, 8) to the end of the region
       /// let subregion = region.subregion(Area::StartingAt { x: 10, y: 8 });
@@ -290,8 +290,8 @@ macro_rules! plane_region_common {
       /// ```
       ///
       /// ``` ignore
-      /// # use dav1fe::enc::context::*;
-      /// # use dav1fe::enc::tiling::*;
+      /// # use avif_turbo::enc::context::*;
+      /// # use avif_turbo::enc::tiling::*;
       /// # fn f(region: &PlaneRegion<'_, u16>) {
       /// // a subregion from the top-left of block (2, 3) having size (64, 64)
       /// let bo = BlockOffset { x: 2, y: 3 };
@@ -380,7 +380,7 @@ macro_rules! plane_region_common {
         self.to_frame_block_offset(TileBlockOffset(BlockOffset { x: 0, y: 0 }))
       }
 
-      #[cfg(dav1fe_check_asm)]
+      #[cfg(avif_turbo_check_asm)]
       pub(crate) fn scratch_copy(&self) -> Plane<T> {
         let &Rect { width, height, .. } = self.rect();
         let &PlaneConfig { xdec, ydec, .. } = self.plane_cfg;
@@ -493,7 +493,7 @@ impl<T: Pixel> PlaneRegionMut<'_, T> {
   /// # Example
   ///
   /// ``` ignore
-  /// # use dav1fe::enc::tiling::*;
+  /// # use avif_turbo::enc::tiling::*;
   /// # fn f(region: &mut PlaneRegionMut<'_, u16>) {
   /// // a mutable subregion from (10, 8) having size (32, 32)
   /// let subregion = region.subregion_mut(Area::Rect { x: 10, y: 8, width: 32, height: 32 });
@@ -501,8 +501,8 @@ impl<T: Pixel> PlaneRegionMut<'_, T> {
   /// ```
   ///
   /// ``` ignore
-  /// # use dav1fe::enc::context::*;
-  /// # use dav1fe::enc::tiling::*;
+  /// # use avif_turbo::enc::context::*;
+  /// # use avif_turbo::enc::tiling::*;
   /// # fn f(region: &mut PlaneRegionMut<'_, u16>) {
   /// // a mutable subregion from the top-left of block (2, 3) to the end of the region
   /// let bo = BlockOffset { x: 2, y: 3 };

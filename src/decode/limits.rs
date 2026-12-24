@@ -17,7 +17,7 @@ use crate::encode::MAX_PIXELS;
 /// pixels converts to limits, so it can be given in their place:
 ///
 /// ```
-/// use dav1fe::{DecodeError, DecodeLimits, EncodeOptions, encode_rgba8, read};
+/// use avif_turbo::{DecodeError, DecodeLimits, EncodeOptions, encode_rgba8, read};
 ///
 /// let file = encode_rgba8(&[90; 40 * 30 * 4], 40, 30, &EncodeOptions::new(9, 80))?;
 /// assert!(read(&file, DecodeLimits::default()).is_ok());
@@ -26,7 +26,7 @@ use crate::encode::MAX_PIXELS;
 /// let narrow = DecodeLimits::default().with_max_width(39);
 /// let refused = read(&file, narrow).err();
 /// assert!(matches!(refused, Some(DecodeError::TooLarge { width: 40, .. })));
-/// # Ok::<(), dav1fe::EncodeError>(())
+/// # Ok::<(), avif_turbo::EncodeError>(())
 /// ```
 ///
 /// Memory grows with the pixels. [`Picture`](crate::Picture) keeps all planes:
@@ -86,7 +86,7 @@ impl DecodeLimits {
     /// [`u64::MAX`], the default, is no limit, and nothing is estimated then.
     ///
     /// ```
-    /// use dav1fe::{AlphaOutput, DecodeError, DecodeLimits, EncodeOptions, encode_rgba8, read};
+    /// use avif_turbo::{AlphaOutput, DecodeError, DecodeLimits, EncodeOptions, encode_rgba8, read};
     ///
     /// let pixels = [90; 1024 * 1024 * 4];
     /// let file = encode_rgba8(&pixels, 1024, 1024, &EncodeOptions::new(9, 80))?;

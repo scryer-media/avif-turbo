@@ -1,6 +1,6 @@
 [package]
 name = "dav1d-oracle"
-description = "dav1d, built from C, behind safe calls: the decoder dav1fe's samples are compared against"
+description = "dav1d, built from C, behind safe calls: the decoder avif-turbo's samples are compared against"
 version = "0.0.0"
 edition = "2024"
 rust-version = "1.97.1"
@@ -19,4 +19,4 @@ cc = "1.0.79"
 # The streams the tests decode are written by the encoder in this repository,
 # whose own reconstruction says what the decoder has to give.
 [dev-dependencies]
-dav1fe = { path = "../.." }
+avif-turbo = { path = "../.." }

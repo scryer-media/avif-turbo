@@ -4,9 +4,9 @@
 
 #![no_main]
 
+use avif_turbo::dec::PixelLayout;
+use avif_turbo_fuzz::{MAX_PIXELS, decode, row};
 use dav1d_oracle::{Layout, Options};
-use dav1fe::dec::PixelLayout;
-use dav1fe_fuzz::{MAX_PIXELS, decode, row};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|obus: &[u8]| {

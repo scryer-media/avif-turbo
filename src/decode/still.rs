@@ -56,7 +56,7 @@ pub struct Still<'a> {
 /// declares a picture past `limits` is refused; see [`DecodeLimits`].
 ///
 /// ```
-/// use dav1fe::{AlphaOutput, Cicp, DecodeLimits, EncodeOptions, Layout, encode_rgba8, read};
+/// use avif_turbo::{AlphaOutput, Cicp, DecodeLimits, EncodeOptions, Layout, encode_rgba8, read};
 ///
 /// let file = encode_rgba8(&[90; 40 * 30 * 4], 40, 30, &EncodeOptions::new(8, 80))?;
 /// let still = read(&file, DecodeLimits::default())?;
@@ -159,7 +159,7 @@ impl Still<'_> {
     /// what those took, and 1 MiB.
     ///
     /// ```
-    /// use dav1fe::{DecodeLimits, DecodeOutput, EncodeOptions, encode_rgba8, read};
+    /// use avif_turbo::{DecodeLimits, DecodeOutput, EncodeOptions, encode_rgba8, read};
     ///
     /// let pixels = [90; 640 * 480 * 4];
     /// let file = encode_rgba8(&pixels, 640, 480, &EncodeOptions::new(9, 80))?;
@@ -384,7 +384,7 @@ impl Still<'_> {
     /// apart.
     ///
     /// ```
-    /// use dav1fe::{Channel, DecodeError, EncodeOptions, Samples, encode_rgba8, read};
+    /// use avif_turbo::{Channel, DecodeError, EncodeOptions, Samples, encode_rgba8, read};
     ///
     /// let file = encode_rgba8(&[90; 40 * 30 * 4], 40, 30, &EncodeOptions::new(8, 80))?;
     /// let still = read(&file, 1_000_000)?;

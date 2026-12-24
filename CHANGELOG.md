@@ -8,13 +8,15 @@ changes that lower its memory use on still pictures), under `src/av1/enc/`, and
 [rav1d](https://github.com/memorysafety/rav1d) at `570ea3be` (1.1.1), under
 `src/av1/dec/`.
 
+- The crate is named `avif-turbo` and its library `avif_turbo`. It was `dav1fe`
+  before its first release.
 - Both are private modules of this crate. Their manifests, build scripts, lock
   files, continuous integration files and toolchain pins are removed; the
   repository has one of each. `build.rs` assembles the kernels of both.
 - Their features are gone. The crate always codes 8, 10 and 12 bits, and is
   built with its assembly wherever there is some. For tests, `RUSTFLAGS` takes
-  `--cfg dav1fe_portable`, `--cfg dav1fe_cpu_target` and
-  `--cfg dav1fe_check_asm` where there were the features `asm`, `cpu-target`
+  `--cfg avif_turbo_portable`, `--cfg avif_turbo_cpu_target` and
+  `--cfg avif_turbo_check_asm` where there were the features `asm`, `cpu-target`
   and `check_asm`.
 - The encoder's benchmarks and its `version` module are removed.
 - `docs/unsafe.md` lists the `unsafe` code and what checks it, and tests run
@@ -50,7 +52,7 @@ changes that lower its memory use on still pictures), under `src/av1/enc/`, and
   the bytes written where rates are estimated in the transform domain, which
   `encode_rgba8` asks for at speed 10 only.
 - Three encoder tools are new: `transform.coeff_rate_tables` (coefficient
-  rates from cost tables), which the `dav1fe` crate uses at speeds 4 to 9,
+  rates from cost tables), which the `avif-turbo` crate uses at speeds 4 to 9,
   and two that are off unless asked for, `EncoderConfig::quant_matrices` (quantization matrices, with libaom's
   all-intra level rule) and `EncoderConfig::palette` (palette search).
 - The decoder's AArch64 kernels are those of dav1d 1.5.5, and it skips the
@@ -134,11 +136,12 @@ changes that lower its memory use on still pictures), under `src/av1/enc/`, and
 - The licence is `BSD-2-Clause AND BSD-3-Clause`. The still-picture encoder
   settings come from the ravif crate, whose `LICENSE-BSD-3-Clause` ships
   beside the BSD 2-Clause text.
-- The minimum Rust version of the `dav1fe` crate is 1.97.1 and its edition is
+- The minimum Rust version of the `avif-turbo` crate is 1.97.1 and its edition is
   2024.
 
 ## 0.1.0 (unreleased)
 
+- The crate is renamed from `dav1fe` to `avif-turbo`; code uses `avif_turbo`.
 - `read` opens an AVIF still without decoding it and returns a `Still`.
   `Still::write_rgba8` and `Still::write_rgba16` decode straight into the
   caller's buffer a few rows at a time, so the full-size planes never exist

@@ -50,7 +50,7 @@ pub struct Options {
 impl Options {
     pub fn parse(args: Vec<String>) -> Result<Self, String> {
         let mut args = args.into_iter();
-        let mut encoder = Implementation::Dav1fe;
+        let mut encoder = Implementation::AvifTurbo;
         // What they may be depends on the encoder, which can come later.
         let (mut speed, mut levels) = (String::from("6"), None);
         let (mut threads, mut tiles) = (1, Tiles::Own);
@@ -68,10 +68,10 @@ impl Options {
                 "--threads" => threads = number(&arg, &value()?, 1, 256)?,
                 "--encoder" => {
                     let name = value()?;
-                    encoder = [Implementation::Dav1fe, Implementation::Libaom]
+                    encoder = [Implementation::AvifTurbo, Implementation::Libaom]
                         .into_iter()
                         .find(|encoder| encoder.name() == name)
-                        .ok_or("--encoder takes dav1fe or libaom")?;
+                        .ok_or("--encoder takes avif-turbo or libaom")?;
                 }
                 "--speed" => speed = value()?,
                 "--levels" => levels = Some(value()?),
@@ -108,7 +108,7 @@ impl Options {
             return Err(if libaom {
                 "libaom needs --tiles-of or --tiles, because tiles cost bytes".into()
             } else {
-                "--tiles and --tiles-of are for libaom; dav1fe chooses its own".into()
+                "--tiles and --tiles-of are for libaom; avif-turbo chooses its own".into()
             });
         }
         if tune.is_some() && !libaom {
@@ -481,7 +481,7 @@ mod tests {
             tiles_log2,
         };
         let run = Document {
-            encoder: Implementation::Dav1fe,
+            encoder: Implementation::AvifTurbo,
             version: None,
             threads: 1,
             speed: 4,

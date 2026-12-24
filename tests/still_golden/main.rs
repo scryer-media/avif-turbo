@@ -13,7 +13,7 @@
 
 #![allow(clippy::manual_is_multiple_of)]
 
-use dav1fe::enc::prelude::*;
+use avif_turbo::enc::prelude::*;
 use ChromaSampling::{Cs400, Cs420, Cs422, Cs444};
 
 /// The quantizers of qualities 55 and 80, which the settings below split on.

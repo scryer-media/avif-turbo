@@ -1,5 +1,5 @@
-//! Holds the rows that [`dav1fe::dec::decode_rows`] gives to the pictures that
-//! [`dav1fe::dec::Decoder`] makes of the same conformance streams.
+//! Holds the rows that [`avif_turbo::dec::decode_rows`] gives to the pictures that
+//! [`avif_turbo::dec::Decoder`] makes of the same conformance streams.
 
 #[path = "stills/streams.rs"]
 mod streams;
@@ -13,7 +13,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::thread;
 
-use dav1fe::dec::{
+use avif_turbo::dec::{
     Decoder, Picture, PixelLayout, PlanarImageComponent, Rav1dError, RowDecoder, Rows, Scratch,
     Settings, decode_picture, decode_rows,
 };

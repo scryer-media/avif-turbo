@@ -5,7 +5,7 @@ body:
   - type: input
     id: version
     attributes:
-      label: dav1fe version
+      label: avif-turbo version
     validations:
       required: true
   - type: textarea

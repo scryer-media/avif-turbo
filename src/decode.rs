@@ -293,7 +293,7 @@ impl std::fmt::Debug for Picture {
 /// [`Still::with_threads`] followed by [`Still::decode`] uses more.
 ///
 /// ```
-/// use dav1fe::{AlphaOutput, DecodeLimits, EncodeOptions, decode, encode_rgba8};
+/// use avif_turbo::{AlphaOutput, DecodeLimits, EncodeOptions, decode, encode_rgba8};
 ///
 /// let file = encode_rgba8(&[90; 40 * 30 * 4], 40, 30, &EncodeOptions::new(8, 80))?;
 /// let picture = decode(&file, DecodeLimits::default())?;

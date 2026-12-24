@@ -1,5 +1,5 @@
 [package]
-name = "dav1fe-fuzz"
+name = "avif-turbo-fuzz"
 version = "0.0.0"
 edition = "2024"
 license = "BSD-2-Clause"
@@ -10,7 +10,7 @@ cargo-fuzz = true
 
 [dependencies]
 dav1d-oracle = { path = "../tools/dav1d-oracle" }
-dav1fe = { path = ".." }
+avif-turbo = { path = ".." }
 libfuzzer-sys = "0.4.13"
 
 # A workspace of its own: fuzzing needs a nightly compiler and its own lock

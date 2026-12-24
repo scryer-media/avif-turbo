@@ -1,6 +1,6 @@
 //! The way back from an encoder's output to RGBA, with dav1d.
 //!
-//! The arithmetic is that of the `dav1fe` crate (`src/decode/convert.rs`), so
+//! The arithmetic is that of the `avif-turbo` crate (`src/decode/convert.rs`), so
 //! that what differs between two decoders is a difference in the samples.
 
 use dav1d_oracle::{Layout, Options, Picture};

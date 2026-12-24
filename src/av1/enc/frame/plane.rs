@@ -15,7 +15,7 @@ pub use v_frame::plane::*;
 pub trait AsRegion<T: Pixel> {
   #[cfg(test)]
   fn as_region(&self) -> PlaneRegion<'_, T>;
-  #[cfg(any(test, dav1fe_check_asm))]
+  #[cfg(any(test, avif_turbo_check_asm))]
   fn as_region_mut(&mut self) -> PlaneRegionMut<'_, T>;
   fn region_mut(&mut self, area: Area) -> PlaneRegionMut<'_, T>;
   fn region(&self, area: Area) -> PlaneRegion<'_, T>;
@@ -50,7 +50,7 @@ impl<T: Pixel> AsRegion<T> for Plane<T> {
     PlaneRegion::new_from_plane(self)
   }
 
-  #[cfg(any(test, dav1fe_check_asm))]
+  #[cfg(any(test, avif_turbo_check_asm))]
   #[inline(always)]
   fn as_region_mut(&mut self) -> PlaneRegionMut<'_, T> {
     PlaneRegionMut::new_from_plane(self)

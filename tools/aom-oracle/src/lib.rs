@@ -2,7 +2,7 @@
 //!
 //! The benchmark measures this repository's encoder beside it, and
 //! `tests/streams.rs` writes the streams the decoder is tested with. Nothing
-//! else uses this crate, it is never published, and the `dav1fe` crate never
+//! else uses this crate, it is never published, and the `avif-turbo` crate never
 //! depends on it.
 //!
 //! ```no_run

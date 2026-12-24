@@ -26,8 +26,8 @@
 //! all threads, where the system counts them (macOS): other programs disturb
 //! the instructions the least.
 //!
-//! Encoding is `dav1fe::encode_rgba8`: it takes 8-bit RGBA and ends with an
-//! AVIF file in memory. Decoding is `dav1fe::read` and `write_rgba8`: it takes
+//! Encoding is `avif_turbo::encode_rgba8`: it takes 8-bit RGBA and ends with an
+//! AVIF file in memory. Decoding is `avif_turbo::read` and `write_rgba8`: it takes
 //! an AVIF file and ends with 8-bit RGBA in memory. "AV1 kB" is the AV1 data of
 //! the picture and its alpha; "file kB" is that and the container.
 //!
@@ -53,7 +53,7 @@
 //! built with its assembly; `tools/aom-oracle` says how to build with it. Both
 //! encoders start from the same RGBA and encode the same YCbCr samples. For an
 //! image with transparent pixels the samples are not quite the same, because
-//! `dav1fe` smooths the colour there first. libaom writes no container, so the
+//! `avif-turbo` smooths the colour there first. libaom writes no container, so the
 //! sizes to compare are those of the AV1 data. libaom is asked for as many
 //! tiles as this repository's encoder chose for the image, because tiles cost
 //! bytes; `--tiles` sets another number.
@@ -168,7 +168,7 @@ impl Task {
 /// Measures every image. `false` when one of them failed.
 fn run(options: &Options) -> Result<bool, String> {
     let files = source::files(&options.paths, options.operation)?;
-    let mut implementations = vec![Implementation::Dav1fe];
+    let mut implementations = vec![Implementation::AvifTurbo];
     if options.compare {
         implementations.push(Implementation::reference(options.operation));
     }
@@ -277,7 +277,7 @@ fn measure(
                     score: own_score,
                     tiles: Some([tiles.columns, tiles.rows]),
                 };
-                if implementation != Implementation::Dav1fe {
+                if implementation != Implementation::AvifTurbo {
                     continue;
                 }
                 if options.match_tiles {

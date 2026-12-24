@@ -1,6 +1,6 @@
 //! What the fuzz targets share.
 
-use dav1fe::dec::{Decoder, Picture, PlanarImageComponent, Rav1dError, Settings};
+use avif_turbo::dec::{Decoder, Picture, PlanarImageComponent, Rav1dError, Settings};
 
 /// The most pixels a frame may have. It keeps one input fast and its memory
 /// small; the code paths do not depend on the size beyond this.

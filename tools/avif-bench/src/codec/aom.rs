@@ -1,4 +1,4 @@
-//! libaom, given the samples the `dav1fe` crate encodes. For an image that is
+//! libaom, given the samples the `avif-turbo` crate encodes. For an image that is
 //! not opaque that is not quite so: the crate first smooths the colour under
 //! transparent pixels.
 

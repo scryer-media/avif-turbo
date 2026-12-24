@@ -124,7 +124,7 @@ pub fn get_weighted_sse<T: Pixel>(
     rust::get_weighted_sse(dst, src, scale, scale_stride, w, h, bit_depth, cpu)
   };
 
-  #[cfg(dav1fe_check_asm)]
+  #[cfg(avif_turbo_check_asm)]
   let ref_dist = call_rust();
 
   let den =
@@ -167,7 +167,7 @@ pub fn get_weighted_sse<T: Pixel>(
     }
   };
 
-  #[cfg(dav1fe_check_asm)]
+  #[cfg(avif_turbo_check_asm)]
   assert_eq!(
     dist, ref_dist,
     "Weighted SSE {:?}: Assembly doesn't match reference code.",

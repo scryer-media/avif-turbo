@@ -1,10 +1,10 @@
-# Agent and contributor rules for dav1fe
+# Agent and contributor rules for avif-turbo
 
 These rules apply to every automated agent and every human contributor.
 
 ## What this repository is
 
-`dav1fe` reads and writes AVIF still pictures. It is a fork of two projects:
+`avif-turbo` reads and writes AVIF still pictures. It is a fork of two projects:
 
 - [rav1e](https://github.com/xiph/rav1e), the AV1 encoder, BSD 2-Clause, taken
   at `d37e52a0` (0.8.1 plus the changes that lower its memory use on still
@@ -26,7 +26,7 @@ still pictures: file size, speed and peak memory.
 
 ## Layout
 
-- `src/` is the `dav1fe` crate: the AVIF container, the public API and the
+- `src/` is the `avif-turbo` crate: the AVIF container, the public API and the
   codec.
 - `src/av1/enc/` is the encoder, imported from rav1e, and `src/av1/dec/` the
   decoder, imported from rav1d, both reduced. They are private modules that
@@ -154,7 +154,7 @@ failure in one of those lanes.
 - `cargo xtask ci fmt clippy docs test` must pass before a commit is
   proposed; `cargo xtask ci` lists every check CI runs, and CI runs them
   through the same command.
-- Any change to the `dav1fe` crate's code bumps its version, `Cargo.lock` and
+- Any change to the `avif-turbo` crate's code bumps its version, `Cargo.lock` and
   `CHANGELOG.md` in the same change.
 - Use `cargo nextest run --no-fail-fast` for test sweeps. Install
   `cargo-nextest` 0.9.143 as in CI. Run doctests separately with

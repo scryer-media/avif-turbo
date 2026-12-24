@@ -79,7 +79,7 @@ fn by_rows(request: &Request) -> bool {
         settings,
     } = request;
     *operation == Operation::Encode
-        && *implementation == Implementation::Dav1fe
+        && *implementation == Implementation::AvifTurbo
         && settings.feed.by_rows()
 }
 

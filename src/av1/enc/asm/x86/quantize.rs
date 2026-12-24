@@ -1292,7 +1292,7 @@ pub fn dequantize<T: Coefficient>(
       ),
     }
   }
-  #[cfg(any(dav1fe_check_asm, test))]
+  #[cfg(any(avif_turbo_check_asm, test))]
   {
     let mut want = vec![MaybeUninit::new(T::cast_from(0)); n];
     crate::av1::enc::quantize::rust::dequantize(

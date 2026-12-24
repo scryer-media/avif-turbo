@@ -75,7 +75,7 @@ const BAND_ROWS: usize = 16;
 /// metadata that goes into the file.
 ///
 /// ```
-/// use dav1fe::EncodeOptions;
+/// use avif_turbo::EncodeOptions;
 ///
 /// let profile = [0; 128];
 /// let options = EncodeOptions::new(6, 85)
@@ -174,14 +174,14 @@ impl<'a> EncodeOptions<'a> {
 /// smoothed so that it takes fewer bytes.
 ///
 /// ```
-/// use dav1fe::{EncodeOptions, encode_rgba8};
+/// use avif_turbo::{EncodeOptions, encode_rgba8};
 ///
 /// let pixels = [200, 40, 40, 255].repeat(32 * 16);
 /// let options = EncodeOptions::new(8, 80);
 /// let kept = encode_rgba8(&pixels, 32, 16, &options)?;
 /// let given = encode_rgba8(pixels, 32, 16, &options)?;
 /// assert_eq!(kept, given);
-/// # Ok::<(), dav1fe::EncodeError>(())
+/// # Ok::<(), avif_turbo::EncodeError>(())
 /// ```
 ///
 /// # Errors
@@ -213,7 +213,7 @@ pub fn encode_rgba8<'a>(
 /// [`encode_rgba8_reread`] holds less when the rows can be made again.
 ///
 /// ```
-/// use dav1fe::{EncodeError, EncodeOptions, encode_rgba8, encode_rgba8_rows};
+/// use avif_turbo::{EncodeError, EncodeOptions, encode_rgba8, encode_rgba8_rows};
 ///
 /// let options = EncodeOptions::new(8, 80);
 /// let file = encode_rgba8_rows(40, 100, &options, |rows, pixels| {
@@ -269,7 +269,7 @@ pub fn encode_rgba8_rows<E: From<EncodeError>>(
 /// tiles the threads can work on, and one more when there are several threads.
 ///
 /// ```
-/// use dav1fe::{EncodeError, EncodeOptions, encode_rgba8_reread};
+/// use avif_turbo::{EncodeError, EncodeOptions, encode_rgba8_reread};
 ///
 /// // Each pixel of a 100x150 picture becomes four of the file.
 /// let small: Vec<[u8; 4]> = (0..15_000_u32).map(|at| [at as u8, 90, 60, 255]).collect();
@@ -323,7 +323,7 @@ pub fn encode_rgba8_reread<E: From<EncodeError>>(
 /// [`decode`](crate::decode) refuses because they need more than a sum.
 ///
 /// ```
-/// use dav1fe::{
+/// use avif_turbo::{
 ///     Cicp, EncodeOptions, InputPlane, Layout, PlanarImage, Samples, encode_planes,
 /// };
 ///
@@ -337,8 +337,8 @@ pub fn encode_rgba8_reread<E: From<EncodeError>>(
 /// ];
 /// let image = PlanarImage::new(64, 48, Layout::I420, 10, Cicp::BT2100_PQ, &planes);
 /// let file = encode_planes(&image, &EncodeOptions::new(8, 80))?;
-/// # assert_eq!(dav1fe::read(&file, 4000).unwrap().cicp(), Cicp::BT2100_PQ);
-/// # Ok::<(), dav1fe::EncodeError>(())
+/// # assert_eq!(avif_turbo::read(&file, 4000).unwrap().cicp(), Cicp::BT2100_PQ);
+/// # Ok::<(), avif_turbo::EncodeError>(())
 /// ```
 ///
 /// # Errors
@@ -371,7 +371,7 @@ pub fn encode_planes(
 /// which comes together with the colour here.
 ///
 /// ```
-/// use dav1fe::{
+/// use avif_turbo::{
 ///     Channel, Cicp, EncodeError, EncodeOptions, Layout, PlanarFormat, SamplesMut,
 ///     encode_planes_rows,
 /// };
@@ -388,7 +388,7 @@ pub fn encode_planes(
 ///     }
 ///     Ok::<_, EncodeError>(())
 /// })?;
-/// assert_eq!(dav1fe::read(&file, 4000).unwrap().height(), 100);
+/// assert_eq!(avif_turbo::read(&file, 4000).unwrap().height(), 100);
 /// # Ok::<(), EncodeError>(())
 /// ```
 ///

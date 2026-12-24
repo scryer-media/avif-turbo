@@ -9,7 +9,7 @@ use std::{env, process::ExitCode};
 use crate::cmd::{capture, capture_all, cargo, read, repo_root, run, succeeds};
 
 /// The crate this repository publishes.
-const CRATE: &str = "dav1fe";
+const CRATE: &str = "avif-turbo";
 const CHANGELOG: &str = "CHANGELOG.md";
 const README: &str = "README.md";
 

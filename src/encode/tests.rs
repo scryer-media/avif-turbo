@@ -1456,7 +1456,7 @@ fn an_encode_uses_one_thread_unless_asked() {
 /// x86-64 and aarch64 every CPU has at least the SSE2 or NEON level.
 #[cfg(all(
     any(target_arch = "x86_64", target_arch = "aarch64"),
-    not(any(dav1fe_portable, miri))
+    not(any(avif_turbo_portable, miri))
 ))]
 #[test]
 fn the_encoder_dispatches_to_assembly() {

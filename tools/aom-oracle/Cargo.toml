@@ -1,6 +1,6 @@
 [package]
 name = "aom-oracle"
-description = "libaom's still-picture encoder, built from C, behind a safe call: the encoder dav1fe is measured beside"
+description = "libaom's still-picture encoder, built from C, behind a safe call: the encoder avif-turbo is measured beside"
 version = "0.0.0"
 edition = "2024"
 rust-version = "1.97.1"

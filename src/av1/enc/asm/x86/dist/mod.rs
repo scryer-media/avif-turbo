@@ -167,7 +167,7 @@ pub fn get_satd<T: Pixel>(
 
   let call_rust = || -> u32 { rust::get_satd(dst, src, w, h, bit_depth, cpu) };
 
-  #[cfg(dav1fe_check_asm)]
+  #[cfg(avif_turbo_check_asm)]
   let ref_dist = call_rust();
 
   let dist = match (bsize_opt, T::type_enum()) {
@@ -203,7 +203,7 @@ pub fn get_satd<T: Pixel>(
     }
   };
 
-  #[cfg(dav1fe_check_asm)]
+  #[cfg(avif_turbo_check_asm)]
   assert_eq!(dist, ref_dist);
 
   dist

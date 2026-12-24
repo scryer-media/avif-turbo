@@ -30,7 +30,7 @@ on:
         default: true
 
 concurrency:
-  group: dav1fe-release-${{ github.ref }}
+  group: avif-turbo-release-${{ github.ref }}
   cancel-in-progress: false
 
 permissions:
@@ -39,7 +39,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   RUST_TOOLCHAIN: 1.97.1
-  CRATE: dav1fe
+  CRATE: avif-turbo
 
 jobs:
   verify:
