@@ -819,7 +819,7 @@ fn speeds_use_these_settings() {
                 "Simple",
                 "false",
                 "false",
-                "Some(DirectSettings { fewer_modes: false, flat: 800, close_layouts: 10, flatter_chroma: 2 })",
+                "Some(DirectSettings { flat: 800, close_layouts: 10, flatter_chroma: 2 })",
             ],
         ),
     ];

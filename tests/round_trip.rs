@@ -138,8 +138,8 @@ fn the_encoded_bytes_are_these() {
             780,
             EncodeOptions::new(10, 60).with_exif(tiff),
             true,
-            44746,
-            "22d6d3c77ce96f4a1a01830c9b4a2670090edc5346fba6062160640bf6b00ce0",
+            41265,
+            "73d62ed1179da0feaedaa45da886c60a9522ab11bfe0f98d4fdad6443c474547",
         ),
     ];
     let mut wrong = Vec::new();

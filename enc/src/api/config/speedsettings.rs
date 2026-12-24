@@ -64,12 +64,6 @@ pub struct SpeedSettings {
 /// Settings of the blocks that are decided without coding candidates.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DirectSettings {
-  /// Looks at the five commonest luma modes, and then only at those like the
-  /// best of them.
-  ///
-  /// Enabled is faster.
-  pub fewer_modes: bool,
-
   /// A block is not split when prediction leaves less than this of it, in
   /// thousandths of a sample per sample at a multiplier of one.
   ///

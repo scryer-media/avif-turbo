@@ -100,27 +100,6 @@ impl<W: Writer> Output<'_, W> {
   }
 }
 
-/// The modes that are always looked at.
-const COARSE: [PredictionMode; 5] = [
-  PredictionMode::DC_PRED,
-  PredictionMode::V_PRED,
-  PredictionMode::H_PRED,
-  PredictionMode::SMOOTH_PRED,
-  PredictionMode::PAETH_PRED,
-];
-
-/// The modes that are like the best of [`COARSE`].
-const fn finer(mode: PredictionMode) -> &'static [PredictionMode] {
-  use PredictionMode::*;
-  match mode {
-    V_PRED => &[D67_PRED, D113_PRED, SMOOTH_V_PRED],
-    H_PRED => &[D203_PRED, D157_PRED, SMOOTH_H_PRED],
-    SMOOTH_PRED => &[SMOOTH_V_PRED, SMOOTH_H_PRED, D45_PRED],
-    PAETH_PRED => &[D135_PRED, D113_PRED, D157_PRED],
-    _ => &[D45_PRED, D135_PRED],
-  }
-}
-
 fn child(bo: TileBlockOffset, bsize: BlockSize, i: usize) -> TileBlockOffset {
   let half = bsize.width_mi() / 2;
   TileBlockOffset(BlockOffset {
@@ -303,7 +282,6 @@ fn lay_out<T: Pixel>(
 
 /// What is settled of a superblock while it is coded.
 struct Plan {
-  settings: DirectSettings,
   layout: Layout,
   /// How the blocks of 8x8 and of 16x16 were coded, in the places of
   /// [`Layout`]. A block is only ever coded after the same blocks, so one that
@@ -320,7 +298,7 @@ pub(crate) fn encode_superblock<T: Pixel, W: Writer>(
   let mut layout = Layout::default();
   let bsize = BlockSize::BLOCK_64X64;
   lay_out(fi, ts, settings, bsize, bo, &mut layout);
-  let mut plan = Plan { settings, layout, coded: [[None; 64]; 2] };
+  let mut plan = Plan { layout, coded: [[None; 64]; 2] };
   // Most blocks are coded once, and their symbols need not be kept.
   let held = cw.fc_log.hold(false);
   encode_partition(fi, ts, cw, w, bsize, bo, &mut plan, false);
@@ -475,7 +453,7 @@ fn encode_block<T: Pixel, W: Writer>(
 
   let bit = bit_cost(fi, ts, bo, bsize);
   let PlaneConfig { xdec, ydec, .. } = ts.input.planes[1].cfg;
-  let luma = pick_luma(fi, ts, cw, plan.settings, bsize, bo, bit);
+  let luma = pick_luma(fi, ts, cw, bsize, bo, bit);
   let (chroma, cfl) = if fi.sequence.chroma_sampling == ChromaSampling::Cs400 {
     (luma, CFLParams::default())
   } else {
@@ -580,7 +558,7 @@ fn code_block_as<T: Pixel, W: Writer>(
 
 fn pick_luma<T: Pixel>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>, cw: &ContextWriter,
-  settings: DirectSettings, bsize: BlockSize, bo: TileBlockOffset, bit: f32,
+  bsize: BlockSize, bo: TileBlockOffset, bit: f32,
 ) -> (PredictionMode, i8) {
   let probs = cdf_to_pdf(cw.get_cdf_intra_mode_kf(bo));
   let total: f32 = probs.iter().map(|&p| f32::from(p)).sum();
@@ -620,17 +598,9 @@ fn pick_luma<T: Pixel>(
     best
   };
   let mut found = (f32::INFINITY, (PredictionMode::DC_PRED, 0));
-  let modes: &[_] =
-    if settings.fewer_modes { &COARSE } else { RAV1E_INTRA_MODES };
-  for &mode in modes {
+  for &mode in RAV1E_INTRA_MODES {
     let cost = cost(mode, 0);
     found = consider(cost, mode, 0);
-  }
-  if settings.fewer_modes {
-    for &mode in finer(found.1 .0) {
-      let cost = cost(mode, 0);
-      found = consider(cost, mode, 0);
-    }
   }
   if found.1 .0.is_directional() {
     for at in [2, 1] {
