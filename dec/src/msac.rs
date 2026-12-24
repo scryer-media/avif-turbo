@@ -182,6 +182,11 @@ impl From<&[u8]> for MsacAsmContextBuf {
     }
 }
 
+/// The state of the symbol reader as the assembly knows it: a pointer to one is all it needs.
+///
+/// It changes the numbers, and it reads the data from [`MsacAsmContextBuf::pos`] on, which
+/// it moves up to [`MsacAsmContextBuf::end`] and never past that. The data is there as long
+/// as the [`MsacContext`] is, and nothing writes to it.
 #[repr(C)]
 pub struct MsacAsmContext {
     buf: MsacAsmContextBuf,
@@ -816,17 +821,23 @@ impl<'a> MsacContext<'a> {
 #[inline(always)]
 pub fn rav1d_msac_decode_symbol_adapt4(s: &mut MsacContext, cdf: &mut [u16], n_symbols: u8) -> u8 {
     debug_assert!(n_symbols < 4);
+    // What the assembly loads and stores, whatever `n_symbols` is.
+    debug_assert!(cdf.len() >= 4 && cdf.as_ptr().addr() % 2 == 0);
     let ret;
     #[cfg(all(feature = "asm", target_feature = "sse2"))]
     {
-        // SAFETY: `checkasm` has verified that it is equivalent to [`dav1d_msac_decode_symbol_adapt_rust`].
+        // SAFETY: See [`MsacAsmContext`] for `s.asm`. `cdf` is borrowed for the call, and the
+        // assembly reads and writes its first 4 elements, one of which is `cdf[n_symbols]`.
+        // Every caller has as many, as asserted above.
         ret = unsafe {
             dav1d_msac_decode_symbol_adapt4_sse2(&mut s.asm, cdf.as_mut_ptr(), n_symbols as usize)
         };
     }
     #[cfg(all(feature = "asm", target_feature = "neon"))]
     {
-        // SAFETY: `checkasm` has verified that it is equivalent to [`dav1d_msac_decode_symbol_adapt_rust`].
+        // SAFETY: See [`MsacAsmContext`] for `s.asm`. `cdf` is borrowed for the call, and the
+        // assembly reads and writes its first 4 elements, one of which is `cdf[n_symbols]`.
+        // Every caller has as many, as asserted above.
         ret = unsafe {
             dav1d_msac_decode_symbol_adapt4_neon(&mut s.asm, cdf.as_mut_ptr(), n_symbols as usize)
         };
@@ -845,17 +856,23 @@ pub fn rav1d_msac_decode_symbol_adapt4(s: &mut MsacContext, cdf: &mut [u16], n_s
 #[inline(always)]
 pub fn rav1d_msac_decode_symbol_adapt8(s: &mut MsacContext, cdf: &mut [u16], n_symbols: u8) -> u8 {
     debug_assert!(n_symbols < 8);
+    // What the assembly loads and stores, whatever `n_symbols` is.
+    debug_assert!(cdf.len() >= 8 && cdf.as_ptr().addr() % 16 == 0);
     let ret;
     #[cfg(all(feature = "asm", target_feature = "sse2"))]
     {
-        // SAFETY: `checkasm` has verified that it is equivalent to [`dav1d_msac_decode_symbol_adapt_rust`].
+        // SAFETY: See [`MsacAsmContext`] for `s.asm`. `cdf` is borrowed for the call, and the
+        // assembly reads and writes its first 8 elements, one of which is `cdf[n_symbols]`.
+        // Every caller has as many, and starts them at a multiple of 16 bytes, as asserted above.
         ret = unsafe {
             dav1d_msac_decode_symbol_adapt8_sse2(&mut s.asm, cdf.as_mut_ptr(), n_symbols as usize)
         };
     }
     #[cfg(all(feature = "asm", target_feature = "neon"))]
     {
-        // SAFETY: `checkasm` has verified that it is equivalent to [`dav1d_msac_decode_symbol_adapt_rust`].
+        // SAFETY: See [`MsacAsmContext`] for `s.asm`. `cdf` is borrowed for the call, and the
+        // assembly reads and writes its first 8 elements, one of which is `cdf[n_symbols]`.
+        // Every caller has as many, and starts them at a multiple of 16 bytes, as asserted above.
         ret = unsafe {
             dav1d_msac_decode_symbol_adapt8_neon(&mut s.asm, cdf.as_mut_ptr(), n_symbols as usize)
         };
@@ -874,17 +891,23 @@ pub fn rav1d_msac_decode_symbol_adapt8(s: &mut MsacContext, cdf: &mut [u16], n_s
 #[inline(always)]
 pub fn rav1d_msac_decode_symbol_adapt16(s: &mut MsacContext, cdf: &mut [u16], n_symbols: u8) -> u8 {
     debug_assert!(n_symbols < 16);
+    // What the assembly loads and stores, whatever `n_symbols` is.
+    debug_assert!(cdf.len() >= 16 && cdf.as_ptr().addr() % 32 == 0);
     let ret;
     #[cfg(all(feature = "asm", target_arch = "x86_64"))]
     {
-        // SAFETY: `checkasm` has verified that it is equivalent to [`dav1d_msac_decode_symbol_adapt_rust`].
+        // SAFETY: See [`MsacAsmContext`] for `s.asm`. `cdf` is borrowed for the call, and the
+        // assembly reads and writes its first 16 elements, one of which is `cdf[n_symbols]`.
+        // Every caller has as many, and starts them at a multiple of 32 bytes, as asserted above.
         ret = unsafe {
             (s.symbol_adapt16)(&mut s.asm, cdf.as_mut_ptr(), n_symbols as usize, cdf.len())
         };
     }
     #[cfg(all(feature = "asm", target_feature = "neon"))]
     {
-        // SAFETY: `checkasm` has verified that it is equivalent to [`dav1d_msac_decode_symbol_adapt_rust`].
+        // SAFETY: See [`MsacAsmContext`] for `s.asm`. `cdf` is borrowed for the call, and the
+        // assembly reads and writes its first 16 elements, one of which is `cdf[n_symbols]`.
+        // Every caller has as many, and starts them at a multiple of 32 bytes, as asserted above.
         ret = unsafe {
             dav1d_msac_decode_symbol_adapt16_neon(&mut s.asm, cdf.as_mut_ptr(), n_symbols as usize)
         };
@@ -900,12 +923,14 @@ pub fn rav1d_msac_decode_symbol_adapt16(s: &mut MsacContext, cdf: &mut [u16], n_
 pub fn rav1d_msac_decode_bool_adapt(s: &mut MsacContext, cdf: &mut [u16; 2]) -> bool {
     #[cfg(all(feature = "asm", target_feature = "sse2"))]
     {
-        // SAFETY: `checkasm` has verified that it is equivalent to [`dav1d_msac_decode_bool_adapt_rust`].
+        // SAFETY: See [`MsacAsmContext`] for `s.asm`. The assembly reads and writes the two
+        // elements of `cdf`, which is borrowed for the call.
         unsafe { dav1d_msac_decode_bool_adapt_sse2(&mut s.asm, cdf.as_mut_ptr()) != 0 }
     }
     #[cfg(all(feature = "asm", target_feature = "neon"))]
     {
-        // SAFETY: `checkasm` has verified that it is equivalent to [`dav1d_msac_decode_bool_adapt_rust`].
+        // SAFETY: See [`MsacAsmContext`] for `s.asm`. The assembly reads and writes the two
+        // elements of `cdf`, which is borrowed for the call.
         unsafe { dav1d_msac_decode_bool_adapt_neon(&mut s.asm, cdf.as_mut_ptr()) != 0 }
     }
     #[cfg(not(all(feature = "asm", any(target_feature = "sse2", target_feature = "neon"))))]
@@ -917,12 +942,12 @@ pub fn rav1d_msac_decode_bool_adapt(s: &mut MsacContext, cdf: &mut [u16; 2]) -> 
 pub fn rav1d_msac_decode_bool_equi(s: &mut MsacContext) -> bool {
     #[cfg(all(feature = "asm", target_feature = "sse2"))]
     {
-        // SAFETY: `checkasm` has verified that it is equivalent to [`dav1d_msac_decode_bool_equi_rust`].
+        // SAFETY: See [`MsacAsmContext`].
         unsafe { dav1d_msac_decode_bool_equi_sse2(&mut s.asm) != 0 }
     }
     #[cfg(all(feature = "asm", target_feature = "neon"))]
     {
-        // SAFETY: `checkasm` has verified that it is equivalent to [`dav1d_msac_decode_bool_equi_rust`].
+        // SAFETY: See [`MsacAsmContext`].
         unsafe { dav1d_msac_decode_bool_equi_neon(&mut s.asm) != 0 }
     }
     #[cfg(not(all(feature = "asm", any(target_feature = "sse2", target_feature = "neon"))))]
@@ -934,12 +959,12 @@ pub fn rav1d_msac_decode_bool_equi(s: &mut MsacContext) -> bool {
 pub fn rav1d_msac_decode_bool(s: &mut MsacContext, f: c_uint) -> bool {
     #[cfg(all(feature = "asm", target_feature = "sse2"))]
     {
-        // SAFETY: `checkasm` has verified that it is equivalent to [`dav1d_msac_decode_bool_rust`].
+        // SAFETY: See [`MsacAsmContext`].
         unsafe { dav1d_msac_decode_bool_sse2(&mut s.asm, f) != 0 }
     }
     #[cfg(all(feature = "asm", target_feature = "neon"))]
     {
-        // SAFETY: `checkasm` has verified that it is equivalent to [`dav1d_msac_decode_bool_rust`].
+        // SAFETY: See [`MsacAsmContext`].
         unsafe { dav1d_msac_decode_bool_neon(&mut s.asm, f) != 0 }
     }
     #[cfg(not(all(feature = "asm", any(target_feature = "sse2", target_feature = "neon"))))]
@@ -951,6 +976,7 @@ pub fn rav1d_msac_decode_bool(s: &mut MsacContext, f: c_uint) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::align::Align16;
 
     struct Random(u64);
 
@@ -1001,19 +1027,19 @@ mod tests {
         };
 
         // With 5 to 8 symbols.
-        let mut longer: Vec<(usize, [u16; 8])> = (0..16)
+        let mut longer: Vec<(usize, Align16<[u16; 8]>)> = (0..16)
             .map(|i| {
                 let n = 5 + i % 4;
                 let mut f = [0; 8].map(|_| 1 + random.next((1 << 15) - 1) as u16);
                 f[..n - 1].sort_unstable_by(|a, b| b.cmp(a));
                 f[n - 1..].fill(0);
-                (n, f)
+                (n, Align16(f))
             })
             .collect();
         let mut read_longer = longer.clone();
         // Assembly may change what is after the count here too.
-        let used = |cdfs: &[(usize, [u16; 8])]| -> Vec<Vec<u16>> {
-            cdfs.iter().map(|(n, f)| f[..*n].to_vec()).collect()
+        let used = |cdfs: &[(usize, Align16<[u16; 8]>)]| -> Vec<Vec<u16>> {
+            cdfs.iter().map(|(n, f)| f.0[..*n].to_vec()).collect()
         };
 
         let mut calls = 0;
@@ -1049,8 +1075,9 @@ mod tests {
                     5 => {
                         let i = which % longer.len();
                         let (n, f) = &mut longer[i];
-                        let want = rav1d_msac_decode_symbol_adapt8(&mut expected, f, *n as u8 - 1);
-                        let (_, f) = &mut read_longer[i];
+                        let want =
+                            rav1d_msac_decode_symbol_adapt8(&mut expected, &mut f.0, *n as u8 - 1);
+                        let (_, Align16(f)) = &mut read_longer[i];
                         let got = match *n {
                             5 => reader.symbol::<5>(f),
                             6 => reader.symbol::<6>(f),
@@ -1107,7 +1134,9 @@ mod tests {
     #[test]
     fn reads_the_same_by_value() {
         let mut random = Random(0x9e37_79b9_7f4a_7c15);
-        for len in (0..40).chain([200, 5_000]) {
+        // Miri is too slow for the long ones.
+        let long = if cfg!(miri) { [41, 60] } else { [200, 5_000] };
+        for len in (0..40).chain(long) {
             for disable_cdf_update in [false, true] {
                 compare(disable_cdf_update, len, &mut random);
             }

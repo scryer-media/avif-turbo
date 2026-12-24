@@ -181,7 +181,8 @@ impl Kernel {
     /// not every processor of its architecture can run comes from here only.
     fn on_this_host() -> impl Iterator<Item = Self> {
         #[cfg(target_arch = "aarch64")]
-        let special = [Some(Self::Neon)];
+        // Miri does not run all of the instructions used.
+        let special = [(!cfg!(miri)).then_some(Self::Neon)];
         #[cfg(target_arch = "x86_64")]
         let special = [
             std::arch::is_x86_feature_detected!("avx2").then_some(Self::Avx2),
