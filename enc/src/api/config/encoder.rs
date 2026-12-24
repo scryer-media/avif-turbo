@@ -64,6 +64,9 @@ pub struct EncoderConfig {
   /// Weighs the quantizer step of each coefficient by a matrix chosen from
   /// the quantizer, coarser for the higher frequencies. Off by default.
   pub quant_matrices: bool,
+  /// Quantizes the DC of chroma as finely as the DC of luma at 4:4:4, where
+  /// chroma otherwise takes a coarser step. Off by default.
+  pub shared_dc_quantizer: bool,
   /// Searches for blocks that few colours describe better than the other
   /// modes do, as in screenshots and drawings. Off by default. The search
   /// needs measured rates, so `tx_domain_rate` leaves it out.
@@ -136,6 +139,7 @@ impl EncoderConfig {
       cdef_search: false,
       reconstruction: true,
       quant_matrices: false,
+      shared_dc_quantizer: false,
       palette: false,
       tune: Tune::default(),
       film_grain_params: None,

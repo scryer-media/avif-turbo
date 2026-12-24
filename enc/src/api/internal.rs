@@ -124,6 +124,7 @@ impl<T: Pixel> ContextInner<T> {
       self.config.bit_depth,
       self.config.chroma_sampling,
       log_isqrt_mean_scale,
+      self.config.shared_dc_quantizer,
     );
     fi.set_quantizers(&qps);
 

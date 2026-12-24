@@ -421,6 +421,11 @@ fn optional_tool_bytes() {
     },
     (7206, 0x3426_5e12_bd7b_3c78),
   );
+  case(
+    "shared DC quantizer",
+    &|c| c.shared_dc_quantizer = true,
+    (12865, 0x562f_6dcb_cb31_9d8c),
+  );
   case("palette", &|c| c.palette = true, (12520, 0xee33_9cb7_05d2_f73c));
   case("quantizer 0", &|c| c.quantizer = 0, (33975, 0x9117_f0fa_0d2f_05c3));
   case("quantizer 255", &|c| c.quantizer = 255, (561, 0x96b4_b2a1_6b56_12c4));

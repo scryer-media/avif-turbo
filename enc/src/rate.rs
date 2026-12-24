@@ -56,13 +56,14 @@ impl QuantizerParameters {
   /// Picks the quantizers of a key frame from its base quantizer index.
   pub fn new(
     base_qi: u8, bit_depth: usize, chroma_sampling: ChromaSampling,
-    log_isqrt_mean_scale: i64,
+    log_isqrt_mean_scale: i64, shared_dc: bool,
   ) -> QuantizerParameters {
     Self::new_from_log_q(
       Self::log_target_q(base_qi, bit_depth),
       bit_depth,
       chroma_sampling,
       log_isqrt_mean_scale,
+      shared_dc,
     )
   }
 
@@ -90,7 +91,7 @@ impl QuantizerParameters {
 
   fn new_from_log_q(
     log_target_q: i64, bit_depth: usize, chroma_sampling: ChromaSampling,
-    log_isqrt_mean_scale: i64,
+    log_isqrt_mean_scale: i64, shared_dc: bool,
   ) -> QuantizerParameters {
     let scale = log_isqrt_mean_scale + q57(QSCALE + bit_depth as i32 - 8);
 
@@ -104,6 +105,11 @@ impl QuantizerParameters {
     let log_q_v = log_q_y + offset_v;
     let quantizer_u = bexp64(log_q_u + scale);
     let quantizer_v = bexp64(log_q_v + scale);
+    // libaom gives the DC of chroma no offset at 4:4:4 when it tunes for image
+    // quality.
+    let shared_dc = shared_dc && chroma_sampling == ChromaSampling::Cs444;
+    let [dc_u, dc_v] =
+      if shared_dc { [quantizer; 2] } else { [quantizer_u, quantizer_v] };
     let lambda = (::std::f64::consts::LN_2 / 6.0)
       * (((log_target_q + log_isqrt_mean_scale) as f64)
         * Q57_SQUARE_EXP_SCALE)
@@ -124,8 +130,8 @@ impl QuantizerParameters {
       // TODO: Allow lossless mode; i.e. qi == 0.
       dc_qi: [
         clamp_qi(select_dc_qi(quantizer, bit_depth)),
-        if mono { 0 } else { clamp_qi(select_dc_qi(quantizer_u, bit_depth)) },
-        if mono { 0 } else { clamp_qi(select_dc_qi(quantizer_v, bit_depth)) },
+        if mono { 0 } else { clamp_qi(select_dc_qi(dc_u, bit_depth)) },
+        if mono { 0 } else { clamp_qi(select_dc_qi(dc_v, bit_depth)) },
       ],
       ac_qi: [
         base_q_idx,
