@@ -73,7 +73,6 @@ fn write_b_bench(b: &mut Bencher, tx_size: TxSize, qindex: usize) {
           ts.qc.update(
             fi.base_q_idx,
             tx_size,
-            mode.is_intra(),
             8,
             fi.dc_delta_q[p],
             fi.ac_delta_q[p],
@@ -189,7 +188,7 @@ fn update_cdf_4(b: &mut Bencher) {
   b.iter(|| {
     for i in 0..1000 {
       update_cdf(&mut cdf, i & 3);
-      black_box(cdf);
+      std::hint::black_box(cdf);
     }
   });
 }

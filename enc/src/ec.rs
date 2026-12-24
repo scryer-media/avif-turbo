@@ -374,7 +374,6 @@ impl<S> WriterBase<S> {
       ((r - v) << 1) - 1
     }
   }
-
 }
 
 /// Replay implementation specific to the Recorder

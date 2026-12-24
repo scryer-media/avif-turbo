@@ -14,7 +14,7 @@ include = [
   "/src/**",
 ]
 license = "BSD-2-Clause"
-description = "The fastest and safest AV1 encoder"
+description = "An AV1 encoder for still pictures"
 readme = "README.md"
 repository = "https://github.com/xiph/rav1e/"
 autobenches = false
@@ -42,7 +42,6 @@ itertools = "0.14"
 simd_helpers = "0.1"
 new_debug_unreachable = "1.0.4"
 av1-grain = "0.2.3"
-aligned-vec = "0.6.0"
 
 [build-dependencies]
 cc = { version = "1.0", optional = true, features = ["parallel"] }

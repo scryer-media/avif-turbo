@@ -794,7 +794,6 @@ dependencies = [
 name = "rav1e"
 version = "0.8.1+scryer.1"
 dependencies = [
- "aligned-vec",
  "arg_enum_proc_macro",
  "arrayvec",
  "av1-grain",

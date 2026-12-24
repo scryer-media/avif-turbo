@@ -115,8 +115,9 @@ fn run_dist_bench<T: Pixel>(
   let blk_h = bs.height();
 
   b.iter(|| {
-    let _ =
-      black_box(func(&plane_org, &plane_ref, blk_w, blk_h, bit_depth, cpu));
+    let _ = std::hint::black_box(func(
+      &plane_org, &plane_ref, blk_w, blk_h, bit_depth, cpu,
+    ));
   })
 }
 
@@ -183,7 +184,7 @@ fn run_weighted_sse_bench<T: Pixel>(
   let blk_h = bs.width();
 
   b.iter(|| {
-    let _ = black_box(func(
+    let _ = std::hint::black_box(func(
       &plane_org,
       &plane_ref,
       scaling,
