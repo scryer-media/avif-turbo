@@ -92,8 +92,14 @@ impl Still<'_> {
     /// The pixels are the same for any number. The tiles of a picture are
     /// decoded at the same time, and two more threads than there are tiles
     /// find work in the filters and the conversion. The stills of a grid, and
-    /// colour and alpha, come one after the other. More than one thread takes
-    /// more memory, for the rows of about two rows of tiles.
+    /// colour and alpha, come one after the other.
+    ///
+    /// The second thread takes more memory, for the rows of about two rows of
+    /// tiles, and each one after it very little. On pictures of 2000x3000
+    /// and 3840x2160 with 4:4:4 colour and 8 bits, the second took 6 and 9 MB
+    /// when they had several tiles and 3 and 5 MB when they had one. All
+    /// threads from the third to the eighth took half a megabyte together.
+    /// One thread takes 30 and 40 MB for them, the RGBA pixels included.
     #[must_use]
     pub fn with_threads(mut self, threads: u16) -> Self {
         self.threads = threads;
