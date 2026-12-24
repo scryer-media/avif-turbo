@@ -1,9 +1,8 @@
 use std::ffi::{c_int, c_uint};
 use std::ops::{Deref, Range};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use atomig::Atom;
-use parking_lot::{Mutex, RwLock};
 use strum::FromRepr;
 use zerocopy::{AsBytes, FromBytes, FromZeroes};
 

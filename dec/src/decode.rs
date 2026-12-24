@@ -1459,7 +1459,7 @@ fn setup_tile(
     let row_sb_start = frame_hdr.tiling.row_start_sb[tile_row] as c_int;
     let row_sb_end = frame_hdr.tiling.row_start_sb[tile_row + 1] as c_int;
 
-    let ts_c = &mut *ts.context.try_lock().unwrap();
+    let ts_c = ts.context.get_mut().unwrap();
     ts_c.cdf = in_cdf.clone();
     ts.last_qidx = frame_hdr.quant.yac.into();
     ts.last_delta_lf = Default::default();
@@ -1510,14 +1510,14 @@ fn setup_tile(
             &mut lf.lr_mask[sb_idx as usize].lr[p][unit_idx as usize]
         };
 
-        let lr = lr_ref.get_mut();
+        let lr = lr_ref.get_mut().unwrap();
         *lr = Av1RestorationUnit {
             filter_v: [3, -7, 15],
             filter_h: [3, -7, 15],
             sgr_weights: [-32, 31],
             ..*lr
         };
-        ts.lr_ref.get_mut()[p] = *lr;
+        ts.lr_ref.get_mut().unwrap()[p] = *lr;
     }
 }
 

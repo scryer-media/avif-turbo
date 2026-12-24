@@ -4,8 +4,6 @@ use std::ffi::{c_int, c_uint};
 use std::ops::BitOr;
 use std::{array, cmp};
 
-use assert_matches::debug_assert_matches;
-
 use crate::bitdepth::{AsPrimitive, BitDepth, ToPrimitive, BPC};
 use crate::cdef_apply::rav1d_cdef_brow;
 use crate::ctx::CaseSet;
@@ -405,7 +403,7 @@ fn get_lo_ctx(
     let offset;
     match ctx_offsets {
         Some(ctx_offsets) => {
-            debug_assert_matches!(tx_class, TxClass::TwoD);
+            debug_assert!(matches!(tx_class, TxClass::TwoD));
             mag += level(1, 1);
             *hi_mag = mag;
             mag += level(0, 2) + level(2, 0);
@@ -414,7 +412,7 @@ fn get_lo_ctx(
             assert!(offset <= 21); // Elided
         }
         None => {
-            debug_assert_matches!(tx_class, TxClass::H | TxClass::V);
+            debug_assert!(matches!(tx_class, TxClass::H | TxClass::V));
             mag += level(0, 2);
             *hi_mag = mag;
             mag += level(0, 3) + level(0, 4);

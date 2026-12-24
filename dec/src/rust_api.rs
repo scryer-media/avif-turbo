@@ -52,7 +52,9 @@ pub struct Settings {
     pub(crate) inner: Rav1dSettings,
 }
 
-static_assertions::assert_impl_all!(Settings: Send, Sync);
+const fn assert_send_sync<T: Send + Sync>() {}
+
+const _: () = assert_send_sync::<Settings>();
 
 impl Settings {
     /// Creates a new [`Settings`] instance with default settings.
@@ -202,7 +204,7 @@ impl Decoder {
     }
 }
 
-static_assertions::assert_impl_all!(Decoder: Send, Sync);
+const _: () = assert_send_sync::<Decoder>();
 
 /// A decoded frame.
 #[derive(Clone)]

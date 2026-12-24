@@ -1,7 +1,7 @@
 use std::cmp;
 use std::ffi::c_int;
+use std::sync::RwLock;
 
-use parking_lot::RwLock;
 use zerocopy::FromBytes;
 
 use crate::align::{AlignedVec2, ArrayDefault};
@@ -252,7 +252,10 @@ pub(crate) fn rav1d_create_lf_mask_intra(
     let bx4 = bx & 31;
     let by4 = by & 31;
 
-    let [filter_level_y, filter_level_uv] = *<[u16; 2]>::ref_from(filter_level).unwrap();
+    // `filter_level` need not be aligned for a `u16`, so it is copied out.
+    let [y0, y1, uv0, uv1] = *filter_level;
+    let filter_level_y = u16::from_ne_bytes([y0, y1]);
+    let filter_level_uv = u16::from_ne_bytes([uv0, uv1]);
 
     if bw4 != 0 && bh4 != 0 {
         let mut level_cache_off = by * b4_stride + bx;

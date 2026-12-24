@@ -772,10 +772,9 @@ mod debug {
     use std::backtrace::{Backtrace, BacktraceStatus};
     use std::fmt::Debug;
     use std::panic::Location;
+    use std::sync::{Mutex, MutexGuard, PoisonError};
     use std::thread;
     use std::thread::ThreadId;
-
-    use parking_lot::Mutex;
 
     use super::*;
 
@@ -868,13 +867,19 @@ mod debug {
         }
     }
 
+    /// Overlapping borrows panic while the bounds are locked,
+    /// and the guards that are dropped then still have to remove theirs.
+    fn lock(bounds: &Mutex<Vec<DisjointMutBounds>>) -> MutexGuard<'_, Vec<DisjointMutBounds>> {
+        bounds.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     impl<T: ?Sized + AsMutPtr> DisjointMut<T> {
         #[track_caller]
         fn add_mut_bounds(&self, current: DisjointMutBounds) {
-            for existing in self.bounds.immutable.lock().iter() {
+            for existing in lock(&self.bounds.immutable).iter() {
                 current.check_overlaps(existing);
             }
-            let mut mut_bounds = self.bounds.mutable.lock();
+            let mut mut_bounds = lock(&self.bounds.mutable);
             for existing in mut_bounds.iter() {
                 current.check_overlaps(existing);
             }
@@ -883,18 +888,18 @@ mod debug {
 
         #[track_caller]
         fn add_immut_bounds(&self, current: DisjointMutBounds) {
-            let mut_bounds = self.bounds.mutable.lock();
+            let mut_bounds = lock(&self.bounds.mutable);
             for existing in mut_bounds.iter() {
                 current.check_overlaps(existing);
             }
-            self.bounds.immutable.lock().push(current);
+            lock(&self.bounds.immutable).push(current);
         }
 
         fn remove_bound(&self, bounds: &DisjointMutBounds) {
             let mut all_bounds = if bounds.mutable {
-                self.bounds.mutable.lock()
+                lock(&self.bounds.mutable)
             } else {
-                self.bounds.immutable.lock()
+                lock(&self.bounds.immutable)
             };
             let idx = all_bounds
                 .iter()

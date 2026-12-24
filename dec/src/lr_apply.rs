@@ -3,7 +3,6 @@
 use std::cmp;
 use std::ffi::c_int;
 
-use assert_matches::assert_matches;
 use bitflags::bitflags;
 
 use crate::align::Align16;
@@ -79,7 +78,9 @@ fn lr_stripe<BD: BitDepth>(
 
         lr_fn = f.dsp.lr.wiener[((filter[0][0] | filter[1][0]) == 0) as usize];
     } else {
-        let sgr_idx = assert_matches!(lr.r#type, Rav1dRestorationType::SgrProj(idx) => idx);
+        let Rav1dRestorationType::SgrProj(sgr_idx) = lr.r#type else {
+            unreachable!("only units with a filter get here");
+        };
         let sgr_params = &DAV1D_SGR_PARAMS[sgr_idx as usize];
         *params.sgr_mut() = LooprestorationParamsSgr {
             s0: sgr_params[0] as u32,
