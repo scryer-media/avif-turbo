@@ -41,10 +41,10 @@ use crate::{
 };
 
 /// How alpha lands in the output.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum AlphaOutput {
     /// Colour not multiplied by alpha.
+    #[default]
     Straight,
     /// Colour multiplied by alpha.
     Premultiplied,

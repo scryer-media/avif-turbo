@@ -39,6 +39,23 @@ pub enum EncodeError {
         /// The bytes the buffer holds.
         actual: usize,
     },
+    /// Rows pushed to a [`RowEncoder`](crate::RowEncoder) do not end with a
+    /// whole row.
+    RowLength {
+        /// The bytes of one row.
+        expected: usize,
+        /// The bytes pushed.
+        actual: usize,
+    },
+    /// A [`RowEncoder`](crate::RowEncoder) was pushed more rows than its
+    /// picture has, or was finished before it had them all.
+    RowCount {
+        /// The rows of the picture.
+        expected: u32,
+        /// The rows there would have been after the push, or those that had
+        /// come when it was finished.
+        actual: u64,
+    },
     /// The bit depth is not 8, 10 or 12.
     BitDepth(u8),
     /// The picture does not have the planes of its layout.
@@ -108,6 +125,12 @@ impl fmt::Display for EncodeError {
             }
             Self::BufferLength { expected, actual } => {
                 write!(f, "RGBA buffer holds {actual} bytes, expected {expected}")
+            }
+            Self::RowLength { expected, actual } => {
+                write!(f, "{actual} bytes are not whole rows of {expected} bytes")
+            }
+            Self::RowCount { expected, actual } => {
+                write!(f, "{actual} rows for a picture of {expected} rows")
             }
             Self::BitDepth(depth) => write!(f, "AVIF has no bit depth of {depth}"),
             Self::PlaneCount { expected, actual } => {
@@ -350,8 +373,8 @@ impl fmt::Display for DecodeError {
             Self::Truncated { within: Some(kind) } => {
                 write!(f, "AVIF box '{kind}' is cut short")
             }
-            Self::Malformed(error) => write!(f, "malformed AVIF: {error}"),
-            Self::Unsupported(error) => write!(f, "unsupported AVIF: {error}"),
+            Self::Malformed(_) => f.write_str("malformed AVIF"),
+            Self::Unsupported(_) => f.write_str("unsupported AVIF"),
             Self::TooMany(limit) => write!(f, "AVIF file holds too many {limit}"),
             Self::TooLarge {
                 width,
@@ -381,7 +404,7 @@ impl fmt::Display for DecodeError {
                     "decoding the AVIF picture may take {estimate} bytes, over the limit of {most}"
                 )
             }
-            Self::Av1(error) => write!(f, "AV1 data not decoded: {error}"),
+            Self::Av1(_) => f.write_str("AV1 data not decoded"),
             Self::OutOfMemory => f.write_str("out of memory while decoding AVIF"),
             Self::BufferLength { expected, actual } => write!(
                 f,
@@ -391,9 +414,18 @@ impl fmt::Display for DecodeError {
     }
 }
 
-/// The message holds that of the [`Malformed`], [`Unsupported`] or [`Av1Error`]
-/// inside, so `source` gives nothing.
-impl std::error::Error for DecodeError {}
+/// `source` gives the [`Malformed`], [`Unsupported`] or [`Av1Error`] inside,
+/// which the message leaves out.
+impl std::error::Error for DecodeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Malformed(error) => Some(error),
+            Self::Unsupported(error) => Some(error),
+            Self::Av1(error) => Some(error),
+            _ => None,
+        }
+    }
+}
 
 impl std::error::Error for Malformed {}
 impl std::error::Error for Unsupported {}

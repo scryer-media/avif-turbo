@@ -210,7 +210,11 @@ fn metadata_goes_into_the_file() {
 #[test]
 fn a_wrong_number_of_bytes_is_refused() {
     let options = EncodeOptions::new(10, 80);
-    let length = |expected, actual| Err(EncodeError::BufferLength { expected, actual });
+    let length = |expected, actual| Err::<(), _>(EncodeError::RowLength { expected, actual });
+    let count = |actual| EncodeError::RowCount {
+        expected: 8,
+        actual,
+    };
     for pixel in [3, 4] {
         let start = || match pixel {
             3 => RowEncoder::rgb8(10, 8, &options).unwrap(),
@@ -218,28 +222,47 @@ fn a_wrong_number_of_bytes_is_refused() {
         };
         let row = pixel * 10;
         let pixels: Vec<u8> = vec![255; row * 9];
-        assert_eq!(start().finish(), length(row * 8, 0));
+        assert_eq!(start().finish(), Err(count(0)));
 
         let mut encoder = start();
         encoder.push_rows(&[]).unwrap();
         let refused = encoder.push_rows(&pixels[..row - 1]);
-        assert_eq!(refused, length(0, row - 1).map(|_: Vec<u8>| ()));
+        assert_eq!(refused, length(row, row - 1));
         let refused = encoder.push_rows(&pixels[..row * 2 + 1]);
-        assert_eq!(refused, length(row * 2, row * 2 + 1).map(|_: Vec<u8>| ()));
+        assert_eq!(refused, length(row, row * 2 + 1));
+        // A length that is wrong both ways is named by its rows not being whole.
+        assert_eq!(
+            encoder.push_rows(&pixels[..row * 9 - 1]),
+            length(row, row * 9 - 1)
+        );
         encoder.push_rows(&pixels[..row * 3]).unwrap();
         let refused = encoder.push_rows(&pixels[..row * 6]);
-        assert_eq!(refused, length(row * 5, row * 6).map(|_: Vec<u8>| ()));
+        assert_eq!(refused, Err(count(9)));
         // What was refused left the encoder as it was.
         encoder.push_rows(&pixels[..row * 5]).unwrap();
         let refused = encoder.push_rows(&pixels[..row]);
-        assert_eq!(refused, length(0, row).map(|_: Vec<u8>| ()));
+        assert_eq!(refused, Err(count(9)));
         let whole = encode_rgba8(vec![255; 320], 10, 8, &options);
         assert_eq!(encoder.finish(), whole);
 
         let mut encoder = start();
         encoder.push_rows(&pixels[..row * 7]).unwrap();
-        assert_eq!(encoder.finish(), length(row * 8, row * 7));
+        assert_eq!(encoder.finish(), Err(count(7)));
     }
+}
+
+#[test]
+fn a_decode_error_gives_its_cause_as_its_source() {
+    use std::error::Error;
+
+    use crate::{DecodeError, Malformed};
+
+    let error = DecodeError::from(Malformed::Grid);
+    assert_eq!(error.to_string(), "malformed AVIF");
+    let source = error.source().unwrap();
+    assert_eq!(source.to_string(), Malformed::Grid.to_string());
+    assert!(DecodeError::NotAvif.source().is_none());
+    assert_eq!(crate::AlphaOutput::default(), crate::AlphaOutput::Straight);
 }
 
 #[test]

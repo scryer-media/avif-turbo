@@ -186,6 +186,12 @@ changes that lower its memory use on still pictures), under `src/av1/enc/`, and
   any number at a time, for a source that calls out with its rows. It takes
   RGBA8, or RGB8 for a source without alpha, holds what `encode_rgba8_rows`
   holds and writes the file of `encode_rgba8`.
+- `EncodeError::RowLength` and `EncodeError::RowCount`, which `RowEncoder`
+  gives for rows that are not whole and for too many or too few of them.
+- `DecodeError` gives the `Malformed`, `Unsupported` or `Av1Error` inside it
+  as its `source`, and leaves it out of its own message.
+- `AlphaOutput` can be matched without a wildcard, and its default is
+  `Straight`.
 - Fixed: `encode_rgba8` and `encode_rgba8_reread` counted the opaque rows above
   the first transparent pixel twice when they fitted the quantizer of a picture
   with several rows of tiles, so that some translucent pictures had another

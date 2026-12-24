@@ -148,18 +148,22 @@ impl<'a> RowEncoder<'a> {
     ///
     /// # Errors
     ///
-    /// [`EncodeError::BufferLength`] when `rows` does not end with a row, and
-    /// `expected` is then the length of the whole rows in it; or when it has
-    /// more rows than the picture has left, and `expected` is the length of
-    /// those. No row is taken then, and the encoder can still be used.
+    /// [`EncodeError::RowLength`] when `rows` does not end with a row, and
+    /// [`EncodeError::RowCount`] when it has more rows than the picture has
+    /// left. No row is taken then, and the encoder can still be used.
     pub fn push_rows(&mut self, rows: &[u8]) -> Result<(), EncodeError> {
         let row = self.width as usize * self.pixel;
-        let left = (self.height as usize - self.taken) * row;
-        let expected = (rows.len() - rows.len() % row).min(left);
-        if rows.len() != expected {
-            return Err(EncodeError::BufferLength {
-                expected,
+        if !rows.len().is_multiple_of(row) {
+            return Err(EncodeError::RowLength {
+                expected: row,
                 actual: rows.len(),
+            });
+        }
+        let pushed = rows.len() / row;
+        if pushed > self.height as usize - self.taken {
+            return Err(EncodeError::RowCount {
+                expected: self.height,
+                actual: self.taken as u64 + pushed as u64,
             });
         }
         for row in rows.chunks_exact(row) {
@@ -214,8 +218,8 @@ impl<'a> RowEncoder<'a> {
     ///
     /// # Errors
     ///
-    /// [`EncodeError::BufferLength`] with the bytes of all rows and of those
-    /// that came when some are missing. Otherwise a failure of the encoder, or a
+    /// [`EncodeError::RowCount`] with the rows that came when some are
+    /// missing. Otherwise a failure of the encoder, or a
     /// file that is too large.
     pub fn finish(self) -> Result<Vec<u8>, EncodeError> {
         let Self {
@@ -223,7 +227,6 @@ impl<'a> RowEncoder<'a> {
             width,
             height,
             tiles,
-            pixel,
             taken,
             mut color,
             clear,
@@ -231,9 +234,9 @@ impl<'a> RowEncoder<'a> {
         } = self;
         let (w, h) = (width as usize, height as usize);
         if taken < h {
-            return Err(EncodeError::BufferLength {
-                expected: h * w * pixel,
-                actual: taken * w * pixel,
+            return Err(EncodeError::RowCount {
+                expected: height,
+                actual: taken as u64,
             });
         }
         let alpha = clear.map(|clear| clear.clean_up(&mut color, w, h));

@@ -261,7 +261,13 @@ impl fmt::Display for Error {
             }
             Error::Container(error) => write!(f, "cannot read the AVIF file: {error}"),
             Error::Encode(error) => write!(f, "avif-turbo: {error}"),
-            Error::Decode(error) => write!(f, "avif-turbo: {error}"),
+            Error::Decode(error) => {
+                write!(f, "avif-turbo: {error}")?;
+                match std::error::Error::source(error) {
+                    Some(cause) => write!(f, ": {cause}"),
+                    None => Ok(()),
+                }
+            }
             Error::Input => f.write_str("cannot read the rows to encode"),
             Error::Dav1d(error) => write!(f, "dav1d: {error}"),
             Error::Libaom(error) => write!(f, "libaom: {error}"),
