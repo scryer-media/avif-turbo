@@ -183,6 +183,12 @@ impl WriterRecorder {
   pub const fn new() -> WriterBase<WriterRecorder> {
     WriterBase::new(WriterRecorder { storage: Vec::new(), bits: 0 })
   }
+
+  /// A recorder with room for `tokens` before it has to grow.
+  pub(crate) fn with_capacity(tokens: usize) -> WriterBase<WriterRecorder> {
+    let storage = Vec::with_capacity(tokens);
+    WriterBase::new(WriterRecorder { storage, bits: 0 })
+  }
 }
 
 /// Constructor for a encoding Writer
@@ -389,6 +395,17 @@ impl<S> WriterBase<S> {
 
 /// Replay implementation specific to the Recorder
 impl WriterBase<WriterRecorder> {
+  /// Takes the recording out in a buffer of its exact length, and leaves the
+  /// recorder as new but with its memory, so that the next recording does not
+  /// grow a buffer again.
+  pub(crate) fn take(&mut self) -> Self {
+    let recording = self.clone();
+    let mut storage = std::mem::take(&mut self.s.storage);
+    storage.clear();
+    *self = WriterBase::new(WriterRecorder { storage, bits: 0 });
+    recording
+  }
+
   /// Replay without consuming the tokens, e.g. to count a deferred tile.
   pub(crate) fn replay_to(&self, dest: &mut dyn StorageBackend) {
     for &(fl, fh, nms) in &self.s.storage {

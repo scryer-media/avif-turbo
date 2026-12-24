@@ -2082,7 +2082,12 @@ fn encode_tile<'a, T: Pixel, W: Writer + StorageBackend>(
     bc.enable_palettes();
   }
   let mut cw = ContextWriter::new(fc, bc);
-  let mut sbs_q: VecDeque<SBSQueueEntry> = VecDeque::new();
+  let mut sbs_q: VecDeque<SBSQueueEntry> =
+    VecDeque::with_capacity(ts.sb_width * ts.sb_height);
+  // Room for a busy superblock. What a plain one leaves unused of it is not
+  // touched, where growing to it would leave the smaller buffers behind.
+  let mut w_pre_cdef = WriterRecorder::with_capacity(1 << 14);
+  let mut w_post_cdef = WriterRecorder::with_capacity(1 << 14);
 
   // main loop
   for sby in 0..ts.sb_height {
@@ -2095,14 +2100,6 @@ fn encode_tile<'a, T: Pixel, W: Writer + StorageBackend>(
       }
 
       let tile_sbo = TileSuperBlockOffset(SuperBlockOffset { x: sbx, y: sby });
-      let mut sbs_qe = SBSQueueEntry {
-        sbo: tile_sbo,
-        lru_index: [-1; MAX_PLANES],
-        cdef_coded: false,
-        w_pre_cdef: WriterRecorder::new(),
-        w_post_cdef: WriterRecorder::new(),
-      };
-
       let tile_bo = tile_sbo.block_offset(0, 0);
       cw.bc.cdef_coded = false;
 
@@ -2120,8 +2117,8 @@ fn encode_tile<'a, T: Pixel, W: Writer + StorageBackend>(
           fi,
           ts,
           &mut cw,
-          &mut sbs_qe.w_pre_cdef,
-          &mut sbs_qe.w_post_cdef,
+          &mut w_pre_cdef,
+          &mut w_post_cdef,
           BlockSize::BLOCK_64X64,
           tile_bo,
           f64::MAX,
@@ -2131,15 +2128,21 @@ fn encode_tile<'a, T: Pixel, W: Writer + StorageBackend>(
           fi,
           ts,
           &mut cw,
-          &mut sbs_qe.w_pre_cdef,
-          &mut sbs_qe.w_post_cdef,
+          &mut w_pre_cdef,
+          &mut w_post_cdef,
           BlockSize::BLOCK_64X64,
           tile_bo,
           &None,
         );
       }
 
-      sbs_qe.cdef_coded = cw.bc.cdef_coded;
+      let mut sbs_qe = SBSQueueEntry {
+        sbo: tile_sbo,
+        lru_index: [-1; MAX_PLANES],
+        cdef_coded: cw.bc.cdef_coded,
+        w_pre_cdef: w_pre_cdef.take(),
+        w_post_cdef: w_post_cdef.take(),
+      };
       for pli in 0..planes {
         // A superblock without a unit of its own is likely in an area
         // stretched into a new tile. It keeps the index that leaves it out of
@@ -2157,6 +2160,8 @@ fn encode_tile<'a, T: Pixel, W: Writer + StorageBackend>(
     }
   }
 
+  // The loop filters need the recordings only.
+  drop((w_pre_cdef, w_post_cdef));
   ts.coded_block_info = MiTileState::new(0, 0);
 
   if let Some(queue) = deferred {
