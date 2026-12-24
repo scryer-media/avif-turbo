@@ -15,6 +15,7 @@ use std::mem::MaybeUninit;
 
 use arrayvec::*;
 
+use crate::activity::ActivityScale;
 use crate::api::*;
 use crate::cdef::*;
 use crate::context::*;
@@ -462,7 +463,7 @@ pub fn spatiotemporal_scale<T: Pixel>(
       MAX_SB_IN_IMP_B,
     )
     .iter()
-    .map(|a| scale * a.0 as u64)
+    .map(|&a| scale * u64::from(DistortionScale::from(a).0))
     .sum::<u64>();
   }
   DistortionScale(((sum + (den >> 1)) / den) as u32)
@@ -499,9 +500,10 @@ impl DistortionScale {
     Self((mask * raw + (1 - mask) * Self::MAX) as u32)
   }
 
-  pub fn inv_mean(slice: &[Self]) -> Self {
+  pub fn inv_mean(slice: &[ActivityScale]) -> Self {
     use crate::util::{bexp64, blog32_q11};
-    let sum = slice.iter().map(|&s| blog32_q11(s.0) as i64).sum::<i64>();
+    let scales = slice.iter().map(|&scale| Self::from(scale));
+    let sum = scales.map(|s| blog32_q11(s.0) as i64).sum::<i64>();
     let log_inv_mean_q11 =
       (Self::SHIFT << 11) as i64 - sum / slice.len() as i64;
     Self(

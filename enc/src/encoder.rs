@@ -19,6 +19,7 @@ use arrayvec::*;
 use bitstream_io::{BigEndian, BitWrite, BitWriter};
 use rayon::iter::*;
 
+use crate::activity::ActivityScale;
 use crate::api::*;
 use crate::cdef::*;
 use crate::context::*;
@@ -323,7 +324,7 @@ pub struct CodedFrameData {
   /// Weight of the distortion of every block, `1 / mean(scale)`.
   pub distortion_scale: DistortionScale,
   /// Pre-computed `activity_scale`.
-  pub activity_scales: Box<[DistortionScale]>,
+  pub activity_scales: Box<[ActivityScale]>,
 }
 
 impl CodedFrameData {
@@ -337,11 +338,8 @@ impl CodedFrameData {
       w_in_imp_b,
       h_in_imp_b,
       distortion_scale: DistortionScale::default(),
-      activity_scales: vec![
-        DistortionScale::default();
-        w_in_imp_b * h_in_imp_b
-      ]
-      .into_boxed_slice(),
+      activity_scales: vec![ActivityScale::default(); w_in_imp_b * h_in_imp_b]
+        .into_boxed_slice(),
     }
   }
 
@@ -354,7 +352,8 @@ impl CodedFrameData {
 
   /// Combined weight of activity and distortion of every 8x8 block.
   pub fn block_scales(&self) -> impl Iterator<Item = DistortionScale> + '_ {
-    self.activity_scales.iter().map(|&scale| scale * self.distortion_scale)
+    let scales = self.activity_scales.iter().map(|&scale| scale.into());
+    scales.map(|scale: DistortionScale| scale * self.distortion_scale)
   }
 }
 

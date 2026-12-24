@@ -12,10 +12,37 @@ use crate::tiling::*;
 use crate::util::*;
 use itertools::izip;
 
+/// A [`DistortionScale`] that [`ssim_boost`] gives for two equal variances.
+/// None of them needs more bits.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ActivityScale(u16);
+
+impl ActivityScale {
+  fn new(variance: u32, bit_depth: usize) -> Self {
+    let scale = ssim_boost(variance, variance, bit_depth).0;
+    debug_assert!(scale <= u16::MAX.into());
+    Self(scale as u16)
+  }
+}
+
+impl Default for ActivityScale {
+  /// The scale of 1.
+  fn default() -> Self {
+    Self(DistortionScale::default().0 as u16)
+  }
+}
+
+impl From<ActivityScale> for DistortionScale {
+  fn from(ActivityScale(scale): ActivityScale) -> Self {
+    Self(scale.into())
+  }
+}
+
 /// Fills in the activity scale of every 8x8 block of the luma plane.
 pub fn fill_activity_scales<T: Pixel>(
   luma: &PlaneRegion<'_, T>, bit_depth: usize,
-  activity_scales: &mut [DistortionScale],
+  activity_scales: &mut [ActivityScale],
 ) {
   // The plane is padded to a whole number of blocks.
   let w_in_imp_b = luma.rect().width >> 3;
@@ -28,8 +55,7 @@ pub fn fill_activity_scales<T: Pixel>(
         width: 8,
         height: 8,
       });
-      let variance = variance_8x8(&block);
-      *scale = ssim_boost(variance, variance, bit_depth);
+      *scale = ActivityScale::new(variance_8x8(&block), bit_depth);
     }
   }
 }
@@ -160,6 +186,19 @@ mod ssim_boost_tests {
   use super::*;
   use interpolate_name::interpolate_test;
   use rand::Rng;
+
+  /// Every variance of an 8x8 block has a scale that [`ActivityScale`] holds.
+  #[test]
+  fn activity_scales_are_whole() {
+    for (bit_depth, step) in [(8, 1), (10, 7), (12, 61)] {
+      let most = ((1 << bit_depth) - 1) * ((1 << bit_depth) - 1) * 64 / 4;
+      for variance in (0..=most).step_by(step) {
+        let scale =
+          DistortionScale::from(ActivityScale::new(variance, bit_depth));
+        assert_eq!(scale.0, ssim_boost(variance, variance, bit_depth).0);
+      }
+    }
+  }
 
   /// Test to make sure extreme values of `ssim_boost` don't overflow.
   #[test]
