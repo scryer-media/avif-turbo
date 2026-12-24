@@ -23,10 +23,11 @@ use crate::dist::*;
 use crate::ec::{Writer, WriterCounter, OD_BITRES};
 use crate::encode_block_with_modes;
 use crate::encoder::{
-  CDEFSearchMethod, FrameInvariants, IMPORTANCE_BLOCK_SIZE,
+  palette_samples, CDEFSearchMethod, FrameInvariants, IMPORTANCE_BLOCK_SIZE,
 };
 use crate::frame::*;
 use crate::lrf::*;
+use crate::palette::{self, PaletteInfo};
 use crate::partition::PartitionType::*;
 use crate::partition::*;
 use crate::predict::{
@@ -83,6 +84,7 @@ pub struct PartitionParameters {
   pub bo: TileBlockOffset,
   pub bsize: BlockSize,
   pub pred_mode_luma: PredictionMode,
+  pub palette: PaletteInfo,
   pub pred_mode_chroma: PredictionMode,
   pub pred_cfl_params: CFLParams,
   pub angle_delta: AngleDelta,
@@ -100,6 +102,7 @@ impl Default for PartitionParameters {
       bo: TileBlockOffset::default(),
       bsize: BlockSize::BLOCK_32X32,
       pred_mode_luma: PredictionMode::default(),
+      palette: PaletteInfo::default(),
       pred_mode_chroma: PredictionMode::default(),
       pred_cfl_params: CFLParams::default(),
       angle_delta: AngleDelta::default(),
@@ -687,8 +690,8 @@ pub fn rdo_tx_size_type<T: Pixel>(
 
 #[inline]
 fn luma_chroma_mode_rdo<T: Pixel>(
-  luma_mode: PredictionMode, fi: &FrameInvariants<T>, bsize: BlockSize,
-  tile_bo: TileBlockOffset, ts: &mut TileStateMut<'_, T>,
+  luma_mode: PredictionMode, palette: &PaletteInfo, fi: &FrameInvariants<T>,
+  bsize: BlockSize, tile_bo: TileBlockOffset, ts: &mut TileStateMut<'_, T>,
   cw: &mut ContextWriter, rdo_type: RDOType,
   cw_checkpoint: &ContextWriterCheckpoint, best: &mut PartitionParameters,
   mode_set_chroma: &[PredictionMode], angle_delta: AngleDelta,
@@ -703,6 +706,8 @@ fn luma_chroma_mode_rdo<T: Pixel>(
 
   // Intra modes are never tried as skip blocks.
   let skip = false;
+
+  cw.bc.set_palette(tile_bo, bsize, palette);
 
   for sidx in select_segment(fi, ts, tile_bo, bsize, skip) {
     cw.bc.blocks.set_segmentation_idx(tile_bo, bsize, sidx);
@@ -758,6 +763,7 @@ fn luma_chroma_mode_rdo<T: Pixel>(
       if rd < best.rd_cost {
         best.rd_cost = rd;
         best.pred_mode_luma = luma_mode;
+        best.palette = *palette;
         best.pred_mode_chroma = chroma_mode;
         best.angle_delta = angle_delta;
         best.skip = skip;
@@ -807,6 +813,25 @@ pub fn rdo_mode_decision<T: Pixel>(
     is_chroma_block,
   );
 
+  let search_palette = fi.config.palette
+    && rdo_type.needs_coeff_rate()
+    && palette::allow_palette(bsize);
+  if search_palette {
+    // libaom: av1_rd_pick_intra_sby_mode searches the palette after the
+    // other luma modes.
+    search_palette_luma(
+      fi,
+      ts,
+      cw,
+      bsize,
+      tile_bo,
+      &cw_checkpoint,
+      rdo_type,
+      &mut best,
+    );
+  }
+
+  cw.bc.set_palette(tile_bo, bsize, &best.palette);
   if is_chroma_block && bsize.cfl_allowed() {
     cw.bc.blocks.set_segmentation_idx(tile_bo, bsize, best.sidx);
 
@@ -885,6 +910,17 @@ pub fn rdo_mode_decision<T: Pixel>(
     }
   }
 
+  // libaom: av1_rd_pick_intra_sbuv_mode tries the chroma palette after the
+  // other chroma modes.
+  if search_palette
+    && is_chroma_block
+    && fi.sequence.chroma_sampling != ChromaSampling::Cs400
+  {
+    cw.bc.blocks.set_segmentation_idx(tile_bo, bsize, best.sidx);
+    search_palette_chroma(fi, ts, cw, bsize, tile_bo, rdo_type, &mut best);
+    cw.bc.set_palette(tile_bo, bsize, &best.palette);
+  }
+
   cw.bc.blocks.set_mode(tile_bo, bsize, best.pred_mode_luma);
 
   assert!(best.rd_cost >= 0_f64);
@@ -893,6 +929,7 @@ pub fn rdo_mode_decision<T: Pixel>(
     bo: tile_bo,
     bsize,
     pred_mode_luma: best.pred_mode_luma,
+    palette: best.palette,
     pred_mode_chroma: best.pred_mode_chroma,
     pred_cfl_params: best.pred_cfl_params,
     angle_delta: best.angle_delta,
@@ -903,6 +940,123 @@ pub fn rdo_mode_decision<T: Pixel>(
     tx_type: best.tx_type,
     sidx: best.sidx,
   }
+}
+
+/// Searches luma palettes against the best decision so far, keeping its chroma
+/// mode.
+// libaom: av1_rd_pick_palette_intra_sby
+fn search_palette_luma<T: Pixel>(
+  fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
+  cw: &mut ContextWriter, bsize: BlockSize, tile_bo: TileBlockOffset,
+  cw_checkpoint: &ContextWriterCheckpoint, rdo_type: RDOType,
+  best: &mut PartitionParameters,
+) {
+  let bit_depth = fi.sequence.bit_depth;
+  let data = palette_samples(fi, ts, bsize, tile_bo, false);
+  let mut counts = [0u32; 1 << 12];
+  let (colors, threshold) =
+    palette::count_colors(data.iter().copied(), bit_depth, &mut counts);
+  if !palette::search_allowed(threshold) {
+    return;
+  }
+  let cache = cw.palette_cache(tile_bo, 0);
+  let chroma_mode = [best.pred_mode_chroma];
+  let angle_delta = AngleDelta { y: 0, uv: best.angle_delta.uv };
+  palette::search_luma(&data, &counts, colors, bit_depth, &cache, |y| {
+    let mut info = PaletteInfo::default();
+    info.size[0] = y.len() as u8;
+    info.colors[0][..y.len()].copy_from_slice(y);
+    let before = best.rd_cost;
+    luma_chroma_mode_rdo(
+      PredictionMode::DC_PRED,
+      &info,
+      fi,
+      bsize,
+      tile_bo,
+      ts,
+      cw,
+      rdo_type,
+      cw_checkpoint,
+      best,
+      &chroma_mode,
+      angle_delta,
+    );
+    best.rd_cost < before
+  });
+}
+
+/// Searches chroma palettes against the best decision so far, keeping its
+/// luma.
+// libaom: av1_rd_pick_palette_intra_sbuv
+fn search_palette_chroma<T: Pixel>(
+  fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
+  cw: &mut ContextWriter, bsize: BlockSize, tile_bo: TileBlockOffset,
+  rdo_type: RDOType, best: &mut PartitionParameters,
+) {
+  let bit_depth = fi.sequence.bit_depth;
+  let data = palette_samples(fi, ts, bsize, tile_bo, true);
+  let mut counts = [0u32; 1 << 12];
+  let mut count = |plane: usize| {
+    let samples = data.iter().copied().skip(plane).step_by(2);
+    palette::count_colors(samples, bit_depth, &mut counts)
+  };
+  let (colors_u, threshold_u) = count(0);
+  let (colors_v, threshold_v) = count(1);
+  if !palette::search_allowed(threshold_u.max(threshold_v)) {
+    return;
+  }
+  let cache = cw.palette_cache(tile_bo, 1);
+  let cw_checkpoint = cw.checkpoint(&tile_bo, fi.sequence.chroma_sampling);
+  let colors = colors_u.max(colors_v);
+  let angle_delta = AngleDelta { y: best.angle_delta.y, uv: 0 };
+  palette::search_chroma(&data, colors, bit_depth, &cache, |u, v| {
+    let mut info = best.palette;
+    info.size[1] = u.len() as u8;
+    info.colors[1][..u.len()].copy_from_slice(u);
+    info.colors[2][..v.len()].copy_from_slice(v);
+    cw.bc.set_palette(tile_bo, bsize, &info);
+
+    let mut wr = WriterCounter::new();
+    let tell = wr.tell_frac();
+    encode_block_pre_cdef(
+      &fi.sequence,
+      ts,
+      cw,
+      &mut wr,
+      bsize,
+      tile_bo,
+      best.skip,
+    );
+    let (has_coeff, _) = encode_block_post_cdef(
+      fi,
+      ts,
+      cw,
+      &mut wr,
+      best.pred_mode_luma,
+      PredictionMode::DC_PRED,
+      angle_delta,
+      bsize,
+      tile_bo,
+      best.skip,
+      CFLParams::default(),
+      best.tx_size,
+      best.tx_type,
+      rdo_type,
+      true,
+    );
+    let rate = wr.tell_frac() - tell;
+    let distortion = compute_distortion(fi, ts, bsize, true, tile_bo, false);
+    let rd = compute_rd_cost(fi, rate, distortion);
+    if rd < best.rd_cost {
+      best.rd_cost = rd;
+      best.pred_mode_chroma = PredictionMode::DC_PRED;
+      best.angle_delta = angle_delta;
+      best.has_coeff = has_coeff;
+      best.pred_cfl_params = CFLParams::default();
+      best.palette = info;
+    }
+    cw.rollback(&cw_checkpoint);
+  });
 }
 
 fn intra_frame_rdo_mode_decision<T: Pixel>(
@@ -1014,6 +1168,7 @@ fn intra_frame_rdo_mode_decision<T: Pixel>(
     }
     luma_chroma_mode_rdo(
       luma_mode,
+      &PaletteInfo::default(),
       fi,
       bsize,
       tile_bo,
@@ -1040,6 +1195,7 @@ fn intra_frame_rdo_mode_decision<T: Pixel>(
       if best.angle_delta.y != y || best.angle_delta.uv != uv {
         luma_chroma_mode_rdo(
           best.pred_mode_luma,
+          &PaletteInfo::default(),
           fi,
           bsize,
           tile_bo,

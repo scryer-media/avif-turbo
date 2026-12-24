@@ -72,6 +72,7 @@ mod encoder;
 mod entropymode;
 mod levels;
 mod lrf;
+mod palette;
 mod rate;
 mod recon_intra;
 mod scan_order;

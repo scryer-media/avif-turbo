@@ -64,6 +64,10 @@ pub struct EncoderConfig {
   /// Weighs the quantizer step of each coefficient by a matrix chosen from
   /// the quantizer, coarser for the higher frequencies. Off by default.
   pub quant_matrices: bool,
+  /// Searches for blocks that few colours describe better than the other
+  /// modes do, as in screenshots and drawings. Off by default. The search
+  /// needs measured rates, so `tx_domain_rate` leaves it out.
+  pub palette: bool,
   /// Metric to tune the quality for.
   pub tune: Tune,
   /// Parameters for grain synthesis.
@@ -132,6 +136,7 @@ impl EncoderConfig {
       cdef_search: false,
       reconstruction: true,
       quant_matrices: false,
+      palette: false,
       tune: Tune::default(),
       film_grain_params: None,
       tile_cols: 0,

@@ -238,6 +238,13 @@ impl TileBlocksMut<'_> {
   }
 
   #[inline(always)]
+  pub fn set_luma_palette(
+    &mut self, bo: TileBlockOffset, bsize: BlockSize, luma_palette: bool,
+  ) {
+    self.for_each(bo, bsize, |block| block.luma_palette = luma_palette);
+  }
+
+  #[inline(always)]
   pub fn set_block_size(&mut self, bo: TileBlockOffset, bsize: BlockSize) {
     self.for_each(bo, bsize, |block| block.bsize = bsize);
   }
