@@ -94,6 +94,14 @@ impl MiTileState {
       mi_block_info: vec![CodedBlockInfo::default(); mi_width * mi_height],
     }
   }
+
+  /// Makes this what `new` gives, in the memory it has.
+  pub fn reset(&mut self, mi_width: usize, mi_height: usize) {
+    let len = mi_width * mi_height;
+    self.mi_width = mi_width;
+    self.mi_block_info.clear();
+    self.mi_block_info.resize(len, CodedBlockInfo::default());
+  }
 }
 
 impl Index<usize> for MiTileState {

@@ -11,7 +11,7 @@ use std::collections::VecDeque;
 use std::io::Write;
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::{io, mem};
 
 use arg_enum_proc_macro::ArgEnum;
@@ -2221,6 +2221,54 @@ fn encode_partition_topdown<T: Pixel, W: Writer>(
   as_decided
 }
 
+/// The working buffers of a tile that is being coded.
+///
+/// A thread hands them on to its next tile. Freed and allocated once a tile,
+/// they would be left behind wherever the allocator last put them.
+struct TileBuffers<T: Pixel> {
+  coded_block_info: MiTileState,
+  kept: KeptBlocks<T>,
+  coeff_costs: Option<Box<CoeffCosts>>,
+  w_pre_cdef: WriterBase<WriterRecorder>,
+  w_post_cdef: WriterBase<WriterRecorder>,
+  /// The reconstruction, where the frame has none.
+  rec: Option<TileFrame<T>>,
+}
+
+impl<T: Pixel> Default for TileBuffers<T> {
+  fn default() -> Self {
+    TileBuffers {
+      coded_block_info: MiTileState::new(0, 0),
+      kept: KeptBlocks::default(),
+      coeff_costs: None,
+      // Room for a busy superblock. What a plain one leaves unused of it is
+      // not touched, where growing to it would leave the smaller buffers
+      // behind.
+      w_pre_cdef: WriterRecorder::with_capacity(1 << 14),
+      w_post_cdef: WriterRecorder::with_capacity(1 << 14),
+      rec: None,
+    }
+  }
+}
+
+/// The buffers that no tile is using. There are never more of them than tiles
+/// were coded at once.
+struct BufferPool<T: Pixel>(Mutex<Vec<TileBuffers<T>>>);
+
+impl<T: Pixel> BufferPool<T> {
+  const fn new() -> Self {
+    BufferPool(Mutex::new(Vec::new()))
+  }
+
+  fn take(&self) -> TileBuffers<T> {
+    self.0.lock().unwrap().pop().unwrap_or_default()
+  }
+
+  fn give_back(&self, buffers: TileBuffers<T>) {
+    self.0.lock().unwrap().push(buffers);
+  }
+}
+
 fn encode_tile_group<T: Pixel>(
   fi: &mut FrameInvariants<T>, fs: &mut FrameState<T>,
 ) -> Vec<u8> {
@@ -2243,20 +2291,24 @@ fn encode_tile_group<T: Pixel>(
   let keep_rec = fi.keeps_reconstruction();
   let mut tile_edges = Vec::new();
   let mut recordings = Vec::new();
+  let pool = BufferPool::new();
   let mut tiles: Vec<Vec<u8>> = if full_search {
     recordings = tile_contexts
       .zip(&mut cdfs)
       .map(|(mut ctx, cdf)| {
         let mut queue = VecDeque::new();
+        let mut buffers = pool.take();
         encode_tile(
           fi,
           &mut ctx.ts,
+          &mut buffers,
           cdf,
           &mut ctx.tb,
           WriterRecorder::new(),
           Some(&mut queue),
           false,
         );
+        pool.give_back(buffers);
         queue
       })
       .collect();
@@ -2265,29 +2317,36 @@ fn encode_tile_group<T: Pixel>(
     let (tiles, edges) = tile_contexts
       .map(|ctx| {
         let mut cdf = CDFContext::new(fi.base_q_idx);
-        let mut own_rec = None;
-        let mut ctx = ctx;
-        if !keep_rec {
-          let planes = ctx.ts.input.planes.each_ref().map(|p| &p.cfg);
-          let rect = ctx.ts.superblock_rect();
-          let own_rec = own_rec.insert(TileFrame::new(planes, rect));
-          ctx.ts.rec = own_rec.as_tile_mut();
-        }
-        let (mut w, edges) = encode_tile(
-          fi,
-          &mut ctx.ts,
-          &mut cdf,
-          &mut ctx.tb,
-          WriterEncoder::new(),
-          None,
-          keep_rec && !one_tile,
-        );
+        let mut buffers = pool.take();
+        let mut own_rec = buffers.rec.take();
+        let (mut w, edges) = {
+          let mut ctx = ctx;
+          if !keep_rec {
+            let planes = ctx.ts.input.planes.each_ref().map(|p| &p.cfg);
+            let rect = ctx.ts.superblock_rect();
+            let rec = TileFrame::reusing(own_rec.take(), planes, rect);
+            ctx.ts.rec = own_rec.insert(rec).as_tile_mut();
+          }
+          encode_tile(
+            fi,
+            &mut ctx.ts,
+            &mut buffers,
+            &mut cdf,
+            &mut ctx.tb,
+            WriterEncoder::new(),
+            None,
+            keep_rec && !one_tile,
+          )
+        };
+        buffers.rec = own_rec;
+        pool.give_back(buffers);
         (w.done(), edges)
       })
       .unzip();
     tile_edges = edges;
     tiles
   };
+  drop(pool);
 
   // The loop filters finish the reconstruction. The bytes depend on that only
   // where a search over the whole frame reads the result.
@@ -2547,12 +2606,17 @@ type TileEdges<T> = (DeblockTallies, TileBorders<T>);
 /// filter when `restore_rec` is set or nothing reads the filtered one.
 fn encode_tile<'a, T: Pixel, W: Writer + StorageBackend>(
   fi: &FrameInvariants<T>, ts: &'a mut TileStateMut<'_, T>,
-  fc: &'a mut CDFContext, blocks: &'a mut TileBlocksMut<'a>, mut w: W,
+  buffers: &mut TileBuffers<T>, fc: &'a mut CDFContext,
+  blocks: &'a mut TileBlocksMut<'a>, mut w: W,
   deferred: Option<&mut VecDeque<SBSQueueEntry>>, restore_rec: bool,
 ) -> (W, Option<TileEdges<T>>) {
-  // The tile's working buffers live only while it encodes, so tiles that
-  // wait for a thread hold none.
-  ts.coded_block_info = MiTileState::new(ts.mi_width, ts.mi_height);
+  // Tiles that wait for a thread hold no working buffers.
+  ts.coded_block_info =
+    mem::replace(&mut buffers.coded_block_info, MiTileState::new(0, 0));
+  ts.coded_block_info.reset(ts.mi_width, ts.mi_height);
+  ts.kept = mem::take(&mut buffers.kept);
+  ts.kept.forget();
+  let TileBuffers { w_pre_cdef, w_post_cdef, .. } = buffers;
   let planes =
     if fi.sequence.chroma_sampling == ChromaSampling::Cs400 { 1 } else { 3 };
 
@@ -2561,12 +2625,9 @@ fn encode_tile<'a, T: Pixel, W: Writer + StorageBackend>(
     bc.enable_palettes();
   }
   let mut cw = ContextWriter::new(fc, bc);
+  cw.coeff_costs = buffers.coeff_costs.take();
   let mut sbs_q: VecDeque<SBSQueueEntry> =
     VecDeque::with_capacity(ts.sb_width * ts.sb_height);
-  // Room for a busy superblock. What a plain one leaves unused of it is not
-  // touched, where growing to it would leave the smaller buffers behind.
-  let mut w_pre_cdef = WriterRecorder::with_capacity(1 << 14);
-  let mut w_post_cdef = WriterRecorder::with_capacity(1 << 14);
 
   // main loop
   for sby in 0..ts.sb_height {
@@ -2595,8 +2656,7 @@ fn encode_tile<'a, T: Pixel, W: Writer + StorageBackend>(
           encode_superblock(fi, ts, &mut cw, &mut out, settings, tile_bo);
           continue;
         }
-        let mut out =
-          Output { before: &mut w_pre_cdef, after: Some(&mut w_post_cdef) };
+        let mut out = Output { before: w_pre_cdef, after: Some(w_post_cdef) };
         encode_superblock(fi, ts, &mut cw, &mut out, settings, tile_bo);
       } else if fi.config.speed_settings.partition.encode_bottomup
         || is_straddle_sbx
@@ -2606,8 +2666,8 @@ fn encode_tile<'a, T: Pixel, W: Writer + StorageBackend>(
           fi,
           ts,
           &mut cw,
-          &mut w_pre_cdef,
-          &mut w_post_cdef,
+          w_pre_cdef,
+          w_post_cdef,
           BlockSize::BLOCK_64X64,
           tile_bo,
           f64::MAX,
@@ -2617,8 +2677,8 @@ fn encode_tile<'a, T: Pixel, W: Writer + StorageBackend>(
           fi,
           ts,
           &mut cw,
-          &mut w_pre_cdef,
-          &mut w_post_cdef,
+          w_pre_cdef,
+          w_post_cdef,
           BlockSize::BLOCK_64X64,
           tile_bo,
           &None,
@@ -2651,11 +2711,11 @@ fn encode_tile<'a, T: Pixel, W: Writer + StorageBackend>(
   }
 
   // The loop filters need the recordings only.
-  drop((w_pre_cdef, w_post_cdef));
   cw.fc_log.clear();
-  cw.coeff_costs = None;
-  ts.coded_block_info = MiTileState::new(0, 0);
-  ts.kept = KeptBlocks::default();
+  buffers.coeff_costs = cw.coeff_costs.take();
+  buffers.coded_block_info =
+    mem::replace(&mut ts.coded_block_info, MiTileState::new(0, 0));
+  buffers.kept = mem::take(&mut ts.kept);
 
   if let Some(queue) = deferred {
     *queue = sbs_q;

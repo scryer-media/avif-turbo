@@ -329,6 +329,13 @@ fn place(bo: TileBlockOffset, bsize: BlockSize) -> usize {
 }
 
 impl<T: Pixel> KeptBlocks<T> {
+  /// Forgets every block, but not the memory they are in.
+  pub fn forget(&mut self) {
+    for block in self.blocks.iter_mut().flatten().chain(&mut self.spare) {
+      block.of = None;
+    }
+  }
+
   /// Starts the search of a block: forgets what is kept in its place, and
   /// gives room for its trials, which goes back through `hand_back`.
   pub fn trials(
