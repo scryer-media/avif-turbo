@@ -29,7 +29,7 @@ use crate::encoder::{
   TrialLimit, IMPORTANCE_BLOCK_SIZE,
 };
 use crate::frame::*;
-use crate::kept::{BlockTrials, PlaneKey, PlaneTrials};
+use crate::kept::{BlockTrials, PlaneKey};
 use crate::lrf::*;
 use crate::palette::{self, PaletteInfo};
 use crate::partition::PartitionType::*;
@@ -699,7 +699,7 @@ fn decide_transform<T: Pixel>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
   cw: &mut ContextWriter, bsize: BlockSize, tile_bo: TileBlockOffset,
   luma_mode: PredictionMode, skip: bool, bound: f64,
-  mut keep: Option<(&mut PlaneTrials<T>, PlaneKey)>,
+  mut keep: Option<(&mut BlockTrials<T>, PlaneKey)>,
 ) -> Option<TxDecision> {
   let mut tx_size = max_txsize_rect_lookup[bsize as usize];
 
@@ -745,7 +745,7 @@ fn decide_transform<T: Pixel>(
       tx_set,
       tx_types,
       best_rd,
-      keep.as_mut().map(|(luma, key)| (&mut **luma, *key)),
+      keep.as_mut().map(|(trials, key)| (&mut **trials, *key)),
     );
 
     if rd_cost < best_rd {
@@ -934,7 +934,11 @@ fn weigh_block<T: Pixel>(
   } else {
     let limit = rate_limit(fi, best_rd, distortion);
     let mut limit = TrialLimit::rate(limit.saturating_add(tell));
-    limit.record = keep.then(|| memo.trials.luma.trial.begin());
+    if keep {
+      let trials = &mut *memo.trials;
+      limit.record = Some(trials.luma.trial.begin());
+      limit.edges = Some(&mut trials.edges);
+    }
     let start = wr.tell_frac();
     let (has_coeff, _) = write_luma_tx_blocks(
       fi,
@@ -960,9 +964,6 @@ fn weigh_block<T: Pixel>(
       distortion: compute_luma_distortion(fi, ts, bsize, tile_bo),
       has_coeff,
     };
-    if keep {
-      memo.trials.luma.accept(luma_key, &ts.rec, 0..1, tile_bo, bsize);
-    }
     if reuse {
       let _ = memo.luma.try_push((luma_key, luma));
     }
@@ -979,7 +980,11 @@ fn weigh_block<T: Pixel>(
   } else {
     let limit = rate_limit(fi, best_rd, distortion);
     let mut limit = TrialLimit::rate(limit.saturating_add(tell));
-    limit.record = keep.then(|| memo.trials.chroma.trial.begin());
+    if keep {
+      let trials = &mut *memo.trials;
+      limit.record = Some(trials.chroma.trial.begin());
+      limit.edges = Some(&mut trials.edges);
+    }
     let start = wr.tell_frac();
     let (has_coeff, _) = write_chroma_tx_blocks(
       fi,
@@ -1005,9 +1010,6 @@ fn weigh_block<T: Pixel>(
       distortion: compute_chroma_distortion(fi, ts, bsize, tile_bo),
       has_coeff,
     };
-    if keep {
-      memo.trials.chroma.accept(chroma_key, &ts.rec, 1..3, tile_bo, bsize);
-    }
     if reuse && !chroma_mode.is_cfl() {
       let _ = memo.chroma.try_push((chroma_key, chroma));
     }
@@ -1016,6 +1018,14 @@ fn weigh_block<T: Pixel>(
   };
 
   let rd = compute_rd_cost(fi, wr.tell_frac() - tell, distortion);
+  if keep && rd < best_rd {
+    if known_luma.is_none() {
+      memo.trials.luma.accept(luma_key, &ts.rec, 0..1, tile_bo, bsize);
+    }
+    if known_chroma.is_none() {
+      memo.trials.chroma.accept(chroma_key, &ts.rec, 1..3, tile_bo, bsize);
+    }
+  }
   Some((rd, luma.has_coeff | chroma.has_coeff))
 }
 
@@ -1056,7 +1066,7 @@ fn luma_chroma_mode_rdo<T: Pixel>(
         luma_mode,
         skip,
         best.rd_cost,
-        keep.then(|| (&mut memo.trials.luma, (luma_mode, 0, sidx))),
+        keep.then(|| (&mut *memo.trials, (luma_mode, 0, sidx))),
       ) else {
         continue;
       };
@@ -1233,7 +1243,9 @@ pub fn rdo_mode_decision<T: Pixel>(
       }
     }
     if fi.sequence.chroma_sampling != ChromaSampling::Cs400 {
-      if let Some(cfl) = rdo_cfl_alpha(ts, tile_bo, bsize, best.tx_size, fi) {
+      let edges = &mut memo.trials.edges;
+      let cfl = rdo_cfl_alpha(ts, tile_bo, bsize, best.tx_size, fi, edges);
+      if let Some(cfl) = cfl {
         // For CFL, tx-domain distortion is not an option, and luma should be
         // always reconstructed.
         let cost = weigh_block(
@@ -1463,17 +1475,14 @@ fn intra_frame_rdo_mode_decision<T: Pixel>(
     let satds = {
       // FIXME: If tx partition is used, this whole sads block should be fixed
       let tx_size = bsize.tx_size();
-      let mut edge_buf = Aligned::uninit_array();
       let edge_buf = {
         let rec = &ts.rec.planes[0].as_const();
         let po = tile_bo.plane_offset(rec.plane_cfg);
-        // FIXME: If tx partition is used, get_intra_edges() should be called for each tx block
-        get_intra_edges(
-          &mut edge_buf,
+        // FIXME: If tx partition is used, there should be edges for each tx block
+        memo.trials.edges.get(
+          0,
           rec,
           tile_bo,
-          0,
-          0,
           bsize,
           po,
           tx_size,
@@ -1602,7 +1611,7 @@ fn intra_frame_rdo_mode_decision<T: Pixel>(
 /// - If the block size is invalid for subsampling.
 pub fn rdo_cfl_alpha<T: Pixel>(
   ts: &mut TileStateMut<'_, T>, tile_bo: TileBlockOffset, bsize: BlockSize,
-  luma_tx_size: TxSize, fi: &FrameInvariants<T>,
+  luma_tx_size: TxSize, fi: &FrameInvariants<T>, edges: &mut BlockEdges<T>,
 ) -> Option<CFLParams> {
   let PlaneConfig { xdec, ydec, .. } = ts.input.planes[1].cfg;
   let uv_tx_size = bsize.largest_chroma_tx_size(xdec, ydec);
@@ -1631,13 +1640,10 @@ pub fn rdo_cfl_alpha<T: Pixel>(
       let rec = &mut ts.rec.planes[p];
       let input = &ts.input_tile.planes[p];
       let po = tile_bo.plane_offset(rec.plane_cfg);
-      let mut edge_buf = Aligned::uninit_array();
-      let edge_buf = get_intra_edges(
-        &mut edge_buf,
+      let edge_buf = edges.get(
+        p,
         &rec.as_const(),
         tile_bo,
-        0,
-        0,
         bsize,
         po,
         uv_tx_size,
@@ -1735,7 +1741,7 @@ fn rdo_tx_type_decision<T: Pixel>(
   cw: &mut ContextWriter, cw_checkpoint: &mut Option<ContextWriterCheckpoint>,
   mode: PredictionMode, bsize: BlockSize, tile_bo: TileBlockOffset,
   tx_size: TxSize, tx_set: TxSet, tx_types: &[TxType], cur_best_rd: f64,
-  mut keep: Option<(&mut PlaneTrials<T>, PlaneKey)>,
+  mut keep: Option<(&mut BlockTrials<T>, PlaneKey)>,
 ) -> (TxType, f64, PlaneCost) {
   let mut best_type = TxType::DCT_DCT;
   let mut best_cost = PlaneCost::default();
@@ -1778,7 +1784,10 @@ fn rdo_tx_type_decision<T: Pixel>(
       rate_limit(fi, best_rd.min(cur_best_rd), ScaledDistortion::zero());
     let mut limit = TrialLimit::rate(limit.saturating_add(tell));
     limit.prune = prune.take();
-    limit.record = keep.as_mut().map(|(luma, _)| luma.trial.begin());
+    if let Some((trials, _)) = &mut keep {
+      limit.record = Some(trials.luma.trial.begin());
+      limit.edges = Some(&mut trials.edges);
+    }
     limit.first = (tx_types.len() > 1).then_some(&mut first);
     if let Some(prune) = &mut limit.prune {
       prune.next_type();
@@ -1839,8 +1848,8 @@ fn rdo_tx_type_decision<T: Pixel>(
     }
 
     if rd < best_rd {
-      if let Some((luma, key)) = keep.as_mut().filter(|_| rd < cur_best_rd) {
-        luma.accept(*key, &ts.rec, 0..1, tile_bo, bsize);
+      if let Some((trials, key)) = keep.as_mut().filter(|_| rd < cur_best_rd) {
+        trials.luma.accept(*key, &ts.rec, 0..1, tile_bo, bsize);
       }
       best_rd = rd;
       best_type = tx_type;

@@ -178,7 +178,11 @@ fn cfl_rdo_bench(b: &mut Bencher, bsize: BlockSize) {
     let first_chroma = if bsize == BlockSize::BLOCK_4X4 { 1 } else { 0 };
     let offset =
       TileBlockOffset(BlockOffset { x: first_chroma, y: first_chroma });
-    b.iter(|| rdo_cfl_alpha(ts, offset, bsize, bsize.tx_size(), &fi))
+    let mut edges = BlockEdges::default();
+    b.iter(|| {
+      edges.clear();
+      rdo_cfl_alpha(ts, offset, bsize, bsize.tx_size(), &fi, &mut edges)
+    })
   });
 }
 

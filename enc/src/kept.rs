@@ -14,7 +14,7 @@
 //! the choice that wins, so coding the block only has to write them.
 
 use crate::context::{BlockOffset, TileBlockOffset};
-use crate::partition::BlockSize;
+use crate::partition::{BlockEdges, BlockSize};
 use crate::predict::PredictionMode;
 use crate::tiling::{Area, TileMut};
 use crate::transform::{TxSize, TxType};
@@ -71,13 +71,31 @@ fn covered<T: Pixel>(
   }
 }
 
+/// Copies a row, most often a power of two of samples, without a call.
+#[inline(always)]
+fn copy_row<T: Copy>(to: &mut [T], from: &[T]) {
+  #[inline(always)]
+  fn copy<T: Copy, const N: usize>(to: &mut [T], from: &[T]) {
+    let from: &[T; N] = from.try_into().expect("the length is matched");
+    let to: &mut [T; N] = to.try_into().expect("the lengths are equal");
+    *to = *from;
+  }
+  assert_eq!(to.len(), from.len());
+  match from.len() {
+    4 => copy::<T, 4>(to, from),
+    8 => copy::<T, 8>(to, from),
+    16 => copy::<T, 16>(to, from),
+    32 => copy::<T, 32>(to, from),
+    _ => to.copy_from_slice(from),
+  }
+}
+
 impl<T: Pixel> CodedPlanes<T> {
   /// Starts over.
   pub fn begin(&mut self) -> &mut Self {
     self.key = None;
     self.eobs.clear();
     self.levels.clear();
-    self.rec.clear();
     self
   }
 
@@ -102,13 +120,23 @@ impl<T: Pixel> CodedPlanes<T> {
     &mut self, key: PlaneKey, rec: &TileMut<'_, T>, planes: Range<usize>,
     bo: TileBlockOffset, bsize: BlockSize,
   ) {
-    self.rec.clear();
+    let mut len = 0;
     for p in planes {
       let area = covered(rec, p, bo, bsize);
-      for row in rec.planes[p].as_const().subregion(area).rows_iter() {
-        self.rec.extend_from_slice(row);
+      let region = rec.planes[p].as_const();
+      let region = region.subregion(area);
+      let (width, height) = (region.rect().width, region.rect().height);
+      let start = len;
+      len += width * height;
+      if self.rec.len() < len {
+        self.rec.resize(len, T::cast_from(0));
+      }
+      let to = self.rec[start..len].chunks_exact_mut(width.max(1));
+      for (to, from) in to.zip(region.rows_iter()) {
+        copy_row(to, from);
       }
     }
+    self.rec.truncate(len);
     self.key = Some(key);
   }
 
@@ -122,7 +150,7 @@ impl<T: Pixel> CodedPlanes<T> {
       let area = covered(rec, p, bo, bsize);
       for row in rec.planes[p].subregion_mut(area).rows_iter_mut() {
         let (from, rest) = kept.split_at(row.len());
-        row.copy_from_slice(from);
+        copy_row(row, from);
         kept = rest;
       }
     }
@@ -214,6 +242,8 @@ impl<T: Pixel> PlaneTrials<T> {
 pub(crate) struct BlockTrials<T: Pixel> {
   pub luma: PlaneTrials<T>,
   pub chroma: PlaneTrials<T>,
+  /// What every trial is predicted from.
+  pub edges: BlockEdges<T>,
 }
 
 impl<T: Pixel> Default for BlockTrials<T> {
@@ -221,6 +251,7 @@ impl<T: Pixel> Default for BlockTrials<T> {
     BlockTrials {
       luma: PlaneTrials::default(),
       chroma: PlaneTrials::default(),
+      edges: BlockEdges::default(),
     }
   }
 }
@@ -288,6 +319,7 @@ impl<T: Pixel> KeptBlocks<T> {
     let mut trials = self.trials.take().unwrap_or_default();
     trials.luma.forget();
     trials.chroma.forget();
+    trials.edges.clear();
     trials
   }
 

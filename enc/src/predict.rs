@@ -377,30 +377,45 @@ impl CflFit {
       room: i32::cast_from(dc).min((1 << bit_depth) - 1 - i32::cast_from(dc)),
       flat: 0,
     };
-    let luma = init_slice_repeat_mut(&mut fit.luma.data[..area], 0);
-    let diff = init_slice_repeat_mut(&mut fit.diff.data[..area], 0);
-    let columns = (visible.0 & !3).min(width);
+    let columns = (visible.0 & !3).min(width).min(source.rect().width);
+    let rows = (visible.1 & !3).min(area / width).min(source.rect().height);
+    let luma = &mut fit.luma.data[..area];
+    let diff = &mut fit.diff.data[..area];
+    // Nothing counts below, nor to the right.
+    init_slice_repeat_mut(&mut luma[rows * width..], 0);
+    init_slice_repeat_mut(&mut diff[rows * width..], 0);
     let dc = i16::cast_from(dc);
     let mut peak = 0;
+    let mut written = 0;
     for (((luma, diff), ac), source) in luma
       .chunks_exact_mut(width)
       .zip(diff.chunks_exact_mut(width))
       .zip(ac.chunks_exact(width))
       .zip(source.rows_iter())
-      .take(visible.1 & !3)
+      .take(rows)
     {
       let mut flat = 0;
+      let (luma, luma_rest) = luma.split_at_mut(columns);
+      let (diff, diff_rest) = diff.split_at_mut(columns);
+      if columns < width {
+        init_slice_repeat_mut(luma_rest, 0);
+        init_slice_repeat_mut(diff_rest, 0);
+      }
+      let (ac, source) = (&ac[..columns], &source[..columns]);
+      written += 1;
       for (((luma, diff), &ac), &source) in
-        luma.iter_mut().zip(diff).zip(ac).zip(source).take(columns)
+        luma.iter_mut().zip(diff).zip(ac).zip(source)
       {
         let d = i16::cast_from(source) - dc;
-        *luma = ac.abs();
-        *diff = if ac < 0 { -d } else { d };
+        luma.write(ac.abs());
+        diff.write(if ac < 0 { -d } else { d });
         peak = peak.max(ac.abs());
         flat += (i32::from(d) * i32::from(d)) as u32;
       }
       fit.flat += u64::from(flat);
     }
+    // `errors` reads every element.
+    assert_eq!(written, rows);
     fit.peak = i32::from(peak);
     fit
   }

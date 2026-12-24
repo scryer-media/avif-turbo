@@ -627,6 +627,8 @@ pub struct TrialLimit<'a, T: Pixel> {
   /// The levels of the transform blocks, if they are known. Their
   /// reconstruction is then in place, and they are only written.
   pub(crate) known: Option<KeptLevels<'a, T>>,
+  /// The edges of the block, which its trials share.
+  pub(crate) edges: Option<&'a mut BlockEdges<T>>,
 }
 
 /// The residual of the first transform block of a block. Its prediction reads
@@ -676,6 +678,7 @@ impl<T: Pixel> TrialLimit<'_, T> {
       first: None,
       record: None,
       known: None,
+      edges: None,
     }
   }
 
@@ -874,19 +877,33 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
     let bit_depth = fi.sequence.bit_depth;
     let rec = &mut ts.rec.planes[p];
     let mut edge_buf = Aligned::uninit_array();
-    let edge_buf = get_intra_edges(
-      &mut edge_buf,
-      &rec.as_const(),
-      tile_partition_bo,
-      bx,
-      by,
-      bsize,
-      po,
-      tx_size,
-      bit_depth,
-      Some(mode),
-      pred_intra_param,
-    );
+    let edge_buf = match &mut limit.edges {
+      // The block is a single transform block.
+      Some(edges) if tx_size.block_size() == plane_bsize => edges.get(
+        p,
+        &rec.as_const(),
+        tile_partition_bo,
+        bsize,
+        po,
+        tx_size,
+        bit_depth,
+        Some(mode),
+        pred_intra_param,
+      ),
+      _ => get_intra_edges(
+        &mut edge_buf,
+        &rec.as_const(),
+        tile_partition_bo,
+        bx,
+        by,
+        bsize,
+        po,
+        tx_size,
+        bit_depth,
+        Some(mode),
+        pred_intra_param,
+      ),
+    };
 
     mode.predict_intra(
       tile_rect,

@@ -511,6 +511,101 @@ impl<'a, T: Pixel> IntraEdge<'a, T> {
   }
 }
 
+/// The edges of a block that is one transform block in each plane, read once
+/// for all the modes tried on it.
+///
+/// They lie outside the block, so coding the block in one mode does not change
+/// what the next one is predicted from.
+#[derive(Debug)]
+pub struct BlockEdges<T: Pixel>([PlaneEdge<T>; MAX_PLANES]);
+
+struct PlaneEdge<T: Pixel> {
+  buf: IntraEdgeBuffer<T>,
+  /// The transform size `buf` was filled for, if it was.
+  tx_size: Option<TxSize>,
+  /// The top-left sample as it is, and filtered.
+  corners: [T; 2],
+}
+
+impl<T: Pixel> fmt::Debug for PlaneEdge<T> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("PlaneEdge")
+      .field("tx_size", &self.tx_size)
+      .finish_non_exhaustive()
+  }
+}
+
+impl<T: Pixel> Default for BlockEdges<T> {
+  fn default() -> Self {
+    BlockEdges(std::array::from_fn(|_| PlaneEdge {
+      buf: Aligned::uninit_array(),
+      tx_size: None,
+      corners: [T::cast_from(0); 2],
+    }))
+  }
+}
+
+impl<T: Pixel> BlockEdges<T> {
+  /// Forgets the edges, before those of another block are read.
+  pub fn clear(&mut self) {
+    for plane in &mut self.0 {
+      plane.tx_size = None;
+    }
+  }
+
+  /// What `get_intra_edges` gives for the first transform block of plane `p`,
+  /// with the parts that `mode` does not need as well.
+  pub fn get(
+    &mut self, p: usize, dst: &PlaneRegion<'_, T>,
+    partition_bo: TileBlockOffset, partition_size: BlockSize, po: PlaneOffset,
+    tx_size: TxSize, bit_depth: usize, mode: Option<PredictionMode>,
+    intra_param: IntraParam,
+  ) -> IntraEdge<'_, T> {
+    let plane = &mut self.0[p];
+    let (w, h) = (tx_size.width(), tx_size.height());
+    if plane.tx_size != Some(tx_size) {
+      let IntraEdge(left, top_left, above) = get_intra_edges(
+        &mut plane.buf,
+        dst,
+        partition_bo,
+        0,
+        0,
+        partition_size,
+        po,
+        tx_size,
+        bit_depth,
+        None,
+        IntraParam::None,
+      );
+      assert!(left.len() == w + h && above.len() == w + h);
+      let corner = top_left[0];
+      plane.corners =
+        [corner, filter_corner(left[w + h - 1], corner, above[0])];
+      plane.tx_size = Some(tx_size);
+    }
+    let filtered = w + h >= 24
+      && mode.is_some_and(|mode| {
+        let delta = match intra_param {
+          IntraParam::AngleDelta(delta) => (delta * ANGLE_STEP) as isize,
+          _ => 0,
+        };
+        let angle = intra_mode_to_angle(mode) + delta;
+        angle > 90 && angle < 180
+      });
+    plane.buf.data[2 * MAX_TX_SIZE].write(plane.corners[filtered as usize]);
+    // `get_intra_edges` has initialized this much, as asserted above.
+    IntraEdge::new(&mut plane.buf, w + h, w + h)
+  }
+}
+
+/// The top-left sample that directional modes between 90 and 180 degrees
+/// predict large blocks from.
+fn filter_corner<T: Pixel>(left: T, top_left: T, above: T) -> T {
+  let (l, a, tl): (u32, u32, u32) =
+    (left.into(), above.into(), top_left.into());
+  T::cast_from((l * 5 + tl * 6 + a * 5 + (1 << 3)) >> 4)
+}
+
 /// Fills `out`, last element first, from the samples of `region` at `x` and
 /// `y` down.
 #[inline(always)]
@@ -794,11 +889,7 @@ pub fn get_intra_edges<'a, T: Pixel>(
 
       let (w, h) = (tx_size.width(), tx_size.height());
       if needs_topleft_filter && w + h >= 24 {
-        let (l, a, tl): (u32, u32, u32) =
-          (left[left.len() - 1].into(), above[0].into(), (*top_left).into());
-        let s = l * 5 + tl * 6 + a * 5;
-
-        *top_left = T::cast_from((s + (1 << 3)) >> 4);
+        *top_left = filter_corner(left[left.len() - 1], *top_left, above[0]);
       }
     } else {
       top_left[0].write(T::cast_from(base));
