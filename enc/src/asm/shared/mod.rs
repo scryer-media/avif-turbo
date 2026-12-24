@@ -9,4 +9,5 @@
 
 pub mod dist;
 pub mod predict;
+pub mod quantize;
 pub mod transform;

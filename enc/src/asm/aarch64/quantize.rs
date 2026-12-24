@@ -10,12 +10,16 @@
 //! NEON quantizer and dequantizer. Each returns the result of the scalar code
 //! in `crate::quantize`, bit for bit.
 
+use crate::asm::shared::quantize::*;
 use crate::cpu_features::CpuFeatureLevel;
 use crate::quantize::*;
 use crate::transform::TxSize;
 use crate::util::*;
 use core::arch::aarch64::*;
 use std::mem::MaybeUninit;
+
+/// The lowest level that has a `quantize_ac`.
+pub(crate) const QUANTIZE_AC_LEVEL: CpuFeatureLevel = CpuFeatureLevel::NEON;
 
 /// Eight coefficients as two vectors of 32-bit lanes.
 trait Lanes: Copy {
@@ -53,30 +57,12 @@ unsafe fn dc_ac_s32(dc: i32, ac: i32) -> int32x4_t {
   vsetq_lane_s32::<0>(dc, vdupq_n_s32(ac))
 }
 
-/// The constants of the AC quantizer, as `QuantizationContext` holds them.
-pub(crate) struct AcQuant {
-  pub quant: u32,
-  /// Multiplier, addend and shift that divide by `quant`.
-  pub mul_add: (u32, u32, u32),
-  /// Rounding bias after a zero, and after a level above one.
-  pub offset0: u32,
-  pub offset1: u32,
-  pub log_tx_scale: usize,
-  /// Magnitudes below this do not move the end of the block.
-  pub deadzone: i32,
-}
-
 /// Quantizes the AC coefficients of a block whose DC level is already in
 /// `qcoeffs[0]`, zeroes every level past the end of the block, and returns
 /// the end of the block.
-///
-/// The scalar loop's rounding bias depends on the levels before a
-/// coefficient, but only where the truncated level is exactly one: then the
-/// two biases can give one or two, and neither outcome changes the state the
-/// loop carries. So every level is found without that state first, with one
-/// for the open cases, and the scan is walked only for a block that has any.
 pub(crate) fn quantize_ac<T: Coefficient>(
   qc: &AcQuant, coeffs: &[T], qcoeffs: &mut [T], scan: &[u16], iscan: &[u16],
+  _cpu: CpuFeatureLevel,
 ) -> u16 {
   let n = iscan.len();
   assert!(n % 8 == 0 && n <= 1 << 15);
@@ -108,22 +94,7 @@ pub(crate) fn quantize_ac<T: Coefficient>(
   }
 
   if open {
-    let mut large = true;
-    for &pos in &scan[1..usize::from(eob)] {
-      let level = i32::cast_from(qcoeffs[usize::from(pos)]);
-      match level.unsigned_abs() {
-        0 => large = false,
-        1 if large => {
-          let coeff =
-            i32::cast_from(coeffs[usize::from(pos)]) << qc.log_tx_scale;
-          if coeff.unsigned_abs() + qc.offset1 >= 2 * qc.quant {
-            qcoeffs[usize::from(pos)] = T::cast_from(2 * level);
-          }
-        }
-        1 => {}
-        _ => large = true,
-      }
-    }
+    settle_open_levels(qc, coeffs, qcoeffs, scan, eob);
   }
   eob
 }

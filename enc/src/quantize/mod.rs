@@ -529,7 +529,7 @@ mod test {
   }
 }
 
-#[cfg(all(test, asm_neon))]
+#[cfg(all(test, any(asm_neon, nasm_x86_64)))]
 mod kernel_test {
   use super::*;
   use rand::{Rng, SeedableRng};
@@ -545,6 +545,11 @@ mod kernel_test {
     TxSize::TX_16X64,
     TxSize::TX_64X64,
   ];
+
+  /// The levels above plain Rust that this machine runs.
+  fn levels() -> &'static [CpuFeatureLevel] {
+    &CpuFeatureLevel::all()[1..=CpuFeatureLevel::default().as_index()]
+  }
 
   /// Blocks whose coefficients sit on and around every rounding boundary of
   /// the levels zero to three, among zeros and large values.
@@ -597,8 +602,13 @@ mod kernel_test {
               (eob, levels)
             };
             let want = run(CpuFeatureLevel::RUST);
-            let got = run(CpuFeatureLevel::NEON);
-            assert_eq!(got, want, "{tx_size:?} {tx_type:?} q{qindex}");
+            for &cpu in levels() {
+              let got = run(cpu);
+              assert_eq!(
+                got, want,
+                "{cpu:?} {tx_size:?} {tx_type:?} q{qindex}"
+              );
+            }
             // Levels the truncated quotient and the smaller bias leave at one.
             raised += coeffs[..coded]
               .iter()
@@ -625,44 +635,52 @@ mod kernel_test {
     quantize_matches::<i32>(12, 1 << 22);
   }
 
-  fn dequantize_matches<T: Coefficient>(bit_depth: usize) {
+  /// Levels up to `max` once scaled, in blocks of the coded size and in
+  /// lengths no vector divides.
+  fn dequantize_matches<T: Coefficient>(bit_depth: usize, max: i32) {
     let mut rng = ChaChaRng::seed_from_u64(bit_depth as u64);
     for tx_size in SIZES {
       let coded = crate::context::av1_get_coded_tx_size(tx_size).area();
-      for qindex in [1, 81, 153, 255] {
-        let ac = i32::from(ac_q(qindex, 0, bit_depth).get());
-        let levels: Vec<T> = (0..coded)
-          .map(|_| {
-            let level = rng.random_range(0..=i16::MAX as i32) / ac;
-            T::cast_from(if rng.random() { -level } else { level })
-          })
-          .collect();
-        let run = |cpu| {
-          let mut out = vec![MaybeUninit::new(T::cast_from(0)); coded];
-          dequantize(
-            qindex,
-            &levels,
-            coded as u16,
-            &mut out,
-            tx_size,
-            bit_depth,
-            0,
-            0,
-            cpu,
-          );
-          // SAFETY: every element was initialized above.
-          unsafe { slice_assume_init_mut(&mut out) }.to_vec()
-        };
-        assert_eq!(run(CpuFeatureLevel::NEON), run(CpuFeatureLevel::RUST));
+      for len in [coded, coded + 8, coded - 1, 5] {
+        for qindex in [1, 81, 153, 255] {
+          let quant = |i| {
+            let q = if i == 0 { dc_q } else { ac_q };
+            i32::from(q(qindex, 0, bit_depth).get())
+          };
+          let coeffs: Vec<T> = (0..len)
+            .map(|i| {
+              let level = match rng.random_range(0..8) {
+                0 => max,
+                1..=3 => rng.random_range(0..=16.min(max)),
+                _ => rng.random_range(0..=max),
+              } / quant(i);
+              T::cast_from(if rng.random() { -level } else { level })
+            })
+            .collect();
+          let run = |cpu| {
+            let mut out = vec![MaybeUninit::new(T::cast_from(0)); len];
+            dequantize(
+              qindex, &coeffs, len as u16, &mut out, tx_size, bit_depth, 0, 0,
+              cpu,
+            );
+            // SAFETY: every element was initialized above.
+            unsafe { slice_assume_init_mut(&mut out) }.to_vec()
+          };
+          let want = run(CpuFeatureLevel::RUST);
+          for &cpu in levels() {
+            assert_eq!(run(cpu), want, "{cpu:?} {tx_size:?} {len} q{qindex}");
+          }
+        }
       }
     }
   }
 
   #[test]
   fn dequantize_kernel_matches_scalar() {
-    dequantize_matches::<i16>(8);
-    dequantize_matches::<i32>(10);
-    dequantize_matches::<i32>(12);
+    dequantize_matches::<i16>(8, i16::MAX.into());
+    dequantize_matches::<i32>(8, 1 << 28);
+    dequantize_matches::<i32>(10, 1 << 28);
+    dequantize_matches::<i32>(12, 1 << 28);
   }
 }
 
@@ -731,9 +749,9 @@ impl QuantizationContext {
         .align_power_of_two_and_shift(self.log_tx_scale),
     );
 
-    #[cfg(asm_neon)]
-    if cpu >= CpuFeatureLevel::NEON {
-      let ac = AcQuant {
+    #[cfg(any(asm_neon, nasm_x86_64))]
+    if cpu >= QUANTIZE_AC_LEVEL {
+      let ac = crate::asm::shared::quantize::AcQuant {
         quant: self.ac_quant.get().into(),
         mul_add: self.ac_mul_add,
         offset0: self.ac_offset0,
@@ -741,9 +759,9 @@ impl QuantizationContext {
         log_tx_scale: self.log_tx_scale,
         deadzone: i32::cast_from(deadzone),
       };
-      return quantize_ac(&ac, coeffs, qcoeffs, scan, iscan);
+      return quantize_ac(&ac, coeffs, qcoeffs, scan, iscan, cpu);
     }
-    #[cfg(not(asm_neon))]
+    #[cfg(not(any(asm_neon, nasm_x86_64)))]
     let _ = cpu;
 
     let eob = {
