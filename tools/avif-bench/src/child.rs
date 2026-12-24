@@ -16,7 +16,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    codec::{self, Encoded, Implementation, Operation, Settings},
+    codec::{self, Av1, Encoded, Implementation, Operation, Settings},
     source::Input,
     usage,
 };
@@ -40,7 +40,9 @@ pub struct Sample {
     pub width: u32,
     pub height: u32,
     /// Bytes of AV1 data an encoder wrote.
-    pub encoded_bytes: Option<u64>,
+    pub av1_bytes: Option<u64>,
+    /// Bytes of the AVIF file, from an encoder that writes one.
+    pub file_bytes: Option<u64>,
     pub wall_ns: u64,
     pub cpu_ns: Option<u64>,
     pub peak_bytes: Option<u64>,
@@ -53,13 +55,13 @@ pub struct Sample {
 struct Reply {
     sample: Sample,
     /// How the bytes after the line divide, when an encoder wrote some.
-    encoded: Option<Lengths>,
+    encoded: Option<Parts>,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
-struct Lengths {
-    color: usize,
-    alpha: Option<usize>,
+enum Parts {
+    File,
+    Av1 { color: usize, alpha: Option<usize> },
 }
 
 /// Measures one operation in a process of its own. Also gives what an encoder
@@ -76,18 +78,24 @@ fn write_reply(
 ) -> Result<(), String> {
     let reply = Reply {
         sample,
-        encoded: encoded.map(|encoded| Lengths {
-            color: encoded.color.len(),
-            alpha: encoded.alpha.as_ref().map(Vec::len),
+        encoded: encoded.map(|encoded| match encoded {
+            Encoded::File(_) => Parts::File,
+            Encoded::Av1(av1) => Parts::Av1 {
+                color: av1.color.len(),
+                alpha: av1.alpha.as_ref().map(Vec::len),
+            },
         }),
     };
     let mut line = serde_json::to_vec(&reply).map_err(|error| error.to_string())?;
     line.push(b'\n');
-    let encoded = encoded.into_iter();
-    let parts = encoded.flat_map(|encoded| [Some(&encoded.color), encoded.alpha.as_ref()]);
+    let parts = match encoded {
+        None => [None, None],
+        Some(Encoded::File(file)) => [Some(file), None],
+        Some(Encoded::Av1(av1)) => [Some(&av1.color), av1.alpha.as_ref()],
+    };
     [&line]
         .into_iter()
-        .chain(parts.flatten())
+        .chain(parts.into_iter().flatten())
         .try_for_each(|part| output.write_all(part))
         .and_then(|()| output.flush())
         .map_err(|error| error.to_string())
@@ -98,12 +106,19 @@ fn read_reply(output: &[u8]) -> Result<(Sample, Option<Encoded>), String> {
     let (line, bytes) = output.split_at(end.unwrap_or(output.len()));
     let reply: Reply =
         serde_json::from_slice(line).map_err(|error| format!("unreadable measurement: {error}"))?;
-    let encoded = reply.encoded.map(|lengths| {
+    let encoded = reply.encoded.map(|parts| {
         // After the line break.
-        let (color, alpha) = bytes.get(1..)?.split_at_checked(lengths.color)?;
-        (alpha.len() == lengths.alpha.unwrap_or(0)).then(|| Encoded {
-            color: color.to_vec(),
-            alpha: lengths.alpha.map(|_| alpha.to_vec()),
+        let bytes = bytes.get(1..)?;
+        let (color, alpha) = match parts {
+            Parts::File => return Some(Encoded::File(bytes.to_vec())),
+            Parts::Av1 { color, alpha } => (color, alpha),
+        };
+        let (color, rest) = bytes.split_at_checked(color)?;
+        (rest.len() == alpha.unwrap_or(0)).then(|| {
+            Encoded::Av1(Av1 {
+                color: color.to_vec(),
+                alpha: alpha.map(|_| rest.to_vec()),
+            })
         })
     });
     match encoded {
@@ -225,10 +240,14 @@ fn measure(request: &Request) -> Result<(Sample, Option<Encoded>), String> {
     let peak = usage::peak_memory();
     let done = done.map_err(|error| error.to_string())?;
     let (width, height) = done.size();
+    let encoded = done.into_encoded();
+    let lengths = encoded.as_ref().map(Encoded::lengths).transpose();
+    let lengths = lengths.map_err(|error| error.to_string())?;
     let sample = Sample {
         width,
         height,
-        encoded_bytes: done.encoded_bytes(),
+        av1_bytes: lengths.map(|lengths| lengths.av1 as u64),
+        file_bytes: lengths.and_then(|lengths| Some(lengths.file? as u64)),
         wall_ns: nanoseconds(wall),
         cpu_ns: cpu_after
             .zip(cpu_before)
@@ -238,7 +257,7 @@ fn measure(request: &Request) -> Result<(Sample, Option<Encoded>), String> {
             .zip(resident)
             .map(|(peak, resident)| peak.saturating_sub(resident)),
     };
-    Ok((sample, done.into_encoded()))
+    Ok((sample, encoded))
 }
 
 #[cfg(test)]
@@ -250,7 +269,8 @@ mod tests {
         let sample = Sample {
             width: 3,
             height: 4,
-            encoded_bytes: Some(5),
+            av1_bytes: Some(5),
+            file_bytes: None,
             wall_ns: 6,
             cpu_ns: None,
             peak_bytes: Some(7),
@@ -259,19 +279,23 @@ mod tests {
         // A line break in the data has to stay data.
         let color = b"ab\ncd".to_vec();
         for alpha in [None, Some(b"\nalpha".to_vec())] {
-            let encoded = Encoded {
+            let encoded = Encoded::Av1(Av1 {
                 color: color.clone(),
-                alpha: alpha.clone(),
-            };
+                alpha,
+            });
             let mut output = Vec::new();
             write_reply(&mut output, sample.clone(), Some(&encoded)).expect("it is written");
-            let (read, encoded) = read_reply(&output).expect("it is read");
+            let (read, read_encoded) = read_reply(&output).expect("it is read");
             assert_eq!((read.width, read.wall_ns), (3, 6));
-            let encoded = encoded.expect("there is an encoded image");
-            assert_eq!((encoded.color, encoded.alpha), (color.clone(), alpha));
+            assert_eq!(read_encoded, Some(encoded));
             output.pop();
             assert!(read_reply(&output).is_err());
         }
+        let file = Encoded::File(color);
+        let mut output = Vec::new();
+        write_reply(&mut output, sample.clone(), Some(&file)).expect("it is written");
+        assert!(read_reply(&output).is_ok_and(|(_, encoded)| encoded == Some(file)));
+
         let mut output = Vec::new();
         write_reply(&mut output, sample, None).expect("it is written");
         assert!(read_reply(&output).is_ok_and(|(_, encoded)| encoded.is_none()));

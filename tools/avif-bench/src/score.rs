@@ -14,10 +14,7 @@ use std::{
     process::{self, Command},
 };
 
-use crate::{
-    codec::{self, Encoded},
-    source::Input,
-};
+use crate::source::Input;
 
 pub const PROGRAM: &str = "ssimulacra2";
 
@@ -87,13 +84,12 @@ pub struct Source<'a> {
 impl Source<'_> {
     /// 100 for the very same image, less the worse it looks; it can be
     /// negative.
-    pub fn score(&self, encoded: &Encoded) -> Result<f64, String> {
-        let decoded = codec::decode_encoded(encoded).map_err(|error| error.to_string())?;
+    pub fn score(&self, decoded: &Input) -> Result<f64, String> {
         if (decoded.width, decoded.height) != (self.width, self.height) {
             return Err("the encoded image has another size than the source".into());
         }
         let file = self.scorer.decoded_file();
-        write_png(&file, &decoded, self.alpha)?;
+        write_png(&file, decoded, self.alpha)?;
         let program = &self.scorer.program;
         let output = Command::new(program)
             .arg(self.scorer.source_file())

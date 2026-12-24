@@ -1,9 +1,11 @@
-//! Finds the AV1 data of an AVIF file's primary image: enough of a reader to
-//! hand the file to a decoder that takes AV1 only. Written from ISO/IEC
-//! 14496-12 and ISO/IEC 23008-12. Grids, alpha and image properties are left
-//! alone.
+//! Finds the AV1 data of an AVIF file's primary image and of its alpha: enough
+//! of a reader to hand the file to a decoder that takes AV1 only, and to tell
+//! the AV1 data from its container. Written from ISO/IEC 14496-12 and ISO/IEC
+//! 23008-12. Grids and image properties are left alone.
 
 use std::{fmt, ops::Range};
+
+use super::Av1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -13,9 +15,9 @@ pub enum Error {
     Missing(&'static str),
     /// This box has a version or field size the standard does not define.
     Malformed(&'static str),
-    /// The primary image is not an AV1 picture but, say, a grid of them.
+    /// An image is not an AV1 picture but, say, a grid of them.
     NotAv1,
-    /// The primary image's data is in another file or another item.
+    /// An image's data is in another file or another item.
     NotInFile,
 }
 
@@ -25,8 +27,8 @@ impl fmt::Display for Error {
             Error::Truncated => f.write_str("it is truncated"),
             Error::Missing(name) => write!(f, "it has no {name} box"),
             Error::Malformed(name) => write!(f, "its {name} box is malformed"),
-            Error::NotAv1 => f.write_str("its primary image is not a single AV1 picture"),
-            Error::NotInFile => f.write_str("its primary image is stored elsewhere"),
+            Error::NotAv1 => f.write_str("an image in it is not a single AV1 picture"),
+            Error::NotInFile => f.write_str("an image in it is stored elsewhere"),
         }
     }
 }
@@ -82,11 +84,25 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// The AV1 data of the primary image, its extents joined.
-pub fn primary_av1(file: &[u8]) -> Result<Vec<u8>, Error> {
+/// The AV1 data of the primary image, and of the image that refers to it as an
+/// auxiliary one, which is taken for its alpha.
+pub fn read(file: &[u8]) -> Result<Av1, Error> {
     let mut meta = Reader(Reader(file).find("meta")?);
     meta.version()?;
-    let id = primary_id(meta.find("pitm")?)?;
+    let primary = primary_id(meta.find("pitm")?)?;
+    let alpha = match meta.find("iref") {
+        Ok(iref) => auxiliary_id(iref, primary)?,
+        Err(Error::Missing(_)) => None,
+        Err(error) => return Err(error),
+    };
+    Ok(Av1 {
+        color: item_data(file, &meta, primary)?,
+        alpha: alpha.map(|id| item_data(file, &meta, id)).transpose()?,
+    })
+}
+
+/// The AV1 data of an item, its extents joined.
+fn item_data(file: &[u8], meta: &Reader<'_>, id: u64) -> Result<Vec<u8>, Error> {
     if item_type(meta.find("iinf")?, id)? != *b"av01" {
         return Err(Error::NotAv1);
     }
@@ -120,6 +136,30 @@ fn primary_id(pitm: &[u8]) -> Result<u64, Error> {
         1 => pitm.number(4),
         _ => Err(Error::Malformed("pitm")),
     }
+}
+
+/// The first item that is an auxiliary image of `id`.
+fn auxiliary_id(iref: &[u8], id: u64) -> Result<Option<u64>, Error> {
+    let mut iref = Reader(iref);
+    let id_bytes = match iref.version()? {
+        0 => 2,
+        1 => 4,
+        _ => return Err(Error::Malformed("iref")),
+    };
+    while !iref.0.is_empty() {
+        let (kind, content) = iref.next_box()?;
+        if kind != *b"auxl" {
+            continue;
+        }
+        let mut reference = Reader(content);
+        let from = reference.number(id_bytes)?;
+        for _ in 0..reference.number(2)? {
+            if reference.number(id_bytes)? == id {
+                return Ok(Some(from));
+            }
+        }
+    }
+    Ok(None)
 }
 
 fn item_type(iinf: &[u8], id: u64) -> Result<[u8; 4], Error> {
@@ -238,7 +278,7 @@ pub mod tests {
         iloc
     }
 
-    /// The smallest file [`primary_av1`] reads. It lacks the properties an
+    /// The smallest file [`read`] reads. It lacks the properties an
     /// AVIF file has to have.
     pub fn file(av1: &[u8]) -> Vec<u8> {
         file_with(b"av01", &in_idat(&[(0, av1.len() as u32)]), av1)
@@ -247,8 +287,10 @@ pub mod tests {
     #[test]
     fn joins_the_extents() {
         let data = b"0123456789";
-        let read =
-            |extents: &[(u32, u32)]| primary_av1(&file_with(b"av01", &in_idat(extents), data));
+        let read = |extents: &[(u32, u32)]| {
+            let read = read(&file_with(b"av01", &in_idat(extents), data));
+            read.map(|av1| av1.color)
+        };
         assert_eq!(read(&[(0, 10)]), Ok(data.to_vec()));
         assert_eq!(read(&[(6, 2), (1, 3)]), Ok(b"67123".to_vec()));
         assert_eq!(read(&[(4, 0)]), Ok(b"456789".to_vec()));
@@ -265,24 +307,45 @@ pub mod tests {
             [&start[..], &[0, 0, 0, offset, 0, 0, 0, 4]].concat()
         };
         assert_eq!(
-            primary_av1(&file_with(b"av01", &iloc(4), b"")),
-            Ok(b"ftyp".to_vec())
+            read(&file_with(b"av01", &iloc(4), b"")),
+            Ok(Av1 {
+                color: b"ftyp".to_vec(),
+                alpha: None
+            })
+        );
+    }
+
+    #[test]
+    fn finds_the_auxiliary_image() {
+        let reference = |kind: &[u8; 4], from: u8, to: u8| boxed(kind, &[0, from, 0, 1, 0, to]);
+        let iref = [
+            vec![0; 4],
+            reference(b"cdsc", 2, 7),
+            reference(b"auxl", 3, 8),
+            reference(b"auxl", 4, 7),
+        ]
+        .concat();
+        assert_eq!(auxiliary_id(&iref, 7), Ok(Some(4)));
+        assert_eq!(auxiliary_id(&iref, 9), Ok(None));
+        assert_eq!(
+            auxiliary_id(&iref[..iref.len() - 1], 7),
+            Err(Error::Truncated)
         );
     }
 
     #[test]
     fn refuses_what_it_cannot_read() {
         let grid = file_with(b"grid", &in_idat(&[(0, 1)]), b"x");
-        assert_eq!(primary_av1(&grid), Err(Error::NotAv1));
+        assert_eq!(read(&grid), Err(Error::NotAv1));
         let mut elsewhere = in_idat(&[(0, 1)]);
         elsewhere[13] = 1;
         let elsewhere = file_with(b"av01", &elsewhere, b"x");
-        assert_eq!(primary_av1(&elsewhere), Err(Error::NotInFile));
-        assert_eq!(primary_av1(b""), Err(Error::Missing("meta")));
+        assert_eq!(read(&elsewhere), Err(Error::NotInFile));
+        assert_eq!(read(b""), Err(Error::Missing("meta")));
 
         let whole = file(b"0123456789");
         for length in 0..whole.len() {
-            assert!(primary_av1(&whole[..length]).is_err(), "{length} bytes");
+            assert!(read(&whole[..length]).is_err(), "{length} bytes");
         }
     }
 }

@@ -14,11 +14,17 @@ avif-bench compare encode|decode [options] <images or directories>
 
   --runs N     processes per image and implementation; the median counts
                (default 5)
-  --threads N  threads the codec may use, 1 to 256 (default 1)
-  --speed S    encoder speed, 0 (slowest) to 10 (default 6)
-  --quality Q  encoder quality, 1 to 100 (default 80)
   --json PATH  also write the figures of every run to PATH, which has to be
                outside this repository
+
+encode; decoding takes one thread:
+
+  --threads N  threads each encoder may use, 1 to 256 (default 1)
+  --speed S    encoder speed, 1 (slowest) to 10 (default 6)
+  --quality Q  encoder quality, 1 to 100 (default 80)
+  --save DIR   also write each AVIF file of this repository's encoder to DIR,
+               which has to exist and be outside this repository; a file that
+               exists is an error
 
 compare encode, whose reference is libaom:
 
@@ -27,6 +33,9 @@ compare encode, whose reference is libaom:
                     what --quality is when moved to that scale
   --match-quality   for each image, use the level whose SSIMULACRA 2 score is
                     closest to that of this repository's encoder
+  --tiles CxR       libaom's columns and rows of tiles, powers of two up to 64;
+                    by default, for each image, those of this repository's
+                    encoder
   --ssimulacra2 PATH
                     the program that scores (default: ssimulacra2 in PATH)";
 
@@ -36,9 +45,13 @@ pub struct Options {
     pub runs: usize,
     pub settings: Settings,
     pub match_quality: bool,
+    /// Give libaom the tiles this repository's encoder chose.
+    pub match_tiles: bool,
     /// The program that scores what the encoders wrote.
     pub ssimulacra2: PathBuf,
     pub json: Option<PathBuf>,
+    /// The directory the encoded files go to.
+    pub save: Option<PathBuf>,
     pub paths: Vec<PathBuf>,
 }
 
@@ -56,8 +69,10 @@ impl Options {
             runs: 5,
             settings: Settings::default(),
             match_quality: false,
+            match_tiles: compare && operation == Operation::Encode,
             ssimulacra2: score::PROGRAM.into(),
             json: None,
+            save: None,
             paths: Vec::new(),
         };
         let encode = operation == Operation::Encode;
@@ -73,18 +88,29 @@ impl Options {
             // The bounds make the narrowing conversions exact.
             match arg.as_str() {
                 "--runs" => options.runs = number(1, 10_000)?,
-                "--threads" => options.settings.threads = number(1, 256)? as u16,
-                "--speed" if encode => options.settings.speed = number(0, 10)? as u8,
+                "--threads" if encode => options.settings.threads = number(1, 256)? as u16,
+                "--speed" if encode => options.settings.speed = number(1, 10)? as u8,
                 "--quality" if encode => options.settings.quality = number(1, 100)? as u8,
                 "--cpu-used" if compare_encode => options.settings.cpu_used = number(0, 9)? as u8,
                 "--cq-level" if compare_encode => cq_level = Some(number(0, 63)? as u8),
                 "--match-quality" if compare_encode => options.match_quality = true,
+                "--tiles" if compare_encode => {
+                    options.settings.tiles_log2 = args
+                        .next()
+                        .and_then(|value| tiles_log2(&value))
+                        .ok_or("--tiles takes two powers of two up to 64, such as 4x2")?;
+                    options.match_tiles = false;
+                }
                 "--ssimulacra2" if compare_encode => {
                     options.ssimulacra2 = args.next().ok_or("--ssimulacra2 takes a path")?.into();
                 }
                 "--json" => {
                     let path = args.next().ok_or("--json takes a path")?;
                     options.json = Some(path.into());
+                }
+                "--save" if encode => {
+                    let path = args.next().ok_or("--save takes a directory")?;
+                    options.save = Some(path.into());
                 }
                 _ if arg.starts_with('-') => return Err(format!("unknown option {arg}")),
                 _ => options.paths.push(arg.into()),
@@ -100,6 +126,15 @@ impl Options {
             cq_level.unwrap_or_else(|| codec::cq_level(options.settings.quality));
         Ok(options)
     }
+}
+
+fn tiles_log2(value: &str) -> Option<[u8; 2]> {
+    let log2 = |count: &str| {
+        let count: u8 = count.parse().ok()?;
+        (count.is_power_of_two() && count <= 64).then(|| count.trailing_zeros() as u8)
+    };
+    let (columns, rows) = value.split_once('x')?;
+    Some([log2(columns)?, log2(rows)?])
 }
 
 #[cfg(test)]
@@ -123,5 +158,24 @@ mod tests {
         assert!(level("compare encode --cq-level 7 --match-quality a.png").is_err());
         assert!(level("encode --cq-level 7 a.png").is_err());
         assert!(level("compare decode --match-quality a.avif").is_err());
+    }
+
+    #[test]
+    fn sets_the_tiles_of_libaom() {
+        let tiles = |line| {
+            let options = parse(line);
+            options.map(|options| (options.match_tiles, options.settings.tiles_log2))
+        };
+        assert_eq!(tiles("compare encode a.png"), Ok((true, [0, 0])));
+        assert_eq!(tiles("encode a.png"), Ok((false, [0, 0])));
+        assert_eq!(
+            tiles("compare encode --tiles 64x2 a.png"),
+            Ok((false, [6, 1]))
+        );
+        for wrong in ["3x1", "0x1", "128x1", "4", "1x", "1x1x1"] {
+            let line = format!("compare encode --tiles {wrong} a.png");
+            assert!(parse(&line).is_err());
+        }
+        assert!(tiles("encode --tiles 1x1 a.png").is_err());
     }
 }

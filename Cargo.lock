@@ -276,10 +276,10 @@ version = "0.0.0"
 dependencies = [
  "aom-oracle",
  "dav1d-oracle",
+ "dav1fe",
  "libc",
  "png",
- "rav1d",
- "rav1e",
+ "rayon",
  "serde",
  "serde_json",
  "zune-jpeg",

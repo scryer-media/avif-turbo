@@ -6,11 +6,14 @@
 
 mod aom;
 mod avif;
+mod bt601;
 mod color;
-mod dav1fe;
 
-use std::fmt;
+use std::{borrow::Cow, fmt};
 
+use dav1d_oracle::Tiles;
+
+use dav1fe::{AlphaOutput, DecodeError, EncodeError, EncodeOptions};
 use serde::{Deserialize, Serialize};
 
 use crate::source::Input;
@@ -66,7 +69,8 @@ impl Implementation {
     }
 }
 
-/// How to encode and decode.
+/// How to encode. Decoding has no settings: `dav1fe` decodes on one thread, and
+/// so does its reference here.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Settings {
     pub threads: u16,
@@ -76,6 +80,9 @@ pub struct Settings {
     /// Speed and quality of libaom.
     pub cpu_used: u8,
     pub cq_level: u8,
+    /// Columns and rows of libaom's tiles, as powers of two. This repository's
+    /// encoder chooses its own.
+    pub tiles_log2: [u8; 2],
 }
 
 impl Default for Settings {
@@ -86,6 +93,7 @@ impl Default for Settings {
             quality: 80,
             cpu_used: 6,
             cq_level: cq_level(80),
+            tiles_log2: [0; 2],
         }
     }
 }
@@ -97,15 +105,58 @@ pub fn cq_level(quality: u8) -> u8 {
 }
 
 /// The AV1 data of an encoded image.
-pub struct Encoded {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Av1 {
     pub color: Vec<u8>,
     pub alpha: Option<Vec<u8>>,
 }
 
-impl Encoded {
+impl Av1 {
     pub fn len(&self) -> usize {
         self.color.len() + self.alpha.as_ref().map_or(0, Vec::len)
     }
+}
+
+/// What an encoder wrote.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Encoded {
+    /// A whole AVIF file.
+    File(Vec<u8>),
+    /// AV1 data without a container.
+    Av1(Av1),
+}
+
+/// The bytes of an [`Encoded`].
+#[derive(Clone, Copy, Debug)]
+pub struct Lengths {
+    /// The AV1 data alone, which every encoder has.
+    pub av1: usize,
+    pub file: Option<usize>,
+}
+
+impl Encoded {
+    fn av1(&self) -> Result<Cow<'_, Av1>, Error> {
+        match self {
+            Encoded::File(file) => avif::read(file).map(Cow::Owned).map_err(Error::Container),
+            Encoded::Av1(av1) => Ok(Cow::Borrowed(av1)),
+        }
+    }
+
+    pub fn lengths(&self) -> Result<Lengths, Error> {
+        Ok(Lengths {
+            av1: self.av1()?.len(),
+            file: match self {
+                Encoded::File(file) => Some(file.len()),
+                Encoded::Av1(_) => None,
+            },
+        })
+    }
+}
+
+/// An encoded image after decoding.
+pub struct Rendered {
+    pub image: Input,
+    pub tiles: Tiles,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -114,18 +165,23 @@ pub enum Error {
     NotImplemented(Implementation, Operation),
     /// The container cannot be read.
     Container(avif::Error),
-    /// This repository's codec refused the input.
-    Dav1fe(dav1fe::Error),
+    /// This repository's encoder refused the input.
+    Encode(EncodeError),
+    /// This repository's decoder refused the input.
+    Decode(DecodeError),
+    /// The threads to encode with could not be started.
+    Threads,
     /// dav1d refused the input.
     Dav1d(dav1d_oracle::Error),
     /// libaom refused the input.
     Libaom(aom_oracle::Error),
-    /// What an encoder wrote does not have the size or format it was given.
-    NotAsEncoded,
-    /// The two decoders disagree on the size, layout or bit depth.
-    DifferentFormat,
-    /// The two decoders disagree on a sample of this row.
-    DifferentSamples { plane: usize, row: usize },
+    /// The picture is not in the format this repository's encoder writes, the
+    /// only one the reference turns into RGBA.
+    NotConverted,
+    /// The two decoders disagree on the size.
+    DifferentSize,
+    /// The two decoders disagree on a pixel of this row.
+    DifferentPixels { row: usize },
 }
 
 impl fmt::Display for Error {
@@ -135,19 +191,18 @@ impl fmt::Display for Error {
                 write!(f, "{} does not {}", implementation.name(), operation.name())
             }
             Error::Container(error) => write!(f, "cannot read the AVIF file: {error}"),
-            Error::Dav1fe(error) => write!(f, "dav1fe: {error}"),
+            Error::Encode(error) => write!(f, "dav1fe: {error}"),
+            Error::Decode(error) => write!(f, "dav1fe: {error}"),
+            Error::Threads => f.write_str("cannot start the threads"),
             Error::Dav1d(error) => write!(f, "dav1d: {error}"),
             Error::Libaom(error) => write!(f, "libaom: {error}"),
-            Error::NotAsEncoded => {
-                f.write_str("the encoded image has another size or format than the source")
-            }
-            Error::DifferentFormat => {
-                f.write_str("dav1fe and dav1d decode different sizes or formats")
-            }
-            Error::DifferentSamples { plane, row } => write!(
-                f,
-                "dav1fe and dav1d decode different samples in plane {plane}, row {row}"
+            Error::NotConverted => f.write_str(
+                "the picture is not 4:4:4 full-range BT.601, all the reference converts",
             ),
+            Error::DifferentSize => f.write_str("dav1fe and dav1d decode different sizes"),
+            Error::DifferentPixels { row } => {
+                write!(f, "dav1fe and dav1d decode different pixels in row {row}")
+            }
         }
     }
 }
@@ -162,24 +217,14 @@ pub enum Done {
         height: u32,
         encoded: Encoded,
     },
-    Decoded(dav1fe::Picture),
-    DecodedByDav1d(dav1d_oracle::Picture),
+    Decoded(Input),
 }
 
 impl Done {
     pub fn size(&self) -> (u32, u32) {
         match self {
             Done::Encoded { width, height, .. } => (*width, *height),
-            Done::Decoded(picture) => (picture.width(), picture.height()),
-            // An AV1 frame has at most 65,536 pixels on a side.
-            Done::DecodedByDav1d(picture) => (picture.width() as u32, picture.height() as u32),
-        }
-    }
-
-    pub fn encoded_bytes(&self) -> Option<u64> {
-        match self {
-            Done::Encoded { encoded, .. } => Some(encoded.len() as u64),
-            Done::Decoded(_) | Done::DecodedByDav1d(_) => None,
+            Done::Decoded(image) => (image.width, image.height),
         }
     }
 
@@ -187,7 +232,7 @@ impl Done {
     pub fn into_encoded(self) -> Option<Encoded> {
         match self {
             Done::Encoded { encoded, .. } => Some(encoded),
-            Done::Decoded(_) | Done::DecodedByDav1d(_) => None,
+            Done::Decoded(_) => None,
         }
     }
 }
@@ -207,20 +252,17 @@ pub fn run(
     };
     match (implementation, operation) {
         (Implementation::Dav1fe, Operation::Encode) => {
-            dav1fe::encode(input.bytes, width, height, settings)
-                .map(done)
-                .map_err(Error::Dav1fe)
+            encode(input, settings).map(Encoded::File).map(done)
         }
         (Implementation::Libaom, Operation::Encode) => {
             aom::encode(input.bytes, width, height, settings)
+                .map(Encoded::Av1)
                 .map(done)
                 .map_err(Error::Libaom)
         }
-        (Implementation::Dav1fe, Operation::Decode) => {
-            decode(&input.bytes, settings.threads).map(Done::Decoded)
-        }
+        (Implementation::Dav1fe, Operation::Decode) => decode(&input.bytes).map(Done::Decoded),
         (Implementation::Dav1d, Operation::Decode) => {
-            decode_with_dav1d(&input.bytes, settings.threads).map(Done::DecodedByDav1d)
+            decode_with_dav1d(&input.bytes).map(Done::Decoded)
         }
         (Implementation::Dav1d, Operation::Encode)
         | (Implementation::Libaom, Operation::Decode) => {
@@ -229,54 +271,70 @@ pub fn run(
     }
 }
 
+/// The crate encodes on the pool it is called from.
+fn encode(input: Input, settings: &Settings) -> Result<Vec<u8>, Error> {
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(settings.threads.into())
+        .build()
+        .map_err(|_| Error::Threads)?;
+    let options = EncodeOptions::new(settings.speed, settings.quality);
+    // The pixels are given away, so that the crate can free them early.
+    pool.install(|| dav1fe::encode_rgba8(input.bytes, input.width, input.height, &options))
+        .map_err(Error::Encode)
+}
+
+fn decode(file: &[u8]) -> Result<Input, Error> {
+    let picture = dav1fe::decode(file, dav1fe::MAX_PIXELS).map_err(Error::Decode)?;
+    let mut bytes = vec![0; picture.rgba_len()];
+    picture
+        .write_rgba(&mut bytes, AlphaOutput::Straight)
+        .map_err(Error::Decode)?;
+    Ok(Input {
+        width: picture.width(),
+        height: picture.height(),
+        bytes,
+    })
+}
+
+fn decode_with_dav1d(file: &[u8]) -> Result<Input, Error> {
+    let av1 = avif::read(file).map_err(Error::Container)?;
+    render_av1(&av1).map(|rendered| rendered.image)
+}
+
 /// Decodes what an encoder wrote to RGBA, always with dav1d.
-pub fn decode_encoded(encoded: &Encoded) -> Result<Input, Error> {
-    color::decode(encoded)
+pub fn render(encoded: &Encoded) -> Result<Rendered, Error> {
+    render_av1(encoded.av1()?.as_ref())
 }
 
-fn decode(file: &[u8], threads: u16) -> Result<dav1fe::Picture, Error> {
-    let obus = avif::primary_av1(file).map_err(Error::Container)?;
-    dav1fe::decode(obus, threads).map_err(Error::Dav1fe)
+fn render_av1(av1: &Av1) -> Result<Rendered, Error> {
+    let (picture, bytes) = color::decode(av1)?;
+    Ok(Rendered {
+        image: Input {
+            // An AV1 frame has at most 65,536 pixels on a side.
+            width: picture.width() as u32,
+            height: picture.height() as u32,
+            bytes,
+        },
+        tiles: picture.tiles(),
+    })
 }
 
-fn decode_with_dav1d(file: &[u8], threads: u16) -> Result<dav1d_oracle::Picture, Error> {
-    let obus = avif::primary_av1(file).map_err(Error::Container)?;
-    let options = dav1d_oracle::Options {
-        threads,
-        ..dav1d_oracle::Options::default()
-    };
-    dav1d_oracle::decode(&obus, &options).map_err(Error::Dav1d)
-}
-
-/// Decodes a file with both decoders and compares every sample.
+/// Decodes a file with both decoders and compares every pixel.
 pub fn verify(file: &[u8]) -> Result<(), Error> {
-    let expected = decode_with_dav1d(file, 1)?;
-    let picture = decode(file, 1)?;
-    let format = (
-        picture.width() as usize,
-        picture.height() as usize,
-        picture.layout(),
-        picture.bit_depth(),
-    );
-    let expected_format = (
-        expected.width(),
-        expected.height(),
-        expected.layout(),
-        expected.bit_depth(),
-    );
-    if format != expected_format {
-        return Err(Error::DifferentFormat);
+    let expected = decode_with_dav1d(file)?;
+    let image = decode(file)?;
+    if (image.width, image.height) != (expected.width, expected.height) {
+        return Err(Error::DifferentSize);
     }
-    for index in 0..expected.layout().planes() {
-        let plane = expected.plane(index).ok_or(Error::DifferentFormat)?;
-        for row in 0..plane.height() {
-            let expected = plane.row(row).ok_or(Error::DifferentFormat)?;
-            if picture.row(index, row, expected.len()) != Some(expected) {
-                return Err(Error::DifferentSamples { plane: index, row });
-            }
-        }
+    if image.bytes == expected.bytes {
+        return Ok(());
     }
-    Ok(())
+    let row_bytes = image.width as usize * 4;
+    let rows = image.bytes.chunks(row_bytes);
+    let row = rows
+        .zip(expected.bytes.chunks(row_bytes))
+        .position(|(row, expected)| row != expected);
+    Err(row.map_or(Error::DifferentSize, |row| Error::DifferentPixels { row }))
 }
 
 #[cfg(test)]
@@ -318,38 +376,44 @@ mod tests {
     }
 
     #[test]
-    fn decodes_the_samples_dav1d_decodes() {
-        let encoded = encode(false);
-        assert!(encoded.alpha.is_none());
-        let file = avif::tests::file(&encoded.color);
-        assert_eq!(verify(&file), Ok(()));
-        for implementation in [Implementation::Dav1fe, Implementation::Dav1d] {
-            let input = Input {
-                width: 0,
-                height: 0,
-                bytes: file.clone(),
+    fn decodes_the_pixels_dav1d_decodes() {
+        for alpha in [false, true] {
+            let encoded = encode(alpha);
+            let Encoded::File(file) = &encoded else {
+                panic!("the encoder writes a file");
             };
-            let done = run(
-                implementation,
-                Operation::Decode,
-                input,
-                &Settings::default(),
-            );
-            let done = done.expect("the file decodes");
-            assert_eq!(done.size(), (WIDTH, HEIGHT));
-            assert_eq!(done.encoded_bytes(), None);
+            assert_eq!(verify(file), Ok(()));
+            for implementation in [Implementation::Dav1fe, Implementation::Dav1d] {
+                let input = Input {
+                    width: 0,
+                    height: 0,
+                    bytes: file.clone(),
+                };
+                let done = run(
+                    implementation,
+                    Operation::Decode,
+                    input,
+                    &Settings::default(),
+                );
+                let done = done.expect("the file decodes");
+                assert_eq!(done.size(), (WIDTH, HEIGHT));
+                assert!(done.into_encoded().is_none());
+            }
         }
     }
 
     #[test]
-    fn encodes_alpha_as_a_second_picture() {
-        let encoded = encode(true);
-        let alpha = encoded.alpha.as_deref().expect("the picture has alpha");
-        assert_eq!(encoded.len(), encoded.color.len() + alpha.len());
-        let picture = dav1d_oracle::decode(alpha, &dav1d_oracle::Options::default());
-        let picture = picture.expect("the alpha decodes");
-        assert_eq!(picture.layout(), dav1d_oracle::Layout::I400);
-        assert_eq!(verify(&avif::tests::file(alpha)), Ok(()));
+    fn tells_the_av1_data_from_the_file() {
+        for alpha in [false, true] {
+            let encoded = encode(alpha);
+            let av1 = encoded.av1().expect("the file is read").into_owned();
+            assert_eq!(av1.alpha.is_some(), alpha);
+            let lengths = encoded.lengths().expect("the file is read");
+            assert_eq!(lengths.av1, av1.len());
+            assert!(lengths.file.is_some_and(|file| file > lengths.av1));
+            let lengths = Encoded::Av1(av1.clone()).lengths().expect("it is AV1 data");
+            assert_eq!((lengths.av1, lengths.file), (av1.len(), None));
+        }
     }
 
     #[test]
@@ -371,8 +435,9 @@ mod tests {
                 }
                 let encoded = done.expect("the picture encodes").into_encoded();
                 let encoded = encoded.expect("an encoder wrote it");
-                assert_eq!(encoded.alpha.is_some(), alpha);
-                let decoded = decode_encoded(&encoded).expect("dav1d decodes it");
+                let av1 = encoded.av1().expect("it holds AV1 data");
+                assert_eq!(av1.alpha.is_some(), alpha);
+                let decoded = render(&encoded).expect("dav1d decodes it").image;
                 assert_eq!((decoded.width, decoded.height), (WIDTH, HEIGHT));
                 let source = input(alpha).bytes;
                 assert_eq!(decoded.bytes.len(), source.len());
@@ -407,6 +472,6 @@ mod tests {
             verify(&file),
             Err(Error::Dav1d(dav1d_oracle::Error::Invalid))
         );
-        assert!(decode(&file, 1).is_err());
+        assert!(decode(&file).is_err());
     }
 }
