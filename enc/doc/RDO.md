@@ -15,7 +15,7 @@ The bitstream is composed of a hierarchy of units, and rav1e's RDO loops are str
 
 The next split is into superblocks, which are currently always 64x64 pixels in the luma plane. rav1e processes superblocks serially, one at a time. Although choices made in a superblock affect later superblocks, rav1e will never revisit a superblock once it has determined the best way to code it - it writes it and continues on.
 
-The next split is into partitions. Partitions are actually a tree structure, so the search here is recursive - rav1e has to compare treating the current level as a leaf node versus recursing further, all the way down the tree. To keep the number of permutations manageable, rav1e (in all speed levels but 0 and 1) traverses the tree in a top-down approach, and will stop splitting if the RDO score does not improve from the previous split. This can still potentially mean a large number of total combinations, though, so higher speed levels have a limited range of levels to search.
+The next split is into partitions. Partitions are actually a tree structure, so the search here is recursive - rav1e has to compare treating the current level as a leaf node versus recursing further, all the way down the tree. A block is weighed whole first, and the search of its parts ends as soon as they cost more than it does. This can still potentially mean a large number of total combinations, though, so higher speed levels have a limited range of levels to search.
 
 Every partition is coded in intra mode. The search for the best intra mode is described below.
 

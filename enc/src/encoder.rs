@@ -31,7 +31,6 @@ use crate::header::*;
 use crate::kept::{CodedPlanes, KeptBlock, KeptBlocks, KeptLevels};
 use crate::lrf::*;
 use crate::palette::{self, allow_palette, BlockDims, PaletteInfo};
-use crate::partition::PartitionType::*;
 use crate::partition::*;
 use crate::predict::{
   luma_ac, AngleDelta, IntraEdgeFilterParameters, IntraParam, PredictionMode,
@@ -2072,215 +2071,6 @@ fn encode_partition_bottomup<T: Pixel, W: Writer>(
   rdo_output
 }
 
-/// `block_output` is what a search one level up decided for this block, and
-/// `current` whether everything coded since is what that search coded, so
-/// that the neighbours are still the ones it saw.
-///
-/// Returns whether the block was coded exactly as that search coded it.
-fn encode_partition_topdown<T: Pixel, W: Writer>(
-  fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
-  cw: &mut ContextWriter, w_pre_cdef: &mut W, w_post_cdef: &mut W,
-  bsize: BlockSize, tile_bo: TileBlockOffset,
-  block_output: &Option<PartitionGroupParameters>, current: bool,
-) -> bool {
-  if tile_bo.0.x >= ts.mi_width || tile_bo.0.y >= ts.mi_height {
-    return false;
-  }
-  // Without an earlier decision, the one for this block is made below.
-  let current = current || block_output.is_none();
-  let mut as_decided = false;
-  let is_square = bsize.is_sqr();
-  let hbs = bsize.width_mi() / 2;
-  let has_cols = tile_bo.0.x + hbs < ts.mi_width;
-  let has_rows = tile_bo.0.y + hbs < ts.mi_height;
-
-  debug_assert!(fi.partition_range.max <= BlockSize::BLOCK_64X64);
-
-  let must_split =
-    is_square && (bsize > fi.partition_range.max || !has_cols || !has_rows);
-
-  let can_split = (bsize > fi.partition_range.min && is_square) || must_split;
-
-  let mut rdo_output =
-    block_output.clone().unwrap_or_else(|| PartitionGroupParameters {
-      part_type: PartitionType::PARTITION_INVALID,
-      rd_cost: f64::MAX,
-      part_modes: ArrayVec::new(),
-    });
-
-  let partition = if must_split {
-    PartitionType::PARTITION_SPLIT
-  } else if can_split {
-    debug_assert!(bsize.is_sqr());
-
-    // Blocks of sizes within the supported range are subjected to a partitioning decision
-    rdo_output = rdo_partition_decision(
-      fi,
-      ts,
-      cw,
-      w_pre_cdef,
-      w_post_cdef,
-      bsize,
-      tile_bo,
-      &rdo_output,
-      // The whole block first: its cost bounds the search of a split.
-      &[PartitionType::PARTITION_NONE, PartitionType::PARTITION_SPLIT],
-    );
-    rdo_output.part_type
-  } else {
-    // Blocks of sizes below the supported range are encoded directly
-    PartitionType::PARTITION_NONE
-  };
-
-  debug_assert!(partition != PartitionType::PARTITION_INVALID);
-
-  let subsize = bsize.subsize(partition).unwrap();
-
-  if bsize >= BlockSize::BLOCK_8X8 && is_square {
-    let w: &mut W = if cw.bc.cdef_coded { w_post_cdef } else { w_pre_cdef };
-    cw.write_partition(w, tile_bo, partition, bsize);
-  }
-
-  match partition {
-    PartitionType::PARTITION_NONE => {
-      let rdo_decision;
-      let part_decision = if let Some(part_mode) =
-        rdo_output.part_modes.first()
-      {
-        // The optimal prediction mode is known from a previous iteration
-        part_mode
-      } else {
-        // Make a prediction mode decision for blocks encoded with no rdo_partition_decision call (e.g. edges)
-        rdo_decision = rdo_mode_decision(fi, ts, cw, bsize, tile_bo, f64::MAX);
-        &rdo_decision
-      };
-
-      let mode_luma = part_decision.pred_mode_luma;
-      let skip = part_decision.skip;
-      let mut cdef_coded = cw.bc.cdef_coded;
-
-      // Set correct segmentation ID before encoding and before
-      // rdo_tx_size_type().
-      cw.bc.blocks.set_segmentation_idx(tile_bo, bsize, part_decision.sidx);
-      cw.bc.set_palette(tile_bo, bsize, &part_decision.palette);
-
-      // With top-down partition RDO, the neighboring contexts of the current
-      // partition can change after its decision, i.e. neighboring partitions
-      // can split down more. The transform is then decided again.
-      let (tx_size, tx_type) = if current {
-        let decided = (part_decision.tx_size, part_decision.tx_type);
-        // A pruned search knew what the block may cost.
-        debug_assert!(
-          fi.config.speed_settings.transform.prune_tx_search
-            || decided
-              == rdo_tx_size_type(fi, ts, cw, bsize, tile_bo, mode_luma, skip)
-        );
-        decided
-      } else {
-        rdo_tx_size_type(fi, ts, cw, bsize, tile_bo, mode_luma, skip)
-      };
-      // The search codes a block without coefficients as skipped.
-      as_decided = current && part_decision.has_coeff;
-
-      cdef_coded = encode_block_pre_cdef(
-        &fi.sequence,
-        ts,
-        cw,
-        if cdef_coded { w_post_cdef } else { w_pre_cdef },
-        bsize,
-        tile_bo,
-        skip,
-      );
-      let kept = ts.kept.take(tile_bo, bsize);
-      encode_block_post_cdef(
-        fi,
-        ts,
-        cw,
-        if cdef_coded { w_post_cdef } else { w_pre_cdef },
-        part_decision,
-        bsize,
-        tile_bo,
-        skip,
-        tx_size,
-        tx_type,
-        kept.as_deref().filter(|_| current),
-        None,
-      );
-      ts.kept.put(tile_bo, bsize, kept);
-    }
-    PARTITION_SPLIT | PARTITION_HORZ | PARTITION_VERT => {
-      if !rdo_output.part_modes.is_empty() {
-        debug_assert!(can_split && !must_split);
-
-        // The optimal prediction modes for each split block is known from an rdo_partition_decision() call
-        let mut current = true;
-        for mode in rdo_output.part_modes {
-          // Each block is subjected to a new splitting decision
-          current = encode_partition_topdown(
-            fi,
-            ts,
-            cw,
-            w_pre_cdef,
-            w_post_cdef,
-            subsize,
-            mode.bo,
-            &Some(PartitionGroupParameters {
-              rd_cost: mode.rd_cost,
-              part_type: PartitionType::PARTITION_NONE,
-              part_modes: [mode][..].try_into().unwrap(),
-            }),
-            current,
-          );
-        }
-      } else {
-        debug_assert!(must_split);
-        let hbsw = subsize.width_mi(); // Half the block size width in blocks
-        let hbsh = subsize.height_mi(); // Half the block size height in blocks
-        let four_partitions = [
-          tile_bo,
-          TileBlockOffset(BlockOffset {
-            x: tile_bo.0.x + hbsw,
-            y: tile_bo.0.y,
-          }),
-          TileBlockOffset(BlockOffset {
-            x: tile_bo.0.x,
-            y: tile_bo.0.y + hbsh,
-          }),
-          TileBlockOffset(BlockOffset {
-            x: tile_bo.0.x + hbsw,
-            y: tile_bo.0.y + hbsh,
-          }),
-        ];
-        let partitions = get_sub_partitions(&four_partitions, partition);
-
-        partitions.iter().for_each(|&offset| {
-          encode_partition_topdown(
-            fi,
-            ts,
-            cw,
-            w_pre_cdef,
-            w_post_cdef,
-            subsize,
-            offset,
-            &None,
-            true,
-          );
-        });
-      }
-    }
-    _ => unreachable!(),
-  }
-
-  if is_square
-    && bsize >= BlockSize::BLOCK_8X8
-    && (bsize == BlockSize::BLOCK_8X8
-      || partition != PartitionType::PARTITION_SPLIT)
-  {
-    cw.bc.update_partition_context(tile_bo, subsize, bsize);
-  }
-  as_decided
-}
-
 /// The working buffers of a tile that is being coded.
 ///
 /// A thread hands them on to its next tile. Freed and allocated once a tile,
@@ -2898,11 +2688,6 @@ fn encode_tile<'a, T: Pixel, W: Writer + StorageBackend>(
       let tile_bo = tile_sbo.block_offset(0, 0);
       cw.bc.cdef_coded = false;
 
-      let is_straddle_sbx =
-        tile_bo.0.x + BlockSize::BLOCK_64X64.width_mi() > ts.mi_width;
-      let is_straddle_sby =
-        tile_bo.0.y + BlockSize::BLOCK_64X64.height_mi() > ts.mi_height;
-
       // Encode SuperBlock
       if let Some(settings) = fi.config.speed_settings.direct {
         if at_once {
@@ -2912,11 +2697,7 @@ fn encode_tile<'a, T: Pixel, W: Writer + StorageBackend>(
         }
         let mut out = Output { before: w_pre_cdef, after: Some(w_post_cdef) };
         encode_superblock(fi, ts, &mut cw, &mut out, settings, tile_bo);
-      } else if fi.config.speed_settings.partition.encode_bottomup
-        || crate::quick::applies(fi, BlockSize::BLOCK_16X16)
-        || is_straddle_sbx
-        || is_straddle_sby
-      {
+      } else {
         encode_partition_bottomup(
           fi,
           ts,
@@ -2926,18 +2707,6 @@ fn encode_tile<'a, T: Pixel, W: Writer + StorageBackend>(
           BlockSize::BLOCK_64X64,
           tile_bo,
           f64::MAX,
-        );
-      } else {
-        encode_partition_topdown(
-          fi,
-          ts,
-          &mut cw,
-          w_pre_cdef,
-          w_post_cdef,
-          BlockSize::BLOCK_64X64,
-          tile_bo,
-          &None,
-          true,
         );
       }
 

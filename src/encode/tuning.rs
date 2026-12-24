@@ -17,8 +17,7 @@
 // - The transform search is pruned, and the rate of coefficients comes from
 //   cost tables.
 // - Loop restoration stops at speed 3, not 8.
-// - Partitions are searched from the smallest block up to speed 3, and as
-//   halves of a 16x16 at speed 2.
+// - Halves of a 16x16 are searched at speed 2.
 // - Speeds 8 to 10 decide blocks directly, down to 8x8, and run CDEF.
 // - Speeds 4 to 7 screen the modes and blocks up to 32x32 of a picture.
 
@@ -54,7 +53,6 @@ pub(super) fn speed_settings(speed: u8, quantizer: u8) -> (SpeedSettings, usize)
     s.transform.reduced_tx_set = speed >= 8;
     s.transform.tx_domain_rate = false;
     s.direct = super::direct::settings(speed);
-    s.partition.encode_bottomup = speed <= 3;
     if speed == 2 {
         s.partition.non_square_partition_max_threshold = BlockSize::BLOCK_16X16;
     }

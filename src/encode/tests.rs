@@ -657,14 +657,6 @@ fn settings_fields(s: &SpeedSettings) -> Vec<(&'static str, String)> {
         ("sgr_complexity", format!("{:?}", s.sgr_complexity)),
         ("segmentation", format!("{:?}", s.segmentation)),
         (
-            "encode_bottomup",
-            format!("{:?}", s.partition.encode_bottomup),
-        ),
-        (
-            "bound_split_search",
-            format!("{:?}", s.partition.bound_split_search),
-        ),
-        (
             "non_square_partition_max_threshold",
             format!("{:?}", s.partition.non_square_partition_max_threshold),
         ),
@@ -713,7 +705,7 @@ fn settings_fields(s: &SpeedSettings) -> Vec<(&'static str, String)> {
 /// per-speed setting changes the output, so it must change this table too.
 #[test]
 fn speeds_use_these_settings() {
-    let cases: [(u8, u8, usize, [&str; 20]); 4] = [
+    let cases: [(u8, u8, usize, [&str; 18]); 4] = [
         (
             4,
             85,
@@ -725,8 +717,6 @@ fn speeds_use_these_settings() {
                 "false",
                 "Reduced",
                 "Simple",
-                "false",
-                "false",
                 "BLOCK_8X8",
                 "PartitionRange { min: BLOCK_8X8, max: BLOCK_32X32 }",
                 "false",
@@ -752,8 +742,6 @@ fn speeds_use_these_settings() {
                 "false",
                 "Reduced",
                 "Simple",
-                "false",
-                "false",
                 "BLOCK_8X8",
                 "PartitionRange { min: BLOCK_8X8, max: BLOCK_32X32 }",
                 "false",
@@ -779,8 +767,6 @@ fn speeds_use_these_settings() {
                 "false",
                 "Reduced",
                 "Simple",
-                "false",
-                "false",
                 "BLOCK_8X8",
                 "PartitionRange { min: BLOCK_8X8, max: BLOCK_32X32 }",
                 "false",
@@ -806,8 +792,6 @@ fn speeds_use_these_settings() {
                 "false",
                 "Reduced",
                 "Simple",
-                "false",
-                "false",
                 "BLOCK_8X8",
                 "PartitionRange { min: BLOCK_8X8, max: BLOCK_16X16 }",
                 "true",

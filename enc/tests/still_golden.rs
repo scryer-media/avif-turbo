@@ -26,7 +26,6 @@ fn still_settings(speed: u8, quantizer: u8) -> SpeedSettings {
   s.fast_deblock = speed >= 7 && !below_80;
   s.transform.reduced_tx_set = speed == 4 || speed >= 9;
   s.transform.tx_domain_rate = speed >= 10;
-  s.partition.encode_bottomup = speed <= 2;
   s.transform.rdo_tx_decision = speed <= 4 && !below_80;
   s.cdef = above_55 && speed <= 9;
   s.lrf = above_55 && speed <= 8;
@@ -242,7 +241,7 @@ fn eight_bit_444_bytes() {
     ((64, 64), Cs444, 8, 2, 200, 446, 0xaded_027d_9183_576e),
     ((33, 70), Cs444, 8, 4, 60, 2231, 0xa943_4413_236c_4d4c),
     ((97, 56), Cs444, 8, 4, 130, 2672, 0x7663_7b05_2f49_b18b),
-    ((150, 101), Cs444, 8, 4, 200, 1561, 0xf917_eb37_087b_2ce1),
+    ((150, 101), Cs444, 8, 4, 200, 1565, 0x25d4_40bc_f7f4_e2df),
     ((64, 64), Cs444, 8, 6, 60, 3609, 0x84c9_496b_0caa_c568),
     ((33, 70), Cs444, 8, 6, 130, 1313, 0x55ed_aca1_15eb_7115),
     ((97, 56), Cs444, 8, 6, 200, 638, 0x91e4_de3e_c555_6d7c),
@@ -251,7 +250,7 @@ fn eight_bit_444_bytes() {
     ((33, 70), Cs444, 8, 7, 200, 346, 0x29d4_2138_26c4_0c41),
     ((97, 56), Cs444, 8, 8, 60, 4890, 0x74ed_06ec_651e_0882),
     ((150, 101), Cs444, 8, 8, 130, 7467, 0x6e9c_5dc8_5ea4_bb3e),
-    ((64, 64), Cs444, 8, 8, 200, 449, 0xd299_da0d_bd56_ab84),
+    ((64, 64), Cs444, 8, 8, 200, 463, 0x5602_58f3_98b6_21b1),
     ((33, 70), Cs444, 8, 9, 60, 2607, 0x7d44_e659_ace9_645c),
     ((97, 56), Cs444, 8, 9, 130, 3065, 0x8fe6_988f_13ca_52a8),
     ((150, 101), Cs444, 8, 9, 200, 1691, 0x284d_9f34_b4e9_8115),
@@ -270,7 +269,7 @@ fn eight_bit_444_bytes() {
 fn monochrome_bytes() {
   check_table(&[
     ((150, 101), Cs400, 8, 1, 60, 4650, 0x6643_f2c4_10e2_f800),
-    ((64, 64), Cs400, 8, 4, 130, 764, 0xe4f0_6a43_1561_c21c),
+    ((64, 64), Cs400, 8, 4, 130, 761, 0x80c4_5a9c_d4dd_83e9),
     ((33, 70), Cs400, 8, 6, 60, 884, 0x812c_6991_2bc3_b6e2),
     ((97, 56), Cs400, 8, 7, 200, 223, 0x0cbc_f0fa_cb00_9574),
     ((150, 101), Cs400, 8, 10, 60, 5937, 0xab89_618f_8075_869e),
@@ -285,7 +284,7 @@ fn monochrome_bytes() {
 fn subsampled_bytes() {
   check_table(&[
     ((150, 101), Cs420, 8, 1, 60, 7395, 0xe2f1_a691_ed84_19f9),
-    ((64, 64), Cs420, 8, 4, 130, 1479, 0x173f_3726_8fcb_c2a4),
+    ((64, 64), Cs420, 8, 4, 130, 1474, 0x83ea_29a9_285a_5ccb),
     ((33, 70), Cs420, 8, 6, 200, 349, 0xe6ce_bd56_5be5_f9b4),
     ((97, 56), Cs420, 8, 7, 60, 3068, 0xa786_fb5a_b698_4417),
     ((150, 101), Cs420, 8, 10, 130, 5246, 0xb5c2_5734_8d23_6ee3),
@@ -306,8 +305,8 @@ fn high_bit_depth_bytes() {
     ((64, 64), Cs420, 10, 1, 60, 2387, 0x24db_5312_a5de_430e),
     ((33, 70), Cs444, 12, 1, 130, 1262, 0x77f4_cbec_f2a4_3053),
     ((97, 56), Cs444, 10, 4, 130, 2709, 0xd007_0506_98d7_5bc8),
-    ((150, 101), Cs420, 10, 4, 200, 1407, 0x86d1_e8ad_98d6_5dcd),
-    ((64, 64), Cs444, 12, 4, 200, 443, 0xa289_7a9b_1a27_ff41),
+    ((150, 101), Cs420, 10, 4, 200, 1411, 0xb015_d2b5_6f6d_58b5),
+    ((64, 64), Cs444, 12, 4, 200, 439, 0xdbb6_6cb3_a020_01b7),
     ((33, 70), Cs444, 10, 6, 60, 2424, 0x9e1d_18d3_41b9_fa67),
     ((97, 56), Cs420, 10, 6, 60, 3151, 0xe824_ba75_940a_05c0),
     ((150, 101), Cs444, 12, 6, 130, 7486, 0xa628_c0b3_189e_cfbd),
@@ -335,49 +334,48 @@ fn optional_tool_bytes() {
     change(&mut cfg);
     cases.push((name.to_owned(), cfg, expected));
   };
-  case("psnr", &|c| c.tune = Tune::Psnr, (13651, 0xece2_33ac_87fc_8672));
+  case("psnr", &|c| c.tune = Tune::Psnr, (13535, 0x143c_f622_e8dc_ebce));
   case(
     "psnr, pixel domain distortion",
     &|c| {
       c.tune = Tune::Psnr;
       c.speed_settings.transform.tx_domain_distortion = false;
     },
-    (13670, 0x7a9d_f307_124b_c7fe),
+    (13590, 0x00f2_f1a0_a67c_678a),
   );
   case(
     "pixel domain distortion",
     &|c| c.speed_settings.transform.tx_domain_distortion = false,
-    (12936, 0x214c_780c_fe12_6789),
+    (12808, 0xb285_cb0b_4264_1839),
   );
   case(
     "cdef search",
     &|c| c.cdef_search = true,
-    (12842, 0x3b0f_7136_4f44_cae2),
+    (12773, 0xc101_4e60_d86a_f30f),
   );
   case(
     "no segmentation",
     &|c| c.speed_settings.segmentation = SegmentationLevel::Disabled,
-    (12893, 0xf55d_17c1_4937_e292),
+    (12788, 0xb2bc_5a54_8cd0_08f2),
   );
   case(
     "complex segmentation",
     &|c| c.speed_settings.segmentation = SegmentationLevel::Complex,
-    (12641, 0xb0c5_e7ac_a604_1d8b),
+    (12578, 0xd68e_8482_bda6_bc06),
   );
   case(
     "full segmentation",
     &|c| c.speed_settings.segmentation = SegmentationLevel::Full,
-    (12681, 0x5216_7a11_7dbb_135d),
+    (12607, 0xfcf6_1f0f_e693_9075),
   );
   case(
     "restoration on skip",
     &|c| c.speed_settings.lru_on_skip = true,
-    (12839, 0x1c72_b071_87fb_13a1),
+    (12770, 0x24ee_e1d1_020f_8573),
   );
   case(
     "rectangles",
     &|c| {
-      c.speed_settings.partition.encode_bottomup = true;
       c.speed_settings.partition.non_square_partition_max_threshold =
         BlockSize::BLOCK_64X64;
     },
@@ -386,7 +384,7 @@ fn optional_tool_bytes() {
   case(
     "coefficient rate tables",
     &|c| c.speed_settings.transform.coeff_rate_tables = true,
-    (12847, 0x39ac_0af4_d53b_4a36),
+    (12754, 0x9ba9_ed91_abf1_a2cc),
   );
   case(
     "coefficient rate tables, preset 6",
@@ -394,22 +392,20 @@ fn optional_tool_bytes() {
       c.speed_settings = SpeedSettings::from_preset(6);
       c.speed_settings.transform.coeff_rate_tables = true;
     },
-    (13539, 0xd15d_25f0_61d9_4f48),
-  );
-  case(
-    "bounded split search",
-    &|c| c.speed_settings.partition.bound_split_search = true,
-    (12841, 0x5fde_ff86_d02e_484e),
+    (13521, 0x9745_6568_84ba_f3ce),
   );
   case(
     "pruned transform search",
-    &|c| c.speed_settings.transform.prune_tx_search = true,
-    (12837, 0x4240_8e2c_ee82_29b0),
+    &|c| {
+      c.speed_settings.transform.reduced_tx_set = false;
+      c.speed_settings.transform.prune_tx_search = true;
+    },
+    (12657, 0xf4e7_69dc_683d_f1c6),
   );
   case(
     "quantization matrices",
     &|c| c.quant_matrices = true,
-    (10857, 0xcfe7_31da_e213_6afe),
+    (10846, 0x8c7f_542c_284e_4b90),
   );
   case(
     "quantization matrices, 4:2:0 10-bit preset 6",
@@ -419,12 +415,12 @@ fn optional_tool_bytes() {
       c.bit_depth = 10;
       c.quant_matrices = true;
     },
-    (7206, 0x3426_5e12_bd7b_3c78),
+    (7153, 0x81e1_fba1_1bce_f7aa),
   );
   case(
     "shared DC quantizer",
     &|c| c.shared_dc_quantizer = true,
-    (12865, 0x562f_6dcb_cb31_9d8c),
+    (12783, 0x07d7_d250_250c_5c3f),
   );
   let screened = |c: &mut EncoderConfig| {
     c.speed_settings = SpeedSettings::from_preset(6);
@@ -464,8 +460,8 @@ fn optional_tool_bytes() {
     },
     (8043, 0xb2f1_6d1d_75b3_12de),
   );
-  case("palette", &|c| c.palette = true, (12520, 0xee33_9cb7_05d2_f73c));
-  case("quantizer 0", &|c| c.quantizer = 0, (33975, 0x9117_f0fa_0d2f_05c3));
+  case("palette", &|c| c.palette = true, (12457, 0x29f6_f83b_446f_f53e));
+  case("quantizer 0", &|c| c.quantizer = 0, (33108, 0x6147_bb40_4680_fcd4));
   case("quantizer 255", &|c| c.quantizer = 255, (561, 0x96b4_b2a1_6b56_12c4));
   case(
     "preset 0",
@@ -475,7 +471,7 @@ fn optional_tool_bytes() {
   case(
     "preset 6",
     &|c| c.speed_settings = SpeedSettings::from_preset(6),
-    (13795, 0xb8f1_be08_1870_9c62),
+    (13580, 0xf1b9_19f5_c814_a351),
   );
   case(
     "preset 9",
@@ -493,12 +489,12 @@ fn optional_tool_bytes() {
       c.pixel_range = PixelRange::Limited;
       c.color_description = None;
     },
-    (12836, 0x162a_9008_dd0d_fdb7),
+    (12767, 0x7185_a5f7_4f4b_cd79),
   );
   case(
     "wide pixels",
     &|c| c.sample_aspect_ratio = Rational::new(4, 3),
-    (12843, 0x6fdd_9aec_caee_5ccb),
+    (12774, 0xc10f_cb9c_e730_7579),
   );
   case(
     "light levels",
@@ -514,7 +510,7 @@ fn optional_tool_bytes() {
         min_luminance: 6,
       });
     },
-    (12875, 0x79f6_f226_3afd_ae2f),
+    (12806, 0x3551_811f_ba82_3201),
   );
   case(
     "fixed tile grid",
@@ -523,9 +519,9 @@ fn optional_tool_bytes() {
       c.tile_cols = 2;
       c.tile_rows = 2;
     },
-    (13056, 0x2f17_60a1_2fa8_ea54),
+    (12989, 0xac40_a3a0_6b4c_af27),
   );
-  case("level", &|c| c.level_idx = Some(8), (12839, 0x1410_5b04_df28_665e));
+  case("level", &|c| c.level_idx = Some(8), (12770, 0x8bc3_b765_f138_63de));
   check(&cases);
 }
 
@@ -534,11 +530,11 @@ fn optional_tool_bytes() {
 fn palette_bytes() {
   let mut wrong = Vec::new();
   for (size, chroma, depth, speed, tiles, expected) in [
-    ((150, 101), Cs444, 8, 4, 1, (3758, 0x08af_62f2_e1cb_d415)),
+    ((150, 101), Cs444, 8, 4, 1, (3739, 0x3623_6b74_917e_4d9d)),
     ((70, 46), Cs420, 8, 2, 1, (454, 0xebe8_9c1d_2c70_7e20)),
     ((97, 56), Cs422, 10, 6, 1, (1067, 0x0010_6eab_34e3_77ad)),
-    ((150, 101), Cs400, 12, 7, 1, (926, 0x82ba_024e_9f8c_858c)),
-    ((300, 200), Cs444, 10, 4, 4, (14927, 0x5316_9345_64d3_9abf)),
+    ((150, 101), Cs400, 12, 7, 1, (920, 0x78a3_9f29_942a_d4a7)),
+    ((300, 200), Cs444, 10, 4, 4, (14833, 0x1051_a813_9873_beff)),
   ] {
     let mut cfg = config(size.0, size.1, chroma, depth, speed, 100, tiles);
     let marks: Fill = |x, y, plane, _, depth| screen(x, y, plane, depth);
@@ -574,10 +570,10 @@ fn estimated_rates_leave_palettes_out() {
 fn tiled_bytes_do_not_depend_on_threads() {
   let mut cases = Vec::new();
   for (chroma, depth, speed, quantizer, expected) in [
-    (Cs444, 8, 6, 60, (208844, 0x008e_31a0_9236_460c)),
+    (Cs444, 8, 6, 60, (208929, 0xd1d9_c0e6_6848_1438)),
     (Cs444, 8, 1, 130, (107162, 0x2717_7f4a_b1c2_d1c9)),
-    (Cs400, 8, 6, 60, (76795, 0xe686_0268_3039_cae7)),
-    (Cs420, 10, 4, 60, (119058, 0x2da6_3cbf_7b38_1108)),
+    (Cs400, 8, 6, 60, (76801, 0x036b_1384_8081_510e)),
+    (Cs420, 10, 4, 60, (118431, 0xf27a_6fba_b3b6_878a)),
     (Cs420, 8, 10, 130, (78858, 0x6191_faee_8be7_eb81)),
   ] {
     let cfg = config(610, 395, chroma, depth, speed, quantizer, 6);

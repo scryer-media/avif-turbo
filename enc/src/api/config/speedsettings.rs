@@ -94,8 +94,6 @@ impl Default for SpeedSettings {
       sgr_complexity: SGRComplexityLevel::Full,
       segmentation: SegmentationLevel::Complex,
       partition: PartitionSpeedSettings {
-        encode_bottomup: true,
-        bound_split_search: false,
         non_square_partition_max_threshold: BlockSize::BLOCK_64X64,
         partition_range: PartitionRange::new(
           BlockSize::BLOCK_4X4,
@@ -141,10 +139,6 @@ impl SpeedSettings {
     if speed >= 3 {
       settings.partition.partition_range =
         PartitionRange::new(BlockSize::BLOCK_8X8, BlockSize::BLOCK_64X64);
-    }
-
-    if speed >= 4 {
-      settings.partition.encode_bottomup = false;
     }
 
     if speed >= 5 {
@@ -225,18 +219,6 @@ pub struct TransformSpeedSettings {
 #[cfg_attr(test, derive(Default))]
 /// Speed settings related to partition decision
 pub struct PartitionSpeedSettings {
-  /// Enables bottom-up encoding, rather than top-down.
-  ///
-  /// Enabled is slower.
-  pub encode_bottomup: bool,
-
-  /// Enables giving up on a block, or on a way to split it, as soon as it
-  /// costs more than the best way to code the same area found so far. Only
-  /// the top-down search looks at it. No preset turns it on.
-  ///
-  /// Enabled is faster.
-  pub bound_split_search: bool,
-
   /// Allow non-square partition type outside of frame borders
   /// on any blocks at or below this size.
   pub non_square_partition_max_threshold: BlockSize,

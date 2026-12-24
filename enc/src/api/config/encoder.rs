@@ -227,10 +227,6 @@ impl fmt::Display for EncoderConfig {
         self.speed_settings.partition.partition_range.max.to_string(),
       ),
       (
-        "encode_bottomup",
-        self.speed_settings.partition.encode_bottomup.to_string(),
-      ),
-      (
         "non_square_partition_max_threshold",
         self
           .speed_settings
