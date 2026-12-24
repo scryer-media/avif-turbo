@@ -31,6 +31,20 @@ changes that lower its memory use on still pictures), under `enc/`, and
   abort, including when memory for a frame cannot be had. Its layer and
   compliance settings and the 32-bit x86 assembly are removed; it always
   decodes operating point 0.
+- The encoder's loop restoration, quantizer, dequantizer, coefficient
+  context derivation and deblocking filter run through NEON on AArch64, and
+  its CDEF through assembly at high bit depths on x86-64. Self-guided
+  restoration filters each parameter set once. Views into a tile are bounds
+  checked. None of this changes the bytes written.
+- The encoder no longer counts estimated rates about 3% high. This changes
+  the bytes written where rates are estimated in the transform domain, which
+  `encode_rgba8` asks for at speed 10 only.
+- Three encoder tools are new and off unless asked for:
+  `transform.coeff_rate_tables` (coefficient rates from cost tables),
+  `EncoderConfig::quant_matrices` (quantization matrices, with libaom's
+  all-intra level rule) and `EncoderConfig::palette` (palette search).
+- The decoder's AArch64 kernels are those of dav1d 1.5.5, and it skips the
+  loop filter where no edge needs it. The samples it returns are unchanged.
 - The licence is `BSD-2-Clause AND BSD-3-Clause`. The still-picture encoder
   settings come from the ravif crate, whose `LICENSE-BSD-3-Clause` ships
   beside the BSD 2-Clause text.
