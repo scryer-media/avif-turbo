@@ -75,6 +75,7 @@ impl Default for SpeedSettings {
         tx_domain_distortion: true,
         tx_domain_rate: false,
         coeff_rate_tables: false,
+        prune_tx_search: false,
         rdo_tx_decision: true,
       },
       prediction: PredictionSpeedSettings {
@@ -170,6 +171,13 @@ pub struct TransformSpeedSettings {
   ///
   /// Enabled is faster.
   pub coeff_rate_tables: bool,
+
+  /// Enables leaving transform types and sizes that look unlikely out of the
+  /// search that `rdo_tx_decision` turns on, and ending that search for a mode
+  /// that already costs more than another. No preset turns it on.
+  ///
+  /// Enabled is faster.
+  pub prune_tx_search: bool,
 
   /// Enables searching transform size and type with RDO.
   ///

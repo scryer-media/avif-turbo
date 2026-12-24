@@ -39,6 +39,7 @@ use crate::rdo::*;
 use crate::segmentation::*;
 use crate::tiling::*;
 use crate::transform::*;
+use crate::tx_prune::SatdPrune;
 use crate::util::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -567,12 +568,15 @@ fn get_qidx<T: Pixel>(
 }
 
 /// When a block that is only being weighed can be given up: its rate alone
-/// already costs more than the best choice so far.
+/// already costs more than the best choice so far, or its transform type looks
+/// worse than another.
 pub struct TrialLimit {
   /// What `Writer::tell_frac` reaches once the trial cannot win.
   rate: u32,
   /// The trial was given up, and what it returned means nothing.
   pub exceeded: bool,
+  /// Compares transform types, when the search is to be pruned.
+  pub(crate) prune: Option<SatdPrune>,
 }
 
 impl TrialLimit {
@@ -582,7 +586,7 @@ impl TrialLimit {
   }
 
   pub const fn rate(rate: u32) -> Self {
-    TrialLimit { rate, exceeded: false }
+    TrialLimit { rate, exceeded: false, prune: None }
   }
 
   #[inline]
@@ -770,6 +774,11 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
   );
   // SAFETY: forward_transform initialized coeffs
   let coeffs = unsafe { slice_assume_init_mut(coeffs) };
+
+  if limit.prune.as_mut().is_some_and(|prune| prune.add(coeffs)) {
+    limit.exceeded = true;
+    return (true, ScaledDistortion::zero());
+  }
 
   // Only two-dimensional transform types are weighted.
   let matrix = if tx_type < TxType::IDTX {
@@ -1779,9 +1788,11 @@ fn encode_partition_topdown<T: Pixel, W: Writer>(
       // can split down more. The transform is then decided again.
       let (tx_size, tx_type) = if current {
         let decided = (part_decision.tx_size, part_decision.tx_type);
-        debug_assert_eq!(
-          decided,
-          rdo_tx_size_type(fi, ts, cw, bsize, tile_bo, mode_luma, skip)
+        // A pruned search knew what the block may cost.
+        debug_assert!(
+          fi.config.speed_settings.transform.prune_tx_search
+            || decided
+              == rdo_tx_size_type(fi, ts, cw, bsize, tile_bo, mode_luma, skip)
         );
         decided
       } else {

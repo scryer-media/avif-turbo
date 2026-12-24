@@ -397,6 +397,11 @@ fn optional_tool_bytes() {
     (13539, 0xd15d_25f0_61d9_4f48),
   );
   case(
+    "pruned transform search",
+    &|c| c.speed_settings.transform.prune_tx_search = true,
+    (12837, 0x4240_8e2c_ee82_29b0),
+  );
+  case(
     "quantization matrices",
     &|c| c.quant_matrices = true,
     (11353, 0xf286_134b_570e_bb51),

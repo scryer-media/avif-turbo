@@ -40,6 +40,7 @@ use crate::predict::{
 use crate::rdo_tables::*;
 use crate::tiling::*;
 use crate::transform::{TxSet, TxSize, TxType, RAV1E_TX_TYPES};
+use crate::tx_prune::{low_contrast, SatdPrune};
 use crate::util::{init_slice_repeat_mut, Aligned, Pixel};
 use crate::write_tx_blocks;
 use crate::Tune;
@@ -666,7 +667,9 @@ pub fn rdo_tx_size_type<T: Pixel>(
   cw: &mut ContextWriter, bsize: BlockSize, tile_bo: TileBlockOffset,
   luma_mode: PredictionMode, skip: bool,
 ) -> (TxSize, TxType) {
-  let decision = decide_transform(fi, ts, cw, bsize, tile_bo, luma_mode, skip);
+  let decision =
+    decide_transform(fi, ts, cw, bsize, tile_bo, luma_mode, skip, f64::MAX)
+      .expect("some transform costs less than the maximum");
   (decision.tx_size, decision.tx_type)
 }
 
@@ -678,24 +681,31 @@ struct TxDecision {
   cost: Option<PlaneCost>,
 }
 
+/// `bound` is what the whole block costs in the best way found so far. A
+/// pruned search is over when no transform codes the luma for less, and
+/// returns `None`.
+// libaom: av1_pick_uniform_tx_size_type_yrd, ref_best_rd
 fn decide_transform<T: Pixel>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
   cw: &mut ContextWriter, bsize: BlockSize, tile_bo: TileBlockOffset,
-  luma_mode: PredictionMode, skip: bool,
-) -> TxDecision {
+  luma_mode: PredictionMode, skip: bool, bound: f64,
+) -> Option<TxDecision> {
   let mut tx_size = max_txsize_rect_lookup[bsize as usize];
 
   let mut best_tx_type = TxType::DCT_DCT;
   let mut best_tx_size = tx_size;
   let mut best_cost = None;
-  let mut best_rd = f64::MAX;
 
   let do_rdo_tx_size =
     fi.tx_mode_select && fi.config.speed_settings.transform.rdo_tx_decision;
   let rdo_tx_depth = if do_rdo_tx_size { 2 } else { 0 };
   let mut cw_checkpoint: Option<ContextWriterCheckpoint> = None;
 
-  for _ in 0..=rdo_tx_depth {
+  let prune = fi.config.speed_settings.transform.prune_tx_search;
+  let mut best_rd = if prune { bound } else { f64::MAX };
+  let mut searched = false;
+
+  for depth in 0..=rdo_tx_depth {
     let tx_set = get_tx_set(tx_size, fi.use_reduced_tx_set);
 
     let do_rdo_tx_type = tx_set > TxSet::TX_SET_DCTONLY
@@ -710,6 +720,8 @@ fn decide_transform<T: Pixel>(
       if do_rdo_tx_type { RAV1E_TX_TYPES } else { &[TxType::DCT_DCT] };
 
     // Luma plane transform type decision
+    searched = true;
+    let earlier_rd = best_rd;
     let (tx_type, rd_cost, cost) = rdo_tx_type_decision(
       fi,
       ts,
@@ -737,6 +749,16 @@ fn decide_transform<T: Pixel>(
       tx_size.sqr() <= TxSize::TX_32X32 || tx_type == TxType::DCT_DCT
     );
 
+    // libaom: choose_tx_size_type_from_rd
+    if prune && depth == 1 && rd_cost > earlier_rd {
+      let source = ts.input_tile.planes[0]
+        .subregion(Area::BlockStartingAt { bo: tile_bo.0 });
+      let (w, h) = visible_size(fi, ts, bsize, tile_bo);
+      if low_contrast(&source, w, h, fi.sequence.bit_depth) {
+        break;
+      }
+    }
+
     let next_tx_size = sub_tx_size_map[tx_size as usize];
 
     if next_tx_size == tx_size {
@@ -746,7 +768,14 @@ fn decide_transform<T: Pixel>(
     };
   }
 
-  TxDecision { tx_size: best_tx_size, tx_type: best_tx_type, cost: best_cost }
+  if searched && best_cost.is_none() {
+    return None;
+  }
+  Some(TxDecision {
+    tx_size: best_tx_size,
+    tx_type: best_tx_type,
+    cost: best_cost,
+  })
 }
 
 /// What is already known of one block, whichever mode is tried on it next.
@@ -996,8 +1025,18 @@ fn luma_chroma_mode_rdo<T: Pixel>(
     let TxDecision { tx_size, tx_type, .. } = if let Some(d) = known {
       d.2
     } else {
-      let decision =
-        decide_transform(fi, ts, cw, bsize, tile_bo, luma_mode, skip);
+      let Some(decision) = decide_transform(
+        fi,
+        ts,
+        cw,
+        bsize,
+        tile_bo,
+        luma_mode,
+        skip,
+        best.rd_cost,
+      ) else {
+        continue;
+      };
       if palette.size[0] == 0 {
         // What does not fit is only worked out again.
         let _ = memo.transforms.try_push((luma_mode, sidx, decision));
@@ -1627,6 +1666,9 @@ fn rdo_tx_type_decision<T: Pixel>(
   };
   let need_recon_pixel = tx_size.block_size() != bsize;
 
+  let mut prune =
+    fi.config.speed_settings.transform.prune_tx_search.then(SatdPrune::new);
+
   let mut first_iteration = true;
   for &tx_type in tx_types {
     // Skip unsupported transform types
@@ -1640,6 +1682,10 @@ fn rdo_tx_type_decision<T: Pixel>(
     let limit =
       rate_limit(fi, best_rd.min(cur_best_rd), ScaledDistortion::zero());
     let mut limit = TrialLimit::rate(limit.saturating_add(tell));
+    limit.prune = prune.take();
+    if let Some(prune) = &mut limit.prune {
+      prune.next_type();
+    }
     let (has_coeff, tx_dist) = write_luma_tx_blocks(
       fi,
       ts,
@@ -1656,6 +1702,7 @@ fn rdo_tx_type_decision<T: Pixel>(
       need_recon_pixel,
       &mut limit,
     );
+    prune = limit.prune.take();
     if limit.exceeded {
       cw.rollback(cw_checkpoint.as_ref().unwrap());
       if first_iteration {

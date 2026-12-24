@@ -251,6 +251,10 @@ impl fmt::Display for EncoderConfig {
         self.speed_settings.transform.coeff_rate_tables.to_string(),
       ),
       (
+        "prune_tx_search",
+        self.speed_settings.transform.prune_tx_search.to_string(),
+      ),
+      (
         "rdo_tx_decision",
         self.speed_settings.transform.rdo_tx_decision.to_string(),
       ),
