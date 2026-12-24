@@ -1,0 +1,19 @@
+[package]
+name = "aom-oracle"
+description = "libaom's still-picture encoder, built from C, behind a safe call: the encoder dav1fe is measured beside"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.97.1"
+license = "BSD-2-Clause"
+publish = false
+build = "build.rs"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(libaom)"] }
+
+[build-dependencies]
+cc = "1.0.79"
+
+# Reads back what the tests encode.
+[dev-dependencies]
+dav1d-oracle = { path = "../dav1d-oracle" }
