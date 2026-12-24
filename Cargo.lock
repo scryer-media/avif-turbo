@@ -688,6 +688,7 @@ name = "dav1fe"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "dav1d-oracle",
  "rav1d",
  "rav1e",
  "rayon",

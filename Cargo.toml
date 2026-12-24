@@ -31,6 +31,9 @@ rayon = "1.12"
 [dev-dependencies]
 # Fingerprints encoded files in tests; `pure` builds no C.
 blake3 = { version = "1.8", default-features = false, features = ["pure", "std"] }
+# The reference decoder that decoded planes are compared with. It has no
+# version because it is not published.
+dav1d-oracle = { path = "tools/dav1d-oracle" }
 
 # An unoptimized AV1 codec is too slow to test with, and so are the crates
 # its inner loops call into. The workspace's own crates keep the default.
