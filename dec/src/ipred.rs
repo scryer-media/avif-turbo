@@ -63,7 +63,9 @@ impl angular_ipred::Fn {
             .then(|| AsmBorrows::default().write::<BD>(dst, width as usize, height as usize));
         let dst_ptr = dst.as_mut_ptr::<BD>().cast();
         let stride = dst.stride();
-        let topleft = topleft[topleft_off..].as_ptr().cast();
+        // The edge goes both ways from there, so the pointer is one into the whole array.
+        assert!(topleft_off < topleft.len());
+        let topleft = topleft.as_ptr().wrapping_add(topleft_off).cast();
         let bd = bd.into_c();
         let dst = dst.into_ffi_safe();
         // SAFETY: Fallbacks are safe; asm is supposed to do the same, where the fallbacks are:
@@ -148,7 +150,9 @@ impl cfl_pred::Fn {
     ) {
         let dst_ptr = dst.as_mut_ptr::<BD>().cast();
         let stride = dst.stride();
-        let topleft = topleft[topleft_off..].as_ptr().cast();
+        // The edge goes both ways from there, so the pointer is one into the whole array.
+        assert!(topleft_off < topleft.len());
+        let topleft = topleft.as_ptr().wrapping_add(topleft_off).cast();
         let bd = bd.into_c();
         let dst = dst.into_ffi_safe();
         // SAFETY: Fallback `fn cfl_pred` is safe; asm is supposed to do the same.
