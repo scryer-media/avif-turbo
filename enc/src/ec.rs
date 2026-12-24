@@ -130,6 +130,13 @@ pub trait StorageBackend {
       self.store(32768, HALF, 2);
     }
   }
+  /// Store the range codes of a recording
+  fn store_recorded(&mut self, tokens: &[Token]) {
+    for token in tokens {
+      let (fl, fh, nms) = token.parts();
+      self.store(fl, fh, nms);
+    }
+  }
   /// Return bit-length of encoded stream to date
   fn stream_bits(&mut self) -> usize;
   /// Backend implementation of checkpoint to pass through Writer interface
@@ -161,7 +168,7 @@ pub struct WriterCounter {
 /// cumulative frequencies, which is all but their low `EC_PROB_SHIFT` bits,
 /// and its symbol count.
 #[derive(Debug, Clone, Copy)]
-struct Token(u32);
+pub struct Token(u32);
 
 impl Token {
   const FREQ_BITS: u32 = u16::BITS - EC_PROB_SHIFT;
@@ -200,6 +207,23 @@ pub struct WriterEncoder {
   precarry: Vec<u16>,
   /// The low end of the current range.
   low: ec_window,
+}
+
+/// What `store` makes of the range `rng`: the start of the symbol's part of it,
+/// and the width of that part.
+#[inline(always)]
+const fn lr_compute(rng: u16, fl: u16, fh: u16, nms: u16) -> (u32, u16) {
+  let r = rng as u32;
+  debug_assert!(32768 <= r);
+  let mut u = (((r >> 8) * (fl as u32 >> EC_PROB_SHIFT))
+    >> (7 - EC_PROB_SHIFT))
+    + EC_MIN_PROB * nms as u32;
+  if fl >= 32768 {
+    u = r;
+  }
+  let v = (((r >> 8) * (fh as u32 >> EC_PROB_SHIFT)) >> (7 - EC_PROB_SHIFT))
+    + EC_MIN_PROB * (nms - 1) as u32;
+  (r - u, (u - v) as u16)
 }
 
 #[derive(Clone)]
@@ -343,6 +367,24 @@ impl StorageBackend for WriterBase<WriterEncoder> {
     let (l, r) = if bit { (lower, upper) } else { (0, lower) };
     self.narrow(l.into(), r);
   }
+  fn store_recorded(&mut self, tokens: &[Token]) {
+    // `store` for each, with the state in registers between the drains
+    let (mut rng, mut cnt, mut low) = (self.rng, self.cnt, self.s.low);
+    for token in tokens {
+      let (fl, fh, nms) = token.parts();
+      let (l, r) = lr_compute(rng, fl, fh, nms);
+      let d = r.leading_zeros();
+      low = (low + ec_window::from(l)) << d;
+      rng = r << d;
+      cnt += d as i16;
+      if cnt >= DRAIN_AT {
+        (self.cnt, self.s.low) = (cnt, low);
+        self.drain();
+        (cnt, low) = (self.cnt, self.s.low);
+      }
+    }
+    (self.rng, self.cnt, self.s.low) = (rng, cnt, low);
+  }
   #[inline]
   fn stream_bits(&mut self) -> usize {
     self.s.precarry.len() * 8
@@ -378,17 +420,7 @@ impl<S> WriterBase<S> {
 
   /// Compute low and range values from token cdf values and local state
   const fn lr_compute(&self, fl: u16, fh: u16, nms: u16) -> (u32, u16) {
-    let r = self.rng as u32;
-    debug_assert!(32768 <= r);
-    let mut u = (((r >> 8) * (fl as u32 >> EC_PROB_SHIFT))
-      >> (7 - EC_PROB_SHIFT))
-      + EC_MIN_PROB * nms as u32;
-    if fl >= 32768 {
-      u = r;
-    }
-    let v = (((r >> 8) * (fh as u32 >> EC_PROB_SHIFT)) >> (7 - EC_PROB_SHIFT))
-      + EC_MIN_PROB * (nms - 1) as u32;
-    (r - u, (u - v) as u16)
+    lr_compute(self.rng, fl, fh, nms)
   }
 
   /// Given the current total integer number of bits used and the current value of
@@ -471,10 +503,7 @@ impl WriterBase<WriterRecorder> {
 
   /// Replay without consuming the tokens, e.g. to count a deferred tile.
   pub(crate) fn replay_to<S: StorageBackend>(&self, dest: &mut S) {
-    for token in &self.s.storage {
-      let (fl, fh, nms) = token.parts();
-      dest.store(fl, fh, nms);
-    }
+    dest.store_recorded(&self.s.storage);
   }
 }
 
