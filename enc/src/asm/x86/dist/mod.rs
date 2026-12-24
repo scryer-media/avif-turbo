@@ -18,6 +18,7 @@ use satd_sse4::{satd_hbd_sse4, satd_sse4};
 
 mod cdef_dist;
 mod satd_sse4;
+mod sides;
 mod sse;
 
 type SatdFn = unsafe extern fn(
@@ -123,6 +124,41 @@ pub(crate) const fn to_index(bsize: BlockSize) -> usize {
 /// - If in `check_asm` mode, panics on mismatch between native and ASM results.
 #[inline(always)]
 #[allow(clippy::let_and_return)]
+/// What `get_satd` makes of `source` against the DC, V and H predictions from
+/// its sides, for a block of 8x8 or more: `dc` is the sample of the first, and
+/// `left` ends at the sample beside the first row. `None` where there is no
+/// kernel for it.
+pub fn satd_of_sides<T: Pixel>(
+  source: &PlaneRegion<'_, T>, above: &[T], left: &[T],
+  dc: impl FnOnce() -> T, w: usize, h: usize, cpu: CpuFeatureLevel,
+) -> Option<[u32; 3]> {
+  if cpu < CpuFeatureLevel::AVX2
+    || T::type_enum() != PixelType::U8
+    || !w.is_multiple_of(8)
+    || !h.is_multiple_of(8)
+  {
+    return None;
+  }
+  assert!(w <= 128 && h <= 128);
+  assert!(source.rect().width >= w && source.rect().height >= h);
+  assert!(above.len() >= w && left.len() >= h);
+  // SAFETY: The CPU has the instructions and samples are bytes. The source has
+  // `h` rows of `w` samples, and the sides have as many samples as that.
+  let sums = unsafe {
+    sides::satd_of_sides(
+      source.data_ptr().cast(),
+      source.plane_cfg.stride as isize,
+      above.as_ptr().cast(),
+      left.as_ptr().add(left.len()).cast(),
+      u8::cast_from(dc()),
+      w,
+      h,
+    )
+  };
+  // As in `get_satd`
+  Some(sums.map(|sum| (sum + 4) >> 3))
+}
+
 pub fn get_satd<T: Pixel>(
   src: &PlaneRegion<'_, T>, dst: &PlaneRegion<'_, T>, w: usize, h: usize,
   bit_depth: usize, cpu: CpuFeatureLevel,

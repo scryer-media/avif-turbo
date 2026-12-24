@@ -210,6 +210,15 @@ pub(crate) mod rust {
     ((sum + (1 << ln >> 1)) >> ln) as u32
   }
 
+  /// There is no short way to the three.
+  #[allow(unused)]
+  pub fn satd_of_sides<T: Pixel>(
+    _source: &PlaneRegion<'_, T>, _above: &[T], _left: &[T],
+    _dc: impl FnOnce() -> T, _w: usize, _h: usize, _cpu: CpuFeatureLevel,
+  ) -> Option<[u32; 3]> {
+    None
+  }
+
   /// Number of bits rounded off before summing in `get_weighted_sse`
   pub const GET_WEIGHTED_SSE_SHIFT: u8 = 8;
 
@@ -498,6 +507,67 @@ pub mod test {
           CpuFeatureLevel::default()
         )
       );
+    }
+  }
+
+  /// The kernel for the three predictions gives the difference to each.
+  #[test]
+  fn sides_give_the_satd_of_their_predictions() {
+    let cpu = CpuFeatureLevel::default();
+    let (source, _) = setup_planes::<u8>();
+    let mut extreme = source.clone();
+    for (y, row) in extreme.as_region_mut().rows_iter_mut().enumerate() {
+      for (x, s) in row.iter_mut().enumerate() {
+        *s = if x * 5 / 8 + y * 3 / 8 & 1 == 0 { 0 } else { 255 };
+      }
+    }
+    let mut x = 1_u32;
+    for (round, source) in [&source, &extreme, &source].iter().enumerate() {
+      for w in [8, 16, 32, 64] {
+        for h in [8, 16, 32, 64] {
+          let mut side = |len| -> Vec<u8> {
+            (0..len)
+              .map(|_| {
+                x = x.wrapping_mul(0x9e37_79b9).rotate_left(11) ^ 0x5bd1;
+                if round == 1 {
+                  (x as i32 >> 31) as u8
+                } else {
+                  x as u8
+                }
+              })
+              .collect()
+          };
+          let (above, left) = (side(w + 3), side(h + 5));
+          let dc = [77, 255, 0][round];
+          let area = Area::StartingAt { x: 8, y: 16 };
+          let source = source.region(area);
+          let Some(sums) =
+            satd_of_sides(&source, &above, &left, || dc, w, h, cpu)
+          else {
+            continue;
+          };
+          let sample = |mode, x: usize, y: usize| match mode {
+            0 => dc,
+            1 => above[x],
+            _ => left[left.len() - 1 - y],
+          };
+          for (mode, sum) in sums.into_iter().enumerate() {
+            let mut predicted = Plane::<u8>::new(w, h, 0, 0, 0, 0);
+            let mut region = predicted.as_region_mut();
+            for (y, row) in region.rows_iter_mut().enumerate() {
+              for (x, s) in row.iter_mut().take(w).enumerate() {
+                *s = sample(mode, x, y);
+              }
+            }
+            let predicted = predicted.as_region();
+            assert_eq!(
+              sum,
+              rust::get_satd(&source, &predicted, w, h, 8, cpu),
+              "{w}x{h}, mode {mode}, round {round}"
+            );
+          }
+        }
+      }
     }
   }
 

@@ -18,6 +18,7 @@
 use crate::api::DirectSettings;
 use crate::context::*;
 use crate::cpu_features::CpuFeatureLevel;
+use crate::dist::satd_of_sides;
 use crate::ec::*;
 use crate::encoder::*;
 use crate::frame::*;
@@ -112,6 +113,31 @@ impl<'a, T: Pixel> Trials<'a, T> {
       bit_depth: fi.sequence.bit_depth,
       cpu: fi.cpu_feature_level,
     }
+  }
+
+  /// The transformed differences that the DC, V and H predictions leave, where
+  /// they are to be had for less than one by one.
+  fn sides(&mut self, edge: &IntraEdge<'_, T>) -> Option<[u32; 3]> {
+    let (left, _, above) = edge.as_slices();
+    let (w, h) = (self.tx_size.width(), self.tx_size.height());
+    let dc = || {
+      let mode = PredictionMode::DC_PRED;
+      let (tile_rect, depth) = (self.tile_rect, self.bit_depth);
+      let (param, rec) = (IntraParam::None, &mut self.rec);
+      mode.predict_intra(
+        tile_rect,
+        rec,
+        self.tx_size,
+        depth,
+        &[],
+        param,
+        None,
+        edge,
+        self.cpu,
+      );
+      rec[0][0]
+    };
+    satd_of_sides(&self.source, above, left, dc, w, h, self.cpu)
   }
 
   /// The transformed difference that `mode` leaves of the block.
@@ -209,10 +235,13 @@ fn lay_out<T: Pixel>(
     );
     let ief = IntraEdgeFilterParameters::new(0, None, None);
     let mut trials = Trials::new(fi, ts, 0, bo, tx_size);
+    let sides = trials.sides(&edge);
     let mut best = u32::MAX;
     for &mode in &LAYOUT_MODES {
-      let param = IntraParam::None;
-      best = best.min(trials.difference(&edge, mode, param, &[], ief));
+      let known = sides.and_then(|s| s.get(mode as usize).copied());
+      best = best.min(known.unwrap_or_else(|| {
+        trials.difference(&edge, mode, IntraParam::None, &[], ief)
+      }));
     }
     let area = (bsize.width() * bsize.height()) as f32;
     whole = best as f32 + bit * BLOCK_BITS;
@@ -561,30 +590,40 @@ fn pick_luma<T: Pixel>(
     ts.left_block_info(bo, 0, 0),
   );
   let mut trials = Trials::new(fi, ts, 0, bo, tx_size);
-  let mut cost = |mode: PredictionMode, delta| {
-    let param = IntraParam::AngleDelta(delta);
-    let left = trials.difference(&edge, mode, param, &[], ief);
-    let bits = (total / f32::from(probs[mode as usize].max(1))).log2();
-    left as f32 + bit * bits
-  };
+  // Those of DC, V and H, which are the first modes
+  let sides = trials.sides(&edge);
   let mut best = (f32::INFINITY, (PredictionMode::DC_PRED, 0_i8));
-  let mut consider = |cost: f32, mode: PredictionMode, delta: i8| {
-    if cost < best.0 {
-      best = (cost, (mode, delta));
+  let mut consider = |mode: PredictionMode, delta: i8, best: &mut (f32, _)| {
+    let odds = total / f32::from(probs[mode as usize].max(1));
+    // The exponent is at most the logarithm, and saves it for a mode that
+    // costs too much whatever it leaves.
+    let least = (odds.to_bits() >> 23) as f32 - 127.0;
+    if bit * least >= best.0 {
+      return;
     }
-    best
+    let rate = bit * odds.log2();
+    if rate >= best.0 {
+      return;
+    }
+    let known = sides.filter(|_| delta == 0);
+    let known = known.and_then(|s| s.get(mode as usize).copied());
+    let left = known.unwrap_or_else(|| {
+      let param = IntraParam::AngleDelta(delta);
+      trials.difference(&edge, mode, param, &[], ief)
+    });
+    let cost = left as f32 + rate;
+    if cost < best.0 {
+      *best = (cost, (mode, delta));
+    }
   };
-  let mut found = (f32::INFINITY, (PredictionMode::DC_PRED, 0));
   for &mode in RAV1E_INTRA_MODES {
-    let cost = cost(mode, 0);
-    found = consider(cost, mode, 0);
+    consider(mode, 0, &mut best);
   }
-  if found.1 .0.is_directional() {
+  if best.1 .0.is_directional() {
     for at in [2, 1] {
-      let (mode, center) = found.1;
+      let (mode, center) = best.1;
       for delta in [center - at, center + at] {
-        let cost = cost(mode, delta);
-        found = consider(cost, mode, delta);
+        consider(mode, delta, &mut best);
       }
     }
   }
