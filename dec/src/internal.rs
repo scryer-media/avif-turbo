@@ -1,4 +1,5 @@
 use std::alloc::{alloc, Layout};
+use std::array;
 use std::ffi::{c_int, c_uint};
 use std::mem;
 use std::ops::{Deref, Range};
@@ -35,9 +36,9 @@ use crate::pal::Rav1dPalDSPContext;
 use crate::picture::Rav1dPicture;
 use crate::recon::{
     rav1d_backup_ipred_edge, rav1d_copy_pal_block_uv, rav1d_copy_pal_block_y, rav1d_filter_sbrow,
-    rav1d_filter_sbrow_deblock_cols, rav1d_read_pal_plane, rav1d_read_pal_uv, rav1d_recon_b_inter,
-    rav1d_recon_b_intra, BackupIpredEdgeFn, CopyPalBlockFn, FilterSbrowFn, ReadPalPlaneFn,
-    ReadPalUVFn, ReconBInterFn, ReconBIntraFn,
+    rav1d_filter_sbrow_deblock_cols, rav1d_filter_sbrow_deblock_rows, rav1d_read_pal_plane,
+    rav1d_read_pal_uv, rav1d_recon_b_inter, rav1d_recon_b_intra, BackupIpredEdgeFn, CopyPalBlockFn,
+    FilterSbrowFn, ReadPalPlaneFn, ReadPalUVFn, ReconBInterFn, ReconBIntraFn,
 };
 use crate::refmvs::{RefMvsFrame, RefmvsTile};
 use crate::relaxed_atomic::RelaxedAtomic;
@@ -210,6 +211,7 @@ pub(crate) struct Rav1dFrameContextBdFn {
     pub recon_b_intra: ReconBIntraFn,
     pub recon_b_inter: ReconBInterFn,
     pub deblock_cols: FilterSbrowFn,
+    pub deblock_rows: FilterSbrowFn,
     pub filter_sbrow: FilterSbrowFn,
     pub backup_ipred_edge: BackupIpredEdgeFn,
     pub copy_pal_block_y: CopyPalBlockFn,
@@ -224,6 +226,7 @@ impl Rav1dFrameContextBdFn {
             recon_b_inter: rav1d_recon_b_inter::<BD>,
             recon_b_intra: rav1d_recon_b_intra::<BD>,
             deblock_cols: rav1d_filter_sbrow_deblock_cols::<BD>,
+            deblock_rows: rav1d_filter_sbrow_deblock_rows::<BD>,
             filter_sbrow: rav1d_filter_sbrow::<BD>,
             backup_ipred_edge: rav1d_backup_ipred_edge::<BD>,
             copy_pal_block_y: rav1d_copy_pal_block_y::<BD>,
@@ -311,8 +314,12 @@ pub struct Rav1dFrameContextLf {
     // backup2lines.
     pub cdef_line_buf: DisjointMut<AlignedVec64<u8>>, /* AlignedVec32<DynPixel> */
     pub lr_line_buf: DisjointMut<AlignedVec64<u8>>,
-    pub cdef_line: [[usize; 3]; 2], /* [2 pre/post][3 plane] */
-    pub lr_lpf_line: [usize; 3],    /* plane */
+    /// See [`Rav1dFrameData::cdef_lines`].
+    pub cdef_line: [usize; 3], /* [3 plane] */
+    /// For how many superblock rows [`Self::cdef_line_buf`] has room, a power of two.
+    /// With more than one, any number of them go through CDEF at the same time.
+    pub cdef_sbrows: c_int,
+    pub lr_lpf_line: [usize; 3], /* plane */
 
     // in-loop filter per-frame state keeping
     pub start_of_tile_row: Vec<u8>,
@@ -428,6 +435,24 @@ impl Rav1dFrameData<'_> {
     pub fn mask_row(&self, sb128y: c_int) -> c_int {
         let row = if self.lf.by_sbrow { sb128y & 1 } else { sb128y };
         row * self.sb128w
+    }
+
+    /// Offsets in [`Rav1dFrameContextLf::cdef_line_buf`], in pixels, of two rows of each
+    /// plane as they were before CDEF. Superblock row `sby` has two such sets, which take
+    /// turns as the rows above the blocks being filtered. If it is filtered at the same
+    /// time as the superblock row below, set 2 has the first two rows that go with that one.
+    pub fn cdef_lines<BD: BitDepth>(&self, sby: c_int, set: usize) -> [usize; 3] {
+        let slot = (sby & self.lf.cdef_sbrows - 1) as usize;
+        let rows = 2 * (slot * self.cdef_sets() + set);
+        array::from_fn(|pl| {
+            let stride = BD::pxstride(self.cur.stride[(pl != 0) as usize]).unsigned_abs();
+            self.lf.cdef_line[pl] + rows * stride
+        })
+    }
+
+    /// How many sets of rows [`Self::cdef_lines`] has for each superblock row.
+    pub fn cdef_sets(&self) -> usize {
+        2 + (self.lf.cdef_sbrows > 1) as usize
     }
 
     /// Makes room for superblock row `sby`, which is decoded next,

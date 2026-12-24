@@ -17,6 +17,7 @@ use crate::cpu::CpuFlags;
 use crate::disjoint_mut::DisjointMut;
 use crate::ffi_safe::FFISafe;
 use crate::intops::{apply_sign, iclip};
+use crate::pic_or_buf::PicOrBuf;
 use crate::picture::{FFISafeRav1dPictureDataComponentOffset, Rav1dPictureDataComponentOffset};
 use crate::strided::Strided as _;
 use crate::tables::DAV1D_CDEF_DIRECTIONS;
@@ -48,11 +49,11 @@ wrap_fn_ptr!(pub unsafe extern "C" fn cdef(
     bitdepth_max: c_int,
     _dst: FFISafeRav1dPictureDataComponentOffset,
     _top: WithOffset<*const FFISafe<DisjointMut<AlignedVec64<u8>>>>,
-    _bottom: FFISafeRav1dPictureDataComponentOffset,
+    _bottom: WithOffset<*const FFISafe<PicOrBuf<AlignedVec64<u8>>>>,
 ) -> ());
 
 pub type CdefTop<'a> = WithOffset<&'a DisjointMut<AlignedVec64<u8>>>;
-pub type CdefBottom<'a> = Rav1dPictureDataComponentOffset<'a>;
+pub type CdefBottom<'a> = WithOffset<PicOrBuf<'a, AlignedVec64<u8>>>;
 
 impl cdef::Fn {
     /// CDEF operates entirely on pre-filter data.
@@ -60,6 +61,8 @@ impl cdef::Fn {
     /// then the pre-filter data is located in `dst`.
     /// However, the edge pixels above `dst` may be post-filter,
     /// so in order to get access to pre-filter top pixels, use `top`.
+    /// So may those below it when another thread filters them: they are in `bottom`,
+    /// which is part of the picture or a copy with the same stride.
     pub fn call<BD: BitDepth>(
         &self,
         dst: Rav1dPictureDataComponentOffset,
@@ -84,7 +87,7 @@ impl cdef::Fn {
 
         let dst = dst.into_ffi_safe();
         let top = top.into_ffi_safe();
-        let bottom = bottom.into_ffi_safe();
+        let bottom = bottom.as_ref().into_ffi_safe();
 
         // SAFETY: Rust fallback is safe, asm is assumed to do the same.
         unsafe {
@@ -198,9 +201,12 @@ fn padding<BD: BitDepth>(
 
     for (i, y) in (y_start..2).enumerate() {
         let top = top + i as isize * stride;
-        let top = top.data.slice_as::<_, BD::Pixel>((top.offset.., ..x_end));
-        for x in x_start..x_end {
-            tmp[x + y * TMP_STRIDE] = top[x].as_::<i16>();
+        // Another thread may be writing to the row before this one, up to where this starts.
+        let top = top
+            .data
+            .slice_as::<_, BD::Pixel>((top.offset + x_start.., ..x_end - x_start));
+        for (x, &px) in (x_start..x_end).zip(&*top) {
+            tmp[x + y * TMP_STRIDE] = px.as_::<i16>();
         }
     }
     for y in 0..h {
@@ -218,12 +224,17 @@ fn padding<BD: BitDepth>(
     }
     for (i, y) in (h + 2..y_end).enumerate() {
         let tmp = &mut tmp[y * TMP_STRIDE..];
-        let bottom = bottom + i as isize * stride;
+        let bottom = bottom + i as isize * stride + x_start;
         // This is a fallback `fn`, so perf is not as important here, so an extra branch
         // here should be okay.
-        let bottom = &*bottom.slice::<BD>(x_end);
-        for x in x_start..x_end {
-            tmp[x] = bottom[x].as_::<i16>();
+        let mut pad = |bottom: &[BD::Pixel]| {
+            for (x, &px) in (x_start..x_end).zip(bottom) {
+                tmp[x] = px.as_::<i16>();
+            }
+        };
+        match bottom.data {
+            PicOrBuf::Pic(pic) => pad(&pic.slice::<BD, _>((bottom.offset.., ..x_end - x_start))),
+            PicOrBuf::Buf(buf) => pad(&buf.slice_as((bottom.offset.., ..x_end - x_start))),
         }
     }
 }
@@ -378,7 +389,7 @@ unsafe extern "C" fn cdef_filter_block_c_erased<BD: BitDepth, const W: usize, co
     bitdepth_max: c_int,
     dst: FFISafeRav1dPictureDataComponentOffset,
     top: WithOffset<*const FFISafe<DisjointMut<AlignedVec64<u8>>>>,
-    bottom: FFISafeRav1dPictureDataComponentOffset,
+    bottom: WithOffset<*const FFISafe<PicOrBuf<AlignedVec64<u8>>>>,
 ) {
     // SAFETY: Was passed as `WithOffset::into_ffi_safe(_)` in `cdef::Fn::call`.
     let dst = unsafe { FFISafe::from_with_offset(dst) };
@@ -391,6 +402,7 @@ unsafe extern "C" fn cdef_filter_block_c_erased<BD: BitDepth, const W: usize, co
 
     // SAFETY: Was passed as `WithOffset::into_ffi_safe(_)` in `cdef::Fn::call`.
     let bottom = unsafe { FFISafe::from_with_offset(bottom) };
+    let bottom = bottom.map(|data| *data);
 
     let bd = BD::from_c(bitdepth_max);
     cdef_filter_block_rust(
@@ -630,7 +642,7 @@ mod neon {
         bitdepth_max: c_int,
         _dst: FFISafeRav1dPictureDataComponentOffset,
         _top: WithOffset<*const FFISafe<DisjointMut<AlignedVec64<u8>>>>,
-        _bottom: FFISafeRav1dPictureDataComponentOffset,
+        _bottom: WithOffset<*const FFISafe<PicOrBuf<AlignedVec64<u8>>>>,
     ) {
         use crate::align::Align16;
 

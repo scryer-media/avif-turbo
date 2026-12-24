@@ -1843,20 +1843,6 @@ fn rav1d_decode_frame_init(f: &mut Rav1dFrameData) -> Rav1dResult {
     let bpc = BPC::from_bitdepth_max(f.bitdepth_max);
     let has_chroma = f.cur.p.layout != Rav1dPixelLayout::I400;
 
-    if f.has_cdef() {
-        // Pre-CDEF rows: two sets, which take turns, of two rows for each plane.
-        let [y_stride, uv_stride] = f.cur.stride.map(|stride| stride.unsigned_abs());
-        f.lf.cdef_line_buf
-            .try_resize(64 + y_stride * 4 + uv_stride * 8, 0)?;
-        let [y_stride, uv_stride] = [y_stride, uv_stride].map(|stride| bpc.pxstride(stride));
-        let y = bpc.pxstride(32usize);
-        let uv = y + y_stride * 4;
-        f.lf.cdef_line = [
-            [y, uv, uv + uv_stride * 2],
-            [y + y_stride * 2, uv + uv_stride * 4, uv + uv_stride * 6],
-        ];
-    }
-
     // Several threads decode tiles far ahead of the filters.
     f.lf.by_sbrow = f.n_threads == 1;
     let num_masks = if f.lf.by_sbrow {
@@ -1899,6 +1885,33 @@ fn rav1d_decode_frame_init(f: &mut Rav1dFrameData) -> Rav1dResult {
             .map(|(i, &r#type)| ((r#type != Rav1dRestorationType::None) as u8) << i)
             .sum::<u8>(),
     );
+    if f.has_cdef() {
+        // Loop restoration goes by superblock rows that are through CDEF in turn,
+        // and needs the rows of each from before CDEF.
+        let in_turn = f.n_threads == 1
+            || !f.lf.restore_planes.is_empty()
+            || frame_hdr.size.width[0] != frame_hdr.size.width[1];
+        f.lf.cdef_sbrows = if in_turn {
+            1
+        } else {
+            // More would only wait for the rows above them.
+            let sbrows = f
+                .ring
+                .unwrap_or_else(|| (f.sbh as u32).next_power_of_two() as c_int);
+            cmp::min(sbrows, 8)
+        };
+        // Pre-CDEF rows: see `Rav1dFrameData::cdef_lines`.
+        let rows = 2 * f.cdef_sets() * f.lf.cdef_sbrows as usize;
+        let [y_stride, uv_stride] = f.cur.stride.map(|stride| stride.unsigned_abs());
+        f.lf.cdef_line_buf
+            .try_resize(64 + (y_stride + 2 * uv_stride) * rows, 0)?;
+        let [y_stride, uv_stride] = [y_stride, uv_stride].map(|stride| bpc.pxstride(stride));
+        let y = bpc.pxstride(32usize);
+        let uv = y + y_stride * rows;
+        f.lf.cdef_line = [y, uv, uv + uv_stride * rows];
+    } else {
+        f.lf.cdef_sbrows = 1;
+    }
     if !f.lf.restore_planes.is_empty() {
         let lr_mask_sz = f.sr_sb128w * f.sb128h;
         try_resize_with(&mut f.lf.lr_mask, lr_mask_sz as usize, Default::default)?;
@@ -2037,8 +2050,12 @@ fn start_tiles<'a>(
 /// 2. The thread that decodes the last of these filters the vertical edges,
 ///    once the superblock row above is decoded too:
 ///    see [`ScheduleState::decoded_by_a_tile`].
-/// 3. One thread runs the other filters, after those of the superblock row above.
-/// 4. The calling thread gives the rows away.
+/// 3. One thread filters the horizontal edges, after those of the superblock row above.
+/// 4. One thread runs the other filters. That is only CDEF in most frames, and then
+///    several threads do it at the same time, each for a superblock row of its own:
+///    see [`Rav1dFrameContextLf::cdef_sbrows`]. Otherwise it is after those of the
+///    superblock row above.
+/// 5. The calling thread gives the rows away, in order.
 ///
 /// With [`Rav1dFrameData::ring`], a superblock row is decoded where an earlier one was,
 /// so tiles wait until that one is given away, and also the one below it,
@@ -2058,9 +2075,15 @@ struct ScheduleState {
     /// Whether the vertical edges of each superblock row are filtered.
     cols_done: Vec<bool>,
     /// A thread is at step 3.
-    filtering: bool,
-    /// How many superblock rows are through step 3 and step 4.
+    deblocking: bool,
+    /// How many superblock rows are through step 3.
+    deblocked: c_int,
+    /// The first superblock row that no thread has taken for step 4.
+    next_filter: c_int,
+    /// Which superblock rows are through step 4, and how many are with all above them.
+    filter_done: Vec<bool>,
     filtered: c_int,
+    /// How many superblock rows are through step 5.
     given: c_int,
     /// How many threads have nothing to do at the moment.
     idle: usize,
@@ -2125,15 +2148,19 @@ impl Drop for StopOnPanic<'_> {
 
 impl Schedule {
     fn new(sbh: usize) -> Rav1dResult<Self> {
-        let (mut decoded, mut cols_done) = (Vec::new(), Vec::new());
+        let (mut decoded, mut cols_done, mut filter_done) = (Vec::new(), Vec::new(), Vec::new());
         try_resize_with(&mut decoded, sbh, || 0)?;
         try_resize_with(&mut cols_done, sbh, || false)?;
+        try_resize_with(&mut filter_done, sbh, || false)?;
         Ok(Self {
             state: Mutex::new(ScheduleState {
                 next_tile: 0,
                 decoded,
                 cols_done,
-                filtering: false,
+                deblocking: false,
+                deblocked: 0,
+                next_filter: 0,
+                filter_done,
                 filtered: 0,
                 given: 0,
                 idle: 0,
@@ -2154,7 +2181,7 @@ impl Schedule {
     }
 
     /// Takes steps until the frame is done. The thread that has the `sink`
-    /// takes step 4, and tiles only if `may_take` is set. The others end sooner,
+    /// takes step 5, and tiles only if `may_take` is set. The others end sooner,
     /// when there is nothing left for them.
     fn run(
         &self,
@@ -2205,20 +2232,39 @@ impl Schedule {
             });
 
             // A thread with a tile leaves the filters to one that has nothing to do.
-            if (next_row.is_none() || state.idle == 0)
-                && !state.filtering
-                && state.cols_done.get(state.filtered as usize) == Some(&true)
+            let may_filter = next_row.is_none() || state.idle == 0;
+            if may_filter
+                && state.next_filter < state.deblocked
+                && (f.lf.cdef_sbrows > 1 || state.next_filter == state.filtered)
             {
-                let sby = state.filtered;
-                state.filtering = true;
+                let sby = state.next_filter;
+                state.next_filter += 1;
+                drop(state);
+                (bd_fn.filter_sbrow)(f, sby);
+                state = self.lock();
+                state.filter_done[sby as usize] = true;
+                while state.filter_done.get(state.filtered as usize) == Some(&true) {
+                    state.filtered += 1;
+                }
+                self.changed.notify_all();
+                continue;
+            }
+            if may_filter
+                && !state.deblocking
+                // It keeps rows for CDEF where those of an earlier superblock row were.
+                && (f.lf.cdef_sbrows == 1 || state.deblocked + 2 <= state.filtered + f.lf.cdef_sbrows)
+                && state.cols_done.get(state.deblocked as usize) == Some(&true)
+            {
+                let sby = state.deblocked;
+                state.deblocking = true;
                 drop(state);
                 if f.ring.is_some_and(|ring| sby != 0 && sby & ring - 1 == 0) {
                     f.cur.move_rows_to_top(4 * (f.row_mask + 1) as usize, 8);
                 }
-                (bd_fn.filter_sbrow)(f, sby);
+                (bd_fn.deblock_rows)(f, sby);
                 state = self.lock();
-                state.filtering = false;
-                state.filtered += 1;
+                state.deblocking = false;
+                state.deblocked += 1;
                 self.changed.notify_all();
                 continue;
             }
@@ -2345,6 +2391,7 @@ fn rav1d_decode_frame_main(
             }
             // loopfilter + cdef + restoration
             (bd_fn.deblock_cols)(f, sby);
+            (bd_fn.deblock_rows)(f, sby);
             (bd_fn.filter_sbrow)(f, sby);
             give_rows(f, sby, &mut sink)?;
         }
