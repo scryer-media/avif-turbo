@@ -600,8 +600,18 @@ fn check_size(width: u32, height: u32) -> Result<(), EncodeError> {
 /// size. A 250-wide or smaller copy stays one tile.
 const PIXELS_PER_TILE: usize = 300 * 300;
 
+/// Picture area per tile from speed 4 on in a picture of more than
+/// [`LARGE_PICTURE`]. What the encoder holds whatever the tiles are outweighs
+/// a tile there, so half as many save 0.5% to 1%, and on one thread leave the
+/// peak as it is.
+const PIXELS_PER_LARGE_TILE: usize = 2 * PIXELS_PER_TILE;
+
+/// The most pixels of a picture with tiles of [`PIXELS_PER_TILE`].
+const LARGE_PICTURE: usize = 2_000_000;
+
 /// How many tiles an encode uses. The target is the picture's area over
-/// [`PIXELS_PER_TILE`], capped by [`area_tiles`], rounded down
+/// [`PIXELS_PER_TILE`], or [`PIXELS_PER_LARGE_TILE`], capped by
+/// [`area_tiles`], rounded down
 /// to a power of two, and at least one. rav1e cannot lay out every count:
 /// asked for `n`, it encodes the first layout on its ladder with at least
 /// `n` tiles, which on a 3840x2160 picture turns a request for 64 into 105.
@@ -613,7 +623,12 @@ fn picture_tiles(width: u32, height: u32, speed: u8, quality: u8, chroma: Chroma
     if width == 0 || height == 0 {
         return 1;
     }
-    let wanted = (width as usize * height as usize) / PIXELS_PER_TILE;
+    let pixels = width as usize * height as usize;
+    let wanted = if speed >= 4 && pixels > LARGE_PICTURE {
+        pixels / PIXELS_PER_LARGE_TILE
+    } else {
+        pixels / PIXELS_PER_TILE
+    };
     let target = 1
         << wanted
             .min(area_tiles(width, height, speed, quality))

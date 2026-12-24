@@ -1226,14 +1226,13 @@ fn refuses_bad_input_without_panicking() {
 #[test]
 fn tiles_follow_the_picture_area_and_never_drop_below_one() {
     // Each case is (width, height, speed, quality, tiles rav1e encodes). A
-    // 1000x1500 picture holds 16 tiles of 300x300; a 2000x3000 one 66,
-    // rounded down to 64; a 3840x2160 background 92, rounded down to 64,
-    // which rav1e cannot lay out on its 60x34 superblock grid: its nearest
-    // layouts are 56 and 105, so the background gets 56.
+    // 1000x1500 picture holds 16 tiles of 300x300; a 2000x3000 one 33 of twice
+    // that area, rounded down to 32; a 3840x2160 background 46, rounded down
+    // to 32.
     let cases = [
         (1000, 1500, 6, 85, 16),
-        (2000, 3000, 4, 85, 64),
-        (3840, 2160, 7, 80, 56),
+        (2000, 3000, 4, 85, 32),
+        (3840, 2160, 7, 80, 32),
         // Smaller pictures: 500 wide holds four, 250 and 70 wide one.
         (500, 750, 4, 85, 4),
         (250, 375, 4, 85, 1),
