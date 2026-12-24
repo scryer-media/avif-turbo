@@ -39,12 +39,37 @@ changes that lower its memory use on still pictures), under `enc/`, and
 - The encoder no longer counts estimated rates about 3% high. This changes
   the bytes written where rates are estimated in the transform domain, which
   `encode_rgba8` asks for at speed 10 only.
-- Three encoder tools are new and off unless asked for:
-  `transform.coeff_rate_tables` (coefficient rates from cost tables),
-  `EncoderConfig::quant_matrices` (quantization matrices, with libaom's
+- Three encoder tools are new: `transform.coeff_rate_tables` (coefficient
+  rates from cost tables), which the `dav1fe` crate uses at speeds 4 to 9,
+  and two that are off unless asked for, `EncoderConfig::quant_matrices` (quantization matrices, with libaom's
   all-intra level rule) and `EncoderConfig::palette` (palette search).
 - The decoder's AArch64 kernels are those of dav1d 1.5.5, and it skips the
   loop filter where no edge needs it. The samples it returns are unchanged.
+- The decoder can hand out a picture a few rows at a time
+  (`rav1d::decode_rows`, `Rows`), stopping with `Rav1dError::Stopped` when
+  the caller asks, and `rav1d::decode_picture` decodes one picture from
+  borrowed data. Pictures that use intra block copy, super-resolution, film
+  grain or several threads are still held whole.
+- The encoder holds the reconstruction of one tile at a time, turns an owned
+  opaque picture into planes inside its own buffer, records a tile's symbols
+  in exact-size buffers at four bytes a symbol, and sizes its restoration
+  buffers and CDF log by the picture. None of this changes the bytes written.
+- The block search stops weighing a candidate once it cannot win, and reuses
+  transform decisions, luma and chroma costs and the first transform block's
+  prediction. The loop filter decision runs CDEF and the restoration search
+  once each, the AArch64 restoration search shares its box sums between
+  filter sets, and loop filters are skipped when neither a restoration
+  search nor the reconstruction needs them. None of this changes the bytes
+  written.
+- New encoder settings: `prune_tx_search` (prunes the transform search,
+  ported from libaom at `ff56526e`) and `partition.bound_split_search` (stops
+  searching a split once it costs more than the whole block).
+- On x86-64 the encoder's quantizer, dequantizer, forward transforms, SATD,
+  weighted squared error, CDEF distortion, 8-bit CDEF filter, deblocking
+  edge filter and level search, and self-guided restoration rows have SSE4.1
+  kernels where they had none, and AVX2 kernels for the quantizer, the
+  high-bit-depth dequantizer, weighted squared error and box statistics, and
+  the deblocking edges. They write the same bytes as the portable code.
 - The licence is `BSD-2-Clause AND BSD-3-Clause`. The still-picture encoder
   settings come from the ravif crate, whose `LICENSE-BSD-3-Clause` ships
   beside the BSD 2-Clause text.
@@ -52,6 +77,26 @@ changes that lower its memory use on still pictures), under `enc/`, and
   2024.
 
 ## 0.1.0 (unreleased)
+
+- `read` opens an AVIF still without decoding it and returns a `Still`.
+  `Still::write_rgba` and `Still::write_rgba16` decode straight into the
+  caller's buffer a few rows at a time, so the full-size planes never exist
+  beside the RGBA. `Still::decode` gives the planes as before, and
+  `Still::decode_rows` hands them out in bands (`CodedRows`, `PlaneRows`,
+  `Samples`); returning `Stop` ends the decode with `DecodeError::Stopped`.
+- `decode` no longer copies the AV1 data out of the file.
+- The conversion to RGBA has NEON kernels for 4:2:0 and 4:2:2, and SSE4.1
+  and AVX2 kernels on x86-64.
+- Encoding at speeds 4 to 9 takes less time: coefficient rates come from
+  cost tables, speed 4 prunes the transform search as libaom does, and
+  speeds 4 to 8 stop searching a split once it costs more than the whole
+  block (not for pictures of 40,000 pixels or fewer). Speed 4 searches every
+  transform type for pictures of up to 120,000 pixels. This changes the
+  bytes written at those speeds; sizes at equal SSIMULACRA 2 stayed within
+  0.5% on the posters and backdrops measured.
+- Loop restoration is used up to speed 3 instead of speed 8. Files at speeds
+  4 to 8 change and were 0.1% to 0.2% smaller at equal SSIMULACRA 2 on the
+  pictures measured.
 
 - `encode_planes`: encode planes of 8, 10 or 12 bits in 4:4:4, 4:2:2, 4:2:0
   or 4:0:0, with an optional alpha plane, a colour description and optional
