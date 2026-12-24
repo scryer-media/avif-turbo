@@ -163,15 +163,9 @@ pub(super) fn interleave(
 pub(super) fn finish_av1<T: Pixel>(prepared: Prepared<T>) -> Result<Vec<u8>, EncodeError> {
     let Prepared(mut ctx) = prepared;
     ctx.flush();
-    let mut av1 = Vec::new();
-    loop {
-        match ctx.receive_packet() {
-            Ok(mut packet) => av1.append(&mut packet.data),
-            Err(EncoderStatus::LimitReached) => break,
-            Err(_) => return Err(EncodeError::Encoder),
-        }
-    }
-    Ok(av1)
+    // The one frame is one packet.
+    let packet = ctx.receive_packet().map_err(|_| EncodeError::Encoder)?;
+    Ok(packet.data)
 }
 
 fn convert_row(rgba: &[u8], y: &mut [u8], u: &mut [u8], v: &mut [u8]) {

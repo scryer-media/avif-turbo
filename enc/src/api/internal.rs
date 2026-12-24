@@ -127,8 +127,7 @@ impl<T: Pixel> ContextInner<T> {
     );
     fi.set_quantizers(&qps);
 
-    let mut data = TEMPORAL_DELIMITER.to_vec();
-    data.extend(encode_frame(&mut fi, &mut fs, &t35_metadata));
+    let data = encode_frame(&mut fi, &mut fs, &t35_metadata);
 
     Ok(Packet {
       data,

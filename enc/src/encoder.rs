@@ -1746,14 +1746,13 @@ fn encode_tile_group<T: Pixel>(
   let ti = fi.sequence.tiling;
   let full_search = fi.cdef_search_method == CDEFSearchMethod::FullSearch;
 
-  // dynamic allocation: once per frame
-  let mut cdfs = vec![CDFContext::new(fi.base_q_idx); ti.tile_count()];
+  // Only the search over the whole frame codes the tiles a second time, with
+  // the contexts the first left.
+  let kept = if full_search { ti.tile_count() } else { 0 };
+  let mut cdfs = vec![CDFContext::new(fi.base_q_idx); kept];
 
-  let tile_contexts = ti
-    .tile_iter_mut(fs, &mut blocks)
-    .zip(cdfs.iter_mut())
-    .collect::<Vec<_>>()
-    .into_par_iter();
+  let tile_contexts =
+    ti.tile_iter_mut(fs, &mut blocks).collect::<Vec<_>>().into_par_iter();
   // One tile decides the deblocking of the frame, so it can leave its
   // reconstruction deblocked.
   let one_tile = ti.tile_count() == 1;
@@ -1762,6 +1761,7 @@ fn encode_tile_group<T: Pixel>(
   let mut recordings = Vec::new();
   let mut tiles: Vec<Vec<u8>> = if full_search {
     recordings = tile_contexts
+      .zip(&mut cdfs)
       .map(|(mut ctx, cdf)| {
         let mut queue = VecDeque::new();
         encode_tile(
@@ -1779,7 +1779,8 @@ fn encode_tile_group<T: Pixel>(
     Vec::new()
   } else {
     let (tiles, edges) = tile_contexts
-      .map(|(ctx, cdf)| {
+      .map(|ctx| {
+        let mut cdf = CDFContext::new(fi.base_q_idx);
         let mut own_rec = None;
         let mut ctx = ctx;
         if !keep_rec {
@@ -1791,7 +1792,7 @@ fn encode_tile_group<T: Pixel>(
         let (mut w, edges) = encode_tile(
           fi,
           &mut ctx.ts,
-          cdf,
+          &mut cdf,
           &mut ctx.tb,
           WriterEncoder::new(),
           None,
@@ -1932,27 +1933,29 @@ fn encode_tile_group<T: Pixel>(
   debug_assert!(max_tile_size_bytes > 0 && max_tile_size_bytes <= 4);
   fs.max_tile_size_bytes = max_tile_size_bytes;
 
-  build_raw_tile_group(&ti, &tiles, max_tile_size_bytes)
+  build_raw_tile_group(&ti, tiles, max_tile_size_bytes)
 }
 
 fn build_raw_tile_group(
-  ti: &TilingInfo, raw_tiles: &[Vec<u8>], max_tile_size_bytes: u32,
+  ti: &TilingInfo, raw_tiles: Vec<Vec<u8>>, max_tile_size_bytes: u32,
 ) -> Vec<u8> {
   // <https://aomediacodec.github.io/av1-spec/#general-tile-group-obu-syntax>
-  let mut raw = Vec::new();
+  let sizes = raw_tiles.len() * max_tile_size_bytes as usize;
+  let len = 1 + sizes + raw_tiles.iter().map(Vec::len).sum::<usize>();
+  let mut raw = Vec::with_capacity(len);
   let mut bw = BitWriter::endian(&mut raw, BigEndian);
   if ti.cols * ti.rows > 1 {
     // tile_start_and_end_present_flag
     bw.write_bit(false).unwrap();
   }
   bw.byte_align().unwrap();
-  for (i, raw_tile) in raw_tiles.iter().enumerate() {
-    let last = raw_tiles.len() - 1;
+  let last = raw_tiles.len() - 1;
+  for (i, raw_tile) in raw_tiles.into_iter().enumerate() {
     if i != last {
       let tile_size_minus_1 = raw_tile.len() - 1;
       bw.write_le(max_tile_size_bytes, tile_size_minus_1 as u64).unwrap();
     }
-    bw.write_bytes(raw_tile).unwrap();
+    bw.write_bytes(&raw_tile).unwrap();
   }
   raw
 }
@@ -2187,16 +2190,20 @@ fn encode_tile<'a, T: Pixel, W: Writer + StorageBackend>(
     let mut deblock_copy = *ts.deblock;
     deblock_copy.levels = deblock_levels;
 
-    // temporarily deblock the reference
-    deblock_filter_frame(
-      &deblock_copy,
-      &mut ts.rec,
-      &cw.bc.blocks.as_const(),
-      fi.width,
-      fi.height,
-      fi.sequence.bit_depth,
-      planes,
-    );
+    // temporarily deblock the reference. The planes stay on this thread: one
+    // that waits for others would start another tile beside this one.
+    for (pli, plane) in ts.rec.planes[..planes].iter_mut().enumerate() {
+      deblock_plane(
+        &deblock_copy,
+        plane,
+        pli,
+        &cw.bc.blocks.as_const(),
+        fi.width,
+        fi.height,
+        fi.sequence.bit_depth,
+        fi.cpu_feature_level,
+      );
+    }
 
     // rdo lf and write
     code_recorded_superblocks(fi, ts, &mut cw, &mut w, sbs_q);
@@ -2219,13 +2226,15 @@ fn encode_tile<'a, T: Pixel, W: Writer + StorageBackend>(
   (w, edges)
 }
 
+/// Encodes the frame, and returns its temporal unit.
+///
 /// # Panics
 ///
 /// - If the frame packets cannot be written
 pub fn encode_frame<T: Pixel>(
   fi: &mut FrameInvariants<T>, fs: &mut FrameState<T>, t35_metadata: &[T35],
 ) -> Vec<u8> {
-  let mut packet = Vec::new();
+  let mut packet = TEMPORAL_DELIMITER.to_vec();
 
   if fi.enable_segmentation {
     fs.segmentation = SegmentationState::default();
@@ -2267,6 +2276,7 @@ pub fn encode_frame<T: Pixel>(
   packet.write_all(&buf2).unwrap();
   buf2.clear();
 
+  packet.reserve_exact(tile_group.len());
   packet.write_all(&tile_group).unwrap();
   packet
 }
