@@ -9,9 +9,7 @@
 #![deny(missing_docs)]
 
 use crate::activity::ActivityMask;
-use crate::api::{
-  EncoderConfig, EncoderStatus, FrameType, Opaque, Packet, T35,
-};
+use crate::api::{EncoderConfig, EncoderStatus, Opaque, Packet, T35};
 use crate::color::ChromaSampling;
 use crate::encoder::*;
 use crate::frame::*;
@@ -75,8 +73,7 @@ impl<T: Pixel> ContextInner<T> {
       );
     }
 
-    let FrameParameters { opaque, t35_metadata, .. } =
-      params.unwrap_or_default();
+    let FrameParameters { opaque, t35_metadata } = params.unwrap_or_default();
     self.frame_count += 1;
     self.pending = Some(PendingFrame { frame, opaque, t35_metadata });
   }
@@ -124,8 +121,6 @@ impl<T: Pixel> ContextInner<T> {
       data,
       rec: Some(rec),
       source: Some(input),
-      input_frameno: 0,
-      frame_type: FrameType::KEY,
       qp: fi.base_q_idx,
       enc_stats,
       opaque,

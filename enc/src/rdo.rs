@@ -920,7 +920,7 @@ fn intra_frame_rdo_mode_decision<T: Pixel>(
 
   // Reduce number of prediction modes at higher speed levels
   let num_modes_rdo = if fi.config.speed_settings.prediction.prediction_modes
-    >= PredictionModesSetting::ComplexKeyframes
+    == PredictionModesSetting::ComplexAll
   {
     7
   } else {

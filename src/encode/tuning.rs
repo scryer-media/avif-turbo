@@ -12,6 +12,8 @@
 // - The two quality flags are named for the quality they stand for.
 // - `area_tiles` is the area limit on the tile count, apart from the thread
 //   count it was combined with.
+// - The settings for reference frames, lookahead, scene detection and motion
+//   search are gone from the encoder, and from here with them.
 
 //! Maps speed and quality to encoder settings.
 
@@ -39,10 +41,6 @@ pub(super) fn speed_settings(speed: u8, quantizer: u8) -> (SpeedSettings, usize)
     let quality_below_80 = quantizer > quality_to_quantizer(80.);
     let max_block = if quality_below_80 { 16 } else { 64 };
     let mut s = SpeedSettings::from_preset(speed);
-    s.multiref = false;
-    s.rdo_lookahead_frames = 1;
-    s.scene_detection_mode = SceneDetectionSpeed::None;
-    s.motion.include_near_mvs = false;
     s.fast_deblock = speed >= 7 && !quality_below_80;
     s.transform.reduced_tx_set = speed == 4 || speed >= 9;
     s.transform.tx_domain_rate = speed >= 10;
@@ -50,13 +48,11 @@ pub(super) fn speed_settings(speed: u8, quantizer: u8) -> (SpeedSettings, usize)
     s.transform.rdo_tx_decision = speed <= 4 && !quality_below_80;
     s.cdef = quality_above_55 && speed <= 9;
     s.lrf = quality_above_55 && speed <= 8;
-    s.transform.enable_inter_tx_split = speed >= 9;
     s.sgr_complexity = if speed <= 2 {
         SGRComplexityLevel::Full
     } else {
         SGRComplexityLevel::Reduced
     };
-    s.motion.use_satd_subpel = false;
     s.prediction.fine_directional_intra = speed <= 6;
     s.prediction.prediction_modes = if speed <= 1 {
         PredictionModesSetting::ComplexAll

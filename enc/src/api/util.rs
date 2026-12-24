@@ -74,48 +74,6 @@ impl Rational {
   }
 }
 
-/// Possible types of a frame.
-///
-/// A still picture is always a [`FrameType::KEY`] frame.
-#[allow(dead_code, non_camel_case_types)]
-#[derive(Debug, Eq, PartialEq, Clone, Copy)]
-#[repr(C)]
-pub enum FrameType {
-  /// Key frame.
-  KEY,
-  /// Inter-frame.
-  INTER,
-  /// Intra-only frame.
-  INTRA_ONLY,
-  /// Switching frame.
-  SWITCH,
-}
-
-impl FrameType {
-  /// Returns whether frame can have inter blocks
-  #[inline]
-  pub fn has_inter(self) -> bool {
-    self == FrameType::INTER || self == FrameType::SWITCH
-  }
-  /// Returns whether frame is only intra blocks
-  #[inline]
-  pub fn all_intra(self) -> bool {
-    self == FrameType::KEY || self == FrameType::INTRA_ONLY
-  }
-}
-
-impl fmt::Display for FrameType {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    use self::FrameType::*;
-    match self {
-      KEY => write!(f, "Key frame"),
-      INTER => write!(f, "Inter frame"),
-      INTRA_ONLY => write!(f, "Intra only frame"),
-      SWITCH => write!(f, "Switching frame"),
-    }
-  }
-}
-
 /// A single T.35 metadata packet.
 #[derive(Clone, Debug, Default)]
 pub struct T35 {
@@ -156,19 +114,6 @@ pub enum EncoderStatus {
   /// [`Context::receive_packet()`]: struct.Context.html#method.receive_packet
   #[error("limit reached")]
   LimitReached,
-  /// A frame had been encoded but not emitted yet.
-  ///
-  /// Never returned for a still picture.
-  #[error("encoded")]
-  Encoded,
-  /// Generic fatal error.
-  #[error("failure")]
-  Failure,
-  /// The encoder is waiting for something other than a frame.
-  ///
-  /// Never returned for a still picture.
-  #[error("not ready")]
-  NotReady,
 }
 
 /// Represents a packet.
@@ -182,10 +127,6 @@ pub struct Packet<T: Pixel> {
   pub rec: Option<Arc<Frame<T>>>,
   /// The frame that was sent to the encoder.
   pub source: Option<Arc<Frame<T>>>,
-  /// The number of the input frame, always 0.
-  pub input_frameno: u64,
-  /// Type of the shown frame.
-  pub frame_type: FrameType,
   /// QP selected for the frame.
   pub qp: u8,
   /// Block-level encoding stats for the frame
@@ -196,22 +137,13 @@ pub struct Packet<T: Pixel> {
 
 impl<T: Pixel> PartialEq for Packet<T> {
   fn eq(&self, other: &Self) -> bool {
-    self.data == other.data
-      && self.input_frameno == other.input_frameno
-      && self.frame_type == other.frame_type
-      && self.qp == other.qp
+    self.data == other.data && self.qp == other.qp
   }
 }
 
 impl<T: Pixel> fmt::Display for Packet<T> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    write!(
-      f,
-      "Frame {} - {} - {} bytes",
-      self.input_frameno,
-      self.frame_type,
-      self.data.len()
-    )
+    write!(f, "Key frame - {} bytes", self.data.len())
   }
 }
 

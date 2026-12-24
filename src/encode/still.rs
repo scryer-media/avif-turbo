@@ -14,6 +14,8 @@
 // - The tile count comes from the caller and no thread count is set.
 // - Encoder settings that mean nothing to a still keep the encoder's
 //   defaults.
+// - The settings and statuses only a video encoder has are gone from the
+//   encoder, and from here with them.
 // - Failures map to this crate's error type.
 
 //! One AV1 still through the encoder.
@@ -73,9 +75,7 @@ pub(super) fn prepare_av1(
                 matrix_coefficients: MatrixCoefficients::BT601,
             },
         ),
-        still_picture: true,
         quantizer: quantizer.into(),
-        min_quantizer: quantizer,
         tune: Tune::Psychovisual,
         tiles,
         speed_settings,
@@ -97,9 +97,8 @@ pub(super) fn finish_av1(prepared: Prepared) -> Result<Vec<u8>, EncodeError> {
     let mut av1 = Vec::new();
     loop {
         match ctx.receive_packet() {
-            Ok(mut packet) if packet.frame_type == FrameType::KEY => av1.append(&mut packet.data),
-            Ok(_) => {}
-            Err(EncoderStatus::Encoded | EncoderStatus::LimitReached) => break,
+            Ok(mut packet) => av1.append(&mut packet.data),
+            Err(EncoderStatus::LimitReached) => break,
             Err(_) => return Err(EncodeError::Encoder),
         }
     }

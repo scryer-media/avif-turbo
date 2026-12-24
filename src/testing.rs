@@ -48,9 +48,7 @@ impl Still {
                 transfer_characteristics: TransferCharacteristics::SRGB,
                 matrix_coefficients: self.matrix,
             }),
-            still_picture: true,
             quantizer: quantizer.into(),
-            min_quantizer: quantizer,
             ..EncoderConfig::with_speed_preset(8)
         });
         let mut ctx: Context<T> = config.new_context().expect("the test configuration");
@@ -77,7 +75,6 @@ impl Still {
         loop {
             match ctx.receive_packet() {
                 Ok(mut packet) => av1.append(&mut packet.data),
-                Err(EncoderStatus::Encoded) => {}
                 Err(EncoderStatus::LimitReached) => return av1,
                 Err(error) => panic!("test encode failed: {error}"),
             }

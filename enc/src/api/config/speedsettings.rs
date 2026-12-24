@@ -18,27 +18,8 @@ use std::fmt;
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
 pub struct SpeedSettings {
-  /// Enables inter-frames to have multiple reference frames.
-  ///
-  /// Enabled is slower.
-  ///
-  /// Has no effect on a still picture.
-  pub multiref: bool,
-
   /// Enables fast deblocking filter.
   pub fast_deblock: bool,
-
-  /// The number of lookahead frames to be used for temporal RDO.
-  ///
-  /// Higher is slower.
-  ///
-  /// Has no effect on a still picture.
-  pub rdo_lookahead_frames: usize,
-
-  /// Which scene detection mode to use. Standard is slower, but best.
-  ///
-  /// Has no effect on a still picture.
-  pub scene_detection_mode: SceneDetectionSpeed,
 
   /// Enables CDEF.
   pub cdef: bool,
@@ -67,21 +48,13 @@ pub struct SpeedSettings {
 
   /// Speed settings related to intra prediction mode selection
   pub prediction: PredictionSpeedSettings,
-
-  /// Speed settings related to motion estimation and motion vector selection
-  ///
-  /// Has no effect on a still picture.
-  pub motion: MotionSpeedSettings,
 }
 
 impl Default for SpeedSettings {
   /// The default settings are equivalent to speed 0
   fn default() -> Self {
     SpeedSettings {
-      multiref: true,
       fast_deblock: false,
-      rdo_lookahead_frames: 40,
-      scene_detection_mode: SceneDetectionSpeed::Standard,
       cdef: true,
       lrf: true,
       lru_on_skip: true,
@@ -102,16 +75,10 @@ impl Default for SpeedSettings {
         tx_domain_distortion: true,
         tx_domain_rate: false,
         rdo_tx_decision: true,
-        enable_inter_tx_split: false,
       },
       prediction: PredictionSpeedSettings {
         prediction_modes: PredictionModesSetting::ComplexAll,
         fine_directional_intra: true,
-      },
-      motion: MotionSpeedSettings {
-        include_near_mvs: true,
-        use_satd_subpel: true,
-        me_allow_full_search: true,
       },
     }
   }
@@ -131,14 +98,9 @@ impl SpeedSettings {
     if speed >= 2 {
       settings.partition.non_square_partition_max_threshold =
         BlockSize::BLOCK_8X8;
-
-      settings.prediction.prediction_modes =
-        PredictionModesSetting::ComplexKeyframes;
     }
 
     if speed >= 3 {
-      settings.rdo_lookahead_frames = 30;
-
       settings.partition.partition_range =
         PartitionRange::new(BlockSize::BLOCK_8X8, BlockSize::BLOCK_64X64);
     }
@@ -149,31 +111,19 @@ impl SpeedSettings {
 
     if speed >= 5 {
       settings.sgr_complexity = SGRComplexityLevel::Reduced;
-      settings.motion.include_near_mvs = false;
     }
 
     if speed >= 6 {
-      settings.rdo_lookahead_frames = 20;
-
       settings.transform.rdo_tx_decision = false;
       settings.transform.reduced_tx_set = true;
-
-      settings.motion.me_allow_full_search = false;
     }
 
     if speed >= 7 {
       settings.prediction.prediction_modes = PredictionModesSetting::Simple;
-      // Multiref is enabled automatically if low_latency is false.
-      //
-      // If low_latency is true, enabling multiref allows using multiple
-      // backwards references. low_latency false enables both forward and
-      // backwards references.
-      settings.multiref = false;
       settings.fast_deblock = true;
     }
 
     if speed >= 8 {
-      settings.rdo_lookahead_frames = 10;
       settings.lrf = false;
     }
 
@@ -183,18 +133,11 @@ impl SpeedSettings {
       // or better quality compared to 16x16 (to which reduced TX set does not apply).
       settings.partition.partition_range =
         PartitionRange::new(BlockSize::BLOCK_16X16, BlockSize::BLOCK_32X32);
-
-      // FIXME: With unknown reasons, inter_tx_split does not work if reduced_tx_set is false
-      settings.transform.enable_inter_tx_split = true;
     }
 
     if speed >= 10 {
-      settings.scene_detection_mode = SceneDetectionSpeed::Fast;
-
       settings.partition.partition_range =
         PartitionRange::new(BlockSize::BLOCK_32X32, BlockSize::BLOCK_32X32);
-
-      settings.motion.use_satd_subpel = false;
     }
 
     settings
@@ -224,11 +167,6 @@ pub struct TransformSpeedSettings {
   ///
   /// Enabled is slower.
   pub rdo_tx_decision: bool,
-
-  /// Enable tx split for inter mode block.
-  ///
-  /// Has no effect on a still picture.
-  pub enable_inter_tx_split: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -248,27 +186,6 @@ pub struct PartitionSpeedSettings {
   ///
   /// Must be based on square block sizes, so e.g. 8×4 isn't allowed here.
   pub partition_range: PartitionRange,
-}
-
-#[derive(Clone, Copy, Debug)]
-#[cfg_attr(test, derive(Default))]
-/// Speed settings related to motion estimation and motion vector selection
-///
-/// None of them has an effect on a still picture.
-pub struct MotionSpeedSettings {
-  /// Use SATD instead of SAD for subpixel search.
-  ///
-  /// Enabled is slower.
-  pub use_satd_subpel: bool,
-
-  /// Enables searching near motion vectors during RDO.
-  ///
-  /// Enabled is slower.
-  pub include_near_mvs: bool,
-
-  /// Enable full search in some parts of motion estimation. Allowing full
-  /// search is slower.
-  pub me_allow_full_search: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -319,41 +236,12 @@ impl Default for PartitionRange {
 
 /// Prediction modes to search.
 #[derive(Clone, Copy, Debug, PartialOrd, PartialEq, Eq, FromPrimitive)]
-pub enum SceneDetectionSpeed {
-  /// Fastest scene detection using pixel-wise comparison
-  Fast,
-  /// Scene detection using motion vectors and cost estimates
-  Standard,
-  /// Completely disable scene detection and only place keyframes
-  /// at fixed intervals.
-  None,
-}
-
-impl fmt::Display for SceneDetectionSpeed {
-  fn fmt(&self, f: &mut fmt::Formatter) -> Result<(), fmt::Error> {
-    write!(
-      f,
-      "{}",
-      match self {
-        SceneDetectionSpeed::Fast => "Fast",
-        SceneDetectionSpeed::Standard => "Standard",
-        SceneDetectionSpeed::None => "None",
-      }
-    )
-  }
-}
-
-/// Prediction modes to search.
-#[derive(Clone, Copy, Debug, PartialOrd, PartialEq, Eq, FromPrimitive)]
 #[cfg_attr(test, derive(Default))]
 pub enum PredictionModesSetting {
   /// Only simple prediction modes.
   #[cfg_attr(test, default)]
   Simple,
-  /// Search all prediction modes on key frames and simple modes on other
-  /// frames.
-  ComplexKeyframes,
-  /// Search all prediction modes on all frames.
+  /// Search all prediction modes.
   ComplexAll,
 }
 
@@ -364,7 +252,6 @@ impl fmt::Display for PredictionModesSetting {
       "{}",
       match self {
         PredictionModesSetting::Simple => "Simple",
-        PredictionModesSetting::ComplexKeyframes => "Complex-KFs",
         PredictionModesSetting::ComplexAll => "Complex-All",
       }
     )

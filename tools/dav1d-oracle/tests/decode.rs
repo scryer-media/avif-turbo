@@ -21,7 +21,6 @@ fn still<T: Pixel>(bit_depth: usize, chroma_sampling: ChromaSampling) -> Still {
     encoder.bit_depth = bit_depth;
     encoder.chroma_sampling = chroma_sampling;
     encoder.pixel_range = PixelRange::Full;
-    encoder.still_picture = true;
     encoder.quantizer = 60;
     let mut context: Context<T> = Config::new()
         .with_encoder_config(encoder)

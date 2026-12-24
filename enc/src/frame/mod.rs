@@ -7,8 +7,6 @@
 // Media Patent License 1.0 was not distributed with this source code in the
 // PATENTS file, you can obtain it at www.aomedia.org/license/patent.
 
-use num_derive::FromPrimitive;
-
 use crate::api::{Opaque, T35};
 use crate::context::SB_SIZE;
 use crate::util::*;
@@ -24,21 +22,8 @@ const LUMA_PADDING: usize = SB_SIZE + FRAME_MARGIN;
 /// Override the frame type decision
 ///
 /// Only certain frame types can be selected.
-#[derive(Debug, PartialEq, Eq, Clone, Copy, FromPrimitive, Default)]
-#[repr(C)]
-pub enum FrameTypeOverride {
-  /// Do not force any decision.
-  #[default]
-  No,
-  /// Force the frame to be a Keyframe.
-  Key,
-}
-
-/// Optional per-frame encoder parameters
 #[derive(Debug, Default)]
 pub struct FrameParameters {
-  /// Force emitted frame to be of the type selected
-  pub frame_type_override: FrameTypeOverride,
   /// Output the provided data in the matching encoded Packet
   pub opaque: Option<Opaque>,
   /// List of t35 metadata associated with this frame
