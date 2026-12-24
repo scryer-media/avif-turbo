@@ -23,15 +23,18 @@ resolver = "3"
 
 [dependencies]
 rav1d = { path = "dec" }
-rav1e = { path = "enc", default-features = false, features = ["asm", "threading"] }
+rav1e = { path = "enc", default-features = false, features = ["asm"] }
 # The threads that tiles, colour and alpha are encoded on.
 rayon = "1.12"
 
 [dev-dependencies]
 # Fingerprints encoded files in tests; `pure` builds no C.
 blake3 = { version = "1.8", default-features = false, features = ["pure", "std"] }
+
 # The reference decoder that decoded planes are compared with. It has no
-# version because it is not published.
+# version because it is not published. It is C, for which WebAssembly has no
+# compiler here.
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 dav1d-oracle = { path = "tools/dav1d-oracle" }
 
 # An unoptimized AV1 codec is too slow to test with, and so are the crates

@@ -25,6 +25,9 @@ use crate::strided::Strided as _;
 use crate::tables::dav1d_sgr_x_by_x;
 use crate::wrap_fn_ptr::wrap_fn_ptr;
 
+#[cfg(all(feature = "asm", target_arch = "wasm32", target_feature = "simd128"))]
+mod simd128;
+
 bitflags! {
     #[derive(Clone, Copy)]
     #[repr(transparent)]
@@ -2919,6 +2922,11 @@ impl Rav1dLoopRestorationDSPContext {
             #[cfg(target_arch = "aarch64")]
             {
                 return self.init_arm::<BD>(flags, bpc);
+            }
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            {
+                let _ = bpc;
+                return self.init_wasm::<BD>(flags);
             }
         }
 

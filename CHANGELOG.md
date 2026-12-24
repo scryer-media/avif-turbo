@@ -108,6 +108,15 @@ changes that lower its memory use on still pictures), under `enc/`, and
   8x8 block takes two bytes.
 - `EncoderConfig::serial` codes the tiles of a picture on the calling thread
   without Rayon, and `StreamedEncoder::encode` takes the pool to code them on.
+- The encoder and the decoder build for WebAssembly and have `simd128`
+  kernels there, chosen when a module is built. In the encoder: SATD, the
+  forward and inverse transforms, 8-bit intra prediction, the quantizers
+  and the dequantizer with matrices. In the decoder: CDEF, the loop filter and loop restoration.
+  They write the same bytes and samples as the portable code.
+- The encoder uses Rayon itself in place of `maybe-rayon`, and its `threading`
+  feature is gone. Where a pool cannot be started it codes on the calling
+  thread.
+- The decoder checks the size a tile declares against the address space.
 - `EncodeOptions::with_exif` leaves an empty payload out. ravif 0.13.0, whose
   `Encoder::with_exif` it stands in for, hands any payload it is given to its
   container writer, an empty one too. The container writer here is not
@@ -139,6 +148,10 @@ changes that lower its memory use on still pictures), under `enc/`, and
   SSIMULACRA 2 score as before in a smaller file. Alpha is not weighted.
 - A mask has a finer quantizer than its picture at speeds 3 to 10, which
   bounds the error at the edges of a logo.
+- The crate builds for `wasm32-unknown-unknown` and `wasm32-wasip1`. With
+  `-C target-feature=+simd128` it has vector kernels there, those of the
+  encoder and the decoder and its own for the conversion from and to RGBA.
+  Without threads any number of them that is asked for is taken for one.
 - `Still::with_threads`: decode on several threads. `Still::write_rgba8` and
   `Still::write_rgba16` decode the stills of a grid at the same time.
 - Fixed: 10 and 12-bit pictures that use intra block copy with subsampled

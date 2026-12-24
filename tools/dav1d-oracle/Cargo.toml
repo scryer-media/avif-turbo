@@ -19,4 +19,4 @@ cc = "1.0.79"
 # The streams the tests decode are written by the encoder in this repository,
 # whose own reconstruction says what the decoder has to give.
 [dev-dependencies]
-rav1e = { path = "../../enc", default-features = false, features = ["asm", "threading"] }
+rav1e = { path = "../../enc", default-features = false, features = ["asm"] }

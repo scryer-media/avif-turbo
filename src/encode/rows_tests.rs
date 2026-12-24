@@ -84,10 +84,7 @@ fn rereading(
 #[test]
 fn rows_of_tiles_give_the_file_of_the_whole_picture() {
     let (width, height) = (701, 1003);
-    let pools = [1, 3].map(|threads| {
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads);
-        pool.build().expect("a pool")
-    });
+    let pools = [1, 3].map(super::tests::pool);
     for alpha in [
         Alpha::Opaque,
         Alpha::From(0),

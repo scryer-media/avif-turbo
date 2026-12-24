@@ -8,7 +8,7 @@ use zerocopy::{AsBytes, FromBytes};
 
 #[cfg(debug_assertions)]
 use crate::asm_borrows::AsmBorrows;
-#[cfg(feature = "asm")]
+#[cfg(all(feature = "asm", any(target_arch = "x86_64", target_arch = "aarch64")))]
 use crate::bitdepth::bd_fn;
 #[cfg(all(feature = "asm", target_arch = "x86_64"))]
 use crate::bitdepth::bpc_fn;

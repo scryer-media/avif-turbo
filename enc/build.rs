@@ -256,5 +256,10 @@ fn main() {
       println!("cargo:rustc-cfg={}", "asm_neon");
       build_asm_files()
     }
+    // The vectors of WebAssembly are part of the target, not looked for.
+    let features = env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
+    if arch == "wasm32" && features.split(',').any(|f| f == "simd128") {
+      println!("cargo:rustc-cfg={}", "wasm_simd128");
+    }
   }
 }

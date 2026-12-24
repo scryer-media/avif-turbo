@@ -8,7 +8,7 @@ use strum::FromRepr;
 use crate::align::{Align16, AlignedVec2};
 #[cfg(debug_assertions)]
 use crate::asm_borrows::AsmBorrows;
-#[cfg(feature = "asm")]
+#[cfg(all(feature = "asm", any(target_arch = "x86_64", target_arch = "aarch64")))]
 use crate::bitdepth::bd_fn;
 use crate::bitdepth::{AsPrimitive, BitDepth, DynPixel};
 use crate::cpu::CpuFlags;
@@ -21,6 +21,9 @@ use crate::picture::{FFISafeRav1dPictureDataComponentOffset, Rav1dPictureDataCom
 use crate::strided::Strided as _;
 use crate::with_offset::WithOffset;
 use crate::wrap_fn_ptr::wrap_fn_ptr;
+
+#[cfg(all(feature = "asm", target_arch = "wasm32", target_feature = "simd128"))]
+mod simd128;
 
 wrap_fn_ptr!(pub unsafe extern "C" fn loopfilter_sb(
     dst_ptr: *mut DynPixel,
@@ -495,6 +498,10 @@ impl Rav1dLoopFilterDSPContext {
             {
                 return self.init_arm::<BD>(flags);
             }
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            {
+                return self.init_wasm::<BD>(flags);
+            }
         }
 
         #[allow(unreachable_code)] // Reachable on some #[cfg]s.
@@ -511,7 +518,7 @@ impl Rav1dLoopFilterDSPContext {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, panic = "unwind"))]
     use std::panic::{self, AssertUnwindSafe};
 
     use super::*;
@@ -544,7 +551,8 @@ mod tests {
 
     /// What is taken for assembly is what the portable filter takes: the rows next to
     /// those it changes can be read elsewhere, and the last of those it changes cannot.
-    #[cfg(debug_assertions)]
+    /// Finding that out takes a panic to be caught.
+    #[cfg(all(debug_assertions, panic = "unwind"))]
     #[test]
     fn assembly_is_held_to_the_same_rows() {
         const STRIDE: usize = 64;

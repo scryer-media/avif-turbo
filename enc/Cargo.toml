@@ -20,9 +20,8 @@ repository = "https://github.com/xiph/rav1e/"
 autobenches = false
 
 [features]
-default = ["asm", "threading"]
+default = ["asm"]
 asm = ["nasm-rs", "cc"]
-threading = ["rayon/threads"]
 bench = []
 check_asm = []
 
@@ -35,7 +34,7 @@ num-traits = "0.2"
 num-derive = "0.4"
 paste = "1.0"
 v_frame = "0.3.7"
-rayon = { package = "maybe-rayon", version = "0.1", default-features = false }
+rayon = "1.12"
 arrayvec = "0.7"
 thiserror = "2.0"
 itertools = "0.14"
@@ -52,7 +51,6 @@ optional = true
 features = ["parallel"]
 
 [dev-dependencies]
-criterion = "0.6"
 pretty_assertions = "1.4.0"
 interpolate_name = "0.2.4"
 quickcheck = "1.0"
@@ -60,12 +58,17 @@ rand = "0.9"
 rand_chacha = "0.9"
 semver = "1.0"
 
+# Its default features do not build for WebAssembly, which runs no benchmarks.
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+criterion = "0.6"
+
 [lints.rust.unexpected_cfgs]
 level = "warn"
 # These custom cfgs are expected, so tell rustc not to output warnings for them
 check-cfg = [
   'cfg(nasm_x86_64)',
   'cfg(asm_neon)',
+  'cfg(wasm_simd128)',
 ]
 
 [lib]

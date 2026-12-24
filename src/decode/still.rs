@@ -134,9 +134,11 @@ impl Still<'_> {
     /// One thread takes 30 and 40 MB for them, the RGBA pixels included.
     /// Each thread that decodes a still of a grid took less than a megabyte with
     /// stills of 512x512, 4:4:4 and 10 bits.
+    ///
+    /// On WebAssembly without threads any number is taken for 1.
     #[must_use]
     pub fn with_threads(mut self, threads: u16) -> Self {
-        self.threads = threads;
+        self.threads = if crate::HAS_THREADS { threads } else { 1 };
         self
     }
 

@@ -49,11 +49,16 @@ static ALONE: Mutex<()> = Mutex::new(());
 
 /// The bytes of `layout` that count. In a debug build the decoder lists the
 /// borrows of its shared buffers, which no other build does. Those lists have
-/// a power of two of entries of 88 or 112 bytes, and on macOS each has a mutex
-/// of 64.
+/// a power of two of entries of 88 or 112 bytes, or with pointers of 32 bits of
+/// 48 or 64, and on macOS each has a mutex of 64.
 fn counted(size: usize, align: usize) -> usize {
+    const ENTRIES: [usize; 2] = if cfg!(target_pointer_width = "64") {
+        [88, 112]
+    } else {
+        [48, 64]
+    };
     let is_list = |entry: usize| size.is_multiple_of(entry) && (size / entry).is_power_of_two();
-    if cfg!(debug_assertions) && align == 8 && (is_list(88) || is_list(112) || size == 64) {
+    if cfg!(debug_assertions) && align == 8 && (ENTRIES.into_iter().any(is_list) || size == 64) {
         return 0;
     }
     size

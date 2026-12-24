@@ -6,7 +6,7 @@ use std::{array, mem};
 use crate::align::AlignedVec64;
 #[cfg(debug_assertions)]
 use crate::asm_borrows::AsmBorrows;
-#[cfg(feature = "asm")]
+#[cfg(all(feature = "asm", any(target_arch = "x86_64", target_arch = "aarch64")))]
 use crate::bitdepth::bd_fn;
 use crate::bitdepth::{BitDepth, DynPixel};
 use crate::cpu::CpuFlags;

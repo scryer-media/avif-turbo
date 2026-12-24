@@ -1972,6 +1972,16 @@ fn rav1d_decode_frame_init(f: &mut Rav1dFrameData) -> Rav1dResult {
     Ok(())
 }
 
+/// The size of a tile, which its data starts with less one. There is none past
+/// the address space, as four bytes can say where `usize` has 32 bits.
+fn tile_size(bytes: &[u8]) -> Option<usize> {
+    let less_one = bytes
+        .iter()
+        .rev()
+        .fold(0, |size, &byte| size << 8 | usize::from(byte));
+    less_one.checked_add(1)
+}
+
 /// The data of each tile of a frame.
 fn split_tiles<'a>(
     tiling: &Rav1dFrameHeaderTiling,
@@ -1996,12 +2006,7 @@ fn split_tiles<'a>(
                     return Err(Rav1dError::InvalidArgument);
                 }
                 let (cur_data, rest_data) = data.split_at(n_bytes);
-                let tile_sz = cur_data
-                    .iter()
-                    .enumerate()
-                    .map(|(k, &data)| (data as usize) << (k * 8))
-                    .fold(0, |tile_sz, data_k| tile_sz | data_k)
-                    + 1;
+                let tile_sz = tile_size(&cur_data).ok_or(Rav1dError::InvalidArgument)?;
                 data = rest_data;
                 if tile_sz > data.len() {
                     return Err(Rav1dError::InvalidArgument);
@@ -2757,4 +2762,29 @@ fn vertical_edges_wait_for_the_row_above() {
         &mut orders,
     );
     assert_eq!(orders, 180);
+}
+
+#[test]
+fn a_tile_size_past_the_address_space_is_none() {
+    assert_eq!(tile_size(&[0x34]), Some(0x35));
+    assert_eq!(tile_size(&[0x34, 0x12]), Some(0x1235));
+    assert_eq!(tile_size(&[0xff, 0xff, 0xff]), Some(0x100_0000));
+    assert_eq!(tile_size(&[0xff; 4]), 0xffff_ffff_usize.checked_add(1));
+}
+
+/// The largest size, for a tile that is not there.
+#[test]
+fn a_tile_larger_than_the_data_is_refused() {
+    let tiling = Rav1dFrameHeaderTiling {
+        n_bytes: 4,
+        cols: 2,
+        rows: 1,
+        ..Default::default()
+    };
+    let group = Rav1dTileGroup {
+        hdr: crate::internal::Rav1dTileGroupHeader { start: 0, end: 1 },
+        data: (&[0xff, 0xff, 0xff, 0xff, 1, 2, 3][..]).into(),
+    };
+    let result = split_tiles(&tiling, &[group]);
+    assert_eq!(result.err(), Some(Rav1dError::InvalidArgument));
 }

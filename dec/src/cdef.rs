@@ -8,7 +8,7 @@ use bitflags::bitflags;
 use crate::align::AlignedVec64;
 #[cfg(debug_assertions)]
 use crate::asm_borrows::AsmBorrows;
-#[cfg(feature = "asm")]
+#[cfg(all(feature = "asm", any(target_arch = "x86_64", target_arch = "aarch64")))]
 use crate::bitdepth::bd_fn;
 #[cfg(all(feature = "asm", target_arch = "x86_64"))]
 use crate::bitdepth::bpc_fn;
@@ -230,6 +230,7 @@ pub fn fill(tmp: &mut [i16], w: usize, h: usize) {
     }
 }
 
+/// `widen` writes samples to as many places of `tmp`, from the first on.
 #[expect(clippy::eq_op, reason = "easier to reason about")]
 fn padding<BD: BitDepth>(
     tmp: &mut [i16; TMP_STRIDE * TMP_STRIDE],
@@ -240,6 +241,7 @@ fn padding<BD: BitDepth>(
     w: usize,
     h: usize,
     edges: CdefEdgeFlags,
+    widen: impl Fn(&mut [i16], &[BD::Pixel]),
 ) {
     let top = top - 2_usize;
     let bottom = bottom - 2_usize;
@@ -273,9 +275,7 @@ fn padding<BD: BitDepth>(
         let top = top
             .data
             .slice_as::<_, BD::Pixel>((top.offset + x_start.., ..x_end - x_start));
-        for (x, &px) in (x_start..x_end).zip(&*top) {
-            tmp[x + y * TMP_STRIDE] = px.as_::<i16>();
-        }
+        widen(&mut tmp[x_start + y * TMP_STRIDE..], &top);
     }
     for y in 0..h {
         for x in x_start..2 {
@@ -286,20 +286,14 @@ fn padding<BD: BitDepth>(
         let tmp = &mut tmp[(y + 2) * TMP_STRIDE..];
         let src = src + (y as isize * stride);
         let src = &*src.slice::<BD>(x_end - 2);
-        for x in 2..x_end {
-            tmp[x] = src[x - 2].as_::<i16>();
-        }
+        widen(&mut tmp[2..], src);
     }
     for (i, y) in (h + 2..y_end).enumerate() {
         let tmp = &mut tmp[y * TMP_STRIDE..];
         let bottom = bottom + i as isize * stride + x_start;
         // This is a fallback `fn`, so perf is not as important here, so an extra branch
         // here should be okay.
-        let mut pad = |bottom: &[BD::Pixel]| {
-            for (x, &px) in (x_start..x_end).zip(bottom) {
-                tmp[x] = px.as_::<i16>();
-            }
-        };
+        let mut pad = |bottom: &[BD::Pixel]| widen(&mut tmp[x_start..], bottom);
         match bottom.data {
             PicOrBuf::Pic(pic) => pad(&pic.slice::<BD, _>((bottom.offset.., ..x_end - x_start))),
             PicOrBuf::Buf(buf) => pad(&buf.slice_as((bottom.offset.., ..x_end - x_start))),
@@ -327,7 +321,11 @@ fn cdef_filter_block_rust<BD: BitDepth>(
     assert!((w == 4 || w == 8) && (h == 4 || h == 8));
     let mut tmp = [0; TMP_STRIDE * TMP_STRIDE]; // `12 * 12` is the maximum value of `TMP_STRIDE * (h + 4)`.
 
-    padding::<BD>(&mut tmp, dst, left, top, bottom, w, h, edges);
+    padding::<BD>(&mut tmp, dst, left, top, bottom, w, h, edges, |tmp, src| {
+        for (tmp, &src) in tmp.iter_mut().zip(src) {
+            *tmp = src.as_::<i16>();
+        }
+    });
 
     let tmp = tmp;
     let tmp_offset = 2 * TMP_STRIDE + 2;
@@ -582,6 +580,9 @@ fn cdef_find_dir_rust<BD: BitDepth>(
     best_dir as c_int
 }
 
+#[cfg(all(feature = "asm", target_arch = "wasm32", target_feature = "simd128"))]
+mod simd128;
+
 #[deny(unsafe_op_in_unsafe_fn)]
 #[cfg(all(feature = "asm", target_arch = "aarch64"))]
 mod neon {
@@ -835,6 +836,10 @@ impl Rav1dCdefDSPContext {
             #[cfg(target_arch = "aarch64")]
             {
                 return self.init_arm::<BD>(flags);
+            }
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            {
+                return self.init_wasm::<BD>(flags);
             }
         }
 

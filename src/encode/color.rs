@@ -2,6 +2,8 @@
 
 #[cfg(target_arch = "aarch64")]
 use super::convert::neon;
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+use super::convert::simd128;
 #[cfg(target_arch = "x86_64")]
 use super::convert::x86;
 use super::still::ycbcr;
@@ -12,6 +14,8 @@ enum Kernel {
     Portable,
     #[cfg(target_arch = "aarch64")]
     Neon,
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    Simd128,
     #[cfg(target_arch = "x86_64")]
     Sse41,
     #[cfg(target_arch = "x86_64")]
@@ -30,7 +34,14 @@ impl Kernel {
         // Every processor with this architecture has it.
         #[cfg(target_arch = "aarch64")]
         let vector = [Some(Self::Neon)];
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        // So does every engine that takes a module built for it.
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        let vector = [Some(Self::Simd128)];
+        #[cfg(not(any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            all(target_arch = "wasm32", target_feature = "simd128")
+        )))]
         let vector = [None];
         vector.into_iter().flatten().chain([Self::Portable])
     }
@@ -41,11 +52,21 @@ impl Kernel {
 
     /// Converts as many pixels as it can and returns how many. The planes are
     /// as long as `pixels`, or for chroma empty when only luma is asked for.
+    #[cfg_attr(
+        not(any(
+            target_arch = "aarch64",
+            target_arch = "x86_64",
+            all(target_arch = "wasm32", target_feature = "simd128")
+        )),
+        expect(unused_variables, reason = "only the vector kernels need it")
+    )]
     fn convert(self, pixels: &[[u8; 4]], luma: &mut [u8], cb: &mut [u8], cr: &mut [u8]) -> usize {
         match self {
             Self::Portable => 0,
             #[cfg(target_arch = "aarch64")]
             Self::Neon => neon::convert(pixels, luma, cb, cr),
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            Self::Simd128 => simd128::convert(pixels, luma, cb, cr),
             // SAFETY: `all` found that the processor has what it needs.
             #[cfg(target_arch = "x86_64")]
             Self::Sse41 => unsafe { x86::convert_sse41(pixels, luma, cb, cr) },

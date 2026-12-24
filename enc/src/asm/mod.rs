@@ -13,5 +13,8 @@ pub mod x86;
 #[cfg(asm_neon)]
 pub mod aarch64;
 
-#[cfg(any(nasm_x86_64, asm_neon))]
+#[cfg(wasm_simd128)]
+pub mod wasm32;
+
+#[cfg(any(nasm_x86_64, asm_neon, wasm_simd128))]
 pub mod shared;

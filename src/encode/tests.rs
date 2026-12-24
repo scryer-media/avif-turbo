@@ -61,11 +61,32 @@ fn test_card(width: u32, height: u32, seed: u32) -> Vec<u8> {
 }
 
 /// A pool of `threads` workers for an encode to run on.
-fn pool(threads: usize) -> rayon::ThreadPool {
+#[cfg(not(target_family = "wasm"))]
+pub(super) fn pool(threads: usize) -> rayon::ThreadPool {
     rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
         .build()
         .expect("test pool")
+}
+
+/// The calling thread, where there are no others.
+#[cfg(target_family = "wasm")]
+pub(super) fn pool(_: usize) -> Caller {
+    Caller
+}
+
+#[cfg(target_family = "wasm")]
+pub(super) struct Caller;
+
+#[cfg(target_family = "wasm")]
+impl Caller {
+    pub fn install<R>(&self, work: impl FnOnce() -> R) -> R {
+        work()
+    }
+
+    pub fn current_num_threads(&self) -> usize {
+        1
+    }
 }
 
 /// A decoded file: its size, whether it has an alpha plane, and its pixels
@@ -1338,6 +1359,7 @@ fn the_pool_size_never_changes_the_bytes() {
 /// threads, each encode sees a two-thread pool, and the global Rayon pool is
 /// never created (rav1e builds no pool of its own and borrows no other).
 /// Each nextest test runs in its own process, so the global pool is fresh.
+#[cfg(not(target_family = "wasm"))]
 #[test]
 fn a_two_worker_pool_carries_all_of_the_encode_work() {
     use std::sync::Mutex;
@@ -1419,6 +1441,7 @@ fn an_encode_uses_one_thread_unless_asked() {
         let shared = pool(2).install(|| files(3));
         assert!(one == shared, "speed {speed}");
     }
+    #[cfg(not(target_family = "wasm"))]
     assert!(
         rayon::ThreadPoolBuilder::new()
             .num_threads(1)

@@ -118,6 +118,8 @@ mod scan;
 mod settings;
 mod strided;
 mod tables;
+#[cfg(all(feature = "asm", target_arch = "wasm32", target_feature = "simd128"))]
+mod wasm;
 mod with_offset;
 mod wrap_fn_ptr;
 

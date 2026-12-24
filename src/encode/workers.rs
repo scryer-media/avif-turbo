@@ -20,7 +20,7 @@ impl Workers {
     /// of the alpha included.
     pub fn new(threads: u16, tiles: usize) -> Self {
         let threads = usize::from(threads.clamp(1, 256)).min(tiles);
-        if threads <= 1 {
+        if threads <= 1 || !crate::HAS_THREADS {
             return Self::Caller;
         }
         if rayon::current_thread_index().is_some() {

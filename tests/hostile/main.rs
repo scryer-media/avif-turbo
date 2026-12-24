@@ -16,6 +16,9 @@
 //! - `DAV1FE_HOSTILE_KEEP`: a directory for the files that fail, and for the
 //!   one each lane is at, in case the process ends.
 
+// It takes dav1d, threads and panics that can be caught.
+#![cfg(not(target_family = "wasm"))]
+
 mod files;
 mod headers;
 mod random;

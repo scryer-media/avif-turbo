@@ -17,6 +17,8 @@ cfg_if::cfg_if! {
     pub use crate::asm::x86::predict::*;
   } else if #[cfg(asm_neon)] {
     pub use crate::asm::aarch64::predict::*;
+  } else if #[cfg(wasm_simd128)] {
+    pub use crate::asm::wasm32::predict::*;
   } else {
     pub use self::rust::*;
   }
@@ -239,7 +241,7 @@ const sm_weight_log2_scale: u8 = 8;
 
 // Smooth predictor weights
 #[rustfmt::skip]
-static sm_weight_arrays: [u8; 2 * MAX_TX_SIZE] = [
+pub(crate) static sm_weight_arrays: [u8; 2 * MAX_TX_SIZE] = [
     // Unused, because we always offset by bs, which is at least 2.
     0, 0,
     // bs = 2

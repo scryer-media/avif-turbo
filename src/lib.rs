@@ -71,6 +71,14 @@
 //! number of threads never changes a file or a picture. The types that hold a
 //! picture or lend one are `Send` and `Sync`.
 //!
+//! # WebAssembly
+//!
+//! The crate builds for `wasm32-unknown-unknown` and `wasm32-wasip1`. A module
+//! has vector kernels when it is built with `-C target-feature=+simd128`, which
+//! every engine that is to run it must then support; files and pictures are the
+//! same with and without. Without threads there is only the calling one, and
+//! any number that is asked for is taken for 1.
+//!
 //! # Files that are not trusted
 //!
 //! [`DecodeLimits`] bounds the size of the picture a file may ask for, and is
@@ -104,6 +112,10 @@ mod plane;
 #[cfg(test)]
 mod testing;
 
+/// Whether this target can start threads. Where it cannot, any number that is
+/// asked for is one.
+const HAS_THREADS: bool = cfg!(any(not(target_family = "wasm"), target_feature = "atomics"));
+
 /// The examples of the README, which are tested with those here.
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]
@@ -122,11 +134,12 @@ pub use encode::{
 pub use error::{Av1Error, DecodeError, EncodeError, FourCc, Limit, Malformed, Unsupported};
 pub use plane::{Channel, Layout, Samples, SamplesMut};
 
-/// Whether this build encodes and decodes with assembly kernels on this
-/// processor.
+/// Whether this build encodes and decodes with assembly or vector kernels on
+/// this processor.
 ///
-/// False on a processor that is neither x86-64 nor AArch64, and when the
-/// environment variable `RAV1E_CPU_TARGET` turns the encoder's kernels off.
+/// False on a processor that is neither x86-64 nor AArch64, in a WebAssembly
+/// module built without `simd128`, and when the environment variable
+/// `RAV1E_CPU_TARGET` turns the encoder's kernels off.
 /// Files and pictures are the same either way; only the time differs.
 pub fn uses_assembly() -> bool {
     use rav1e::config::CpuFeatureLevel;
@@ -155,6 +168,10 @@ fn the_build_uses_assembly_where_there_is_some() {
     if std::env::var_os("RAV1E_CPU_TARGET").is_some() {
         return;
     }
-    let expected = cfg!(any(target_arch = "x86_64", target_arch = "aarch64"));
+    let expected = cfg!(any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    ));
     assert_eq!(uses_assembly(), expected);
 }

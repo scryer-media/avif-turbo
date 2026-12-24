@@ -874,7 +874,7 @@ mod coef_kernel_tests {
   /// host CPU.
   /// Held to portable Rust (`RAV1E_CPU_TARGET=rust`), none runs.
   fn expect_ctx_kernel(cpu: CpuFeatureLevel) -> bool {
-    cfg!(any(asm_neon, nasm_x86_64)) && cpu.as_index() > 0
+    cfg!(any(asm_neon, nasm_x86_64)) && cpu > CpuFeatureLevel::RUST
   }
 
   fn coeff_patterns<T: Coefficient>(
