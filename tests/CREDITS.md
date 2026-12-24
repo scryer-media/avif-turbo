@@ -25,6 +25,10 @@ way. Their sides end at every place in a superblock of 64 or 128 samples that
 the filters treat differently, with CDEF, loop restoration, super-resolution
 or all three of them on.
 
+`hostile/found` holds AV1 stills on which this decoder and dav1d once differed.
+`tests/hostile` generated them here, by changing bytes and header fields of
+files in `streams`, and nothing else is in them.
+
 | File | Picture | Layout | Bits | Settings | Found in the stream |
 | --- | --- | --- | --- | --- | --- |
 | `lossless-400-10.obu` | Scene, 75x53 | I400 | 10 | `cpu-used=2 lossless=1` | lossless: 1 |
