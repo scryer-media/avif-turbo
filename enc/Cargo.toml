@@ -28,7 +28,6 @@ check_asm = []
 
 [dependencies]
 arg_enum_proc_macro = "0.3.4"
-av-scenechange = { version = "0.14.1", default-features = false }
 bitstream-io = "4.1.0"
 cfg-if = "1.0"
 libc = "0.2"

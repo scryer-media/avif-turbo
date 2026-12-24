@@ -614,7 +614,6 @@ pub fn dispatch_predict_intra<T: Pixel>(
             PredictionVariant::BOTH => rav1e_ipred_cfl_8bpc_neon,
           })(dst_ptr, stride, edge_ptr, w, h, ac_ptr, angle);
         }
-        _ => call_rust(dst),
       },
       PixelType::U16 if bit_depth > 8 => match mode {
         PredictionMode::DC_PRED => {
@@ -674,7 +673,6 @@ pub fn dispatch_predict_intra<T: Pixel>(
             PredictionVariant::BOTH => rav1e_ipred_cfl_16bpc_neon,
           })(dst_u16, stride, edge_u16, w, h, ac_ptr, angle, bd_max);
         }
-        _ => call_rust(dst),
       },
       _ => call_rust(dst),
     }

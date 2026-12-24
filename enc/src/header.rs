@@ -11,7 +11,6 @@ use crate::api::*;
 use crate::context::*;
 use crate::ec::*;
 use crate::lrf::*;
-use crate::partition::*;
 use crate::tiling::MAX_TILE_WIDTH;
 use crate::util::Fixed;
 use crate::util::Pixel;
@@ -26,30 +25,6 @@ use arrayvec::ArrayVec;
 use bitstream_io::{BigEndian, BitWrite, BitWriter, LittleEndian};
 
 use std::io;
-
-pub const PRIMARY_REF_NONE: u32 = 7;
-pub const ALL_REF_FRAMES_MASK: u32 = (1 << REF_FRAMES) - 1;
-
-const PRIMARY_REF_BITS: u32 = 3;
-
-#[allow(unused)]
-const OP_POINTS_IDC_BITS: usize = 12;
-#[allow(unused)]
-const LEVEL_MAJOR_MIN: usize = 2;
-#[allow(unused)]
-const LEVEL_MAJOR_BITS: usize = 3;
-#[allow(unused)]
-const LEVEL_MINOR_BITS: usize = 2;
-#[allow(unused)]
-const LEVEL_BITS: usize = LEVEL_MAJOR_BITS + LEVEL_MINOR_BITS;
-
-#[allow(dead_code, non_camel_case_types)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReferenceMode {
-  SINGLE = 0,
-  COMPOUND = 1,
-  SELECT = 2,
-}
 
 #[allow(non_camel_case_types)]
 #[allow(unused)]
@@ -149,7 +124,6 @@ pub trait UncompressedHeader {
   ) -> io::Result<()>;
   fn write_frame_header_obu<T: Pixel>(
     &mut self, fi: &FrameInvariants<T>, fs: &FrameState<T>,
-    inter_cfg: &InterConfig, fixed_filter: Option<crate::mc::FilterMode>,
   ) -> io::Result<()>;
   fn write_sequence_header<T: Pixel>(
     &mut self, fi: &FrameInvariants<T>,
@@ -161,19 +135,10 @@ pub trait UncompressedHeader {
   fn write_max_frame_size<T: Pixel>(
     &mut self, fi: &FrameInvariants<T>,
   ) -> io::Result<()>;
-  fn write_frame_size<T: Pixel>(
-    &mut self, fi: &FrameInvariants<T>,
-  ) -> io::Result<()>;
   fn write_render_size<T: Pixel>(
     &mut self, fi: &FrameInvariants<T>,
   ) -> io::Result<()>;
-  fn write_frame_size_with_refs<T: Pixel>(
-    &mut self, fi: &FrameInvariants<T>,
-  ) -> io::Result<()>;
-  fn write_deblock_filter_a<T: Pixel>(
-    &mut self, fi: &FrameInvariants<T>, deblock: &DeblockState,
-  ) -> io::Result<()>;
-  fn write_deblock_filter_b<T: Pixel>(
+  fn write_deblock_filter<T: Pixel>(
     &mut self, fi: &FrameInvariants<T>, deblock: &DeblockState,
   ) -> io::Result<()>;
   fn write_frame_cdef<T: Pixel>(
@@ -278,42 +243,12 @@ impl<W: io::Write> UncompressedHeader for BitWriter<W, BigEndian> {
   fn write_sequence_header_obu<T: Pixel>(
     &mut self, fi: &FrameInvariants<T>,
   ) -> io::Result<()> {
-    assert!(
-      !fi.sequence.reduced_still_picture_hdr || fi.sequence.still_picture
-    );
-
     self.write::<3, u8>(fi.sequence.profile)?; // profile
-    self.write_bit(fi.sequence.still_picture)?; // still_picture
-    self.write_bit(fi.sequence.reduced_still_picture_hdr)?; // reduced_still_picture_header
+    self.write_bit(true)?; // still_picture
+    self.write_bit(true)?; // reduced_still_picture_header
 
-    assert!(fi.sequence.level_idx[0] <= 31);
-    if fi.sequence.reduced_still_picture_hdr {
-      assert!(!fi.sequence.timing_info_present);
-      assert!(!fi.sequence.decoder_model_info_present_flag);
-      assert_eq!(fi.sequence.operating_points_cnt_minus_1, 0);
-      assert_eq!(fi.sequence.operating_point_idc[0], 0);
-      self.write::<5, u8>(fi.sequence.level_idx[0])?; // level
-      assert_eq!(fi.sequence.tier[0], 0);
-    } else {
-      self.write_bit(fi.sequence.timing_info_present)?; // timing info present
-
-      if fi.sequence.timing_info_present {
-        self.write::<32, u64>(fi.sequence.time_base.num)?;
-        self.write::<32, u64>(fi.sequence.time_base.den)?;
-
-        self.write_bit(true)?; // equal picture interval
-        self.write_bit(true)?; // zero interval
-        self.write_bit(false)?; // decoder model info present flag
-      }
-
-      self.write_bit(false)?; // initial display delay present flag
-      self.write::<5, u8>(0)?; // one operating point
-      self.write::<12, u16>(0)?; // idc
-      self.write::<5, u8>(fi.sequence.level_idx[0])?; // level
-      if fi.sequence.level_idx[0] > 7 {
-        self.write::<1, u8>(0)?; // tier
-      }
-    }
+    assert!(fi.sequence.level_idx <= 31);
+    self.write::<5, u8>(fi.sequence.level_idx)?; // level
 
     self.write_sequence_header(fi)?;
 
@@ -331,68 +266,11 @@ impl<W: io::Write> UncompressedHeader for BitWriter<W, BigEndian> {
 
     let seq = &fi.sequence;
 
-    if seq.reduced_still_picture_hdr {
-      assert!(!seq.frame_id_numbers_present_flag);
-    } else {
-      self.write_bit(seq.frame_id_numbers_present_flag)?;
-    }
-
-    if seq.frame_id_numbers_present_flag {
-      // We must always have delta_frame_id_length < frame_id_length,
-      // in order for a frame to be referenced with a unique delta.
-      // Avoid wasting bits by using a coding that enforces this restriction.
-      self.write::<4, u32>(seq.delta_frame_id_length - 2)?;
-      self.write::<3, u32>(
-        seq.frame_id_length - seq.delta_frame_id_length - 1,
-      )?;
-    }
-
     self.write_bit(seq.use_128x128_superblock)?;
     self.write_bit(seq.enable_filter_intra)?;
     self.write_bit(seq.enable_intra_edge_filter)?;
 
-    if seq.reduced_still_picture_hdr {
-      assert!(!seq.enable_interintra_compound);
-      assert!(!seq.enable_masked_compound);
-      assert!(!seq.enable_warped_motion);
-      assert!(!seq.enable_order_hint);
-      assert!(!seq.enable_jnt_comp);
-      assert!(!seq.enable_ref_frame_mvs);
-      assert!(seq.force_screen_content_tools == 2);
-      assert!(seq.force_integer_mv == 2);
-    } else {
-      self.write_bit(seq.enable_interintra_compound)?;
-      self.write_bit(seq.enable_masked_compound)?;
-      self.write_bit(seq.enable_warped_motion)?;
-      self.write_bit(seq.enable_dual_filter)?;
-      self.write_bit(seq.enable_order_hint)?;
-
-      if seq.enable_order_hint {
-        self.write_bit(seq.enable_jnt_comp)?;
-        self.write_bit(seq.enable_ref_frame_mvs)?;
-      }
-
-      if seq.force_screen_content_tools == 2 {
-        self.write_bit(true)?;
-      } else {
-        self.write_bit(false)?;
-        self.write_bit(seq.force_screen_content_tools != 0)?;
-      }
-      if seq.force_screen_content_tools > 0 {
-        if seq.force_integer_mv == 2 {
-          self.write_bit(true)?;
-        } else {
-          self.write_bit(false)?;
-          self.write_bit(seq.force_integer_mv != 0)?;
-        }
-      } else {
-        assert!(seq.force_integer_mv == 2);
-      }
-      if seq.enable_order_hint {
-        self.write::<3, u32>(seq.order_hint_bits_minus_1)?;
-      }
-    }
-
+    // A reduced still picture header leaves out every inter coding tool.
     self.write_bit(seq.enable_superres)?;
     self.write_bit(seq.enable_cdef)?;
     self.write_bit(seq.enable_restoration)?;
@@ -460,203 +338,16 @@ impl<W: io::Write> UncompressedHeader for BitWriter<W, BigEndian> {
   #[allow(unused)]
   fn write_frame_header_obu<T: Pixel>(
     &mut self, fi: &FrameInvariants<T>, fs: &FrameState<T>,
-    inter_cfg: &InterConfig, fixed_filter: Option<crate::mc::FilterMode>,
   ) -> io::Result<()> {
-    if fi.sequence.reduced_still_picture_hdr {
-      assert!(!fi.is_show_existing_frame());
-      assert!(fi.frame_type == FrameType::KEY);
-      assert!(fi.show_frame);
-      assert!(!fi.showable_frame);
-    } else {
-      self.write_bit(fi.is_show_existing_frame())?;
+    // A reduced still picture header implies a shown key frame that refreshes
+    // every reference, so none of that is written.
+    self.write_bit(false)?; // disable_cdf_update
+    self.write_bit(true)?; // allow_screen_content_tools
+    self.write_bit(true)?; // force_integer_mv
 
-      if fi.is_show_existing_frame() {
-        self.write::<3, u32>(fi.frame_to_show_map_idx)?;
-
-        //TODO:
-        /* temporal_point_info();
-        if fi.sequence.decoder_model_info_present_flag &&
-           timing_info.equal_picture_interval == 0 {
-          // write frame_presentation_delay;
-        }
-        if fi.sequence.frame_id_numbers_present_flag {
-          // write display_frame_id;
-        }*/
-
-        self.write_bit(true)?; // trailing bit
-        self.byte_align()?;
-        return Ok(());
-      }
-
-      self.write::<2, u8>(fi.frame_type as u8)?;
-      self.write_bit(fi.show_frame)?; // show frame
-
-      if fi.show_frame {
-        //TODO:
-        /* temporal_point_info();
-        if fi.sequence.decoder_model_info_present_flag &&
-           timing_info.equal_picture_interval == 0 {
-          // write frame_presentation_delay;
-        }*/
-      } else {
-        self.write_bit(fi.showable_frame)?;
-      }
-
-      if fi.error_resilient {
-        assert!(fi.primary_ref_frame == PRIMARY_REF_NONE);
-      }
-      if fi.frame_type == FrameType::SWITCH {
-        assert!(fi.error_resilient);
-      } else if !(fi.frame_type == FrameType::KEY && fi.show_frame) {
-        self.write_bit(fi.error_resilient)?; // error resilient
-      }
-    }
-
-    self.write_bit(fi.disable_cdf_update)?;
-
-    if fi.sequence.force_screen_content_tools == 2 {
-      self.write_bit(fi.allow_screen_content_tools != 0)?;
-    } else {
-      assert!(
-        fi.allow_screen_content_tools
-          == fi.sequence.force_screen_content_tools
-      );
-    }
-
-    if fi.allow_screen_content_tools > 0 {
-      if fi.sequence.force_integer_mv == 2 {
-        self.write_bit(fi.force_integer_mv != 0)?;
-      } else {
-        assert!(fi.force_integer_mv == fi.sequence.force_integer_mv);
-      }
-    }
-
-    assert!(
-      fi.force_integer_mv
-        == u32::from(fi.frame_type == FrameType::KEY || fi.intra_only)
-    );
-
-    if fi.sequence.frame_id_numbers_present_flag {
-      unimplemented!();
-
-      //TODO:
-      //let frame_id_len = fi.sequence.frame_id_length;
-      //self.write(frame_id_len, fi.current_frame_id);
-    }
-
-    if fi.frame_type != FrameType::SWITCH
-      && !fi.sequence.reduced_still_picture_hdr
-    {
-      self.write_bit(fi.frame_size_override_flag)?; // frame size overhead flag
-    }
-
-    if fi.sequence.enable_order_hint {
-      let n = fi.sequence.order_hint_bits_minus_1 + 1;
-      let mask = (1 << n) - 1;
-      self.write_var(n, fi.order_hint & mask)?;
-    }
-
-    if !fi.error_resilient && !fi.intra_only {
-      self.write::<PRIMARY_REF_BITS, u32>(fi.primary_ref_frame)?;
-    }
-
-    if fi.sequence.decoder_model_info_present_flag {
-      unimplemented!();
-    }
-
-    if fi.frame_type == FrameType::KEY {
-      if !fi.show_frame {
-        // unshown keyframe (forward keyframe)
-        unimplemented!();
-        self.write_var(REF_FRAMES as u32, fi.refresh_frame_flags)?;
-      } else {
-        assert!(fi.refresh_frame_flags == ALL_REF_FRAMES_MASK);
-      }
-    } else if fi.frame_type == FrameType::SWITCH {
-      assert!(fi.refresh_frame_flags == ALL_REF_FRAMES_MASK);
-    } else {
-      // Inter frame info goes here
-      if fi.intra_only {
-        assert!(fi.refresh_frame_flags != ALL_REF_FRAMES_MASK);
-      } else {
-        // TODO: This should be set once inter mode is used
-      }
-      self.write_var(REF_FRAMES as u32, fi.refresh_frame_flags)?;
-    };
-
-    if (!fi.intra_only || fi.refresh_frame_flags != ALL_REF_FRAMES_MASK) {
-      // Write all ref frame order hints if error_resilient_mode == 1
-      if (fi.error_resilient && fi.sequence.enable_order_hint) {
-        for i in 0..REF_FRAMES {
-          let n = fi.sequence.order_hint_bits_minus_1 + 1;
-          let mask = (1 << n) - 1;
-          if let Some(ref rec) = fi.rec_buffer.frames[i] {
-            let ref_hint = rec.order_hint;
-            self.write_var(n, ref_hint & mask)?;
-          } else {
-            self.write_var(n, 0)?;
-          }
-        }
-      }
-    }
-
-    // if KEY or INTRA_ONLY frame
-    if fi.intra_only {
-      self.write_frame_size(fi)?;
-      self.write_render_size(fi)?;
-      if fi.allow_screen_content_tools != 0 {
-        // TODO: && UpscaledWidth == FrameWidth.
-        self.write_bit(fi.allow_intrabc)?;
-      }
-    }
-
-    let frame_refs_short_signaling = false;
-    if fi.frame_type == FrameType::KEY || fi.intra_only {
-      // Done by above
-    } else {
-      if fi.sequence.enable_order_hint {
-        self.write_bit(frame_refs_short_signaling)?;
-        if frame_refs_short_signaling {
-          unimplemented!();
-        }
-      }
-
-      for i in 0..INTER_REFS_PER_FRAME {
-        if !frame_refs_short_signaling {
-          self.write_var(REF_FRAMES_LOG2 as u32, fi.ref_frames[i])?;
-        }
-        if fi.sequence.frame_id_numbers_present_flag {
-          unimplemented!();
-        }
-      }
-
-      if !fi.error_resilient && fi.frame_size_override_flag {
-        self.write_frame_size_with_refs(fi)?;
-      } else {
-        self.write_frame_size(fi)?;
-        self.write_render_size(fi)?;
-      }
-
-      if fi.force_integer_mv == 0 {
-        self.write_bit(fi.allow_high_precision_mv);
-      }
-
-      self.write_bit(fixed_filter.is_none())?;
-      if let Some(filter) = fixed_filter {
-        self.write::<2, u8>(filter as u8)?;
-      }
-      self.write_bit(fi.is_motion_mode_switchable)?;
-
-      if (!fi.error_resilient && fi.sequence.enable_ref_frame_mvs) {
-        self.write_bit(fi.use_ref_frame_mvs)?;
-      }
-    }
-
-    if fi.sequence.reduced_still_picture_hdr || fi.disable_cdf_update {
-      assert!(fi.disable_frame_end_update_cdf);
-    } else {
-      self.write_bit(fi.disable_frame_end_update_cdf)?;
-    }
+    assert!(!fi.sequence.enable_superres);
+    self.write_render_size(fi)?;
+    self.write_bit(false)?; // allow_intrabc
 
     // tile
     // <https://aomediacodec.github.io/av1-spec/#tile-info-syntax>
@@ -728,7 +419,7 @@ impl<W: io::Write> UncompressedHeader for BitWriter<W, BigEndian> {
     if tiles_log2 > 0 {
       // context_update_tile_id
       // for now, always use the first tile CDF
-      self.write_var(tiles_log2 as u32, fs.context_update_tile_id as u32)?;
+      self.write_var(tiles_log2 as u32, 0u32)?;
 
       // tile_size_bytes_minus_1
       self.write::<2, u32>(fs.max_tile_size_bytes - 1)?;
@@ -758,13 +449,8 @@ impl<W: io::Write> UncompressedHeader for BitWriter<W, BigEndian> {
     // delta_q
     self.write_bit(false)?; // delta_q_present_flag: no delta q
 
-    // delta_lf_params in the spec
-    self.write_deblock_filter_a(fi, &fs.deblock)?;
-
-    // code for features not yet implemented....
-
     // loop_filter_params in the spec
-    self.write_deblock_filter_b(fi, &fs.deblock)?;
+    self.write_deblock_filter(fi, &fs.deblock)?;
 
     // cdef
     self.write_frame_cdef(fi)?;
@@ -774,78 +460,13 @@ impl<W: io::Write> UncompressedHeader for BitWriter<W, BigEndian> {
 
     self.write_bit(fi.tx_mode_select)?; // tx mode
 
-    let mut reference_select = false;
-    if !fi.intra_only {
-      reference_select = fi.reference_mode != ReferenceMode::SINGLE;
-      self.write_bit(reference_select)?;
-    }
-
-    let skip_mode_allowed =
-      fi.sequence.get_skip_mode_allowed(fi, inter_cfg, reference_select);
-    if skip_mode_allowed {
-      self.write_bit(false)?; // skip_mode_present
-    }
-
-    if fi.intra_only || fi.error_resilient || !fi.sequence.enable_warped_motion
-    {
-    } else {
-      self.write_bit(fi.allow_warped_motion)?; // allow_warped_motion
-    }
-
     self.write_bit(fi.use_reduced_tx_set)?; // reduced tx
-
-    // global motion
-    if !fi.intra_only {
-      for i in 0..7 {
-        let mode = fi.globalmv_transformation_type[i];
-        self.write_bit(mode != GlobalMVMode::IDENTITY)?;
-        if mode != GlobalMVMode::IDENTITY {
-          self.write_bit(mode == GlobalMVMode::ROTZOOM)?;
-          if mode != GlobalMVMode::ROTZOOM {
-            self.write_bit(mode == GlobalMVMode::TRANSLATION)?;
-          }
-        }
-        match mode {
-          GlobalMVMode::IDENTITY => { /* Nothing to do */ }
-          GlobalMVMode::TRANSLATION => {
-            let mv_x = 0;
-            let mv_x_ref = 0;
-            let mv_y = 0;
-            let mv_y_ref = 0;
-            let bits = 12 - 6 + 3 - !fi.allow_high_precision_mv as u8;
-            let bits_diff = 12 - 3 + fi.allow_high_precision_mv as u8;
-            BCodeWriter::write_s_refsubexpfin(
-              self,
-              (1 << bits) + 1,
-              3,
-              mv_x_ref >> bits_diff,
-              mv_x >> bits_diff,
-            )?;
-            BCodeWriter::write_s_refsubexpfin(
-              self,
-              (1 << bits) + 1,
-              3,
-              mv_y_ref >> bits_diff,
-              mv_y >> bits_diff,
-            )?;
-          }
-          GlobalMVMode::ROTZOOM => unimplemented!(),
-          GlobalMVMode::AFFINE => unimplemented!(),
-        };
-      }
-    }
 
     if fi.sequence.film_grain_params_present {
       if let Some(grain_params) = fi.film_grain_params() {
         // Apply grain
         self.write_bit(true)?;
         self.write::<16, u16>(grain_params.random_seed)?;
-        if fi.frame_type == FrameType::INTER {
-          // For the purposes of photon noise,
-          // it's simpler to always update the params,
-          // and the output will be the same.
-          self.write_bit(true)?;
-        }
 
         self.write::<4, u8>(grain_params.scaling_points_y.len() as u8)?;
         for point in &grain_params.scaling_points_y {
@@ -934,9 +555,6 @@ impl<W: io::Write> UncompressedHeader for BitWriter<W, BigEndian> {
       }
     }
 
-    if fi.large_scale_tile {
-      unimplemented!();
-    }
     self.byte_align()?;
 
     Ok(())
@@ -961,27 +579,6 @@ impl<W: io::Write> UncompressedHeader for BitWriter<W, BigEndian> {
     Ok(())
   }
 
-  fn write_frame_size<T: Pixel>(
-    &mut self, fi: &FrameInvariants<T>,
-  ) -> io::Result<()> {
-    // width_bits and height_bits will have to be moved to the sequence header OBU
-    // when we add support for it.
-    if fi.frame_size_override_flag {
-      let width = fi.width - 1;
-      let height = fi.height - 1;
-      let width_bits = log_in_base_2(width as u32) as u32 + 1;
-      let height_bits = log_in_base_2(height as u32) as u32 + 1;
-      assert!(width_bits <= 16);
-      assert!(height_bits <= 16);
-      self.write_var(width_bits, width as u16)?;
-      self.write_var(height_bits, height as u16)?;
-    }
-    if fi.sequence.enable_superres {
-      unimplemented!();
-    }
-    Ok(())
-  }
-
   fn write_render_size<T: Pixel>(
     &mut self, fi: &FrameInvariants<T>,
   ) -> io::Result<()> {
@@ -993,52 +590,7 @@ impl<W: io::Write> UncompressedHeader for BitWriter<W, BigEndian> {
     Ok(())
   }
 
-  fn write_frame_size_with_refs<T: Pixel>(
-    &mut self, fi: &FrameInvariants<T>,
-  ) -> io::Result<()> {
-    let mut found_ref = false;
-    for i in 0..INTER_REFS_PER_FRAME {
-      if let Some(ref rec) = fi.rec_buffer.frames[fi.ref_frames[i] as usize] {
-        if rec.width == fi.width as u32
-          && rec.height == fi.height as u32
-          && rec.render_width == fi.render_width
-          && rec.render_height == fi.render_height
-        {
-          self.write_bit(true)?;
-          found_ref = true;
-          break;
-        } else {
-          self.write_bit(false)?;
-        }
-      } else {
-        self.write_bit(false)?;
-      }
-    }
-    if !found_ref {
-      self.write_frame_size(fi)?;
-      self.write_render_size(fi)?;
-    } else if fi.sequence.enable_superres {
-      unimplemented!();
-    }
-    Ok(())
-  }
-
-  fn write_deblock_filter_a<T: Pixel>(
-    &mut self, fi: &FrameInvariants<T>, deblock: &DeblockState,
-  ) -> io::Result<()> {
-    if fi.delta_q_present {
-      if !fi.allow_intrabc {
-        self.write_bit(deblock.block_deltas_enabled)?;
-      }
-      if deblock.block_deltas_enabled {
-        self.write::<2, u8>(deblock.block_delta_shift)?;
-        self.write_bit(deblock.block_delta_multi)?;
-      }
-    }
-    Ok(())
-  }
-
-  fn write_deblock_filter_b<T: Pixel>(
+  fn write_deblock_filter<T: Pixel>(
     &mut self, fi: &FrameInvariants<T>, deblock: &DeblockState,
   ) -> io::Result<()> {
     let planes = if fi.sequence.chroma_sampling == ChromaSampling::Cs400 {
@@ -1057,49 +609,14 @@ impl<W: io::Write> UncompressedHeader for BitWriter<W, BigEndian> {
       self.write::<6, u8>(deblock.levels[3])?; // loop deblocking filter level 3
     }
     self.write::<3, u8>(deblock.sharpness)?; // deblocking filter sharpness
-    self.write_bit(deblock.deltas_enabled)?; // loop deblocking filter deltas enabled
-    if deblock.deltas_enabled {
-      self.write_bit(deblock.delta_updates_enabled)?; // deltas updates enabled
-      if deblock.delta_updates_enabled {
-        // conditionally write ref delta updates
-        let prev_ref_deltas = if fi.primary_ref_frame == PRIMARY_REF_NONE {
-          [1, 0, 0, 0, 0, -1, -1, -1]
-        } else {
-          fi.rec_buffer.deblock
-            [fi.ref_frames[fi.primary_ref_frame as usize] as usize]
-            .ref_deltas
-        };
-        for i in 0..REF_FRAMES {
-          let update = deblock.ref_deltas[i] != prev_ref_deltas[i];
-          self.write_bit(update)?;
-          if update {
-            self.write_signed::<7, i8>(deblock.ref_deltas[i])?;
-          }
-        }
-        // conditionally write mode delta updates
-        let prev_mode_deltas = if fi.primary_ref_frame == PRIMARY_REF_NONE {
-          [0, 0]
-        } else {
-          fi.rec_buffer.deblock
-            [fi.ref_frames[fi.primary_ref_frame as usize] as usize]
-            .mode_deltas
-        };
-        for i in 0..2 {
-          let update = deblock.mode_deltas[i] != prev_mode_deltas[i];
-          self.write_bit(update)?;
-          if update {
-            self.write_signed::<7, i8>(deblock.mode_deltas[i])?;
-          }
-        }
-      }
-    }
+    self.write_bit(false)?; // loop deblocking filter deltas enabled
     Ok(())
   }
 
   fn write_frame_cdef<T: Pixel>(
     &mut self, fi: &FrameInvariants<T>,
   ) -> io::Result<()> {
-    if fi.sequence.enable_cdef && !fi.allow_intrabc {
+    if fi.sequence.enable_cdef {
       assert!(fi.cdef_damping >= 3);
       assert!(fi.cdef_damping <= 6);
       self.write::<2, u8>(fi.cdef_damping - 3)?;
@@ -1120,7 +637,7 @@ impl<W: io::Write> UncompressedHeader for BitWriter<W, BigEndian> {
   fn write_frame_lrf<T: Pixel>(
     &mut self, fi: &FrameInvariants<T>, rs: &RestorationState,
   ) -> io::Result<()> {
-    if fi.sequence.enable_restoration && !fi.allow_intrabc {
+    if fi.sequence.enable_restoration {
       // && !self.lossless
       let planes = if fi.sequence.chroma_sampling == ChromaSampling::Cs400 {
         1
@@ -1167,28 +684,19 @@ impl<W: io::Write> UncompressedHeader for BitWriter<W, BigEndian> {
     self.write_bit(fi.enable_segmentation)?;
 
     if segmentation.enabled {
-      if fi.primary_ref_frame == PRIMARY_REF_NONE {
-        assert!(segmentation.update_map);
-        assert!(segmentation.update_data);
-      } else {
-        self.write_bit(segmentation.update_map)?;
-        if segmentation.update_map {
-          self.write_bit(false)?; /* Without using temporal prediction */
-        }
-        self.write_bit(segmentation.update_data)?;
-      }
-      if segmentation.update_data {
-        for i in 0..8 {
-          for j in 0..SegLvl::SEG_LVL_MAX as usize {
-            self.write_bit(segmentation.features[i][j])?;
-            if segmentation.features[i][j] {
-              let bits = seg_feature_bits[j];
-              let data = segmentation.data[i][j];
-              if seg_feature_is_signed[j] {
-                self.write_signed_var(bits + 1, data)?;
-              } else {
-                self.write_var(bits, data)?;
-              }
+      // Without a reference frame the map and the data are always coded.
+      assert!(segmentation.update_map);
+      assert!(segmentation.update_data);
+      for i in 0..8 {
+        for j in 0..SegLvl::SEG_LVL_MAX as usize {
+          self.write_bit(segmentation.features[i][j])?;
+          if segmentation.features[i][j] {
+            let bits = seg_feature_bits[j];
+            let data = segmentation.data[i][j];
+            if seg_feature_is_signed[j] {
+              self.write_signed_var(bits + 1, data)?;
+            } else {
+              self.write_var(bits, data)?;
             }
           }
         }
@@ -1211,24 +719,18 @@ impl<W: io::Write> UncompressedHeader for BitWriter<W, BigEndian> {
 mod tests {
   use super::ULEB128Writer;
   use bitstream_io::{BigEndian, BitWriter};
-  use nom::error::Error;
-  use nom::IResult;
   use quickcheck::quickcheck;
 
-  fn leb128(mut input: &[u8]) -> IResult<&[u8], u64, Error<&[u8]>> {
-    use nom::bytes::complete::take;
-
+  // Reads one leb128() value and returns it with the bytes that follow it.
+  fn leb128(input: &[u8]) -> Option<(&[u8], u64)> {
     let mut value = 0u64;
-    for i in 0..8u8 {
-      let result = take(1usize)(input)?;
-      input = result.0;
-      let leb128_byte = result.1[0];
-      value |= u64::from(leb128_byte & 0x7f) << (i * 7);
-      if (leb128_byte & 0x80) == 0 {
-        break;
+    for (i, &byte) in input.iter().take(8).enumerate() {
+      value |= u64::from(byte & 0x7f) << (i * 7);
+      if byte & 0x80 == 0 {
+        return Some((&input[i + 1..], value));
       }
     }
-    Ok((input, value))
+    None
   }
 
   quickcheck! {

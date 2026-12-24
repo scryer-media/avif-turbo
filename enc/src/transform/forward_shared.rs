@@ -111,7 +111,6 @@ impl TxfmType {
 
 #[derive(Debug, Clone, Copy)]
 pub struct Txfm2DFlipCfg {
-  pub tx_size: TxSize,
   /// Flip upside down
   pub ud_flip: bool,
   /// Flip left to right
@@ -142,7 +141,6 @@ impl Txfm2DFlipCfg {
     };
 
     Txfm2DFlipCfg {
-      tx_size,
       ud_flip,
       lr_flip,
       shift,

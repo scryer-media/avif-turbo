@@ -74,9 +74,9 @@ impl Rational {
   }
 }
 
-
-
 /// Possible types of a frame.
+///
+/// A still picture is always a [`FrameType::KEY`] frame.
 #[allow(dead_code, non_camel_case_types)]
 #[derive(Debug, Eq, PartialEq, Clone, Copy)]
 #[repr(C)]
@@ -134,61 +134,55 @@ pub struct T35 {
 pub enum EncoderStatus {
   /// The encoder needs more data to produce an output packet.
   ///
-  /// May be emitted by [`Context::receive_packet()`] when frame reordering is
-  /// enabled.
+  /// May be emitted by [`Context::receive_packet()`] before the encoder
+  /// is flushed.
   ///
   /// [`Context::receive_packet()`]: struct.Context.html#method.receive_packet
   #[error("need more data")]
   NeedMoreData,
   /// There are enough frames in the queue.
   ///
-  /// May be emitted by [`Context::send_frame()`] when trying to send a frame
-  /// after the encoder has been flushed.
+  /// May be emitted by [`Context::send_frame()`] when trying to send a second
+  /// frame, or a frame after the encoder has been flushed.
   ///
   /// [`Context::send_frame()`]: struct.Context.html#method.send_frame
   #[error("enough data")]
   EnoughData,
-  /// The encoder has already produced the number of frames requested.
+  /// The encoder has already produced its one packet.
   ///
-  /// May be emitted by [`Context::receive_packet()`] after a flush request had
-  /// been processed or the frame limit had been reached.
+  /// May be emitted by [`Context::receive_packet()`] once the encoded frame
+  /// has been returned, or when the encoder was flushed without a frame.
   ///
   /// [`Context::receive_packet()`]: struct.Context.html#method.receive_packet
   #[error("limit reached")]
   LimitReached,
   /// A frame had been encoded but not emitted yet.
+  ///
+  /// Never returned for a still picture.
   #[error("encoded")]
   Encoded,
   /// Generic fatal error.
   #[error("failure")]
   Failure,
-  /// A frame was encoded in the first pass of a 2-pass encode, but its stats
-  /// data was not retrieved with [`Context::twopass_out()`], or not enough
-  /// stats data was provided in the second pass of a 2-pass encode to encode
-  /// the next frame.
+  /// The encoder is waiting for something other than a frame.
   ///
-  /// [`Context::twopass_out()`]: struct.Context.html#method.twopass_out
+  /// Never returned for a still picture.
   #[error("not ready")]
   NotReady,
 }
 
 /// Represents a packet.
 ///
-/// A packet contains one shown frame together with zero or more additional
-/// frames.
+/// A packet contains the one shown frame.
 #[derive(Debug)]
 pub struct Packet<T: Pixel> {
   /// The packet data.
   pub data: Vec<u8>,
-  /// The reconstruction of the shown frame.
+  /// The reconstruction of the frame.
   pub rec: Option<Arc<Frame<T>>>,
-  /// The Reference Frame
+  /// The frame that was sent to the encoder.
   pub source: Option<Arc<Frame<T>>>,
-  /// The number of the input frame corresponding to the one shown frame in the
-  /// TU stored in this packet. Since AV1 does not explicitly reorder frames,
-  /// these will increase sequentially.
-  // TODO: When we want to add VFR support, we will need a more explicit time
-  // stamp here.
+  /// The number of the input frame, always 0.
   pub input_frameno: u64,
   /// Type of the shown frame.
   pub frame_type: FrameType,

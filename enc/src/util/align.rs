@@ -52,6 +52,7 @@ impl<T> Aligned<T> {
   pub const fn new(data: T) -> Self {
     Aligned { _alignment: [], data }
   }
+  #[cfg(nasm_x86_64)]
   #[allow(clippy::uninit_assumed_init)]
   /// # Safety
   ///

@@ -24,29 +24,6 @@ use std::io;
 
 pub const OD_BITRES: u8 = 3;
 
-// SAH: av1_cost_symbol, av1_prob_cost (1/512 bit).
-const PROB_COST: [u16; 128] = [
-  512, 506, 501, 495, 489, 484, 478, 473, 467, 462, 456, 451, 446, 441, 435,
-  430, 425, 420, 415, 410, 405, 400, 395, 390, 385, 380, 375, 371, 366, 361,
-  356, 352, 347, 343, 338, 333, 329, 324, 320, 316, 311, 307, 302, 298, 294,
-  289, 285, 281, 277, 273, 268, 264, 260, 256, 252, 248, 244, 240, 236, 232,
-  228, 224, 220, 216, 212, 209, 205, 201, 197, 194, 190, 186, 182, 179, 175,
-  171, 168, 164, 161, 157, 153, 150, 146, 143, 139, 136, 132, 129, 125, 122,
-  119, 115, 112, 109, 105, 102, 99, 95, 92, 89, 86, 82, 79, 76, 73, 70, 66,
-  63, 60, 57, 54, 51, 48, 45, 42, 38, 35, 32, 29, 26, 23, 20, 18, 15, 12, 9,
-  6, 3,
-];
-
-pub(crate) fn symbol_cost_q9(cdf: &[u16], symbol: usize) -> u32 {
-  // SAH: svt_aom_get_syntax_rate_from_cdf. rav1e stores its adaptation
-  // counter in the last entry; the last symbol ends at zero.
-  let hi = if symbol == 0 { 32768 } else { cdf[symbol - 1] };
-  let lo = if symbol + 1 == cdf.len() { 0 } else { cdf[symbol] };
-  let probability = u32::from(hi - lo).clamp(4, 32767);
-  let shift = 14 - probability.ilog2();
-  let normalized = (((probability << shift) + 64) >> 7).min(255);
-  u32::from(PROB_COST[normalized as usize - 128]) + (shift << 9)
-}
 const EC_PROB_SHIFT: u32 = 6;
 const EC_MIN_PROB: u32 = 4;
 type ec_window = u32;
@@ -59,8 +36,6 @@ type ec_window = u32;
 /// (using a new `WriterEncoder` as a `Writer`).  A `WriterRecorder`'s
 /// contents can be replayed into a `WriterEncoder`.
 pub trait Writer {
-  /// Identify the preceding symbol as a vertical or horizontal filter choice.
-  fn mark_interp_filter(&mut self, _filter: u8) {}
   /// Write a symbol `s`, using the passed in cdf reference; leaves `cdf` unchanged
   fn symbol<const CDF_LEN: usize>(&mut self, s: u32, cdf: &[u16; CDF_LEN]);
   /// return approximate number of fractional bits in `OD_BITRES`
@@ -128,8 +103,6 @@ pub trait Writer {
 /// private, but Rust is deprecating 'private trait in a public
 /// interface' support.
 pub trait StorageBackend {
-  /// Record which filter symbol was just stored, if the backend retains tokens.
-  fn tag_interp_filter(&mut self, _mask: u16) {}
   /// Store partially-computed range code into given storage backend
   fn store(&mut self, fl: u16, fh: u16, nms: u16);
   /// Return bit-length of encoded stream to date
@@ -259,11 +232,6 @@ impl StorageBackend for WriterBase<WriterRecorder> {
     self.s.bits += d;
     self.rng = r << d;
     self.s.storage.push((fl, fh, nms));
-  }
-  fn tag_interp_filter(&mut self, mask: u16) {
-    // AV1 alphabets fit in the low byte of nms. Retaining the tag on the
-    // token also makes it follow ordinary recorder rollback and replay.
-    self.s.storage.last_mut().unwrap().2 |= mask << 8;
   }
   #[inline]
   fn stream_bits(&mut self) -> usize {
@@ -411,28 +379,13 @@ impl<S> WriterBase<S> {
 
 /// Replay implementation specific to the Recorder
 impl WriterBase<WriterRecorder> {
-  pub(crate) fn interp_filter_mask(&self) -> u16 {
-    self.s.storage.iter().fold(0, |mask, token| mask | (token.2 >> 8))
-  }
   /// Replays the partially-computed range tokens out of the Recorder's
   /// storage and into the passed in Writer, which may be an Encoder
   /// or another Recorder.  Clears the Recorder after replay.
   #[cfg(any(test, feature = "bench"))]
   pub fn replay(&mut self, dest: &mut dyn StorageBackend) {
-    self.replay_filters(dest, true);
-  }
-
-  pub(crate) fn replay_filters(
-    &mut self, dest: &mut dyn StorageBackend, write_filters: bool,
-  ) {
     for &(fl, fh, nms) in &self.s.storage {
-      let mask = nms >> 8;
-      if mask == 0 {
-        dest.store(fl, fh, nms);
-      } else if write_filters {
-        dest.store(fl, fh, nms & 0xff);
-        dest.tag_interp_filter(mask);
-      }
+      dest.store(fl, fh, nms);
     }
     self.rng = 0x8000;
     self.cnt = -9;
@@ -443,11 +396,7 @@ impl WriterBase<WriterRecorder> {
   /// Replay without consuming the tokens, e.g. to count a deferred tile.
   pub(crate) fn replay_to(&self, dest: &mut dyn StorageBackend) {
     for &(fl, fh, nms) in &self.s.storage {
-      let mask = nms >> 8;
-      dest.store(fl, fh, nms & 0xff);
-      if mask != 0 {
-        dest.tag_interp_filter(mask);
-      }
+      dest.store(fl, fh, nms);
     }
   }
 }
@@ -505,9 +454,6 @@ impl<S> Writer for WriterBase<S>
 where
   WriterBase<S>: StorageBackend,
 {
-  fn mark_interp_filter(&mut self, filter: u8) {
-    self.tag_interp_filter(1 << filter);
-  }
   /// Encode a single binary value.
   /// `val`: The value to encode (0 or 1).
   /// `f`: The probability that the val is one, scaled by 32768.
@@ -823,52 +769,13 @@ where
 }
 
 pub trait BCodeWriter {
-  fn recenter_nonneg(&mut self, r: u16, v: u16) -> u16;
-  fn recenter_finite_nonneg(&mut self, n: u16, r: u16, v: u16) -> u16;
   /// # Errors
   ///
   /// - Returns `std::io::Error` if the writer cannot be written to.
   fn write_quniform(&mut self, n: u16, v: u16) -> Result<(), std::io::Error>;
-  /// # Errors
-  ///
-  /// - Returns `std::io::Error` if the writer cannot be written to.
-  fn write_subexpfin(
-    &mut self, n: u16, k: u16, v: u16,
-  ) -> Result<(), std::io::Error>;
-  /// # Errors
-  ///
-  /// - Returns `std::io::Error` if the writer cannot be written to.
-  fn write_refsubexpfin(
-    &mut self, n: u16, k: u16, r: i16, v: i16,
-  ) -> Result<(), std::io::Error>;
-  /// # Errors
-  ///
-  /// - Returns `std::io::Error` if the writer cannot be written to.
-  fn write_s_refsubexpfin(
-    &mut self, n: u16, k: u16, r: i16, v: i16,
-  ) -> Result<(), std::io::Error>;
 }
 
 impl<W: io::Write> BCodeWriter for BitWriter<W, BigEndian> {
-  fn recenter_nonneg(&mut self, r: u16, v: u16) -> u16 {
-    /* Recenters a non-negative literal v around a reference r */
-    if v > (r << 1) {
-      v
-    } else if v >= r {
-      (v - r) << 1
-    } else {
-      ((r - v) << 1) - 1
-    }
-  }
-  fn recenter_finite_nonneg(&mut self, n: u16, r: u16, v: u16) -> u16 {
-    /* Recenters a non-negative literal v in [0, n-1] around a
-    reference r also in [0, n-1] */
-    if (r << 1) <= n {
-      self.recenter_nonneg(r, v)
-    } else {
-      self.recenter_nonneg(n - 1 - r, n - 1 - v)
-    }
-  }
   fn write_quniform(&mut self, n: u16, v: u16) -> Result<(), std::io::Error> {
     if n > 1 {
       let l = 16 - n.leading_zeros() as u8;
@@ -882,49 +789,6 @@ impl<W: io::Write> BCodeWriter for BitWriter<W, BigEndian> {
     } else {
       Ok(())
     }
-  }
-  fn write_subexpfin(
-    &mut self, n: u16, k: u16, v: u16,
-  ) -> Result<(), std::io::Error> {
-    /* Finite subexponential code that codes a symbol v in [0, n-1] with parameter k */
-    let mut i = 0;
-    let mut mk = 0;
-    loop {
-      let b = if i > 0 { k + i - 1 } else { k };
-      let a = 1 << b;
-      if n <= mk + 3 * a {
-        return self.write_quniform(n - mk, v - mk);
-      } else {
-        let t = v >= mk + a;
-        self.write_bit(t)?;
-        if t {
-          i += 1;
-          mk += a;
-        } else {
-          return self.write_var(b as u32, v - mk);
-        }
-      }
-    }
-  }
-  fn write_refsubexpfin(
-    &mut self, n: u16, k: u16, r: i16, v: i16,
-  ) -> Result<(), std::io::Error> {
-    /* Finite subexponential code that codes a symbol v in [0, n-1] with
-    parameter k based on a reference ref also in [0, n-1].
-    Recenters symbol around r first and then uses a finite subexponential code. */
-    let recentered_v = self.recenter_finite_nonneg(n, r as u16, v as u16);
-    self.write_subexpfin(n, k, recentered_v)
-  }
-  fn write_s_refsubexpfin(
-    &mut self, n: u16, k: u16, r: i16, v: i16,
-  ) -> Result<(), std::io::Error> {
-    /* Signed version of the above function */
-    self.write_refsubexpfin(
-      (n << 1) - 1,
-      k,
-      r + (n - 1) as i16,
-      v + (n - 1) as i16,
-    )
   }
 }
 
@@ -969,37 +833,6 @@ pub(crate) mod rust {
 #[cfg(test)]
 mod test {
   use super::*;
-
-  #[test]
-  fn interp_symbol_replay_matches_direct_coding() {
-    let cdf = [21900, 10700, 0];
-    for write_filters in [false, true] {
-      let mut block = WriterRecorder::new();
-      let mut tile = WriterRecorder::new();
-      let mut direct = WriterEncoder::new();
-      for i in 0..9 {
-        block.literal(3, i % 8);
-        direct.literal(3, i % 8);
-        let checkpoint = Writer::checkpoint(&mut block);
-        block.symbol(2, &cdf);
-        block.mark_interp_filter(2);
-        Writer::rollback(&mut block, &checkpoint);
-        let predicted = block.symbol_bits(1, &cdf);
-        let before = block.tell_frac();
-        block.symbol(1, &cdf);
-        assert_eq!(block.tell_frac() - before, predicted);
-        block.mark_interp_filter(1);
-        if write_filters {
-          direct.symbol(1, &cdf);
-        }
-        block.replay(&mut tile);
-      }
-      assert_eq!(tile.interp_filter_mask(), 2);
-      let mut replayed = WriterEncoder::new();
-      tile.replay_filters(&mut replayed, write_filters);
-      assert_eq!(replayed.done(), direct.done());
-    }
-  }
 
   const WINDOW_SIZE: i16 = 32;
   const LOTS_OF_BITS: i16 = 0x4000;

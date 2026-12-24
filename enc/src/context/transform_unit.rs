@@ -20,41 +20,26 @@ pub const MAX_CODED_TX_SQUARE: usize = MAX_CODED_TX_SIZE * MAX_CODED_TX_SIZE;
 
 pub const TX_SIZE_SQR_CONTEXTS: usize = 4; // Coded tx_size <= 32x32, so is the # of CDF contexts from tx sizes
 
-pub const TX_SETS: usize = 6;
-pub const TX_SETS_INTRA: usize = 3;
-pub const TX_SETS_INTER: usize = 4;
+pub const TX_SETS: usize = 3;
 
 pub const INTRA_MODES: usize = 13;
 pub const UV_INTRA_MODES: usize = 14;
 
-const MAX_VARTX_DEPTH: usize = 2;
-
-pub const TXFM_PARTITION_CONTEXTS: usize =
-  (TxSize::TX_SIZES - TxSize::TX_8X8 as usize) * 6 - 3;
-
 // Number of transform types in each set type
-pub static num_tx_set: [usize; TX_SETS] = [1, 2, 5, 7, 12, 16];
+pub static num_tx_set: [usize; TX_SETS] = [1, 5, 7];
 pub static av1_tx_used: [[usize; TX_TYPES]; TX_SETS] = [
   [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-  [1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0],
   [1, 1, 1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0],
   [1, 1, 1, 1, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0],
-  [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0],
-  [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
 ];
 
-// Maps set types above to the indices used for intra
-static tx_set_index_intra: [i8; TX_SETS] = [0, -1, 2, 1, -1, -1];
-// Maps set types above to the indices used for inter
-static tx_set_index_inter: [i8; TX_SETS] = [0, 3, -1, -1, 2, 1];
+// Maps set types above to the indices of the coded CDFs
+static tx_set_index_intra: [i8; TX_SETS] = [0, 2, 1];
 
 pub static av1_tx_ind: [[usize; TX_TYPES]; TX_SETS] = [
   [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-  [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
   [1, 3, 4, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
   [1, 5, 6, 4, 0, 0, 0, 0, 0, 0, 2, 3, 0, 0, 0, 0],
-  [3, 4, 5, 8, 6, 7, 9, 10, 11, 0, 1, 2, 0, 0, 0, 0],
-  [7, 8, 9, 12, 10, 11, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6],
 ];
 
 pub static max_txsize_rect_lookup: [TxSize; BlockSize::BLOCK_SIZES_ALL] = [
@@ -120,9 +105,7 @@ pub fn has_chroma(
     && ((bo.0.y & 0x01) == 1 || (bh & 0x01) == 0 || subsampling_y == 0)
 }
 
-pub fn get_tx_set(
-  tx_size: TxSize, is_inter: bool, use_reduced_set: bool,
-) -> TxSet {
+pub fn get_tx_set(tx_size: TxSize, use_reduced_set: bool) -> TxSet {
   let tx_size_sqr_up = tx_size.sqr_up();
   let tx_size_sqr = tx_size.sqr();
 
@@ -130,15 +113,7 @@ pub fn get_tx_set(
     return TxSet::TX_SET_DCTONLY;
   }
 
-  if is_inter {
-    if use_reduced_set || tx_size_sqr_up == TxSize::TX_32X32 {
-      TxSet::TX_SET_INTER_3
-    } else if tx_size_sqr == TxSize::TX_16X16 {
-      TxSet::TX_SET_INTER_2
-    } else {
-      TxSet::TX_SET_INTER_1
-    }
-  } else if tx_size_sqr_up == TxSize::TX_32X32 {
+  if tx_size_sqr_up == TxSize::TX_32X32 {
     TxSet::TX_SET_DCTONLY
   } else if use_reduced_set || tx_size_sqr == TxSize::TX_16X16 {
     TxSet::TX_SET_INTRA_2
@@ -147,16 +122,8 @@ pub fn get_tx_set(
   }
 }
 
-pub fn get_tx_set_index(
-  tx_size: TxSize, is_inter: bool, use_reduced_set: bool,
-) -> i8 {
-  let set_type = get_tx_set(tx_size, is_inter, use_reduced_set);
-
-  if is_inter {
-    tx_set_index_inter[set_type as usize]
-  } else {
-    tx_set_index_intra[set_type as usize]
-  }
+pub fn get_tx_set_index(tx_size: TxSize, use_reduced_set: bool) -> i8 {
+  tx_set_index_intra[get_tx_set(tx_size, use_reduced_set) as usize]
 }
 
 static intra_mode_to_tx_type_context: [TxType; INTRA_MODES] = [
@@ -207,11 +174,8 @@ pub const SIG_COEF_CONTEXTS_EOB: usize = 4;
 pub const SIG_COEF_CONTEXTS: usize =
   SIG_COEF_CONTEXTS_2D + SIG_COEF_CONTEXTS_1D;
 
-const COEFF_BASE_CONTEXTS: usize = SIG_COEF_CONTEXTS;
 pub const DC_SIGN_CONTEXTS: usize = 3;
 
-const BR_TMP_OFFSET: usize = 12;
-const BR_REF_CAT: usize = 4;
 pub const LEVEL_CONTEXTS: usize = 21;
 
 pub const NUM_BASE_LEVELS: usize = 2;
@@ -221,9 +185,6 @@ pub const COEFF_BASE_RANGE: usize = 4 * (BR_CDF_SIZE - 1);
 
 pub const COEFF_CONTEXT_BITS: usize = 6;
 pub const COEFF_CONTEXT_MASK: usize = (1 << COEFF_CONTEXT_BITS) - 1;
-const MAX_BASE_BR_RANGE: usize = COEFF_BASE_RANGE + NUM_BASE_LEVELS + 1;
-
-const BASE_CONTEXT_POSITION_NUM: usize = 12;
 
 // Pad 4 extra columns to remove horizontal availability check.
 pub const TX_PAD_HOR_LOG2: usize = 2;
@@ -238,8 +199,6 @@ const TX_PAD_END: usize = 16;
 pub const TX_PAD_2D: usize = (MAX_CODED_TX_SIZE + TX_PAD_HOR)
   * (MAX_CODED_TX_SIZE + TX_PAD_VER)
   + TX_PAD_END;
-
-const TX_CLASSES: usize = 3;
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub enum TxClass {
@@ -507,15 +466,6 @@ pub static nz_map_ctx_offset_1d: [usize; 32] = [
   NZ_MAP_CTX_10,
 ];
 
-const CONTEXT_MAG_POSITION_NUM: usize = 3;
-
-static mag_ref_offset_with_txclass: [[[usize; 2]; CONTEXT_MAG_POSITION_NUM];
-  3] = [
-  [[0, 1], [1, 0], [1, 1]],
-  [[0, 1], [1, 0], [0, 2]],
-  [[0, 1], [1, 0], [2, 0]],
-];
-
 // End of Level Map
 
 pub struct TXB_CTX {
@@ -529,46 +479,31 @@ impl ContextWriter<'_> {
   /// - If an invalid combination of `tx_type` and `tx_size` is passed
   pub fn write_tx_type<W: Writer>(
     &mut self, w: &mut W, tx_size: TxSize, tx_type: TxType,
-    y_mode: PredictionMode, is_inter: bool, use_reduced_tx_set: bool,
+    y_mode: PredictionMode, use_reduced_tx_set: bool,
   ) {
     let square_tx_size = tx_size.sqr();
-    let tx_set = get_tx_set(tx_size, is_inter, use_reduced_tx_set);
+    let tx_set = get_tx_set(tx_size, use_reduced_tx_set);
     let num_tx_types = num_tx_set[tx_set as usize];
 
     if num_tx_types > 1 {
-      let tx_set_index =
-        get_tx_set_index(tx_size, is_inter, use_reduced_tx_set);
+      let tx_set_index = get_tx_set_index(tx_size, use_reduced_tx_set);
       assert!(tx_set_index > 0);
       assert!(av1_tx_used[tx_set as usize][tx_type as usize] != 0);
 
-      if is_inter {
-        let s = av1_tx_ind[tx_set as usize][tx_type as usize] as u32;
-        if tx_set_index == 1 {
-          let cdf = &self.fc.inter_tx_1_cdf[square_tx_size as usize];
-          symbol_with_update!(self, w, s, cdf);
-        } else if tx_set_index == 2 {
-          let cdf = &self.fc.inter_tx_2_cdf[square_tx_size as usize];
-          symbol_with_update!(self, w, s, cdf);
-        } else {
-          let cdf = &self.fc.inter_tx_3_cdf[square_tx_size as usize];
-          symbol_with_update!(self, w, s, cdf);
-        }
-      } else {
-        let intra_dir = y_mode;
-        // TODO: Once use_filter_intra is enabled,
-        // intra_dir =
-        // fimode_to_intradir[mbmi->filter_intra_mode_info.filter_intra_mode];
+      let intra_dir = y_mode;
+      // TODO: Once use_filter_intra is enabled,
+      // intra_dir =
+      // fimode_to_intradir[mbmi->filter_intra_mode_info.filter_intra_mode];
 
-        let s = av1_tx_ind[tx_set as usize][tx_type as usize] as u32;
-        if tx_set_index == 1 {
-          let cdf = &self.fc.intra_tx_1_cdf[square_tx_size as usize]
-            [intra_dir as usize];
-          symbol_with_update!(self, w, s, cdf);
-        } else {
-          let cdf = &self.fc.intra_tx_2_cdf[square_tx_size as usize]
-            [intra_dir as usize];
-          symbol_with_update!(self, w, s, cdf);
-        }
+      let s = av1_tx_ind[tx_set as usize][tx_type as usize] as u32;
+      if tx_set_index == 1 {
+        let cdf =
+          &self.fc.intra_tx_1_cdf[square_tx_size as usize][intra_dir as usize];
+        symbol_with_update!(self, w, s, cdf);
+      } else {
+        let cdf =
+          &self.fc.intra_tx_2_cdf[square_tx_size as usize][intra_dir as usize];
+        symbol_with_update!(self, w, s, cdf);
       }
     }
   }
@@ -581,21 +516,9 @@ impl ContextWriter<'_> {
     let max_tx_high = max_tx_size.height() as u8;
     let has_above = bo.0.y > 0;
     let has_left = bo.0.x > 0;
-    let mut above = self.bc.above_tx_context[bo.0.x] >= max_tx_wide;
-    let mut left = self.bc.left_tx_context[bo.y_in_sb()] >= max_tx_high;
+    let above = self.bc.above_tx_context[bo.0.x] >= max_tx_wide;
+    let left = self.bc.left_tx_context[bo.y_in_sb()] >= max_tx_high;
 
-    if has_above {
-      let above_blk = self.bc.blocks.above_of(bo);
-      if above_blk.is_inter() {
-        above = (above_blk.n4_w << MI_SIZE_LOG2) >= max_tx_wide;
-      };
-    }
-    if has_left {
-      let left_blk = self.bc.blocks.left_of(bo);
-      if left_blk.is_inter() {
-        left = (left_blk.n4_h << MI_SIZE_LOG2) >= max_tx_high;
-      };
-    }
     if has_above && has_left {
       return above as usize + left as usize;
     };
@@ -645,7 +568,6 @@ impl ContextWriter<'_> {
       depth - 1
     }
 
-    debug_assert!(!self.bc.blocks[bo].is_inter());
     debug_assert!(bsize > BlockSize::BLOCK_4X4);
 
     let tx_size_ctx = self.get_tx_size_context(bo, bsize);
@@ -663,112 +585,6 @@ impl ContextWriter<'_> {
     } else {
       let cdf = &self.fc.tx_size_8x8_cdf[tx_size_ctx];
       symbol_with_update!(self, w, depth as u32, cdf);
-    }
-  }
-
-  // Based on https://aomediacodec.github.io/av1-spec/#cdf-selection-process
-  // Used to decide the cdf (context) for txfm_split
-  fn get_above_tx_width(
-    &self, bo: TileBlockOffset, _bsize: BlockSize, _tx_size: TxSize,
-    first_tx: bool,
-  ) -> usize {
-    let has_above = bo.0.y > 0;
-    if first_tx {
-      if !has_above {
-        return 64;
-      }
-      let above_blk = self.bc.blocks.above_of(bo);
-      if above_blk.skip && above_blk.is_inter() {
-        return above_blk.bsize.width();
-      }
-    }
-    self.bc.above_tx_context[bo.0.x] as usize
-  }
-
-  fn get_left_tx_height(
-    &self, bo: TileBlockOffset, _bsize: BlockSize, _tx_size: TxSize,
-    first_tx: bool,
-  ) -> usize {
-    let has_left = bo.0.x > 0;
-    if first_tx {
-      if !has_left {
-        return 64;
-      }
-      let left_blk = self.bc.blocks.left_of(bo);
-      if left_blk.skip && left_blk.is_inter() {
-        return left_blk.bsize.height();
-      }
-    }
-    self.bc.left_tx_context[bo.y_in_sb()] as usize
-  }
-
-  fn txfm_partition_context(
-    &self, bo: TileBlockOffset, bsize: BlockSize, tx_size: TxSize, tbx: usize,
-    tby: usize,
-  ) -> usize {
-    debug_assert!(tx_size > TX_4X4);
-    debug_assert!(bsize > BlockSize::BLOCK_4X4);
-
-    // TODO: from 2nd level partition, must know whether the tx block is the topmost(or leftmost) within a partition
-    let above = (self.get_above_tx_width(bo, bsize, tx_size, tby == 0)
-      < tx_size.width()) as usize;
-    let left = (self.get_left_tx_height(bo, bsize, tx_size, tbx == 0)
-      < tx_size.height()) as usize;
-
-    let max_tx_size: TxSize = bsize.tx_size().sqr_up();
-    let category: usize = (tx_size.sqr_up() != max_tx_size) as usize
-      + (TxSize::TX_SIZES - 1 - max_tx_size as usize) * 2;
-
-    debug_assert!(category < TXFM_PARTITION_CONTEXTS);
-
-    category * 3 + above + left
-  }
-
-  pub fn write_tx_size_inter<W: Writer>(
-    &mut self, w: &mut W, bo: TileBlockOffset, bsize: BlockSize,
-    tx_size: TxSize, txfm_split: bool, tbx: usize, tby: usize, depth: usize,
-  ) {
-    if bo.0.x >= self.bc.blocks.cols() || bo.0.y >= self.bc.blocks.rows() {
-      return;
-    }
-    debug_assert!(self.bc.blocks[bo].is_inter());
-    debug_assert!(bsize > BlockSize::BLOCK_4X4);
-    debug_assert!(!tx_size.is_rect() || bsize.is_rect_tx_allowed());
-
-    if tx_size != TX_4X4 && depth < MAX_VARTX_DEPTH {
-      let ctx = self.txfm_partition_context(bo, bsize, tx_size, tbx, tby);
-      let cdf = &self.fc.txfm_partition_cdf[ctx];
-      symbol_with_update!(self, w, txfm_split as u32, cdf);
-    } else {
-      debug_assert!(!txfm_split);
-    }
-
-    if !txfm_split {
-      self.bc.update_tx_size_context(bo, tx_size.block_size(), tx_size, false);
-    } else {
-      // if txfm_split == true, split one level only
-      let split_tx_size = sub_tx_size_map[tx_size as usize];
-      let bw = bsize.width_mi() / split_tx_size.width_mi();
-      let bh = bsize.height_mi() / split_tx_size.height_mi();
-
-      for by in 0..bh {
-        for bx in 0..bw {
-          let tx_bo = TileBlockOffset(BlockOffset {
-            x: bo.0.x + bx * split_tx_size.width_mi(),
-            y: bo.0.y + by * split_tx_size.height_mi(),
-          });
-          self.write_tx_size_inter(
-            w,
-            tx_bo,
-            bsize,
-            split_tx_size,
-            false,
-            bx,
-            by,
-            depth + 1,
-          );
-        }
-      }
     }
   }
 

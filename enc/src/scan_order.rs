@@ -8,10 +8,7 @@
 // PATENTS file, you can obtain it at www.aomedia.org/license/patent.
 
 #![allow(non_upper_case_globals)]
-#![allow(dead_code)]
 #![allow(non_camel_case_types)]
-
-const MAX_NEIGHBORS: usize = 2;
 
 use crate::transform::*;
 

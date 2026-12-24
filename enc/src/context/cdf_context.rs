@@ -18,47 +18,34 @@ pub struct CDFContextCheckpoint {
   large: usize,
 }
 
+/// Fields are ordered by CDF length. `CDFContextLog` always saves and restores
+/// a fixed number of elements from the start of a CDF, so a shorter one reaches
+/// into the fields after it, and the last field has to be of the full length.
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct CDFContext {
-  pub comp_bwd_ref_cdf: [[[u16; 2]; BWD_REFS - 1]; REF_CONTEXTS],
-  pub comp_mode_cdf: [[u16; 2]; COMP_INTER_CONTEXTS],
-  pub comp_ref_cdf: [[[u16; 2]; FWD_REFS - 1]; REF_CONTEXTS],
-  pub comp_ref_type_cdf: [[u16; 2]; COMP_REF_TYPE_CONTEXTS],
   pub dc_sign_cdf: [[[u16; 2]; DC_SIGN_CONTEXTS]; PLANE_TYPES],
-  pub drl_cdfs: [[u16; 2]; DRL_MODE_CONTEXTS],
   pub eob_extra_cdf:
     [[[[u16; 2]; EOB_COEF_CONTEXTS]; PLANE_TYPES]; TxSize::TX_SIZES],
   pub filter_intra_cdfs: [[u16; 2]; BlockSize::BLOCK_SIZES_ALL],
-  pub intra_inter_cdfs: [[u16; 2]; INTRA_INTER_CONTEXTS],
   pub lrf_sgrproj_cdf: [u16; 2],
   pub lrf_wiener_cdf: [u16; 2],
-  pub newmv_cdf: [[u16; 2]; NEWMV_MODE_CONTEXTS],
   pub palette_uv_mode_cdfs: [[u16; 2]; PALETTE_UV_MODE_CONTEXTS],
   pub palette_y_mode_cdfs:
     [[[u16; 2]; PALETTE_Y_MODE_CONTEXTS]; PALETTE_BSIZE_CTXS],
-  pub refmv_cdf: [[u16; 2]; REFMV_MODE_CONTEXTS],
-  pub single_ref_cdfs: [[[u16; 2]; SINGLE_REFS - 1]; REF_CONTEXTS],
   pub skip_cdfs: [[u16; 2]; SKIP_CONTEXTS],
   pub txb_skip_cdf: [[[u16; 2]; TXB_SKIP_CONTEXTS]; TxSize::TX_SIZES],
-  pub txfm_partition_cdf: [[u16; 2]; TXFM_PARTITION_CONTEXTS],
-  pub zeromv_cdf: [[u16; 2]; GLOBALMV_MODE_CONTEXTS],
   pub tx_size_8x8_cdf: [[u16; MAX_TX_DEPTH]; TX_SIZE_CONTEXTS],
-  pub inter_tx_3_cdf: [[u16; 2]; TX_SIZE_SQR_CONTEXTS],
 
   pub coeff_base_eob_cdf:
     [[[[u16; 3]; SIG_COEF_CONTEXTS_EOB]; PLANE_TYPES]; TxSize::TX_SIZES],
   pub lrf_switchable_cdf: [u16; 3],
-  pub switchable_interp_cdf:
-    [[u16; SWITCHABLE_FILTERS]; SWITCHABLE_FILTER_CONTEXTS],
   pub tx_size_cdf: [[[u16; MAX_TX_DEPTH + 1]; TX_SIZE_CONTEXTS]; BIG_TX_CATS],
 
   pub coeff_base_cdf:
     [[[[u16; 4]; SIG_COEF_CONTEXTS]; PLANE_TYPES]; TxSize::TX_SIZES],
   pub coeff_br_cdf:
     [[[[u16; BR_CDF_SIZE]; LEVEL_CONTEXTS]; PLANE_TYPES]; TxSize::TX_SIZES],
-  pub deblock_delta_cdf: [u16; DELTA_LF_PROBS + 1],
-  pub deblock_delta_multi_cdf: [[u16; DELTA_LF_PROBS + 1]; FRAME_LF_COUNT],
   pub partition_w8_cdf: [[u16; 4]; PARTITION_TYPES],
 
   pub eob_flag_cdf16: [[[u16; 5]; 2]; PLANE_TYPES],
@@ -71,7 +58,6 @@ pub struct CDFContext {
   pub intra_tx_1_cdf: [[[u16; 7]; INTRA_MODES]; TX_SIZE_SQR_CONTEXTS],
 
   pub cfl_sign_cdf: [u16; CFL_JOINT_SIGNS],
-  pub compound_mode_cdf: [[u16; INTER_COMPOUND_MODES]; INTER_MODE_CONTEXTS],
   pub eob_flag_cdf128: [[[u16; 8]; 2]; PLANE_TYPES],
   pub spatial_segmentation_cdfs: [[u16; 8]; 3],
   pub partition_w128_cdf: [[u16; 8]; PARTITION_TYPES],
@@ -83,19 +69,21 @@ pub struct CDFContext {
 
   pub eob_flag_cdf1024: [[[u16; 11]; 2]; PLANE_TYPES],
 
-  pub inter_tx_2_cdf: [[u16; 12]; TX_SIZE_SQR_CONTEXTS],
-
   pub kf_y_cdf: [[[u16; INTRA_MODES]; KF_MODE_CONTEXTS]; KF_MODE_CONTEXTS],
-  pub y_mode_cdf: [[u16; INTRA_MODES]; BLOCK_SIZE_GROUPS],
   pub uv_mode_cdf: [[u16; INTRA_MODES]; INTRA_MODES],
 
   pub uv_mode_cfl_cdf: [[u16; UV_INTRA_MODES]; INTRA_MODES],
 
   pub cfl_alpha_cdf: [[u16; CFL_ALPHABET_SIZE]; CFL_ALPHA_CONTEXTS],
-  pub inter_tx_1_cdf: [[u16; TX_TYPES]; TX_SIZE_SQR_CONTEXTS],
-
-  pub nmv_context: NMVContext,
 }
+
+// Every 16 element copy that starts at a CDF ends inside the context.
+const _: () = assert!(
+  CFL_ALPHABET_SIZE == CDF_LEN_MAX
+    && mem::offset_of!(CDFContext, cfl_alpha_cdf)
+      + mem::size_of::<[[u16; CFL_ALPHABET_SIZE]; CFL_ALPHA_CONTEXTS]>()
+      == mem::size_of::<CDFContext>()
+);
 
 pub struct CDFOffset<const CDF_LEN: usize> {
   offset: usize,
@@ -115,39 +103,19 @@ impl CDFContext {
       partition_w128_cdf: default_partition_w128_cdf,
       partition_cdf: default_partition_cdf,
       kf_y_cdf: default_kf_y_mode_cdf,
-      y_mode_cdf: default_if_y_mode_cdf,
       uv_mode_cdf: default_uv_mode_cdf,
       uv_mode_cfl_cdf: default_uv_mode_cfl_cdf,
       cfl_sign_cdf: default_cfl_sign_cdf,
       cfl_alpha_cdf: default_cfl_alpha_cdf,
-      newmv_cdf: default_newmv_cdf,
-      zeromv_cdf: default_zeromv_cdf,
-      refmv_cdf: default_refmv_cdf,
       intra_tx_2_cdf: default_intra_tx_2_cdf,
       intra_tx_1_cdf: default_intra_tx_1_cdf,
-      inter_tx_3_cdf: default_inter_tx_3_cdf,
-      inter_tx_2_cdf: default_inter_tx_2_cdf,
-      inter_tx_1_cdf: default_inter_tx_1_cdf,
       tx_size_8x8_cdf: default_tx_size_8x8_cdf,
       tx_size_cdf: default_tx_size_cdf,
-      txfm_partition_cdf: default_txfm_partition_cdf,
       skip_cdfs: default_skip_cdfs,
-      intra_inter_cdfs: default_intra_inter_cdf,
       angle_delta_cdf: default_angle_delta_cdf,
       filter_intra_cdfs: default_filter_intra_cdfs,
       palette_y_mode_cdfs: default_palette_y_mode_cdfs,
       palette_uv_mode_cdfs: default_palette_uv_mode_cdfs,
-      comp_mode_cdf: default_comp_mode_cdf,
-      comp_ref_type_cdf: default_comp_ref_type_cdf,
-      comp_ref_cdf: default_comp_ref_cdf,
-      comp_bwd_ref_cdf: default_comp_bwdref_cdf,
-      single_ref_cdfs: default_single_ref_cdf,
-      drl_cdfs: default_drl_cdf,
-      switchable_interp_cdf: default_switchable_interp_cdf,
-      compound_mode_cdf: default_compound_mode_cdf,
-      nmv_context: default_nmv_context,
-      deblock_delta_multi_cdf: default_delta_lf_multi_cdf,
-      deblock_delta_cdf: default_delta_lf_cdf,
       spatial_segmentation_cdfs: default_spatial_pred_seg_tree_cdf,
       lrf_switchable_cdf: default_switchable_restore_cdf,
       lrf_sgrproj_cdf: default_sgrproj_restore_cdf,
@@ -206,60 +174,27 @@ impl CDFContext {
     reset_2d!(self.partition_cdf);
 
     reset_3d!(self.kf_y_cdf);
-    reset_2d!(self.y_mode_cdf);
 
     reset_2d!(self.uv_mode_cdf);
     reset_2d!(self.uv_mode_cfl_cdf);
     reset_1d!(self.cfl_sign_cdf);
     reset_2d!(self.cfl_alpha_cdf);
-    reset_2d!(self.newmv_cdf);
-    reset_2d!(self.zeromv_cdf);
-    reset_2d!(self.refmv_cdf);
 
     reset_3d!(self.intra_tx_2_cdf);
     reset_3d!(self.intra_tx_1_cdf);
 
-    reset_2d!(self.inter_tx_3_cdf);
-    reset_2d!(self.inter_tx_2_cdf);
-    reset_2d!(self.inter_tx_1_cdf);
-
     reset_2d!(self.tx_size_8x8_cdf);
     reset_3d!(self.tx_size_cdf);
 
-    reset_2d!(self.txfm_partition_cdf);
-
     reset_2d!(self.skip_cdfs);
-    reset_2d!(self.intra_inter_cdfs);
     reset_2d!(self.angle_delta_cdf);
     reset_2d!(self.filter_intra_cdfs);
     reset_3d!(self.palette_y_mode_cdfs);
     reset_2d!(self.palette_uv_mode_cdfs);
-    reset_2d!(self.comp_mode_cdf);
-    reset_2d!(self.comp_ref_type_cdf);
-    reset_3d!(self.comp_ref_cdf);
-    reset_3d!(self.comp_bwd_ref_cdf);
-    reset_3d!(self.single_ref_cdfs);
-    reset_2d!(self.drl_cdfs);
-    reset_2d!(self.switchable_interp_cdf);
-    reset_2d!(self.compound_mode_cdf);
-    reset_2d!(self.deblock_delta_multi_cdf);
-    reset_1d!(self.deblock_delta_cdf);
     reset_2d!(self.spatial_segmentation_cdfs);
     reset_1d!(self.lrf_switchable_cdf);
     reset_1d!(self.lrf_sgrproj_cdf);
     reset_1d!(self.lrf_wiener_cdf);
-
-    reset_1d!(self.nmv_context.joints_cdf);
-    for i in 0..2 {
-      reset_1d!(self.nmv_context.comps[i].classes_cdf);
-      reset_2d!(self.nmv_context.comps[i].class0_fp_cdf);
-      reset_1d!(self.nmv_context.comps[i].fp_cdf);
-      reset_1d!(self.nmv_context.comps[i].sign_cdf);
-      reset_1d!(self.nmv_context.comps[i].class0_hp_cdf);
-      reset_1d!(self.nmv_context.comps[i].hp_cdf);
-      reset_1d!(self.nmv_context.comps[i].class0_cdf);
-      reset_2d!(self.nmv_context.comps[i].bits_cdf);
-    }
 
     // lv_map
     reset_3d!(self.txb_skip_cdf);

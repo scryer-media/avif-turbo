@@ -21,6 +21,8 @@ pub struct SpeedSettings {
   /// Enables inter-frames to have multiple reference frames.
   ///
   /// Enabled is slower.
+  ///
+  /// Has no effect on a still picture.
   pub multiref: bool,
 
   /// Enables fast deblocking filter.
@@ -29,9 +31,13 @@ pub struct SpeedSettings {
   /// The number of lookahead frames to be used for temporal RDO.
   ///
   /// Higher is slower.
+  ///
+  /// Has no effect on a still picture.
   pub rdo_lookahead_frames: usize,
 
   /// Which scene detection mode to use. Standard is slower, but best.
+  ///
+  /// Has no effect on a still picture.
   pub scene_detection_mode: SceneDetectionSpeed,
 
   /// Enables CDEF.
@@ -63,6 +69,8 @@ pub struct SpeedSettings {
   pub prediction: PredictionSpeedSettings,
 
   /// Speed settings related to motion estimation and motion vector selection
+  ///
+  /// Has no effect on a still picture.
   pub motion: MotionSpeedSettings,
 }
 
@@ -218,6 +226,8 @@ pub struct TransformSpeedSettings {
   pub rdo_tx_decision: bool,
 
   /// Enable tx split for inter mode block.
+  ///
+  /// Has no effect on a still picture.
   pub enable_inter_tx_split: bool,
 }
 
@@ -243,6 +253,8 @@ pub struct PartitionSpeedSettings {
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(test, derive(Default))]
 /// Speed settings related to motion estimation and motion vector selection
+///
+/// None of them has an effect on a still picture.
 pub struct MotionSpeedSettings {
   /// Use SATD instead of SAD for subpixel search.
   ///

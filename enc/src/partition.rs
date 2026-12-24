@@ -8,7 +8,6 @@
 // PATENTS file, you can obtain it at www.aomedia.org/license/patent.
 
 #![allow(non_camel_case_types)]
-#![allow(dead_code)]
 
 use self::BlockSize::*;
 use self::TxSize::*;
@@ -24,90 +23,8 @@ use thiserror::Error;
 use std::mem::transmute;
 use std::mem::MaybeUninit;
 
-// LAST_FRAME through ALTREF_FRAME correspond to slots 0-6.
-#[derive(PartialEq, Eq, PartialOrd, Copy, Clone, Debug)]
-pub enum RefType {
-  INTRA_FRAME = 0,
-  LAST_FRAME = 1,
-  LAST2_FRAME = 2,
-  LAST3_FRAME = 3,
-  GOLDEN_FRAME = 4,
-  BWDREF_FRAME = 5,
-  ALTREF2_FRAME = 6,
-  ALTREF_FRAME = 7,
-  NONE_FRAME = 8,
-}
-
-impl RefType {
-  /// convert to a ref list index, 0-6 (`INTER_REFS_PER_FRAME`)
-  ///
-  /// # Panics
-  ///
-  /// - If the ref type is a None or Intra frame
-  #[inline]
-  pub fn to_index(self) -> usize {
-    match self {
-      NONE_FRAME => {
-        panic!("Tried to get slot of NONE_FRAME");
-      }
-      INTRA_FRAME => {
-        panic!("Tried to get slot of INTRA_FRAME");
-      }
-      _ => (self as usize) - 1,
-    }
-  }
-  #[inline]
-  pub const fn is_fwd_ref(self) -> bool {
-    (self as usize) < 5
-  }
-  #[inline]
-  pub const fn is_bwd_ref(self) -> bool {
-    (self as usize) >= 5
-  }
-}
-
-use self::RefType::*;
 use std::fmt;
 use std::fmt::Display;
-
-pub const ALL_INTER_REFS: [RefType; 7] = [
-  LAST_FRAME,
-  LAST2_FRAME,
-  LAST3_FRAME,
-  GOLDEN_FRAME,
-  BWDREF_FRAME,
-  ALTREF2_FRAME,
-  ALTREF_FRAME,
-];
-
-pub const LAST_LAST2_FRAMES: usize = 0; // { LAST_FRAME, LAST2_FRAME }
-pub const LAST_LAST3_FRAMES: usize = 1; // { LAST_FRAME, LAST3_FRAME }
-pub const LAST_GOLDEN_FRAMES: usize = 2; // { LAST_FRAME, GOLDEN_FRAME }
-pub const BWDREF_ALTREF_FRAMES: usize = 3; // { BWDREF_FRAME, ALTREF_FRAME }
-pub const LAST2_LAST3_FRAMES: usize = 4; // { LAST2_FRAME, LAST3_FRAME }
-pub const LAST2_GOLDEN_FRAMES: usize = 5; // { LAST2_FRAME, GOLDEN_FRAME }
-pub const LAST3_GOLDEN_FRAMES: usize = 6; // { LAST3_FRAME, GOLDEN_FRAME }
-pub const BWDREF_ALTREF2_FRAMES: usize = 7; // { BWDREF_FRAME, ALTREF2_FRAME }
-pub const ALTREF2_ALTREF_FRAMES: usize = 8; // { ALTREF2_FRAME, ALTREF_FRAME }
-pub const TOTAL_UNIDIR_COMP_REFS: usize = 9;
-
-// NOTE: UNIDIR_COMP_REFS is the number of uni-directional reference pairs
-//       that are explicitly signaled.
-pub const UNIDIR_COMP_REFS: usize = BWDREF_ALTREF_FRAMES + 1;
-
-pub const FWD_REFS: usize = 4;
-pub const BWD_REFS: usize = 3;
-pub const SINGLE_REFS: usize = 7;
-pub const TOTAL_REFS_PER_FRAME: usize = 8;
-pub const INTER_REFS_PER_FRAME: usize = 7;
-pub const TOTAL_COMP_REFS: usize =
-  FWD_REFS * BWD_REFS + TOTAL_UNIDIR_COMP_REFS;
-
-pub const REF_FRAMES_LOG2: usize = 3;
-pub const REF_FRAMES: usize = 1 << REF_FRAMES_LOG2;
-
-pub const REF_CONTEXTS: usize = 3;
-pub const MVREF_ROW_COLS: usize = 3;
 
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Debug)]
 pub enum PartitionType {
@@ -510,51 +427,6 @@ impl fmt::Display for BlockSize {
   }
 }
 
-pub const NEWMV_MODE_CONTEXTS: usize = 7;
-pub const GLOBALMV_MODE_CONTEXTS: usize = 2;
-pub const REFMV_MODE_CONTEXTS: usize = 6;
-pub const INTER_COMPOUND_MODES: usize = 8;
-
-pub const REFMV_OFFSET: usize = 4;
-pub const GLOBALMV_OFFSET: usize = 3;
-pub const NEWMV_CTX_MASK: usize = (1 << GLOBALMV_OFFSET) - 1;
-pub const GLOBALMV_CTX_MASK: usize =
-  (1 << (REFMV_OFFSET - GLOBALMV_OFFSET)) - 1;
-pub const REFMV_CTX_MASK: usize = (1 << (8 - REFMV_OFFSET)) - 1;
-
-pub static RAV1E_PARTITION_TYPES: &[PartitionType] = &[
-  PartitionType::PARTITION_NONE,
-  PartitionType::PARTITION_HORZ,
-  PartitionType::PARTITION_VERT,
-  PartitionType::PARTITION_SPLIT,
-];
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd)]
-pub enum GlobalMVMode {
-  IDENTITY = 0,    // identity transformation, 0-parameter
-  TRANSLATION = 1, // translational motion 2-parameter
-  ROTZOOM = 2,     // simplified affine with rotation + zoom only, 4-parameter
-  AFFINE = 3,      // affine, 6-parameter
-}
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd)]
-pub enum MvSubpelPrecision {
-  MV_SUBPEL_NONE = -1,
-  MV_SUBPEL_LOW_PRECISION = 0,
-  MV_SUBPEL_HIGH_PRECISION,
-}
-
-/* Symbols for coding which components are zero jointly */
-pub const MV_JOINTS: usize = 4;
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd)]
-pub enum MvJointType {
-  MV_JOINT_ZERO = 0,   /* Zero vector */
-  MV_JOINT_HNZVZ = 1,  /* Vert zero, hor nonzero */
-  MV_JOINT_HZVNZ = 2,  /* Hor zero, vert nonzero */
-  MV_JOINT_HNZVNZ = 3, /* Both components nonzero */
-}
-
 fn supersample_chroma_bsize(
   bsize: BlockSize, ss_x: usize, ss_y: usize,
 ) -> BlockSize {
@@ -894,121 +766,6 @@ pub fn get_intra_edges<'a, T: Pixel>(
     }
   }
   IntraEdge::new(edge_buf, init_left, init_above)
-}
-
-pub fn has_tr(bo: TileBlockOffset, bsize: BlockSize) -> bool {
-  let sb_mi_size = BLOCK_64X64.width_mi(); /* Assume 64x64 for now */
-  let mask_row = bo.0.y & LOCAL_BLOCK_MASK;
-  let mask_col = bo.0.x & LOCAL_BLOCK_MASK;
-  let target_n4_w = bsize.width_mi();
-  let target_n4_h = bsize.height_mi();
-
-  let mut bs = target_n4_w.max(target_n4_h);
-
-  if bs > BLOCK_64X64.width_mi() {
-    return false;
-  }
-
-  let mut has_tr = !((mask_row & bs) != 0 && (mask_col & bs) != 0);
-
-  /* TODO: assert its a power of two */
-
-  while bs < sb_mi_size {
-    if (mask_col & bs) != 0 {
-      if (mask_col & (2 * bs) != 0) && (mask_row & (2 * bs) != 0) {
-        has_tr = false;
-        break;
-      }
-    } else {
-      break;
-    }
-    bs <<= 1;
-  }
-
-  /* The left hand of two vertical rectangles always has a top right (as the
-   * block above will have been decoded) */
-  if (target_n4_w < target_n4_h) && (bo.0.x & target_n4_w) == 0 {
-    has_tr = true;
-  }
-
-  /* The bottom of two horizontal rectangles never has a top right (as the block
-   * to the right won't have been decoded) */
-  if (target_n4_w > target_n4_h) && (bo.0.y & target_n4_h) != 0 {
-    has_tr = false;
-  }
-
-  /* The bottom left square of a Vertical A (in the old format) does
-   * not have a top right as it is decoded before the right hand
-   * rectangle of the partition */
-  /*
-    if blk.partition == PartitionType::PARTITION_VERT_A {
-      if blk.n4_w == blk.n4_h {
-        if (mask_row & bs) != 0 {
-          has_tr = false;
-        }
-      }
-    }
-  */
-
-  has_tr
-}
-
-pub fn has_bl(bo: TileBlockOffset, bsize: BlockSize) -> bool {
-  let sb_mi_size = BLOCK_64X64.width_mi(); /* Assume 64x64 for now */
-  let mask_row = bo.0.y & LOCAL_BLOCK_MASK;
-  let mask_col = bo.0.x & LOCAL_BLOCK_MASK;
-  let target_n4_w = bsize.width_mi();
-  let target_n4_h = bsize.height_mi();
-
-  let mut bs = target_n4_w.max(target_n4_h);
-
-  if bs > BLOCK_64X64.width_mi() {
-    return false;
-  }
-
-  let mut has_bl =
-    (mask_row & bs) == 0 && (mask_col & bs) == 0 && bs < sb_mi_size;
-
-  /* TODO: assert its a power of two */
-
-  while 2 * bs < sb_mi_size {
-    if (mask_col & bs) == 0 {
-      if (mask_col & (2 * bs) == 0) && (mask_row & (2 * bs) == 0) {
-        has_bl = true;
-        break;
-      }
-    } else {
-      break;
-    }
-    bs <<= 1;
-  }
-
-  /* The right hand of two vertical rectangles never has a bottom left (as the
-   * block below won't have been decoded) */
-  if (target_n4_w < target_n4_h) && (bo.0.x & target_n4_w) != 0 {
-    has_bl = false;
-  }
-
-  /* The top of two horizontal rectangles always has a bottom left (as the block
-   * to the left will have been decoded) */
-  if (target_n4_w > target_n4_h) && (bo.0.y & target_n4_h) == 0 {
-    has_bl = true;
-  }
-
-  /* The bottom left square of a Vertical A (in the old format) does
-   * not have a top right as it is decoded before the right hand
-   * rectangle of the partition */
-  /*
-    if blk.partition == PartitionType::PARTITION_VERT_A {
-      if blk.n4_w == blk.n4_h {
-        if (mask_row & bs) != 0 {
-          has_tr = false;
-        }
-      }
-    }
-  */
-
-  has_bl
 }
 
 #[cfg(test)]

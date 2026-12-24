@@ -7,28 +7,27 @@
 // Media Patent License 1.0 was not distributed with this source code in the
 // PATENTS file, you can obtain it at www.aomedia.org/license/patent.
 
-//! rav1e is an [AV1] video encoder. It is designed to eventually cover all use
-//! cases, though in its current form it is most suitable for cases where
-//! libaom (the reference encoder) is too slow.
+//! An encoder for still pictures in the [AV1] format, such as the ones an AVIF
+//! file holds. It is the intra frame part of the rav1e video encoder.
 //!
 //! ## Features
 //!
-//! * Intra and inter frames
+//! * One key frame per picture, coded with the reduced still picture header
 //! * 64x64 superblocks
 //! * 4x4 to 64x64 RDO-selected square and 2:1/1:2 rectangular blocks
-//! * DC, H, V, Paeth, smooth, and a subset of directional prediction modes
+//! * DC, H, V, Paeth, smooth, chroma from luma and directional prediction modes
 //! * DCT, (FLIP-)ADST and identity transforms (up to 64x64, 16x16 and 32x32
 //!   respectively)
 //! * 8-, 10- and 12-bit depth color
-//! * 4:2:0 (full support), 4:2:2 and 4:4:4 (limited) chroma sampling
+//! * 4:0:0, 4:2:0, 4:2:2 and 4:4:4 chroma sampling
+//! * Tiles, encoded in parallel
 //! * Variable speed settings
-//! * Near real-time encoding at high speed levels
 //!
 //! ## Usage
 //!
-//! Encoding is done through the [`Context`] struct. Examples on
-//! [`Context::receive_packet`] show how to create a [`Context`], send frames
-//! into it and receive packets of encoded data.
+//! Encoding is done through the [`Context`] struct. The example on
+//! [`Context::receive_packet`] shows how to create a [`Context`], send a frame
+//! into it and receive the packet of encoded data.
 //!
 //! [AV1]: https://aomediacodec.github.io/av1-spec/av1-spec.pdf
 //! [`Context`]: struct.Context.html
@@ -73,8 +72,6 @@ mod encoder;
 mod entropymode;
 mod levels;
 mod lrf;
-mod mc;
-mod me;
 mod rate;
 mod recon_intra;
 mod scan_order;
@@ -119,7 +116,7 @@ pub mod config {
   };
   pub use crate::api::{
     Config, EncoderConfig, InvalidConfig, PredictionModesSetting,
-    RateControlConfig, RateControlError, RateControlSummary, SpeedSettings,
+    SpeedSettings,
   };
   pub use crate::cpu_features::CpuFeatureLevel;
 }
