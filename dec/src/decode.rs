@@ -1,3 +1,4 @@
+use std::cmp::Reverse;
 use std::collections::VecDeque;
 use std::ffi::{c_int, c_uint};
 use std::ops::Range;
@@ -2071,17 +2072,23 @@ fn start_tiles<'a>(
 ///
 /// With [`Rav1dFrameData::ring`], a superblock row is decoded where an earlier one was,
 /// so tiles wait until that one is given away, and also the one below it,
-/// with which the last 8 rows go. No thread waits for a tile that nobody has taken:
-/// tiles are taken in order, and the ring has room for a whole row of them
-/// after all rows above are given away.
+/// with which the last 8 rows go. This always ends: the superblock row after
+/// those given away fits, and so does the one after it.
+///
+/// A tile belongs to no thread. Whichever is free decodes the next superblock row
+/// of the tile that is furthest behind, so none is held up by a thread that has
+/// gone on to filter, or that would have to wait for the ring with a tile of its own.
 struct Schedule {
     state: Mutex<ScheduleState>,
     changed: Condvar,
 }
 
 struct ScheduleState {
-    /// The first tile that no thread has taken.
-    next_tile: usize,
+    /// All tiles, in order, and how many at the start are decoded.
+    tiles: Vec<TileRows>,
+    tiles_done: usize,
+    /// How many tiles are not decoded to their end.
+    tiles_left: usize,
     /// How many tiles have decoded each superblock row.
     decoded: Vec<u16>,
     /// Whether the vertical edges of each superblock row are filtered.
@@ -2128,23 +2135,45 @@ impl ScheduleState {
         let end = sby + 1 + usize::from(whole(sby + 1));
         start as c_int..end as c_int
     }
+
+    /// The tile to go on with, if there is one that no thread is at and whose
+    /// next superblock row has room in the `ring`.
+    ///
+    /// It is one that is furthest behind, as the filters and the ring wait for that,
+    /// and of these the one that has the most left.
+    fn next_tile(&self, ring: Option<c_int>) -> Option<usize> {
+        let has_room = |sby| ring.is_none_or(|ring| sby + 2 <= self.given + ring);
+        (self.tiles.iter().enumerate().skip(self.tiles_done))
+            // The tiles after these start no higher.
+            .take_while(|(_, tile)| has_room(tile.top))
+            .filter(|(_, tile)| !tile.taken && !tile.rows.is_empty() && has_room(tile.rows.start))
+            .min_by_key(|(_, tile)| (tile.rows.start, Reverse(tile.bytes * tile.rows.len())))
+            .map(|(n, _)| n)
+    }
 }
 
-/// The superblock rows of a tile that are still to be decoded.
+/// The superblock rows of a tile.
 struct TileRows {
-    tile: usize,
+    /// The first of them, and those that are still to be decoded.
+    top: c_int,
     rows: Range<c_int>,
+    /// A thread decodes the first of `rows`.
+    taken: bool,
+    /// How many bytes the tile has for each of its superblock rows.
+    bytes: usize,
 }
 
 impl TileRows {
-    fn new(f: &Rav1dFrameData, tile: usize) -> Self {
+    fn new(f: &Rav1dFrameData, tile: usize, data: &[u8]) -> Self {
         let tile_row = f.ts[tile].tiling.row as usize;
         let row_start_sb = &f.frame_hdr().tiling.row_start_sb;
-        let start = row_start_sb[tile_row] as c_int;
+        let top = row_start_sb[tile_row] as c_int;
         let end = cmp::min(row_start_sb[tile_row + 1] as c_int, f.sbh);
         Self {
-            tile,
-            rows: start..end,
+            top,
+            rows: top..end,
+            taken: false,
+            bytes: data.len() / cmp::max(end - top, 1) as usize,
         }
     }
 }
@@ -2161,7 +2190,7 @@ impl Drop for StopOnPanic<'_> {
 }
 
 impl Schedule {
-    fn new(sbh: usize) -> Rav1dResult<Self> {
+    fn new(sbh: usize, tiles: Vec<TileRows>) -> Rav1dResult<Self> {
         let (mut decoded, mut cols_done, mut filter_done) = (Vec::new(), Vec::new(), Vec::new());
         try_resize_with(&mut decoded, sbh, || 0)?;
         try_resize_with(&mut cols_done, sbh, || false)?;
@@ -2172,7 +2201,9 @@ impl Schedule {
             .map_err(|_| Rav1dError::OutOfMemory)?;
         Ok(Self {
             state: Mutex::new(ScheduleState {
-                next_tile: 0,
+                tiles_left: tiles.len(),
+                tiles,
+                tiles_done: 0,
                 decoded,
                 cols_done,
                 deblocking: false,
@@ -2199,21 +2230,18 @@ impl Schedule {
         self.changed.notify_all();
     }
 
-    /// Takes steps until the frame is done. The thread that has the `sink`
-    /// takes step 5, and tiles only if `may_take` is set. The others end sooner,
-    /// when there is nothing left for them.
+    /// Takes steps until the frame is done. Only the thread that has the `sink`
+    /// takes step 5. The others end sooner, when there is nothing left for them.
     fn run(
         &self,
         c: &Rav1dContext,
         t: &mut Rav1dTaskContext,
         f: &Rav1dFrameData,
-        may_take: bool,
         mut sink: Option<Option<&mut RowSink<'_>>>,
     ) -> Rav1dResult {
         let _stop = StopOnPanic(self);
         let bd_fn = f.bd_fn();
         let cols = f.frame_hdr().tiling.cols.into();
-        let mut tile: Option<TileRows> = None;
         let mut state = self.lock();
         loop {
             if state.stopped {
@@ -2226,6 +2254,10 @@ impl Schedule {
                 }
                 if state.given < state.filtered {
                     let sby = state.given;
+                    if state.idle != 0 && state.next_tile(f.ring).is_some() {
+                        // This thread has just left it, to take a while with the rows.
+                        self.changed.notify_one();
+                    }
                     drop(state);
                     if let Err(error) = give_rows(f, sby, sink) {
                         self.stop();
@@ -2241,18 +2273,12 @@ impl Schedule {
                 return Ok(());
             }
 
-            if tile.is_none() && may_take && state.next_tile < f.ts.len() {
-                tile = Some(TileRows::new(f, state.next_tile));
-                state.next_tile += 1;
-            }
-            let next_row = tile.as_ref().map(|tile| tile.rows.start);
-            let next_row = next_row.filter(|&sby| match f.ring {
-                Some(ring) => sby + 2 <= state.given + ring,
-                None => true,
-            });
-
-            // A thread with a tile leaves the filters to one that has nothing to do.
-            let may_filter = next_row.is_none() || state.idle == 0;
+            // A thread that can go on with a tile leaves the filters to one that has nothing to do.
+            // With fewer tiles than threads it goes on with it even if there is none,
+            // as what takes longest is to come to the end of the tiles.
+            let next_tile = state.next_tile(f.ring);
+            let few_tiles = state.tiles_left < f.n_threads as usize;
+            let may_filter = next_tile.is_none() || state.idle == 0 && !few_tiles;
             if may_filter
                 && state.next_filter < state.deblocked
                 && (f.lf.filter_sbrows > 1 || state.next_filter == state.filtered)
@@ -2300,19 +2326,23 @@ impl Schedule {
                 }
             }
 
-            if let (Some(sby), Some(rows)) = (next_row, &mut tile) {
+            if let Some(n) = next_tile {
+                let sby = state.tiles[n].rows.start;
+                state.tiles[n].taken = true;
                 drop(state);
-                t.ts = rows.tile;
+                t.ts = n;
                 t.b.y = sby << f.sb_shift;
                 if rav1d_decode_tile_sbrow(c, t, f).is_err() {
                     self.stop();
                     return Err(Rav1dError::InvalidArgument);
                 }
-                rows.rows.start += 1;
-                if rows.rows.is_empty() {
-                    tile = None;
-                }
                 state = self.lock();
+                state.tiles[n].rows.start += 1;
+                state.tiles[n].taken = false;
+                state.tiles_left -= usize::from(state.tiles[n].rows.is_empty());
+                while (state.tiles.get(state.tiles_done)).is_some_and(|tile| tile.rows.is_empty()) {
+                    state.tiles_done += 1;
+                }
                 let ready = state.decoded_by_a_tile(sby, cols);
                 if !ready.is_empty() {
                     state.cols_ready.extend(ready);
@@ -2336,11 +2366,19 @@ fn decode_frame_on_threads(
     c: &Rav1dContext,
     t: &mut Rav1dTaskContext,
     f: &Rav1dFrameData,
+    tiles: &[Data<'_>],
     sink: Option<&mut RowSink<'_>>,
 ) -> Rav1dResult {
-    let schedule = &Schedule::new(f.sbh as usize)?;
+    let mut rows = Vec::new();
+    rows.try_reserve_exact(tiles.len())?;
+    rows.extend(
+        tiles
+            .iter()
+            .enumerate()
+            .map(|(n, data)| TileRows::new(f, n, data)),
+    );
+    let schedule = &Schedule::new(f.sbh as usize, rows)?;
     thread::scope(|scope| {
-        let mut n_workers = 0;
         for n in 1..f.n_threads {
             // Without the memory or the thread to help, the others do all of it.
             let Ok(mut t) = Rav1dTaskContext::new() else {
@@ -2350,15 +2388,13 @@ fn decode_frame_on_threads(
                 .name(format!("rav1d-worker-{n}"))
                 .spawn_scoped(scope, move || {
                     // What went wrong is up to the calling thread.
-                    let _ = schedule.run(c, &mut t, f, true, None);
+                    let _ = schedule.run(c, &mut t, f, None);
                 });
             if worker.is_err() {
                 break;
             }
-            n_workers += 1;
         }
-        // With a worker for each tile, the calling thread does better without one.
-        schedule.run(c, t, f, n_workers < f.ts.len(), Some(sink))
+        schedule.run(c, t, f, Some(sink))
     })
 }
 
@@ -2521,7 +2557,7 @@ fn rav1d_decode_frame<'a>(
     let tiles = split_tiles(&f.frame_hdr().tiling, &f.tiles)?;
     let in_cdf = &CdfContext::new(f.frame_hdr().quant.yac);
     start_tiles(c, &mut f, in_cdf, &tiles, 0);
-    decode_frame_on_threads(c, t, &f, sink)?;
+    decode_frame_on_threads(c, t, &f, &tiles, sink)?;
     Ok(f)
 }
 
@@ -2637,6 +2673,48 @@ pub fn rav1d_submit_frame(
     Ok(())
 }
 
+/// Two rows of two tiles, three and two superblock rows high.
+#[test]
+fn the_tile_furthest_behind_is_next() {
+    let tile = |rows: Range<c_int>, bytes| TileRows {
+        top: rows.start,
+        rows,
+        taken: false,
+        bytes,
+    };
+    let tiles = vec![tile(0..3, 5), tile(0..3, 9), tile(3..5, 7), tile(3..5, 7)];
+    let schedule = Schedule::new(5, tiles).unwrap();
+    let mut state = schedule.state.into_inner().unwrap();
+    let decode = |state: &mut ScheduleState, n: usize| state.tiles[n].rows.start += 1;
+
+    // The one with more left, then the other one.
+    assert_eq!(state.next_tile(Some(4)), Some(1));
+    state.tiles[1].taken = true;
+    assert_eq!(state.next_tile(Some(4)), Some(0));
+    decode(&mut state, 0);
+    // The upper tiles go on while there is room, and the lower ones start then.
+    assert_eq!(state.next_tile(Some(4)), Some(0));
+    state.tiles[1].taken = false;
+    assert_eq!(state.next_tile(Some(4)), Some(1));
+    for n in [0, 0, 1, 1, 1] {
+        decode(&mut state, n);
+    }
+    state.tiles_done = 2;
+    assert_eq!(state.next_tile(Some(4)), None);
+    assert_eq!(state.next_tile(None), Some(2));
+    state.given = 1;
+    assert_eq!(state.next_tile(Some(4)), Some(2));
+    decode(&mut state, 2);
+    assert_eq!(state.next_tile(Some(4)), Some(3));
+    decode(&mut state, 3);
+    assert_eq!(state.next_tile(Some(4)), None);
+    state.given = 2;
+    decode(&mut state, 2);
+    assert_eq!(state.next_tile(Some(4)), Some(3));
+    decode(&mut state, 3);
+    assert_eq!(state.next_tile(None), None);
+}
+
 /// Two rows of two tiles, the upper ones two superblock rows high and the lower ones one,
 /// decode their rows in every order there is.
 #[test]
@@ -2649,7 +2727,11 @@ fn vertical_edges_wait_for_the_row_above() {
         for n in 0..4 {
             let mut tiles = tiles.clone();
             let Some(sby) = tiles[n].next() else { continue };
-            let mut state = Schedule::new(3).unwrap().state.into_inner().unwrap();
+            let mut state = Schedule::new(3, Vec::new())
+                .unwrap()
+                .state
+                .into_inner()
+                .unwrap();
             state.decoded = decoded.clone();
             let mut given = given.clone();
             given.extend(state.decoded_by_a_tile(sby, 2));
