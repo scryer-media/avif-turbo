@@ -607,7 +607,10 @@ fn metadata_comes_back_with_the_picture() {
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn the_decoder_dispatches_to_assembly() {
-    assert!(rav1d::uses_assembly(), "rav1d was built without its assembly");
+    assert!(
+        rav1d::uses_assembly(),
+        "rav1d was built without its assembly"
+    );
 }
 
 fn pixels16(picture: &Picture, alpha: AlphaOutput) -> Vec<u16> {

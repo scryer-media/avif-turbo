@@ -148,12 +148,10 @@ not suppress a failure in one of those lanes.
   username and secrets. Keep it enabled: `git config core.hooksPath .githooks`.
 - Images are tracked only under `tests/`, and `tests/CREDITS.md` records
   where each came from and that it may be redistributed.
-- `cargo fmt -p dav1fe -p xtask`,
-  `cargo clippy --locked -p dav1fe -p xtask --all-targets --no-deps -- -D warnings`,
-  `cargo nextest run --locked -p dav1fe --no-fail-fast` and
-  `cargo test --doc --locked -p dav1fe` must pass before a commit is
-  proposed. Code under `enc/` and `dec/` keeps its own formatting and joins
-  these checks as it is folded into `src/`.
+- `cargo xtask ci fmt clippy docs test` must pass before a commit is
+  proposed; `cargo xtask ci` lists every check CI runs, and CI runs them
+  through the same command. Formatting and tests cover `enc/` and `dec/`
+  too; Clippy does not yet.
 - Any change to the `dav1fe` crate's code bumps its version, `Cargo.lock` and
   `CHANGELOG.md` in the same change.
 - Use `cargo nextest run --no-fail-fast` for test sweeps. Install
