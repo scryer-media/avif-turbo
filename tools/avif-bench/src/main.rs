@@ -7,6 +7,8 @@
 //! cargo run --release --locked -p avif-bench -- compare decode [options] <images>
 //! LIBAOM_SOURCE=<libaom> \
 //! cargo run --release --locked -p avif-bench -- compare encode [options] <images>
+//! cargo run --release --locked -p avif-bench -- curve --json A.json [options] <images>
+//! cargo run --release --locked -p avif-bench -- curve-compare A.json B.json
 //! ```
 //!
 //! # How it measures
@@ -53,9 +55,22 @@
 //! score. `--match-quality` therefore searches, for each image, the level
 //! whose score is closest to that of this repository's encoder. What the
 //! search and the scoring take is in none of the figures.
+//!
+//! # Curves
+//!
+//! A change to the encoder that alters what it writes moves both the size and
+//! the score, so one point for each image does not say whether it is better.
+//! `curve` encodes each image at several qualities and writes the size, the
+//! score, the CPU time and the peak memory of each to a file. `curve-compare`
+//! takes two such files and gives the mean difference of the sizes, and of the
+//! CPU times, at equal score; [`delta`] says how. Each point is one run: the
+//! sizes and scores are exact, the CPU times are as good as the machine is
+//! idle.
 
 mod child;
 mod codec;
+mod curve;
+mod delta;
 mod matching;
 mod options;
 mod report;
@@ -63,7 +78,11 @@ mod score;
 mod source;
 mod usage;
 
-use std::{env, path::Path, process::ExitCode};
+use std::{
+    env,
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
 
 use child::{Request, Sample};
 use codec::{Encoded, Implementation, Operation, Rendered, Settings};
@@ -80,22 +99,48 @@ fn main() -> ExitCode {
         println!("{}", options::USAGE);
         return ExitCode::SUCCESS;
     }
-    let options = match Options::parse(args) {
-        Ok(options) => options,
+    let task = match Task::parse(args) {
+        Ok(task) => task,
         Err(error) => {
             eprintln!("avif-bench: {error}\n\n{}", options::USAGE);
             return ExitCode::from(2);
         }
     };
-    if cfg!(debug_assertions) {
+    if cfg!(debug_assertions) && !matches!(task, Task::CompareCurves(_)) {
         eprintln!("avif-bench: this is a debug build; its figures are no results");
     }
-    match run(&options) {
+    let result = match &task {
+        Task::Measure(options) => run(options),
+        Task::Curve(options) => curve::run(options),
+        Task::CompareCurves([first, second]) => delta::run(first, second)
+            .map(|()| true)
+            .map_err(|error| error.to_string()),
+    };
+    match result {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,
         Err(error) => {
             eprintln!("avif-bench: {error}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+/// What the command line asks for.
+enum Task {
+    Measure(Options),
+    Curve(curve::Options),
+    CompareCurves([PathBuf; 2]),
+}
+
+impl Task {
+    fn parse(mut args: Vec<String>) -> Result<Self, String> {
+        match args.first().map(String::as_str) {
+            Some("curve") => curve::Options::parse(args.split_off(1)).map(Self::Curve),
+            Some("curve-compare") => <[String; 2]>::try_from(args.split_off(1))
+                .map(|files| Self::CompareCurves(files.map(PathBuf::from)))
+                .map_err(|_| "curve-compare takes two files".into()),
+            _ => Options::parse(args).map(Self::Measure),
         }
     }
 }

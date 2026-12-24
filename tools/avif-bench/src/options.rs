@@ -11,6 +11,8 @@ pub const USAGE: &str = "\
 avif-bench encode [options] <images or directories>    JPEG and PNG
 avif-bench decode [options] <images or directories>    AVIF
 avif-bench compare encode|decode [options] <images or directories>
+avif-bench curve --json PATH [options] <images or directories>
+avif-bench curve-compare A.json B.json
 
   --runs N     processes per image and implementation; the median counts
                (default 5)
@@ -37,7 +39,16 @@ compare encode, whose reference is libaom:
                     by default, for each image, those of this repository's
                     encoder
   --ssimulacra2 PATH
-                    the program that scores (default: ssimulacra2 in PATH)";
+                    the program that scores (default: ssimulacra2 in PATH)
+
+curve, which encodes each image once at each of several qualities; --json,
+--threads, --speed and --ssimulacra2 are as above:
+
+  --levels A,B,...  the qualities, four or more to compare the result
+                    (default 60,70,75,80,85,90)
+
+curve-compare, which takes two files of curve: how much more or less B takes
+than A at equal score";
 
 pub struct Options {
     pub operation: Operation,

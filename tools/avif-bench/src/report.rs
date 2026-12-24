@@ -295,10 +295,6 @@ pub fn write_json(
     ssimulacra2: Option<&Path>,
     entries: &[Entry],
 ) -> Result<(), String> {
-    let failed = |error: &dyn std::fmt::Display| format!("{}: {error}", path.display());
-    if in_repository(path).map_err(|error| failed(&error))? {
-        return Err(failed(&"measurements stay outside the repository"));
-    }
     let document = Document {
         operation: options.operation,
         settings: &options.settings,
@@ -316,9 +312,29 @@ pub fn write_json(
         ssimulacra2,
         images: entries,
     };
-    let mut text = serde_json::to_string_pretty(&document).map_err(|error| failed(&error))?;
+    write_document(path, &document)
+}
+
+/// Writes measurements to a file outside this repository.
+pub fn write_document(path: &Path, document: &impl Serialize) -> Result<(), String> {
+    check_outside(path)?;
+    let failed = |error: &dyn std::fmt::Display| format!("{}: {error}", path.display());
+    let mut text = serde_json::to_string_pretty(document).map_err(|error| failed(&error))?;
     text.push('\n');
     fs::write(path, text).map_err(|error| failed(&error))
+}
+
+/// Refuses a file for measurements that would lie in this repository, or whose
+/// directory does not exist.
+pub fn check_outside(path: &Path) -> Result<(), String> {
+    match in_repository(path) {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(format!(
+            "{}: measurements stay outside the repository",
+            path.display()
+        )),
+        Err(error) => Err(format!("{}: {error}", path.display())),
+    }
 }
 
 /// Writes an encoded file to a directory outside this repository, under the
