@@ -27,6 +27,7 @@ use crate::ec::*;
 use crate::frame::*;
 use crate::header::*;
 use crate::lrf::*;
+use crate::palette::{self, allow_palette, BlockDims, PaletteInfo};
 use crate::partition::PartitionType::*;
 use crate::partition::*;
 use crate::predict::{
@@ -292,6 +293,9 @@ pub struct FrameInvariants<T: Pixel> {
   pub base_q_idx: u8,
   pub dc_delta_q: [i8; 3],
   pub ac_delta_q: [i8; 3],
+  /// Quantization matrix level of each plane, all `QM_LEVEL_FLAT` when
+  /// matrices are off.
+  pub(crate) qm_levels: [u8; 3],
   pub lambda: f64,
   pub dist_scale: [DistortionScale; 3],
   pub use_tx_domain_distortion: bool,
@@ -397,6 +401,7 @@ impl<T: Pixel> FrameInvariants<T> {
       cdef_y_strengths: [0; 8],
       cdef_uv_strengths: [0; 8],
       base_q_idx: config.quantizer as u8,
+      qm_levels: [QM_LEVEL_FLAT; 3],
       dc_delta_q: [0; 3],
       ac_delta_q: [0; 3],
       lambda: 0.0,
@@ -438,6 +443,11 @@ impl<T: Pixel> FrameInvariants<T> {
       self.dc_delta_q[pi] = (qps.dc_qi[pi] as i32 - base_q_idx) as i8;
       self.ac_delta_q[pi] = (qps.ac_qi[pi] as i32 - base_q_idx) as i8;
     }
+    self.qm_levels = quant_matrix_levels(
+      self.base_q_idx,
+      self.ac_delta_q,
+      self.config.quant_matrices,
+    );
     self.lambda =
       qps.lambda * ((1 << (2 * (self.sequence.bit_depth - 8))) as f64);
     self.dist_scale = qps.dist_scale.map(DistortionScale::from);
@@ -626,35 +636,56 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
   };
 
   let frame_bo = ts.to_frame_block_offset(tx_bo);
+  let palette_dims = palette_dims(fi, ts, bsize, tile_partition_bo, p);
   let rec = &mut ts.rec.planes[p];
 
-  let bit_depth = fi.sequence.bit_depth;
-  let mut edge_buf = Aligned::uninit_array();
-  let edge_buf = get_intra_edges(
-    &mut edge_buf,
-    &rec.as_const(),
-    tile_partition_bo,
-    bx,
-    by,
-    bsize,
-    po,
-    tx_size,
-    bit_depth,
-    Some(mode),
-    pred_intra_param,
-  );
+  if matches!(pred_intra_param, IntraParam::Palette) {
+    let planes = &ts.input_tile.planes;
+    let planes: &[_] =
+      if p == 0 { &[&planes[0]] } else { &[&planes[1], &planes[2]] };
+    let origin = tile_partition_bo.plane_offset(&ts.input.planes[p].cfg);
+    palette::predict(
+      &mut rec.subregion_mut(area),
+      tx_size.width(),
+      tx_size.height(),
+      planes,
+      origin.x as usize,
+      origin.y as usize,
+      palette_dims,
+      &cw.bc.palette(tile_partition_bo),
+      p,
+      (po.x - origin.x) as usize,
+      (po.y - origin.y) as usize,
+    );
+  } else {
+    let bit_depth = fi.sequence.bit_depth;
+    let mut edge_buf = Aligned::uninit_array();
+    let edge_buf = get_intra_edges(
+      &mut edge_buf,
+      &rec.as_const(),
+      tile_partition_bo,
+      bx,
+      by,
+      bsize,
+      po,
+      tx_size,
+      bit_depth,
+      Some(mode),
+      pred_intra_param,
+    );
 
-  mode.predict_intra(
-    tile_rect,
-    &mut rec.subregion_mut(area),
-    tx_size,
-    bit_depth,
-    ac,
-    pred_intra_param,
-    ief_params,
-    &edge_buf,
-    fi.cpu_feature_level,
-  );
+    mode.predict_intra(
+      tile_rect,
+      &mut rec.subregion_mut(area),
+      tx_size,
+      bit_depth,
+      ac,
+      pred_intra_param,
+      ief_params,
+      &edge_buf,
+      fi.cpu_feature_level,
+    );
+  }
 
   if skip {
     return (false, ScaledDistortion::zero());
@@ -707,7 +738,20 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
   // SAFETY: forward_transform initialized coeffs
   let coeffs = unsafe { slice_assume_init_mut(coeffs) };
 
-  let eob = ts.qc.quantize(coeffs, qcoeffs, tx_size, tx_type);
+  // Only two-dimensional transform types are weighted.
+  let matrix = if tx_type < TxType::IDTX {
+    quant_matrix(fi.qm_levels[p], p != 0, tx_size)
+  } else {
+    None
+  };
+  let eob = match matrix {
+    Some(matrix) => {
+      ts.qc.quantize_with_matrix(coeffs, qcoeffs, tx_size, tx_type, matrix)
+    }
+    None => {
+      ts.qc.quantize(coeffs, qcoeffs, tx_size, tx_type, fi.cpu_feature_level)
+    }
+  };
 
   let has_coeff = if need_recon_pixel || rdo_type.needs_coeff_rate() {
     debug_assert!((((fi.w_in_b - frame_bo.0.x) << MI_SIZE_LOG2) >> xdec) >= 4);
@@ -719,39 +763,79 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
       (((fi.h_in_b - frame_bo.0.y) << MI_SIZE_LOG2) >> ydec)
         .min(tx_size.height());
 
-    cw.write_coeffs_lv_map(
-      w,
-      p,
-      tx_bo,
-      qcoeffs,
-      eob,
-      mode,
-      tx_size,
-      tx_type,
-      plane_bsize,
-      xdec,
-      ydec,
-      fi.use_reduced_tx_set,
-      frame_clipped_txw,
-      frame_clipped_txh,
-    )
+    // libaom: av1_cost_coeffs_txb. A block that is only being weighed can be
+    // priced from the superblock's tables; the coded syntax is the same.
+    let counted = if fi.config.speed_settings.transform.coeff_rate_tables
+      && w.counts_only()
+    {
+      cw.count_coeffs_lv_map(
+        w,
+        p,
+        tx_bo,
+        qcoeffs,
+        eob,
+        mode,
+        tx_size,
+        tx_type,
+        plane_bsize,
+        xdec,
+        ydec,
+        fi.use_reduced_tx_set,
+        frame_clipped_txw,
+        frame_clipped_txh,
+        fi.cpu_feature_level,
+      )
+    } else {
+      None
+    };
+    counted.unwrap_or_else(|| {
+      cw.write_coeffs_lv_map(
+        w,
+        p,
+        tx_bo,
+        qcoeffs,
+        eob,
+        mode,
+        tx_size,
+        tx_type,
+        plane_bsize,
+        xdec,
+        ydec,
+        fi.use_reduced_tx_set,
+        frame_clipped_txw,
+        frame_clipped_txh,
+        fi.cpu_feature_level,
+      )
+    })
   } else {
     true
   };
 
   // Reconstruct
-  dequantize(
-    qidx,
-    qcoeffs,
-    eob,
-    rcoeffs,
-    tx_size,
-    fi.sequence.bit_depth,
-    fi.dc_delta_q[p],
-    fi.ac_delta_q[p],
-    fi.cpu_feature_level,
-  );
-  // SAFETY: dequantize initialized rcoeffs
+  match matrix {
+    Some(matrix) => dequantize_with_matrix(
+      qidx,
+      qcoeffs,
+      rcoeffs,
+      tx_size,
+      fi.sequence.bit_depth,
+      fi.dc_delta_q[p],
+      fi.ac_delta_q[p],
+      matrix,
+    ),
+    None => dequantize(
+      qidx,
+      qcoeffs,
+      eob,
+      rcoeffs,
+      tx_size,
+      fi.sequence.bit_depth,
+      fi.dc_delta_q[p],
+      fi.ac_delta_q[p],
+      fi.cpu_feature_level,
+    ),
+  }
+  // SAFETY: both forms of dequantize initialized rcoeffs
   let rcoeffs = unsafe { slice_assume_init_mut(rcoeffs) };
 
   if eob == 0 {
@@ -875,22 +959,17 @@ pub fn encode_block_post_cdef<T: Pixel, W: Writer>(
     }
   }
 
-  // The frame header always allows screen content tools.
-  if bsize >= BlockSize::BLOCK_8X8
-    && bsize.width() <= 64
-    && bsize.height() <= 64
-  {
-    cw.write_use_palette_mode(
+  if allow_palette(bsize) {
+    cw.write_palette_mode_info(
       w,
-      false,
       bsize,
       tile_bo,
       luma_mode,
       chroma_mode,
-      xdec,
-      ydec,
-      fi.sequence.chroma_sampling,
+      has_chroma(tile_bo, bsize, xdec, ydec, fi.sequence.chroma_sampling),
+      fi.sequence.bit_depth,
     );
+    write_palette_tokens(fi, ts, cw, w, bsize, tile_bo);
   }
 
   // write tx_size here
@@ -935,6 +1014,68 @@ pub fn encode_block_post_cdef<T: Pixel, W: Writer>(
   )
 }
 
+/// The part of a plane that a palette of the block at `tile_bo` covers.
+fn palette_dims<T: Pixel>(
+  fi: &FrameInvariants<T>, ts: &TileStateMut<'_, T>, bsize: BlockSize,
+  tile_bo: TileBlockOffset, plane: usize,
+) -> BlockDims {
+  let PlaneConfig { xdec, ydec, .. } = ts.input.planes[plane].cfg;
+  let frame_bo = ts.to_frame_block_offset(tile_bo);
+  palette::block_dims(bsize, plane, xdec, ydec, frame_bo, fi.w_in_b, fi.h_in_b)
+}
+
+/// Writes the colour index maps of the planes with a palette.
+// libaom: pack_map_tokens; AV1: palette_tokens
+fn write_palette_tokens<T: Pixel, W: Writer>(
+  fi: &FrameInvariants<T>, ts: &TileStateMut<'_, T>, cw: &mut ContextWriter,
+  w: &mut W, bsize: BlockSize, tile_bo: TileBlockOffset,
+) {
+  let palette = cw.bc.palette(tile_bo);
+  let planes = &ts.input_tile.planes;
+  for (plane_type, &n) in palette.size.iter().enumerate() {
+    if n == 0 {
+      continue;
+    }
+    let dims = palette_dims(fi, ts, bsize, tile_bo, plane_type);
+    let origin = tile_bo.plane_offset(&ts.input.planes[plane_type].cfg);
+    let planes: &[_] =
+      if plane_type == 0 { &[&planes[0]] } else { &[&planes[1], &planes[2]] };
+    let mut map = [0u8; 64 * 64];
+    palette::color_map(
+      planes,
+      origin.x as usize,
+      origin.y as usize,
+      dims,
+      &palette,
+      &mut map,
+    );
+    cw.write_palette_tokens(w, plane_type, n as usize, &map, dims);
+  }
+}
+
+/// Samples of the block at `tile_bo` that a palette of luma, or of both
+/// chroma planes with the values interleaved, would cover.
+pub fn palette_samples<T: Pixel>(
+  fi: &FrameInvariants<T>, ts: &TileStateMut<'_, T>, bsize: BlockSize,
+  tile_bo: TileBlockOffset, chroma: bool,
+) -> Vec<i16> {
+  let plane = chroma as usize;
+  let dims = palette_dims(fi, ts, bsize, tile_bo, plane);
+  let origin = tile_bo.plane_offset(&ts.input.planes[plane].cfg);
+  let planes = &ts.input_tile.planes;
+  let planes: &[_] =
+    if chroma { &[&planes[1], &planes[2]] } else { &[&planes[0]] };
+  let mut data = Vec::with_capacity(planes.len() * dims.rows * dims.cols);
+  palette::gather(
+    planes,
+    origin.x as usize,
+    origin.y as usize,
+    dims,
+    &mut data,
+  );
+  data
+}
+
 /// # Panics
 ///
 /// - If attempting to encode a lossless block (not yet supported)
@@ -949,6 +1090,7 @@ pub fn write_tx_blocks<T: Pixel, W: Writer>(
   let bw = bsize.width_mi() / tx_size.width_mi();
   let bh = bsize.height_mi() / tx_size.height_mi();
   let qidx = get_qidx(fi, ts, cw, tile_bo);
+  let PaletteInfo { size: palette_size, .. } = cw.bc.palette(tile_bo);
 
   // TODO: Lossless is not yet supported.
   if !skip {
@@ -992,7 +1134,11 @@ pub fn write_tx_blocks<T: Pixel, W: Writer>(
         skip,
         qidx,
         &[],
-        IntraParam::AngleDelta(angle_delta.y),
+        if palette_size[0] > 0 {
+          IntraParam::Palette
+        } else {
+          IntraParam::AngleDelta(angle_delta.y)
+        },
         rdo_type,
         need_recon_pixel,
       );
@@ -1081,6 +1227,8 @@ pub fn write_tx_blocks<T: Pixel, W: Writer>(
           ac_data,
           if chroma_mode.is_cfl() {
             IntraParam::Alpha(alpha)
+          } else if palette_size[1] > 0 {
+            IntraParam::Palette
           } else {
             IntraParam::AngleDelta(angle_delta.uv)
           },
@@ -1111,6 +1259,7 @@ pub fn encode_block_with_modes<T: Pixel, W: Writer>(
   // Set correct segmentation ID before encoding and before
   // rdo_tx_size_type().
   cw.bc.blocks.set_segmentation_idx(tile_bo, bsize, mode_decision.sidx);
+  cw.bc.set_palette(tile_bo, bsize, &mode_decision.palette);
 
   let (tx_size, tx_type) = if !mode_decision.skip && !mode_decision.has_coeff {
     skip = true;
@@ -1477,6 +1626,7 @@ fn encode_partition_topdown<T: Pixel, W: Writer>(
       // Set correct segmentation ID before encoding and before
       // rdo_tx_size_type().
       cw.bc.blocks.set_segmentation_idx(tile_bo, bsize, part_decision.sidx);
+      cw.bc.set_palette(tile_bo, bsize, &part_decision.palette);
 
       // NOTE: Cannot avoid calling rdo_tx_size_type() here again,
       // because, with top-down partition RDO, the neighboring contexts
@@ -1898,7 +2048,10 @@ fn encode_tile<'a, T: Pixel, W: Writer + StorageBackend>(
   let planes =
     if fi.sequence.chroma_sampling == ChromaSampling::Cs400 { 1 } else { 3 };
 
-  let bc = BlockContext::new(blocks);
+  let mut bc = BlockContext::new(blocks);
+  if fi.config.palette {
+    bc.enable_palettes();
+  }
   let mut cw = ContextWriter::new(fc, bc);
   let mut sbs_q: VecDeque<SBSQueueEntry> = VecDeque::new();
 
@@ -1908,6 +2061,9 @@ fn encode_tile<'a, T: Pixel, W: Writer + StorageBackend>(
 
     for sbx in 0..ts.sb_width {
       cw.fc_log.clear();
+      if fi.config.speed_settings.transform.coeff_rate_tables {
+        cw.refresh_coeff_costs();
+      }
 
       let tile_sbo = TileSuperBlockOffset(SuperBlockOffset { x: sbx, y: sby });
       let mut sbs_qe = SBSQueueEntry {
@@ -2030,6 +2186,7 @@ fn encode_tile<'a, T: Pixel, W: Writer + StorageBackend>(
   }
 
   ts.integral_buffer = IntegralImageBuffer::zeroed(0);
+  ts.lr_scratch = LrScratch::default();
   (w, deblock_levels)
 }
 

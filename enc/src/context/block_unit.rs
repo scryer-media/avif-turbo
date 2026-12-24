@@ -11,6 +11,13 @@ use std::mem::MaybeUninit;
 
 use super::*;
 
+use crate::cpu_features::CpuFeatureLevel;
+
+use crate::palette::{
+  bsize_ctx, color_context, color_literals_uv, color_literals_y,
+  palette_cache, wavefront, BlockDims, PaletteInfo, PALETTE_MAX_SIZE,
+  PALETTE_MIN_SIZE,
+};
 use crate::predict::PredictionMode;
 
 pub const MAX_PLANES: usize = 3;
@@ -157,6 +164,8 @@ pub struct Block {
   pub bsize: BlockSize,
   pub txsize: TxSize,
   pub segmentation_idx: u8,
+  /// Whether luma is predicted from a palette.
+  pub luma_palette: bool,
 }
 
 impl Default for Block {
@@ -168,6 +177,7 @@ impl Default for Block {
       bsize: BLOCK_64X64,
       txsize: TX_64X64,
       segmentation_idx: 0,
+      luma_palette: false,
     }
   }
 }
@@ -195,6 +205,16 @@ pub struct BlockContext<'a> {
   pub above_coeff_context: [[u8; COEFF_CONTEXT_MAX_WIDTH]; MAX_PLANES],
   pub left_coeff_context: [[u8; MIB_SIZE]; MAX_PLANES],
   pub blocks: &'a mut TileBlocksMut<'a>,
+  /// The palettes of the blocks in the current superblock and the one to its
+  /// left, by position. Empty unless the search for palettes is on.
+  palettes: Vec<PaletteInfo>,
+}
+
+/// The columns of `BlockContext::palettes`, two superblocks wide.
+const PALETTE_COLS: usize = 2 * MIB_SIZE;
+
+const fn palette_index(bo: TileBlockOffset) -> usize {
+  (bo.0.y % MIB_SIZE) * PALETTE_COLS + bo.0.x % PALETTE_COLS
 }
 
 impl<'a> BlockContext<'a> {
@@ -212,7 +232,37 @@ impl<'a> BlockContext<'a> {
       ],
       left_coeff_context: [[0; MIB_SIZE]; MAX_PLANES],
       blocks,
+      palettes: Vec::new(),
     }
+  }
+
+  /// Makes room for the palettes of the blocks. Without it `set_palette`
+  /// does nothing and no block has a palette.
+  pub fn enable_palettes(&mut self) {
+    self.palettes = vec![PaletteInfo::default(); MIB_SIZE * PALETTE_COLS];
+  }
+
+  /// The palette last set for the block at `bo`, which lies in the current
+  /// superblock or the one to its left.
+  pub fn palette(&self, bo: TileBlockOffset) -> PaletteInfo {
+    self.palettes.get(palette_index(bo)).copied().unwrap_or_default()
+  }
+
+  /// Sets the palette that the block at `bo` is predicted from. As with the
+  /// segment, this comes before the block is measured or coded.
+  pub fn set_palette(
+    &mut self, bo: TileBlockOffset, bsize: BlockSize, palette: &PaletteInfo,
+  ) {
+    if self.palettes.is_empty() {
+      debug_assert_eq!(*palette, PaletteInfo::default());
+      return;
+    }
+    // A block lies inside one superblock, so its rows never wrap.
+    let rows = self.palettes[palette_index(bo)..].chunks_mut(PALETTE_COLS);
+    for row in rows.take(bsize.height_mi()) {
+      row[..bsize.width_mi()].fill(*palette);
+    }
+    self.blocks.set_luma_palette(bo, bsize, palette.size[0] > 0);
   }
 
   pub fn checkpoint(
@@ -566,32 +616,108 @@ impl ContextWriter<'_> {
     );
   }
 
-  /// # Panics
-  ///
-  /// - If called with `enable: true` (not yet implemented
-  pub fn write_use_palette_mode<W: Writer>(
-    &mut self, w: &mut W, enable: bool, bsize: BlockSize, bo: TileBlockOffset,
-    luma_mode: PredictionMode, chroma_mode: PredictionMode, xdec: usize,
-    ydec: usize, cs: ChromaSampling,
-  ) {
-    if enable {
-      unimplemented!(); // TODO
-    }
+  /// The colour cache of plane 0 (Y) or 1 (U) for the block at `bo`.
+  // libaom: av1_get_palette_cache
+  pub fn palette_cache(
+    &self, bo: TileBlockOffset, plane: usize,
+  ) -> ArrayVec<u16, { 2 * PALETTE_MAX_SIZE }> {
+    // The row above a superblock is not used.
+    let above =
+      (bo.0.y % MIB_SIZE != 0).then(|| self.bc.palette(bo.with_offset(0, -1)));
+    let left = (bo.0.x > 0).then(|| self.bc.palette(bo.with_offset(-1, 0)));
+    palette_cache(above.as_ref(), left.as_ref(), plane)
+  }
 
-    let (ctx_luma, ctx_chroma) = (0, 0); // TODO: increase based on surrounding block info
+  /// Writes whether luma and chroma use a palette, and its colours.
+  // libaom: write_palette_mode_info, av1_get_palette_mode_ctx
+  pub fn write_palette_mode_info<W: Writer>(
+    &mut self, w: &mut W, bsize: BlockSize, bo: TileBlockOffset,
+    luma_mode: PredictionMode, chroma_mode: PredictionMode, has_chroma: bool,
+    bit_depth: usize,
+  ) {
+    let palette = self.bc.palette(bo);
+    let bsize_ctx = bsize_ctx(bsize);
 
     if luma_mode == PredictionMode::DC_PRED {
-      let bsize_ctx = bsize.width_mi_log2() + bsize.height_mi_log2() - 2;
-      let cdf = &self.fc.palette_y_mode_cdfs[bsize_ctx][ctx_luma];
-      symbol_with_update!(self, w, enable as u32, cdf);
+      let n = palette.size[0] as u32;
+      let above = bo.0.y > 0 && self.bc.blocks.above_of(bo).luma_palette;
+      let left = bo.0.x > 0 && self.bc.blocks.left_of(bo).luma_palette;
+      let ctx = above as usize + left as usize;
+      let cdf = &self.fc.palette_y_mode_cdfs[bsize_ctx][ctx];
+      symbol_with_update!(self, w, (n > 0) as u32, cdf);
+      if n > 0 {
+        let cdf = &self.fc.palette_size_cdf[0][bsize_ctx];
+        symbol_with_update!(self, w, n - PALETTE_MIN_SIZE as u32, cdf);
+        let cache = self.palette_cache(bo, 0);
+        for (bits, v) in color_literals_y(&cache, palette.colors(0), bit_depth)
+        {
+          w.literal(bits, v);
+        }
+      }
     }
 
-    if has_chroma(bo, bsize, xdec, ydec, cs)
-      && chroma_mode == PredictionMode::DC_PRED
-    {
-      let cdf = &self.fc.palette_uv_mode_cdfs[ctx_chroma];
-      symbol_with_update!(self, w, enable as u32, cdf);
+    if has_chroma && chroma_mode == PredictionMode::DC_PRED {
+      let n = palette.size[1] as u32;
+      let cdf = &self.fc.palette_uv_mode_cdfs[(palette.size[0] > 0) as usize];
+      symbol_with_update!(self, w, (n > 0) as u32, cdf);
+      if n > 0 {
+        let cdf = &self.fc.palette_size_cdf[1][bsize_ctx];
+        symbol_with_update!(self, w, n - PALETTE_MIN_SIZE as u32, cdf);
+        let cache = self.palette_cache(bo, 1);
+        let lits = color_literals_uv(
+          &cache,
+          palette.colors(1),
+          palette.colors(2),
+          bit_depth,
+        );
+        for (bits, v) in lits {
+          w.literal(bits, v);
+        }
+      }
     }
+  }
+
+  /// Writes the colour index map of one plane type: the first index, then
+  /// the rest in wavefront order with their neighbour contexts.
+  // libaom: pack_map_tokens, av1_get_palette_color_index_context
+  pub fn write_palette_tokens<W: Writer>(
+    &mut self, w: &mut W, plane_type: usize, n: usize, map: &[u8],
+    dims: BlockDims,
+  ) {
+    w.write_quniform(n as u32, map[0] as u32);
+    wavefront(dims.rows, dims.cols, |r, c| {
+      let (ctx, s) = color_context(map, dims.width, r, c, n);
+      match n {
+        2 => {
+          let cdf = &self.fc.palette_color_2_cdf[plane_type][ctx];
+          symbol_with_update!(self, w, s, cdf);
+        }
+        3 => {
+          let cdf = &self.fc.palette_color_3_cdf[plane_type][ctx];
+          symbol_with_update!(self, w, s, cdf);
+        }
+        4 => {
+          let cdf = &self.fc.palette_color_4_cdf[plane_type][ctx];
+          symbol_with_update!(self, w, s, cdf);
+        }
+        5 => {
+          let cdf = &self.fc.palette_color_5_cdf[plane_type][ctx];
+          symbol_with_update!(self, w, s, cdf);
+        }
+        6 => {
+          let cdf = &self.fc.palette_color_6_cdf[plane_type][ctx];
+          symbol_with_update!(self, w, s, cdf);
+        }
+        7 => {
+          let cdf = &self.fc.palette_color_7_cdf[plane_type][ctx];
+          symbol_with_update!(self, w, s, cdf);
+        }
+        _ => {
+          let cdf = &self.fc.palette_color_8_cdf[plane_type][ctx];
+          symbol_with_update!(self, w, s, cdf);
+        }
+      }
+    });
   }
 
   pub fn write_coeffs_lv_map<T: Coefficient, W: Writer>(
@@ -599,7 +725,7 @@ impl ContextWriter<'_> {
     eob: u16, pred_mode: PredictionMode, tx_size: TxSize, tx_type: TxType,
     plane_bsize: BlockSize, xdec: usize, ydec: usize,
     use_reduced_tx_set: bool, frame_clipped_txw: usize,
-    frame_clipped_txh: usize,
+    frame_clipped_txh: usize, cpu: CpuFeatureLevel,
   ) -> bool {
     debug_assert!(frame_clipped_txw != 0);
     debug_assert!(frame_clipped_txh != 0);
@@ -643,7 +769,7 @@ impl ContextWriter<'_> {
     let levels: &mut [u8] =
       &mut levels_buf[TX_PAD_TOP * (height + TX_PAD_HOR)..];
 
-    self.txb_init_levels(coeffs_in, height, levels, height + TX_PAD_HOR);
+    self.txb_init_levels(coeffs_in, height, levels, height + TX_PAD_HOR, cpu);
 
     let tx_class = tx_type_to_class[tx_type as usize];
     let plane_type = usize::from(plane != 0);
@@ -656,6 +782,7 @@ impl ContextWriter<'_> {
     self.encode_eob(eob, tx_size, tx_class, txs_ctx, plane_type, w);
     self.encode_coeffs(
       coeffs, levels, scan, eob, tx_size, tx_class, txs_ctx, plane_type, w,
+      cpu,
     );
     let cul_level =
       self.encode_coeff_signs(coeffs, w, plane_type, txb_ctx, cul_level);
@@ -668,10 +795,9 @@ impl ContextWriter<'_> {
     plane_type: usize, w: &mut W,
   ) {
     let (eob_pt, eob_extra) = Self::get_eob_pos_token(eob);
-    let eob_multi_size: usize = tx_size.area_log2() - 4;
     let eob_multi_ctx: usize = usize::from(tx_class != TX_CLASS_2D);
 
-    match eob_multi_size {
+    match eob_multi_size(tx_size) {
       0 => {
         let cdf = &self.fc.eob_flag_cdf16[plane_type][eob_multi_ctx];
         symbol_with_update!(self, w, eob_pt - 1, cdf);
@@ -721,7 +847,7 @@ impl ContextWriter<'_> {
   fn encode_coeffs<T: Coefficient, W: Writer>(
     &mut self, coeffs: &[T], levels: &mut [u8], scan: &[u16], eob: u16,
     tx_size: TxSize, tx_class: TxClass, txs_ctx: usize, plane_type: usize,
-    w: &mut W,
+    w: &mut W, cpu: CpuFeatureLevel,
   ) {
     let mut coeff_contexts =
       Aligned::<[MaybeUninit<i8>; MAX_CODED_TX_SQUARE]>::uninit_array();
@@ -734,6 +860,7 @@ impl ContextWriter<'_> {
       tx_size,
       tx_class,
       &mut coeff_contexts.data,
+      cpu,
     );
 
     let bhl = Self::get_txb_bhl(tx_size);

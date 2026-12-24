@@ -61,6 +61,13 @@ pub struct EncoderConfig {
   /// The encoded bytes are the same without it, and the encoder then skips
   /// the filter passes that only finish the decoded picture.
   pub reconstruction: bool,
+  /// Weighs the quantizer step of each coefficient by a matrix chosen from
+  /// the quantizer, coarser for the higher frequencies. Off by default.
+  pub quant_matrices: bool,
+  /// Searches for blocks that few colours describe better than the other
+  /// modes do, as in screenshots and drawings. Off by default. The search
+  /// needs measured rates, so `tx_domain_rate` leaves it out.
+  pub palette: bool,
   /// Metric to tune the quality for.
   pub tune: Tune,
   /// Parameters for grain synthesis.
@@ -128,6 +135,8 @@ impl EncoderConfig {
       quantizer: 100,
       cdef_search: false,
       reconstruction: true,
+      quant_matrices: false,
+      palette: false,
       tune: Tune::default(),
       film_grain_params: None,
       tile_cols: 0,
@@ -236,6 +245,10 @@ impl fmt::Display for EncoderConfig {
       (
         "tx_domain_rate",
         self.speed_settings.transform.tx_domain_rate.to_string(),
+      ),
+      (
+        "coeff_rate_tables",
+        self.speed_settings.transform.coeff_rate_tables.to_string(),
       ),
       (
         "rdo_tx_decision",

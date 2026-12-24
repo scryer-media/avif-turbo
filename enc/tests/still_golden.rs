@@ -96,7 +96,36 @@ fn sample(x: usize, y: usize, plane: usize, noise: u32, depth: usize) -> u32 {
   ((value << (depth - 8)) + (noise & ((1 << (depth - 8)) - 1))).min(max)
 }
 
-fn fill<T: Pixel>(frame: &mut Frame<T>, cfg: &EncoderConfig) {
+/// One plane of a picture of small marks in a few flat colours, with bands of
+/// chroma that luma does not follow.
+fn screen(x: usize, y: usize, plane: usize, depth: usize) -> u32 {
+  let (cx, cy, gx, gy) = (x / 8, y / 8, x % 8, y % 8);
+  let ink = (1..6).contains(&gx)
+    && (1..7).contains(&gy)
+    && match (cx * 7 + cy * 13) % 5 {
+      0 => gx == 1 || gy == 6,
+      1 => gx == 3 || gy == 1,
+      2 => gx + gy == 7 || gy == 3,
+      3 => gx == 1 || gx == 5 || gy == 1,
+      _ => false,
+    };
+  let accent = (cy / 2 + cx / 3) % 3 == 0;
+  let band = ((x + 2 * y) / 6) % 3;
+  let value = match (plane, ink, accent) {
+    (0, true, _) => 24,
+    (0, false, true) => 168,
+    (0, false, false) => 232,
+    (1, true, _) => 96,
+    (1, false, _) => [128, 160, 112][band],
+    (_, true, _) => 150,
+    (_, false, _) => [128, 80, 140][band],
+  };
+  value << (depth - 8)
+}
+
+type Fill = fn(usize, usize, usize, u32, usize) -> u32;
+
+fn fill<T: Pixel>(frame: &mut Frame<T>, cfg: &EncoderConfig, sample: Fill) {
   let mut seed = 0x2545_f491u32;
   let planes = if cfg.chroma_sampling == Cs400 { 1 } else { 3 };
   for (p, plane) in frame.planes[..planes].iter_mut().enumerate() {
@@ -116,21 +145,25 @@ fn fill<T: Pixel>(frame: &mut Frame<T>, cfg: &EncoderConfig) {
 }
 
 /// Encodes with and without the decoded picture. The bytes must not differ.
-fn encode_as<T: Pixel>(cfg: &EncoderConfig, threads: usize) -> Vec<u8> {
+fn encode_as<T: Pixel>(
+  cfg: &EncoderConfig, threads: usize, sample: Fill,
+) -> Vec<u8> {
   let cfg = &EncoderConfig { reconstruction: true, ..cfg.clone() };
-  let with = encode_once::<T>(cfg, threads);
+  let with = encode_once::<T>(cfg, threads, sample);
   let cfg = &EncoderConfig { reconstruction: false, ..cfg.clone() };
-  let without = encode_once::<T>(cfg, threads);
+  let without = encode_once::<T>(cfg, threads, sample);
   assert!(with == without, "the decoded picture changes the bytes: {cfg:?}");
   with
 }
 
-fn encode_once<T: Pixel>(cfg: &EncoderConfig, threads: usize) -> Vec<u8> {
+fn encode_once<T: Pixel>(
+  cfg: &EncoderConfig, threads: usize, sample: Fill,
+) -> Vec<u8> {
   let config =
     Config::new().with_encoder_config(cfg.clone()).with_threads(threads);
   let mut ctx: Context<T> = config.new_context().expect("valid settings");
   let mut frame = ctx.new_frame();
-  fill(&mut frame, cfg);
+  fill(&mut frame, cfg, sample);
   ctx.send_frame(frame).expect("the frame is accepted");
   ctx.flush();
   let mut av1 = Vec::new();
@@ -148,10 +181,16 @@ fn encode_once<T: Pixel>(cfg: &EncoderConfig, threads: usize) -> Vec<u8> {
 }
 
 fn encode(cfg: &EncoderConfig, threads: usize) -> Vec<u8> {
+  encode_picture(cfg, threads, sample)
+}
+
+fn encode_picture(
+  cfg: &EncoderConfig, threads: usize, sample: Fill,
+) -> Vec<u8> {
   if cfg.bit_depth == 8 {
-    encode_as::<u8>(cfg, threads)
+    encode_as::<u8>(cfg, threads, sample)
   } else {
-    encode_as::<u16>(cfg, threads)
+    encode_as::<u16>(cfg, threads, sample)
   }
 }
 
@@ -216,7 +255,7 @@ fn eight_bit_444_bytes() {
     ((33, 70), Cs444, 8, 9, 60, 2607, 0x7d44_e659_ace9_645c),
     ((97, 56), Cs444, 8, 9, 130, 3065, 0x8fe6_988f_13ca_52a8),
     ((150, 101), Cs444, 8, 9, 200, 1691, 0x284d_9f34_b4e9_8115),
-    ((64, 64), Cs444, 8, 10, 60, 4419, 0xc30f_9ac8_2826_ec81),
+    ((64, 64), Cs444, 8, 10, 60, 4411, 0x197f_18b1_88cd_24b5),
     ((33, 70), Cs444, 8, 10, 130, 1529, 0x47ce_8e35_fe96_a5ec),
     ((97, 56), Cs444, 8, 10, 200, 733, 0x6404_340b_4dc0_fd72),
     ((1, 1), Cs444, 8, 6, 60, 45, 0x340c_6e4b_93cf_c599),
@@ -344,6 +383,35 @@ fn optional_tool_bytes() {
     },
     (12704, 0x7cf3_2fd3_204c_ec3c),
   );
+  case(
+    "coefficient rate tables",
+    &|c| c.speed_settings.transform.coeff_rate_tables = true,
+    (12847, 0x39ac_0af4_d53b_4a36),
+  );
+  case(
+    "coefficient rate tables, preset 6",
+    &|c| {
+      c.speed_settings = SpeedSettings::from_preset(6);
+      c.speed_settings.transform.coeff_rate_tables = true;
+    },
+    (13539, 0xd15d_25f0_61d9_4f48),
+  );
+  case(
+    "quantization matrices",
+    &|c| c.quant_matrices = true,
+    (11353, 0xf286_134b_570e_bb51),
+  );
+  case(
+    "quantization matrices, 4:2:0 10-bit preset 6",
+    &|c| {
+      c.speed_settings = SpeedSettings::from_preset(6);
+      c.chroma_sampling = Cs420;
+      c.bit_depth = 10;
+      c.quant_matrices = true;
+    },
+    (7206, 0x3426_5e12_bd7b_3c78),
+  );
+  case("palette", &|c| c.palette = true, (12520, 0xee33_9cb7_05d2_f73c));
   case("quantizer 0", &|c| c.quantizer = 0, (33975, 0x9117_f0fa_0d2f_05c3));
   case("quantizer 255", &|c| c.quantizer = 255, (561, 0x96b4_b2a1_6b56_12c4));
   case(
@@ -408,6 +476,46 @@ fn optional_tool_bytes() {
   check(&cases);
 }
 
+/// The palette search, on a picture made for it and off it.
+#[test]
+fn palette_bytes() {
+  let mut wrong = Vec::new();
+  for (size, chroma, depth, speed, tiles, expected) in [
+    ((150, 101), Cs444, 8, 4, 1, (3758, 0x08af_62f2_e1cb_d415)),
+    ((70, 46), Cs420, 8, 2, 1, (454, 0xebe8_9c1d_2c70_7e20)),
+    ((97, 56), Cs422, 10, 6, 1, (1067, 0x0010_6eab_34e3_77ad)),
+    ((150, 101), Cs400, 12, 7, 1, (926, 0x82ba_024e_9f8c_858c)),
+    ((300, 200), Cs444, 10, 4, 4, (14927, 0x5316_9345_64d3_9abf)),
+  ] {
+    let mut cfg = config(size.0, size.1, chroma, depth, speed, 100, tiles);
+    let marks: Fill = |x, y, plane, _, depth| screen(x, y, plane, depth);
+    let without = encode_picture(&cfg, 2, marks);
+    cfg.palette = true;
+    let with = encode_picture(&cfg, 2, marks);
+    let actual = (with.len(), hash(&with));
+    if actual != expected || with.len() >= without.len() {
+      wrong.push(format!(
+        "{size:?} {chroma:?} {depth}-bit s{speed}: ({}, {:#018x}), {} without",
+        actual.0,
+        actual.1,
+        without.len()
+      ));
+    }
+  }
+  assert!(wrong.is_empty(), "changed output:\n{}", wrong.join("\n"));
+}
+
+/// Estimated rates cannot weigh a palette, so the setting does nothing there.
+#[test]
+fn estimated_rates_leave_palettes_out() {
+  let mut cfg = config(150, 101, Cs444, 8, 10, 100, 1);
+  assert!(cfg.speed_settings.transform.tx_domain_rate);
+  let marks: Fill = |x, y, plane, _, depth| screen(x, y, plane, depth);
+  let without = encode_picture(&cfg, 1, marks);
+  cfg.palette = true;
+  assert!(without == encode_picture(&cfg, 1, marks));
+}
+
 /// Several tiles, and the same bytes however many threads encode them.
 #[test]
 fn tiled_bytes_do_not_depend_on_threads() {
@@ -417,7 +525,7 @@ fn tiled_bytes_do_not_depend_on_threads() {
     (Cs444, 8, 1, 130, (107162, 0x2717_7f4a_b1c2_d1c9)),
     (Cs400, 8, 6, 60, (76795, 0xe686_0268_3039_cae7)),
     (Cs420, 10, 4, 60, (119058, 0x2da6_3cbf_7b38_1108)),
-    (Cs420, 8, 10, 130, (78840, 0x4c0b_9bf8_164b_9043)),
+    (Cs420, 8, 10, 130, (78858, 0x6191_faee_8be7_eb81)),
   ] {
     let cfg = config(610, 395, chroma, depth, speed, quantizer, 6);
     let tiles = Config::new()
@@ -431,4 +539,20 @@ fn tiled_bytes_do_not_depend_on_threads() {
     cases.push((format!("tiled {chroma:?} s{speed}"), cfg, expected));
   }
   check(&cases);
+}
+
+/// Views of the picture never reach past the tile they are cut from, whatever
+/// part of the last block or superblock the picture fills.
+#[test]
+fn every_edge_position_encodes() {
+  const SIDES: [usize; 10] = [1, 3, 8, 9, 16, 57, 63, 64, 65, 73];
+  for (i, width) in SIDES.into_iter().enumerate() {
+    for (j, height) in SIDES.into_iter().enumerate() {
+      let chroma = [Cs420, Cs422, Cs444, Cs400][(i + j) % 4];
+      let depth = [8, 10][j % 2];
+      let speed = [2, 4, 6, 7, 10][(i + 2 * j) % 5];
+      let cfg = config(width, height, chroma, depth, speed, 60, 1 + i % 3);
+      assert!(!encode(&cfg, 2).is_empty(), "{cfg:?}");
+    }
+  }
 }

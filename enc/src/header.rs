@@ -11,6 +11,7 @@ use crate::api::*;
 use crate::context::*;
 use crate::ec::*;
 use crate::lrf::*;
+use crate::quantize::QM_LEVEL_FLAT;
 use crate::tiling::MAX_TILE_WIDTH;
 use crate::util::Fixed;
 use crate::util::Pixel;
@@ -419,7 +420,18 @@ impl<W: io::Write> UncompressedHeader for BitWriter<W, BigEndian> {
         self.write_delta_q(fi.ac_delta_q[2])?;
       }
     }
-    self.write_bit(false)?; // no qm
+    let using_qmatrix = fi.qm_levels != [QM_LEVEL_FLAT; 3];
+    self.write_bit(using_qmatrix)?;
+    if using_qmatrix {
+      let [y, u, v] = fi.qm_levels;
+      self.write::<4, _>(y)?;
+      self.write::<4, _>(u)?;
+      // A monochrome sequence has no separate_uv_delta_q, and reads one level
+      // for both chroma planes.
+      if fi.sequence.chroma_sampling != ChromaSampling::Cs400 {
+        self.write::<4, _>(v)?;
+      }
+    }
 
     // segmentation
     self.write_segment_data(fi, &fs.segmentation)?;

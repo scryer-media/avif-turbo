@@ -586,4 +586,100 @@ mod test {
   fn roundtrips_u16() {
     roundtrips::<u16>();
   }
+
+  /// Every type a transform set holds, at every size up to 32.
+  fn tx_search_types() -> Vec<(TxSize, TxType)> {
+    use crate::context::{av1_tx_used, get_tx_set};
+    let mut types = Vec::new();
+    for size_idx in 0..TxSize::TX_SIZES_ALL {
+      // SAFETY: TxSize is a fieldless u8 enum with TX_SIZES_ALL variants.
+      let tx_size =
+        unsafe { std::mem::transmute::<u8, TxSize>(size_idx as u8) };
+      if tx_size.sqr_up() > TxSize::TX_32X32 {
+        continue;
+      }
+      for type_idx in 0..TX_TYPES {
+        // SAFETY: TxType is a fieldless u8 enum; 0..TX_TYPES excludes WHT.
+        let tx_type =
+          unsafe { std::mem::transmute::<u8, TxType>(type_idx as u8) };
+        let used =
+          av1_tx_used[get_tx_set(tx_size, false) as usize][tx_type as usize];
+        if used != 0 && valid_av1_transform(tx_size, tx_type) {
+          types.push((tx_size, tx_type));
+        }
+      }
+    }
+    types
+  }
+
+  /// The CPU's forward and inverse kernels write nothing past the
+  /// coefficients and the pixels they are given: a canary after each, in
+  /// the same allocation, stays as it was on any allocator.
+  fn tx_kernels_stay_in_bounds<T: Pixel>(bit_depth: usize) {
+    use crate::tiling::Area;
+    const CANARY: usize = 64;
+    let cpu = CpuFeatureLevel::default();
+    let max = (1u16 << bit_depth) - 1;
+    let sentinel = T::Coeff::cast_from(0x5a5a);
+    for (tx_size, tx_type) in tx_search_types() {
+      let (w, h) = (tx_size.width(), tx_size.height());
+      let area = w * h;
+      let res: Vec<i16> = (0..area)
+        .map(|_| {
+          (random::<u16>() & max) as i16 - (random::<u16>() & max) as i16
+        })
+        .collect();
+      let mut coeffs = vec![MaybeUninit::new(sentinel); area + CANARY];
+      forward_transform(
+        &res,
+        &mut coeffs[..area],
+        w,
+        tx_size,
+        tx_type,
+        bit_depth,
+        cpu,
+      );
+      // SAFETY: every value was initialized to the sentinel or written.
+      let coeffs = unsafe { slice_assume_init_mut(&mut coeffs) };
+      assert!(
+        coeffs[area..].iter().all(|&c| c == sentinel),
+        "forward {:?} {:?}",
+        tx_size,
+        tx_type
+      );
+
+      // One canary row below the block.
+      let canary = T::cast_from(0x155);
+      let pred: Vec<T> = (0..area)
+        .map(|_| T::cast_from(random::<u16>() & max))
+        .chain(std::iter::repeat(canary).take(w))
+        .collect();
+      let mut dst = Plane::from_slice(&pred, w);
+      inverse_transform_add(
+        &coeffs[..area],
+        &mut dst.region_mut(Area::Rect { x: 0, y: 0, width: w, height: h }),
+        area as u16,
+        tx_size,
+        tx_type,
+        bit_depth,
+        cpu,
+      );
+      assert!(
+        dst.data[area..].iter().all(|&p| p == canary),
+        "inverse {:?} {:?}",
+        tx_size,
+        tx_type
+      );
+    }
+  }
+
+  #[test]
+  fn tx_kernels_stay_in_bounds_8b() {
+    tx_kernels_stay_in_bounds::<u8>(8);
+  }
+
+  #[test]
+  fn tx_kernels_stay_in_bounds_10b() {
+    tx_kernels_stay_in_bounds::<u16>(10);
+  }
 }

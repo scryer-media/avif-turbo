@@ -8,6 +8,9 @@
 // PATENTS file, you can obtain it at www.aomedia.org/license/patent.
 
 pub mod cdef;
+pub mod coef;
 pub mod dist;
+pub mod lrf;
 pub mod predict;
+pub mod quantize;
 pub mod transform;

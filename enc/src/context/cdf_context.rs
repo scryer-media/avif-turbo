@@ -35,29 +35,45 @@ pub struct CDFContext {
   pub skip_cdfs: [[u16; 2]; SKIP_CONTEXTS],
   pub txb_skip_cdf: [[[u16; 2]; TXB_SKIP_CONTEXTS]; TxSize::TX_SIZES],
   pub tx_size_8x8_cdf: [[u16; MAX_TX_DEPTH]; TX_SIZE_CONTEXTS],
+  pub palette_color_2_cdf:
+    [[[u16; 2]; PALETTE_COLOR_INDEX_CONTEXTS]; PLANE_TYPES],
 
   pub coeff_base_eob_cdf:
     [[[[u16; 3]; SIG_COEF_CONTEXTS_EOB]; PLANE_TYPES]; TxSize::TX_SIZES],
   pub lrf_switchable_cdf: [u16; 3],
   pub tx_size_cdf: [[[u16; MAX_TX_DEPTH + 1]; TX_SIZE_CONTEXTS]; BIG_TX_CATS],
+  pub palette_color_3_cdf:
+    [[[u16; 3]; PALETTE_COLOR_INDEX_CONTEXTS]; PLANE_TYPES],
 
   pub coeff_base_cdf:
     [[[[u16; 4]; SIG_COEF_CONTEXTS]; PLANE_TYPES]; TxSize::TX_SIZES],
   pub coeff_br_cdf:
     [[[[u16; BR_CDF_SIZE]; LEVEL_CONTEXTS]; PLANE_TYPES]; TxSize::TX_SIZES],
   pub partition_w8_cdf: [[u16; 4]; PARTITION_TYPES],
+  pub palette_color_4_cdf:
+    [[[u16; 4]; PALETTE_COLOR_INDEX_CONTEXTS]; PLANE_TYPES],
 
   pub eob_flag_cdf16: [[[u16; 5]; 2]; PLANE_TYPES],
   pub intra_tx_2_cdf: [[[u16; 5]; INTRA_MODES]; TX_SIZE_SQR_CONTEXTS],
+  pub palette_color_5_cdf:
+    [[[u16; 5]; PALETTE_COLOR_INDEX_CONTEXTS]; PLANE_TYPES],
 
   pub eob_flag_cdf32: [[[u16; 6]; 2]; PLANE_TYPES],
+  pub palette_color_6_cdf:
+    [[[u16; 6]; PALETTE_COLOR_INDEX_CONTEXTS]; PLANE_TYPES],
 
   pub angle_delta_cdf: [[u16; 2 * MAX_ANGLE_DELTA + 1]; DIRECTIONAL_MODES],
   pub eob_flag_cdf64: [[[u16; 7]; 2]; PLANE_TYPES],
   pub intra_tx_1_cdf: [[[u16; 7]; INTRA_MODES]; TX_SIZE_SQR_CONTEXTS],
+  pub palette_color_7_cdf:
+    [[[u16; 7]; PALETTE_COLOR_INDEX_CONTEXTS]; PLANE_TYPES],
+  pub palette_size_cdf:
+    [[[u16; PALETTE_SIZES]; PALETTE_BSIZE_CTXS]; PLANE_TYPES],
 
   pub cfl_sign_cdf: [u16; CFL_JOINT_SIGNS],
   pub eob_flag_cdf128: [[[u16; 8]; 2]; PLANE_TYPES],
+  pub palette_color_8_cdf:
+    [[[u16; 8]; PALETTE_COLOR_INDEX_CONTEXTS]; PLANE_TYPES],
   pub spatial_segmentation_cdfs: [[u16; 8]; 3],
 
   pub eob_flag_cdf256: [[[u16; 9]; 2]; PLANE_TYPES],
@@ -112,6 +128,14 @@ impl CDFContext {
       angle_delta_cdf: default_angle_delta_cdf,
       palette_y_mode_cdfs: default_palette_y_mode_cdfs,
       palette_uv_mode_cdfs: default_palette_uv_mode_cdfs,
+      palette_size_cdf: default_palette_size_cdf,
+      palette_color_2_cdf: default_palette_color_2_cdf,
+      palette_color_3_cdf: default_palette_color_3_cdf,
+      palette_color_4_cdf: default_palette_color_4_cdf,
+      palette_color_5_cdf: default_palette_color_5_cdf,
+      palette_color_6_cdf: default_palette_color_6_cdf,
+      palette_color_7_cdf: default_palette_color_7_cdf,
+      palette_color_8_cdf: default_palette_color_8_cdf,
       spatial_segmentation_cdfs: default_spatial_pred_seg_tree_cdf,
       lrf_switchable_cdf: default_switchable_restore_cdf,
       lrf_sgrproj_cdf: default_sgrproj_restore_cdf,
@@ -185,6 +209,14 @@ impl CDFContext {
     reset_2d!(self.angle_delta_cdf);
     reset_3d!(self.palette_y_mode_cdfs);
     reset_2d!(self.palette_uv_mode_cdfs);
+    reset_3d!(self.palette_size_cdf);
+    reset_3d!(self.palette_color_2_cdf);
+    reset_3d!(self.palette_color_3_cdf);
+    reset_3d!(self.palette_color_4_cdf);
+    reset_3d!(self.palette_color_5_cdf);
+    reset_3d!(self.palette_color_6_cdf);
+    reset_3d!(self.palette_color_7_cdf);
+    reset_3d!(self.palette_color_8_cdf);
     reset_2d!(self.spatial_segmentation_cdfs);
     reset_1d!(self.lrf_switchable_cdf);
     reset_1d!(self.lrf_sgrproj_cdf);
@@ -349,11 +381,19 @@ pub struct ContextWriter<'a> {
   pub bc: BlockContext<'a>,
   pub fc: &'a mut CDFContext,
   pub fc_log: CDFContextLog,
+  /// Coefficient rate tables, refreshed from `fc` once per superblock when
+  /// `coeff_rate_tables` is set.
+  pub(crate) coeff_costs: Option<Box<CoeffCosts>>,
 }
 
 impl<'a> ContextWriter<'a> {
   pub fn new(fc: &'a mut CDFContext, bc: BlockContext<'a>) -> Self {
-    ContextWriter { bc, fc, fc_log: CDFContextLog::default() }
+    ContextWriter {
+      bc,
+      fc,
+      fc_log: CDFContextLog::default(),
+      coeff_costs: None,
+    }
   }
 
   pub const fn cdf_element_prob(cdf: &[u16], element: usize) -> u16 {

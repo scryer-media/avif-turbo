@@ -180,6 +180,8 @@ impl PredictionMode {
 pub enum IntraParam {
   AngleDelta(i8),
   Alpha(i16),
+  /// The palette set for the block.
+  Palette,
   None,
 }
 
