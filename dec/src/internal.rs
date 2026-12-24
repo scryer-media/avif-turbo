@@ -195,6 +195,9 @@ pub(crate) struct Rav1dState<'a> {
     pub rows_given: bool,
     /// Do not decode the first frame, but leave it in [`Self::frame`].
     pub stop_at_frame: bool,
+    /// Do not even make the first frame, but leave its headers in [`Self::headers`].
+    pub stop_at_headers: bool,
+    pub headers: Option<(Arc<Rav1dSequenceHeader>, Arc<Rav1dFrameHeader>)>,
     pub frame: Option<FrameSteps<'a>>,
 
     /// The layers of the first operating point. OBUs of others are skipped.
@@ -403,6 +406,20 @@ pub(crate) struct Rav1dFrameData<'a> {
     pub lf: Rav1dFrameContextLf,
 }
 
+impl Rav1dFrameHeader {
+    pub fn has_deblocking(&self) -> bool {
+        self.loopfilter.level_y != [0; 2]
+    }
+
+    /// Whether a CDEF strength that blocks can have is not 0.
+    pub fn has_cdef_strength(&self) -> bool {
+        let n_strengths = 1 << self.cdef.n_bits;
+        [&self.cdef.y_strength, &self.cdef.uv_strength]
+            .iter()
+            .any(|strengths| strengths[..n_strengths].iter().any(|&s| s != 0))
+    }
+}
+
 impl Rav1dFrameData<'_> {
     pub fn bd_fn(&self) -> &'static Rav1dFrameContextBdFn {
         let bpc = BPC::from_bitdepth_max(self.bitdepth_max);
@@ -540,17 +557,12 @@ impl Rav1dFrameData<'_> {
     }
 
     pub fn has_deblocking(&self) -> bool {
-        self.frame_hdr().loopfilter.level_y != [0; 2]
+        self.frame_hdr().has_deblocking()
     }
 
     /// Whether any block may have a CDEF strength other than 0.
     pub fn has_cdef(&self) -> bool {
-        let cdef = &self.frame_hdr().cdef;
-        let n_strengths = 1 << cdef.n_bits;
-        self.seq_hdr().cdef != 0
-            && [&cdef.y_strength, &cdef.uv_strength]
-                .iter()
-                .any(|strengths| strengths[..n_strengths].iter().any(|&s| s != 0))
+        self.seq_hdr().cdef != 0 && self.frame_hdr().has_cdef_strength()
     }
 
     pub fn frame_hdr(&self) -> &Rav1dFrameHeader {

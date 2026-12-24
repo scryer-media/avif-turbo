@@ -24,7 +24,7 @@ resolver = "3"
 [dependencies]
 rav1d = { path = "dec" }
 rav1e = { path = "enc", default-features = false, features = ["asm", "threading"] }
-# Colour and alpha encode side by side on the caller's pool.
+# The threads that tiles, colour and alpha are encoded on.
 rayon = "1.12"
 
 [dev-dependencies]

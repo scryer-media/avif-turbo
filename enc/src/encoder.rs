@@ -361,7 +361,11 @@ impl<T: Pixel> FrameInvariants<T> {
     let use_reduced_tx_set = config.speed_settings.transform.reduced_tx_set;
     let use_tx_domain_distortion = config.tune == Tune::Psnr
       && config.speed_settings.transform.tx_domain_distortion;
-    let tx_mode_select = config.speed_settings.transform.rdo_tx_decision;
+    let tx_mode_select = config.speed_settings.transform.rdo_tx_decision
+      || config
+        .speed_settings
+        .screening
+        .is_some_and(|s| s.split_transforms.is_some());
     let use_tx_domain_rate = config.speed_settings.transform.tx_domain_rate;
 
     let w_in_b = 2 * config.width.align_power_of_two_and_shift(3); // MiCols, ((width+7)/8)<<3 >> MI_SIZE_LOG2
@@ -1122,7 +1126,8 @@ pub fn encode_block_pre_cdef<T: Pixel, W: Writer>(
 
 /// Codes a block, taking from `kept` what its search found, if it did find it
 /// and nothing around the block has changed since. What is coded is recorded in
-/// `record`, for the block to be coded again.
+/// `record`, for the block to be coded again. `edges` are those of the block,
+/// as far as its search read them.
 ///
 /// Returns whether there are coefficients.
 ///
@@ -1134,7 +1139,7 @@ pub(crate) fn encode_block_post_cdef<T: Pixel, W: Writer>(
   cw: &mut ContextWriter, w: &mut W, decision: &PartitionParameters,
   bsize: BlockSize, tile_bo: TileBlockOffset, skip: bool, tx_size: TxSize,
   tx_type: TxType, kept: Option<&KeptBlock<T>>,
-  record: Option<&mut KeptBlock<T>>,
+  record: Option<&mut KeptBlock<T>>, mut edges: Option<&mut BlockEdges<T>>,
 ) -> bool {
   let PartitionParameters {
     pred_mode_luma: luma_mode,
@@ -1170,6 +1175,7 @@ pub(crate) fn encode_block_post_cdef<T: Pixel, W: Writer>(
   let [mut new_luma, mut new_chroma] =
     record.map_or([None, None], |record| record.begin(of).map(Some));
   let mut limit = TrialLimit::none();
+  limit.edges = edges.as_deref_mut();
   limit.record = new_luma.as_deref_mut();
   if let Some(luma) = luma {
     luma.restore(&mut ts.rec, 0..1, tile_bo, bsize);
@@ -1195,6 +1201,7 @@ pub(crate) fn encode_block_post_cdef<T: Pixel, W: Writer>(
     luma.finish(luma_key, &ts.rec, 0..1, tile_bo, bsize);
   }
   let mut limit = TrialLimit::none();
+  limit.edges = edges;
   limit.record = new_chroma.as_deref_mut();
   if let Some(chroma) = chroma {
     chroma.restore(&mut ts.rec, 1..3, tile_bo, bsize);
@@ -1734,6 +1741,7 @@ pub fn encode_block_with_modes<T: Pixel, W: Writer>(
     tx_type,
     kept.as_deref(),
     None,
+    None,
   );
   ts.kept.put(tile_bo, bsize, kept);
 }
@@ -1771,7 +1779,8 @@ fn encode_partition_bottomup<T: Pixel, W: Writer>(
   let must_split =
     is_square && (bsize > fi.partition_range.max || !has_cols || !has_rows);
 
-  let split_8x8 = fi.config.speed_settings.screening.and_then(|s| s.split_8x8);
+  let screening = fi.config.speed_settings.screening;
+  let split_8x8 = screening.and_then(|s| s.split_8x8);
   let min = if split_8x8.is_some() {
     BlockSize::BLOCK_4X4
   } else {
@@ -1820,9 +1829,13 @@ fn encode_partition_bottomup<T: Pixel, W: Writer>(
     }
 
     if quick && bsize == BlockSize::BLOCK_8X8 && can_split {
-      can_split = ts.quick.as_ref().is_some_and(|q| {
-        split_8x8.is_none_or(|most| q.luma_eob(bsize) > most)
-      });
+      can_split = match (&ts.quick, &screening) {
+        (Some(q), Some(screening)) => {
+          q.may_divide(screening)
+            && split_8x8.is_none_or(|most| q.luma_eob(bsize) > most)
+        }
+        _ => false,
+      };
     }
 
     rd_cost = mode_decision.rd_cost + cost;
@@ -2310,16 +2323,23 @@ fn encode_tiles<T: Pixel>(
   };
   let pool = BufferPool::new();
   let (tiles, tile_edges): (Vec<_>, Vec<_>) = if keep_rec {
-    ti.tile_iter_mut(fs, &mut blocks)
-      .collect::<Vec<_>>()
-      .into_par_iter()
-      .map(|ctx| code_tile(fi, &pool, ctx.ts, Some(ctx.tb), true))
-      .unzip()
+    let tiles = ti.tile_iter_mut(fs, &mut blocks).collect::<Vec<_>>();
+    let code = |ctx: TileContextMut<'_, T>| {
+      code_tile(fi, &pool, ctx.ts, Some(ctx.tb), true)
+    };
+    if fi.config.serial {
+      tiles.into_iter().map(code).unzip()
+    } else {
+      tiles.into_par_iter().map(code).unzip()
+    }
   } else {
-    ti.tile_states_mut(fs)
-      .into_par_iter()
-      .map(|ts| code_tile(fi, &pool, ts, None, true))
-      .unzip()
+    let tiles = ti.tile_states_mut(fs);
+    let code = |ts| code_tile(fi, &pool, ts, None, true);
+    if fi.config.serial {
+      tiles.into_iter().map(code).unzip()
+    } else {
+      tiles.into_par_iter().map(code).unzip()
+    }
   };
   drop(pool);
 

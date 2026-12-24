@@ -2,8 +2,8 @@ use rav1e::prelude::{ChromaSampling, MatrixCoefficients, PixelRange};
 
 use super::*;
 use crate::{
-    EncodeOptions,
-    container::{AUXL, AV1C, CLAP, DIMG, GRID, IMIR, IROT, PREM},
+    EncodeOptions, Rotation,
+    container::{AUXL, AV1C, CDSC, CLAP, COLR, DIMG, EXIF, GRID, IMIR, IROT, MIME, PREM},
     encode_rgba8,
     plane::{Channel, Layout, Samples},
     testing::{Item, Still, TestFile, alpha_type, boxed, grid, ispe, nclx, pixi},
@@ -352,7 +352,7 @@ fn a_grid_is_put_together_and_cut_to_size() {
         Some(DecodeError::TooLarge {
             width: 128,
             height: 128,
-            max_pixels: 128 * 128 - 1,
+            limits: DecodeLimits::new(128 * 128 - 1),
         })
     );
 }
@@ -509,7 +509,7 @@ fn a_picture_past_the_limit_is_refused_before_decoding() {
         Some(DecodeError::TooLarge {
             width,
             height,
-            max_pixels,
+            limits: DecodeLimits::new(max_pixels),
         })
     };
     assert_eq!(decode(&file, 2399).err(), over(40, 60, 2399));
@@ -601,6 +601,62 @@ fn metadata_comes_back_with_the_picture() {
     assert!(cicp.full_range);
 }
 
+/// A file that holds an empty ICC profile, Exif item or XMP item reads like
+/// one that holds none, for [`Still`](super::Still) and [`Picture`].
+#[test]
+fn empty_metadata_reads_as_none() {
+    let file = encode_rgba8(&[90; 40 * 30 * 4], 40, 30, &EncodeOptions::new(10, 50)).unwrap();
+    let container = container::read(&file).unwrap();
+    let data = container.color.coded[0].data.copied().unwrap();
+    let item = |id, kind, content_type, extents: &[&[u8]]| {
+        let mut item = Item::new(id, kind, b"");
+        item.extents = extents.iter().map(|extent| extent.to_vec()).collect();
+        item.content_type = content_type;
+        item
+    };
+    let build = |icc: &[u8], exif: &[&[u8]], xmp: &[&[u8]]| {
+        TestFile {
+            items: vec![
+                Item::av1(7, &data, 40, 30).with(boxed(COLR, &[b"prof", icc].concat()), false),
+                item(8, EXIF, b"", exif),
+                item(9, MIME, b"application/rdf+xml", xmp),
+            ],
+            references: Vec::new(),
+        }
+        .refer(CDSC, 8, &[7])
+        .refer(CDSC, 9, &[7])
+        .build()
+    };
+    let metadata = |file: &[u8]| {
+        let still = read(file, 1200).unwrap();
+        let owned = |bytes: Option<&[u8]>| bytes.map(<[u8]>::to_vec);
+        let from_still = [still.icc_profile(), still.exif(), still.xmp()].map(owned);
+        let picture = still.decode().unwrap();
+        let from_picture = [picture.icc_profile(), picture.exif(), picture.xmp()].map(owned);
+        assert_eq!(from_still, from_picture);
+        from_still
+    };
+    let none = [None, None, None];
+    assert_eq!(metadata(&build(b"", &[b"", b""], &[b"", b""])), none);
+    // Exif that is no more than the offset to a TIFF header.
+    assert_eq!(metadata(&build(b"", &[b"\0\0\0\0"], &[b"", b""])), none);
+    // One extent with a length of 0 runs to the end of the file, for these
+    // items as for a picture. It is empty when nothing follows.
+    assert_eq!(metadata(&build(b"", &[b""], &[b""])), none);
+    let rest = item(9, MIME, b"application/rdf+xml", &[b""]);
+    let last = item(10, MIME, b"text/plain", &[b"the rest"]);
+    let file = TestFile {
+        items: vec![Item::av1(7, &data, 40, 30), rest, last],
+        references: Vec::new(),
+    }
+    .refer(CDSC, 9, &[7])
+    .build();
+    assert_eq!(metadata(&file), [None, None, Some(b"the rest".to_vec())]);
+    let some = build(b"i", &[b"\0\0\0\0", b"II\x2A\0"], &[b"", b"x"]);
+    let expected = [&b"i"[..], b"II\x2A\0", b"x"].map(|bytes| Some(bytes.to_vec()));
+    assert_eq!(metadata(&some), expected);
+}
+
 /// rav1d's assembly is built in: without its `asm` feature the run-time CPU
 /// detection always answers empty, and on x86-64 and aarch64 every CPU has
 /// at least SSE2 or NEON.
@@ -684,7 +740,10 @@ fn planes_are_as_stored_and_pixels_as_shown() {
             width: 10,
             height: 6,
         };
-        assert_eq!(picture.transforms(), [crop, Transform::Rotate(1)]);
+        assert_eq!(
+            picture.transforms(),
+            [crop, Transform::Rotate(Rotation::Quarter)]
+        );
         assert!(picture.alpha_plane().unwrap().is_none());
 
         let planes = picture.color_planes().unwrap();

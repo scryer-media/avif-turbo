@@ -10,6 +10,7 @@ use super::{
     clean::{Background, Cleaner, Pixels, Samples},
     color::color_row,
     still::{Format, encoder, finish_av1, prepare_av1},
+    workers::Workers,
 };
 use crate::error::EncodeError;
 
@@ -68,14 +69,13 @@ impl Gathered {
     }
 
     /// The AV1 data of the colour and of the alpha.
-    pub fn encode(self) -> Result<(Vec<u8>, Option<Vec<u8>>), EncodeError> {
+    pub fn encode(self, workers: &Workers) -> Result<(Vec<u8>, Option<Vec<u8>>), EncodeError> {
         let Self {
             encoder,
             color,
             translucent,
         } = self;
-        // Both stay on the caller's pool.
-        let (color, alpha) = rayon::join(
+        let (color, alpha) = workers.join(
             || finish_av1(prepare_av1(encoder, color)?),
             || {
                 translucent
@@ -94,9 +94,11 @@ pub(super) fn gather<S: Source>(
     (width, height): (usize, usize),
     tiles: usize,
     options: &EncodeOptions<'_>,
+    workers: &Workers,
 ) -> Result<Gathered, S::Error> {
     let &EncodeOptions { speed, quality, .. } = options;
-    let encoder = |format| encoder::<u8>(width, height, speed, quality, tiles, format);
+    let serial = workers.is_serial();
+    let encoder = |format| encoder::<u8>(width, height, speed, quality, tiles, format, serial);
     let color_encoder = encoder(Format::RGBA8)?;
     let mut planes = Planes {
         width,

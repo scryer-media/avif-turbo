@@ -282,6 +282,9 @@ fn item_locations_are_held_to_the_file() {
     // No offset and no length: the whole file, which is allowed once.
     let whole = item([0, 0], 0, 0, &[0, 1]);
     assert_eq!(joined(&read(&whole).unwrap().color.coded[0]), whole);
+    // A length that is given as 0 means the same.
+    let stated = item([0x44, 0], 0, 0, &extent(0, 0));
+    assert_eq!(joined(&read(&stated).unwrap().color.coded[0]), stated);
     // Overlapping extents that add up to more than the file.
     let twice = [&[0, 2][..], &be32(&[0, 300, 0, 300])].concat();
     assert_eq!(refusal(&item([0x44, 0], 0, 0, &twice)), outside);
@@ -420,7 +423,11 @@ fn crops_and_turns_are_read_in_order() {
     };
     assert_eq!(
         transforms(&[crop.clone(), turn(1), boxed(IMIR, &[1])]).unwrap(),
-        [expected, Transform::Rotate(1), Transform::FlipHorizontal]
+        [
+            expected,
+            Transform::Rotate(Rotation::Quarter),
+            Transform::FlipHorizontal
+        ]
     );
     // After a quarter turn the picture is 30x40.
     assert_eq!(

@@ -77,6 +77,9 @@ pub struct EncoderConfig {
   /// modes do, as in screenshots and drawings. Off by default. The search
   /// needs measured rates, so `tx_domain_rate` leaves it out.
   pub palette: bool,
+  /// Codes the tiles on the calling thread, one after the other, without
+  /// Rayon. Off by default. The encoded bytes are the same.
+  pub serial: bool,
   /// Metric to tune the quality for.
   pub tune: Tune,
   /// Parameters for grain synthesis.
@@ -147,6 +150,7 @@ impl EncoderConfig {
       quant_matrices: false,
       shared_dc_quantizer: false,
       palette: false,
+      serial: false,
       tune: Tune::default(),
       film_grain_params: None,
       tile_cols: 0,

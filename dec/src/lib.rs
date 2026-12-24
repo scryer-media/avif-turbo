@@ -102,6 +102,7 @@ mod loopfilter;
 mod looprestoration;
 mod lr_apply;
 mod mc;
+mod memory;
 mod msac;
 mod obu;
 mod pal;
@@ -120,6 +121,7 @@ mod tables;
 mod with_offset;
 mod wrap_fn_ptr;
 
+pub use memory::FrameMemory;
 pub use rust_api::*;
 
 #[cfg(feature = "bitdepth_16")]
@@ -166,7 +168,7 @@ pub(crate) fn rav1d_open(s: &Rav1dSettings) -> Rav1dContext {
 }
 
 impl Rav1dFilmGrainData {
-    fn has_grain(&self) -> bool {
+    pub(crate) fn has_grain(&self) -> bool {
         self.num_y_points != 0
             || self.num_uv_points[0] != 0
             || self.num_uv_points[1] != 0
@@ -203,7 +205,7 @@ fn gen_picture(
         if let Ok(len) = len {
             r#in = r#in.split_at(len).1;
         }
-        if state.frame.is_some() {
+        if state.frame.is_some() || state.headers.is_some() {
             break;
         }
         if state.out.is_some() {
@@ -349,7 +351,7 @@ impl<'a> Rav1dRowDecoder<'a> {
     }
 }
 
-enum Grain {
+pub(crate) enum Grain {
     #[cfg(feature = "bitdepth_8")]
     Bpc8(GrainRows<BitDepth8>),
     #[cfg(feature = "bitdepth_16")]

@@ -112,6 +112,11 @@ impl<'a> ItemData<'a> {
         self.copied().map(Cow::Owned)
     }
 
+    /// The bytes that [`Self::joined`] copies.
+    pub fn copy_len(&self) -> usize {
+        if self.pieces.len() == 1 { 0 } else { self.len }
+    }
+
     /// The item's bytes in a buffer of their own. `len` is at most the
     /// file's length.
     pub fn copied(&self) -> Result<Vec<u8>, DecodeError> {
@@ -127,7 +132,8 @@ impl<'a> ItemData<'a> {
 
 /// A change a file asks for between the coded picture and the shown one,
 /// from its `clap`, `irot` and `imir` properties.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Transform {
     /// Only this part of the picture is shown, in whole luma samples.
     Crop {
@@ -140,12 +146,44 @@ pub enum Transform {
         /// Rows kept.
         height: u32,
     },
-    /// Quarter turns anticlockwise, 1 to 3.
-    Rotate(u8),
+    /// The picture is turned anticlockwise.
+    Rotate(Rotation),
     /// The top and bottom change places.
     FlipVertical,
     /// The left and right change places.
     FlipHorizontal,
+}
+
+/// How far [`Transform::Rotate`] turns a picture, anticlockwise.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Rotation {
+    /// 90 degrees anticlockwise.
+    Quarter,
+    /// 180 degrees.
+    Half,
+    /// 270 degrees anticlockwise, which is 90 degrees clockwise.
+    ThreeQuarters,
+}
+
+impl Rotation {
+    /// The number of quarter turns anticlockwise: 1, 2 or 3.
+    pub const fn quarter_turns(self) -> u8 {
+        match self {
+            Self::Quarter => 1,
+            Self::Half => 2,
+            Self::ThreeQuarters => 3,
+        }
+    }
+
+    /// `None` when `turns` leaves the picture as it is.
+    pub(crate) fn from_quarter_turns(turns: u8) -> Option<Self> {
+        match turns % 4 {
+            1 => Some(Self::Quarter),
+            2 => Some(Self::Half),
+            3 => Some(Self::ThreeQuarters),
+            _ => None,
+        }
+    }
 }
 
 /// Reads a file's structure.
@@ -491,7 +529,7 @@ impl<'a> Meta<'a> {
             .iter()
             .any(|r| r.kind == PREM && r.from == primary && alpha.is_some());
 
-        // Metadata that is missing or damaged does not stop the picture.
+        // Metadata that is missing, empty or damaged does not stop the picture.
         let metadata = |wanted: &dyn Fn(&ItemInfo<'a>) -> bool| {
             self.references
                 .iter()
@@ -506,7 +544,7 @@ impl<'a> Meta<'a> {
             alpha,
             premultiplied,
             cicp: described.cicp,
-            icc: described.icc,
+            icc: described.icc.filter(|icc| !icc.is_empty()),
             transforms: described.transforms,
             exif,
             xmp,
@@ -691,7 +729,8 @@ impl<'a> Meta<'a> {
                     .and_then(|start| usize::try_from(start).ok())
                     .ok_or_else(out_of_bounds)?;
                 let from_start = source.get(start..).ok_or_else(out_of_bounds)?;
-                // A single extent without a length runs to the end.
+                // A single extent without a length, or with one of 0, runs to
+                // the end, whatever the item is (ISO/IEC 14496-12, 8.11.3).
                 let piece = if single && length == 0 {
                     from_start
                 } else {
@@ -911,8 +950,8 @@ impl<'a> Described<'a> {
             }
             IROT => {
                 let turns = property.bytes().u8()? & 3;
-                if turns != 0 {
-                    self.steps.push(Step::Ready(Transform::Rotate(turns)));
+                if let Some(rotation) = Rotation::from_quarter_turns(turns) {
+                    self.steps.push(Step::Ready(Transform::Rotate(rotation)));
                 }
             }
             IMIR => {
@@ -952,8 +991,12 @@ impl<'a> Described<'a> {
                     height: cut_height,
                     ..
                 } => (width, height) = (cut_width, cut_height),
-                Transform::Rotate(turns) if turns % 2 == 1 => (width, height) = (height, width),
-                Transform::Rotate(_) | Transform::FlipVertical | Transform::FlipHorizontal => {}
+                Transform::Rotate(Rotation::Quarter | Rotation::ThreeQuarters) => {
+                    (width, height) = (height, width);
+                }
+                Transform::Rotate(Rotation::Half)
+                | Transform::FlipVertical
+                | Transform::FlipHorizontal => {}
             }
             self.transforms.push(transform);
         }

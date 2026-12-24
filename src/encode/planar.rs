@@ -7,11 +7,11 @@ use rav1e::prelude::{
     ChromaSampling, ColorPrimaries, Context, Frame, MatrixCoefficients, Pixel, PixelRange,
     StreamedEncoder, TransferCharacteristics,
 };
-use rayon::iter::{IndexedParallelIterator, IntoParallelIterator, ParallelIterator};
 
 use super::{
     BAND_ROWS, EncodeOptions, bands, check_size,
     still::{Format, StillRole, finish_av1, prepare_av1},
+    workers::Workers,
 };
 use crate::{
     container::Cicp,
@@ -21,6 +21,7 @@ use crate::{
 
 /// One plane of a [`PlanarImage`].
 #[derive(Clone, Copy, Debug)]
+#[must_use]
 pub struct InputPlane<'a> {
     samples: Samples<'a>,
     stride: usize,
@@ -30,14 +31,15 @@ impl<'a> InputPlane<'a> {
     /// `stride` is the distance between the starts of two rows, in samples.
     /// Samples between the end of a row and the start of the next are not
     /// read, and the last row may end with its last sample.
-    pub fn new(samples: Samples<'a>, stride: usize) -> Self {
+    pub const fn new(samples: Samples<'a>, stride: usize) -> Self {
         Self { samples, stride }
     }
 }
 
 /// What the planes of a picture to encode are: their size, layout, depth and
 /// meaning. Nothing here is checked until the picture is encoded.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[must_use]
 pub struct PlanarFormat {
     width: u32,
     height: u32,
@@ -50,7 +52,7 @@ pub struct PlanarFormat {
 impl PlanarFormat {
     /// `width` and `height` are those of the picture; `bit_depth` is 8, 10 or
     /// 12.
-    pub fn new(width: u32, height: u32, layout: Layout, bit_depth: u8, cicp: Cicp) -> Self {
+    pub const fn new(width: u32, height: u32, layout: Layout, bit_depth: u8, cicp: Cicp) -> Self {
         Self {
             width,
             height,
@@ -62,7 +64,7 @@ impl PlanarFormat {
     }
 
     /// Adds an alpha plane, as [`PlanarImage::with_alpha`] does.
-    pub fn with_alpha(mut self) -> Self {
+    pub const fn with_alpha(mut self) -> Self {
         self.alpha = true;
         self
     }
@@ -71,11 +73,33 @@ impl PlanarFormat {
         (self.width, self.height)
     }
 
-    pub(super) fn cicp(&self) -> Cicp {
+    /// The width in pixels.
+    pub const fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// The height in pixels.
+    pub const fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// The colour planes and how their chroma is subsampled.
+    pub const fn layout(&self) -> Layout {
+        self.layout
+    }
+
+    /// Bits per sample.
+    pub const fn bit_depth(&self) -> u8 {
+        self.bit_depth
+    }
+
+    /// What the colour samples mean.
+    pub const fn cicp(&self) -> Cicp {
         self.cicp
     }
 
-    pub(super) fn has_alpha(&self) -> bool {
+    /// True when there is an alpha plane.
+    pub const fn has_alpha(&self) -> bool {
         self.alpha
     }
 
@@ -154,6 +178,7 @@ impl PlanarFormat {
 /// mean. Nothing here is checked until [`encode_planes`](crate::encode_planes)
 /// takes it.
 #[derive(Clone, Copy, Debug)]
+#[must_use]
 pub struct PlanarImage<'a> {
     format: PlanarFormat,
     planes: &'a [InputPlane<'a>],
@@ -165,7 +190,7 @@ impl<'a> PlanarImage<'a> {
     /// [`Layout::channels`], each of the size [`Layout::plane_size`] gives.
     /// `bit_depth` is 8, with [`Samples::U8`], or 10 or 12, with
     /// [`Samples::U16`].
-    pub fn new(
+    pub const fn new(
         width: u32,
         height: u32,
         layout: Layout,
@@ -184,13 +209,14 @@ impl<'a> PlanarImage<'a> {
     /// depth of the colour and always in full range: 0 is transparent and
     /// the largest value opaque. The colour is taken as not multiplied by
     /// it, and is encoded as it is under transparent pixels too.
-    pub fn with_alpha(mut self, alpha: InputPlane<'a>) -> Self {
+    pub const fn with_alpha(mut self, alpha: InputPlane<'a>) -> Self {
         self.format = self.format.with_alpha();
         self.alpha = Some(alpha);
         self
     }
 
-    pub(super) fn format(&self) -> &PlanarFormat {
+    /// What its planes are.
+    pub const fn format(&self) -> &PlanarFormat {
         &self.format
     }
 
@@ -463,6 +489,7 @@ pub(super) struct Item<'c, T: Pixel> {
 pub(super) fn encode_gathered<T: Sample, E: From<EncodeError>>(
     format: &PlanarFormat,
     items: Vec<Item<'_, T>>,
+    workers: &Workers,
     fill: &mut Fill<'_, E>,
 ) -> Result<Vec<Vec<u8>>, E> {
     let mut frames: Vec<_> = items.iter().map(|item| item.encoder.new_frame()).collect();
@@ -473,9 +500,10 @@ pub(super) fn encode_gathered<T: Sample, E: From<EncodeError>>(
             .collect();
         fill_rows::<T, E>(format, rows, planes, fill)?;
     }
-    let coded: Result<_, EncodeError> = (items.into_par_iter().zip(frames))
-        .map(|(item, frame)| finish_av1(prepare_av1(item.encoder, frame)?))
-        .collect();
+    let filled = items.into_iter().zip(frames).collect();
+    let coded = workers.map(filled, |(item, frame): (Item<'_, T>, Frame<T>)| {
+        finish_av1(prepare_av1(item.encoder, frame)?)
+    });
     Ok(coded?)
 }
 
@@ -485,6 +513,7 @@ pub(super) fn encode_gathered<T: Sample, E: From<EncodeError>>(
 pub(super) fn encode_refilled<T: Sample, E: From<EncodeError>>(
     format: &PlanarFormat,
     items: Vec<Item<'_, T>>,
+    workers: &Workers,
     fill: &mut Fill<'_, E>,
 ) -> Result<Vec<Vec<u8>>, E> {
     let coders = items.iter().map(|item| StreamedEncoder::new(&item.encoder));
@@ -495,7 +524,7 @@ pub(super) fn encode_refilled<T: Sample, E: From<EncodeError>>(
         first.len() > 1 && coders.iter().all(|coder| rows(coder) == first)
     });
     let Some(mut coders) = coders else {
-        return encode_gathered(format, items, fill);
+        return encode_gathered(format, items, workers, fill);
     };
     let channels: Vec<_> = items.into_iter().map(|item| item.channels).collect();
 
@@ -514,7 +543,7 @@ pub(super) fn encode_refilled<T: Sample, E: From<EncodeError>>(
         }
     }
     drop(frames);
-    StreamedEncoder::encode(coders, |tiles, frames| {
+    StreamedEncoder::encode(coders, workers.pool(), |tiles, frames| {
         for rows in bands(tiles.clone()) {
             let planes = (channels.iter().zip(&mut *frames))
                 .flat_map(|(channels, frame)| {

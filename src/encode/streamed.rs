@@ -11,6 +11,7 @@ use super::{
     color::{color_row, luma_row},
     rgba::{Source, alpha_row, color_rows, is_opaque, split_alpha},
     still::{Format, encoder},
+    workers::Workers,
 };
 use crate::error::EncodeError;
 
@@ -23,6 +24,7 @@ pub(super) struct Streamed<'o> {
     height: usize,
     tiles: usize,
     options: &'o EncodeOptions<'o>,
+    workers: &'o Workers,
     color: StreamedEncoder<u8>,
 }
 
@@ -33,24 +35,27 @@ impl<'o> Streamed<'o> {
         (width, height): (usize, usize),
         tiles: usize,
         options: &'o EncodeOptions<'o>,
+        workers: &'o Workers,
     ) -> Result<Option<Self>, EncodeError> {
         let &EncodeOptions { speed, quality, .. } = options;
-        let color = encoder(width, height, speed, quality, tiles, Format::RGBA8)?;
+        let (format, serial) = (Format::RGBA8, workers.is_serial());
+        let color = encoder(width, height, speed, quality, tiles, format, serial)?;
         let color = StreamedEncoder::new(&color).filter(|color| color.tile_rows().len() > 1);
         Ok(color.map(|color| Self {
             width,
             height,
             tiles,
             options,
+            workers,
             color,
         }))
     }
 
     /// The AV1 data of the colour and of the alpha.
     pub fn encode<S: Source>(mut self, source: &mut S) -> Result<Coded, S::Error> {
-        let (width, height) = (self.width, self.height);
+        let (width, height, pool) = (self.width, self.height, self.workers.pool());
         let Some(background) = self.survey_opaque(source)? else {
-            let mut color = StreamedEncoder::encode(vec![self.color], |rows, frames| {
+            let mut color = StreamedEncoder::encode(vec![self.color], pool, |rows, frames| {
                 for band in bands(rows.clone()) {
                     let first = band.start - rows.start;
                     let rgba = source.rows(band)?.chunks_exact(width * 4);
@@ -65,8 +70,8 @@ impl<'o> Streamed<'o> {
         };
 
         let &EncodeOptions { speed, quality, .. } = self.options;
-        let format = Format::RGBA8.alpha();
-        let alpha = encoder(width, height, speed, quality, self.tiles, format)?;
+        let (format, serial) = (Format::RGBA8.alpha(), self.workers.is_serial());
+        let alpha = encoder(width, height, speed, quality, self.tiles, format, serial)?;
         let mut alpha = StreamedEncoder::new(&alpha).ok_or(EncodeError::Encoder)?;
         let mut frames = [&self.color, &alpha].map(|encoder| encoder.new_frame(BAND_ROWS));
         let mut picture = Translucent::new(source, width, height, background);
@@ -85,7 +90,7 @@ impl<'o> Streamed<'o> {
         }
         drop(frames);
         picture.rewind();
-        let mut coded = StreamedEncoder::encode(vec![self.color, alpha], |rows, frames| {
+        let mut coded = StreamedEncoder::encode(vec![self.color, alpha], pool, |rows, frames| {
             let [color, alpha] = frames else {
                 return Err(EncodeError::Encoder.into());
             };

@@ -84,6 +84,8 @@ changes that lower its memory use on still pictures), under `enc/`, and
   loop filters, CDEF, loop restoration, super-resolution and film grain in the
   row schedule, and hands finished rows out (`rav1d::decode_rows`, `Rows`,
   `RowDecoder`). A free thread goes on with the tile furthest behind.
+- `rav1d::FrameMemory` works out from the headers of a picture how much memory
+  each way to decode it takes.
 - Decoder fixes: 10 and 12-bit intra block copy with subsampled chroma read
   two constants as full vectors on x86-64 without AVX2 and gave wrong chroma;
   a picture of 16 columns or fewer that asks for super-resolution was treated
@@ -104,6 +106,12 @@ changes that lower its memory use on still pictures), under `enc/`, and
   Finished tiles go straight into the buffer the file is made in, the borders
   between tiles are freed once both sides are there, and the activity of each
   8x8 block takes two bytes.
+- `EncoderConfig::serial` codes the tiles of a picture on the calling thread
+  without Rayon, and `StreamedEncoder::encode` takes the pool to code them on.
+- `EncodeOptions::with_exif` leaves an empty payload out. ravif 0.13.0, whose
+  `Encoder::with_exif` it stands in for, hands any payload it is given to its
+  container writer, an empty one too. The container writer here is not
+  ravif's.
 - The licence is `BSD-2-Clause AND BSD-3-Clause`. The still-picture encoder
   settings come from the ravif crate, whose `LICENSE-BSD-3-Clause` ships
   beside the BSD 2-Clause text.
@@ -117,7 +125,7 @@ changes that lower its memory use on still pictures), under `enc/`, and
   caller's buffer a few rows at a time, so the full-size planes never exist
   beside the RGBA. `Still::decode` gives the planes as before, and
   `Still::decode_rows` hands them out in bands (`CodedRows`, `PlaneRows`,
-  `Samples`); returning `Stop` ends the decode with `DecodeError::Stopped`.
+  `Samples`); an error its closure returns ends the decode and comes back.
 - `decode` no longer copies the AV1 data out of the file.
 - The conversion to RGBA has NEON kernels for 4:2:0 and 4:2:2, and SSE4.1
   and AVX2 kernels on x86-64.
@@ -139,7 +147,7 @@ changes that lower its memory use on still pictures), under `enc/`, and
   or 4:0:0, with an optional alpha plane, a colour description and optional
   ICC, Exif and XMP data.
 - `encode_rgba8_rows` and `encode_planes_rows`: encode a picture whose rows
-  are asked for up to 64 at a time, so that the caller need not hold all of
+  are asked for a few at a time, so that the caller need not hold all of
   it. The files are those of `encode_rgba8` and `encode_planes`.
 - `encode_rgba8_reread`: as `encode_rgba8_rows`, but the rows are asked for
   two or three times, and at speeds 4 to 10 only the planes of the tiles being
@@ -154,6 +162,34 @@ changes that lower its memory use on still pictures), under `enc/`, and
   and mirror to apply.
 - `Picture::write_rgba16`: RGBA with 16-bit samples at the file's precision.
 - `EncodeOptions::with_icc_profile` and `EncodeOptions::with_xmp`.
+- `EncodeOptions::with_threads`: encode on several threads. The default is
+  one, the caller's, where the encode used the current Rayon pool or the
+  global one before. When asked for more on a thread of a Rayon pool, the
+  encode uses that pool.
+- `read` and `decode` take `DecodeLimits`, which bound the pixels, the width
+  and the height, in place of a number of pixels. A `u64` still converts.
+  `DecodeError::TooLarge` holds `limits` in place of `max_pixels`.
+- `Still::decode_rows` returns the error type of its closure, which is any
+  that is made from a `DecodeError`, as the functions that encode rows do.
+  `Stop` and `DecodeError::Stopped` are removed.
+- `Transform::Rotate` holds a `Rotation` in place of a number, and `Transform`
+  may gain variants.
+- `Av1Error::Decoder`, which nothing returned, is removed.
+- `to_rgba` and `to_rgba16` on `Still` and `Picture` return the pixels in a
+  buffer of their own. `layout` on both gives the chroma layout.
+- `Cicp::SRGB`, `Cicp::DISPLAY_P3`, `Cicp::BT2100_PQ` and `Cicp::BT2100_HLG`.
+- `DecodeLimits::with_max_memory` bounds the memory of a decode, and
+  `Still::memory_estimate` says how much one takes at most for each
+  `DecodeOutput`, on the threads that are set. Both go by an estimate made
+  from the headers. A decode over the limit is refused with
+  `DecodeError::TooMuchMemory`. There is no such limit by default.
+- An empty Exif payload is left out of the file, as an empty ICC profile and
+  an empty XMP packet are. Files made with an empty Exif change: they had an
+  Exif item with nothing but its four-byte offset. When a file is read, an
+  empty ICC profile gives `None`, as Exif and XMP without a payload do.
+- `Malformed`, `Unsupported` and `Av1Error` implement `std::error::Error`,
+  `PlanarFormat` has getters, `SamplesMut` has `len` and `is_empty`, slices
+  convert to `Samples`, and the small value types implement `Hash`.
 
 The first version of the fork.
 

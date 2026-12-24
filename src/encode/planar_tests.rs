@@ -255,12 +255,40 @@ fn metadata_goes_with_planes_and_with_rgba() {
         assert_eq!(picture.exif(), Some(&tiff[..]));
         assert_eq!(picture.xmp(), Some(&b"<x:xmpmeta/>"[..]));
     }
-    let empty = EncodeOptions::new(10, 50)
-        .with_icc_profile(b"")
-        .with_xmp(b"");
+}
+
+/// Each kind of metadata, when empty, leaves the file as it is without it,
+/// also when it was given before.
+#[test]
+fn empty_metadata_is_left_out() {
     let plain = EncodeOptions::new(10, 50);
-    let file = |options| encode_rgba8(vec![90; 16], 2, 2, options).unwrap();
-    assert!(file(&empty) == file(&plain));
+    let source = Source::new(20, 10, Layout::I420, 8);
+    let files = |options: &EncodeOptions<'_>| {
+        [
+            encode_rgba8(vec![90; 16], 2, 2, options).unwrap(),
+            source.encode(Cicp::new(1, 13, 6, true), true, options),
+        ]
+    };
+    let expected = files(&plain);
+    let empty = [
+        ("ICC", plain.with_icc_profile(b"")),
+        ("Exif", plain.with_exif(b"")),
+        ("XMP", plain.with_xmp(b"")),
+        (
+            "a second ICC",
+            plain.with_icc_profile(b"a").with_icc_profile(b""),
+        ),
+        ("a second Exif", plain.with_exif(b"a").with_exif(b"")),
+        ("a second XMP", plain.with_xmp(b"a").with_xmp(b"")),
+    ];
+    for (kind, options) in empty {
+        assert!(files(&options) == expected, "{kind}");
+    }
+    for file in &expected {
+        let picture = decode(file, 200).unwrap();
+        assert_eq!(picture.icc_profile(), None);
+        assert_eq!((picture.exif(), picture.xmp()), (None, None));
+    }
 }
 
 #[test]

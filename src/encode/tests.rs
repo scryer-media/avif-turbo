@@ -10,7 +10,8 @@ use crate::{
     container::{ALPHA_ID, COLOR_ID, EXIF_ID},
 };
 
-/// An encode of borrowed pixels, with every option spelled out.
+/// An encode of borrowed pixels, with every option spelled out, on as many
+/// threads as the pool has that this runs on.
 fn encode(
     rgba: &[u8],
     width: u32,
@@ -19,9 +20,17 @@ fn encode(
     quality: u8,
     exif: Option<&[u8]>,
 ) -> Result<Vec<u8>, EncodeError> {
-    let mut options = EncodeOptions::new(speed, quality);
+    let mut options = EncodeOptions::new(speed, quality).with_threads(pool_size());
     options.exif = exif;
     encode_rgba8(rgba, width, height, &options)
+}
+
+/// The threads of the pool this runs on, and 1 outside of one.
+fn pool_size() -> u16 {
+    match rayon::current_thread_index() {
+        Some(_) => rayon::current_num_threads() as u16,
+        None => 1,
+    }
 }
 
 /// A deterministic opaque test card: gradients plus seeded noise, so every
@@ -1217,14 +1226,13 @@ fn refuses_bad_input_without_panicking() {
 #[test]
 fn tiles_follow_the_picture_area_and_never_drop_below_one() {
     // Each case is (width, height, speed, quality, tiles rav1e encodes). A
-    // 1000x1500 picture holds 16 tiles of 300x300; a 2000x3000 one 66,
-    // rounded down to 64; a 3840x2160 background 92, rounded down to 64,
-    // which rav1e cannot lay out on its 60x34 superblock grid: its nearest
-    // layouts are 56 and 105, so the background gets 56.
+    // 1000x1500 picture holds 16 tiles of 300x300; a 2000x3000 one 33 of twice
+    // that area, rounded down to 32; a 3840x2160 background 46, rounded down
+    // to 32.
     let cases = [
         (1000, 1500, 6, 85, 16),
-        (2000, 3000, 4, 85, 64),
-        (3840, 2160, 7, 80, 56),
+        (2000, 3000, 4, 85, 32),
+        (3840, 2160, 7, 80, 32),
         // Smaller pictures: 500 wide holds four, 250 and 70 wide one.
         (500, 750, 4, 85, 4),
         (250, 375, 4, 85, 1),
@@ -1271,7 +1279,8 @@ fn a_4_2_2_picture_gets_the_tiles_it_asks_for() {
         .map(|stride| InputPlane::new(crate::Samples::U8(&samples), stride as usize));
     let cicp = Cicp::new(1, 13, 6, true);
     let image = PlanarImage::new(w, h, crate::Layout::I422, 8, cicp, &planes);
-    let file = pool(2).install(|| encode_planes(&image, &EncodeOptions::new(10, 60)).unwrap());
+    let file = pool(2)
+        .install(|| encode_planes(&image, &EncodeOptions::new(10, 60).with_threads(2)).unwrap());
     let header = frame_header(&item_bytes(&file, COLOR_ID));
     assert_eq!(header.tile_cols * header.tile_rows, tiles as u32);
     assert!(tiles > 1);
@@ -1351,6 +1360,47 @@ fn a_two_worker_pool_carries_all_of_the_encode_work() {
             .num_threads(1)
             .build_global()
             .is_ok(),
+        "the global Rayon pool was created"
+    );
+}
+
+/// Without a thread count an encode stays on the calling thread: no function
+/// creates the global Rayon pool, and several threads, in a pool of their own
+/// or on the caller's, give the same bytes.
+#[test]
+fn an_encode_uses_one_thread_unless_asked() {
+    // The small picture is one tile and kept whole, the large one is encoded a
+    // row of tiles at a time.
+    for (speed, w, h) in [(2, 130, 98), (8, 520, 780)] {
+        let pixels = [
+            test_card(w, h, 5),
+            translucent_card(w, h, 5, Alpha::SoftDisc),
+        ];
+        let luma = test_card(w, h, 6);
+        let plane = |at: usize| InputPlane::new(crate::Samples::U8(&luma[at..]), w as usize);
+        let color = [plane(0)];
+        let image =
+            PlanarImage::new(w, h, crate::Layout::I400, 8, Cicp::SRGB, &color).with_alpha(plane(7));
+        let files = |threads| -> Vec<Vec<u8>> {
+            let options = EncodeOptions::new(speed, 75).with_threads(threads);
+            let mut files = vec![encode_planes(&image, &options).expect("planes")];
+            for rgba in &pixels {
+                files.push(encode_rgba8(rgba, w, h, &options).expect("borrowed"));
+                files.push(encode_rgba8(rgba.clone(), w, h, &options).expect("owned"));
+            }
+            files
+        };
+        let one = files(1);
+        assert!(one == files(0), "speed {speed}");
+        assert!(one == files(3), "speed {speed}");
+        let shared = pool(2).install(|| files(3));
+        assert!(one == shared, "speed {speed}");
+    }
+    assert!(
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build_global()
+            .is_ok(),
         "the global Rayon pool was never created"
     );
 }
@@ -1380,10 +1430,11 @@ fn an_owned_buffer_encodes_to_the_borrowed_bytes() {
         translucent_card(w, h, 9, Alpha::HardHoles),
     ] {
         assert!(picture_tiles(w, h, 7, 75, ChromaSampling::Cs444) > 1);
+        let options = EncodeOptions::new(7, 75).with_threads(2);
         let (borrowed, owned) = pool(2).install(|| {
             (
                 encode(&rgba, w, h, 7, 75, None).expect("borrowed"),
-                encode_rgba8(rgba.clone(), w, h, &EncodeOptions::new(7, 75)).expect("owned"),
+                encode_rgba8(rgba.clone(), w, h, &options).expect("owned"),
             )
         });
         assert!(

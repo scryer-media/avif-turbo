@@ -8,19 +8,24 @@ use std::{
     thread,
 };
 
-use rav1d::{Rav1dError, RowDecoder, Rows, Scratch};
+use rav1d::{FrameMemory, Rav1dError, RowDecoder, Rows, Scratch};
 
 use super::{
-    AlphaOutput, CodedRows, Layer, Picture, adjustment, av1_failed, bands, check, check_planes,
+    AlphaOutput, CodedRows, DecodeLimits, Layer, Picture, adjustment, av1_failed,
+    bands::{self, Refused},
+    check, check_planes,
     convert::{AlphaScale, Conversion, Matrix, Output, Planes},
+    memory::{self, DecodeOutput},
     planes::Format,
     settings_for,
     view::View,
+    zeroed,
 };
 use crate::{
     av1::SequenceHeader,
     container::{self, Cicp, CodedImage, Container, Image, Transform, exif_tiff},
-    error::{DecodeError, Malformed, Stop},
+    error::{DecodeError, Malformed},
+    plane::Layout,
 };
 
 /// An AVIF still whose container is read and checked, and whose pixels are
@@ -30,35 +35,55 @@ use crate::{
 /// rows of the picture at a time, where [`Self::decode`] followed by
 /// [`Picture::write_rgba`] holds all of its planes, and writes the same
 /// pixels.
+///
+/// It borrows the file and nothing else, keeps no state between calls, and is
+/// `Send` and `Sync`.
 pub struct Still<'a> {
-    file: Container<'a>,
-    color: SequenceHeader,
-    alpha: Option<SequenceHeader>,
-    cicp: Cicp,
+    pub(super) file: Container<'a>,
+    pub(super) color: SequenceHeader,
+    pub(super) alpha: Option<SequenceHeader>,
+    pub(super) cicp: Cicp,
     matrix: Matrix,
-    view: View,
+    pub(super) view: View,
+    limits: DecodeLimits,
     threads: u16,
 }
 
 /// Reads the container of an AVIF still, without decoding the picture.
 ///
-/// A file that declares more than `max_pixels` for its picture, for a coded
-/// image or for all the tiles of a grid together is refused. Colour and alpha
-/// are each held to the limit on their own.
+/// Everything the file says about the picture can be asked for then: its size,
+/// bit depth, layout and colour description, and its metadata. A file that
+/// declares a picture past `limits` is refused; see [`DecodeLimits`].
+///
+/// ```
+/// use dav1fe::{AlphaOutput, Cicp, DecodeLimits, EncodeOptions, Layout, encode_rgba8, read};
+///
+/// let file = encode_rgba8(&[90; 40 * 30 * 4], 40, 30, &EncodeOptions::new(8, 80))?;
+/// let still = read(&file, DecodeLimits::default())?;
+/// assert_eq!((still.width(), still.height()), (40, 30));
+/// assert_eq!((still.bit_depth(), still.layout()), (8, Layout::I444));
+/// assert_eq!(still.cicp(), Cicp::SRGB);
+///
+/// // Decoded straight into a buffer that the caller has.
+/// let mut rgba = vec![0; still.rgba_len()];
+/// still.with_threads(2).write_rgba(&mut rgba, AlphaOutput::Straight)?;
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 ///
 /// # Errors
 ///
 /// Refuses a file that is not AVIF, is damaged, is over the limit or needs
 /// something out of scope, each with its own [`DecodeError`]. Damage in the
 /// AV1 data shows only when that is decoded.
-pub fn read(bytes: &[u8], max_pixels: u64) -> Result<Still<'_>, DecodeError> {
+pub fn read(bytes: &[u8], limits: impl Into<DecodeLimits>) -> Result<Still<'_>, DecodeError> {
+    let limits = limits.into();
     let file = container::read(bytes)?;
     // Every size is checked before the first picture is decoded.
-    let color = check(&file.color, max_pixels)?;
+    let color = check(&file.color, limits)?;
     let alpha = file
         .alpha
         .as_ref()
-        .map(|image| check(image, max_pixels))
+        .map(|image| check(image, limits))
         .transpose()?;
     // The container's colour description takes precedence.
     let cicp = file.cicp.unwrap_or(color.cicp);
@@ -77,15 +102,18 @@ pub fn read(bytes: &[u8], max_pixels: u64) -> Result<Still<'_>, DecodeError> {
         file.color.height as usize,
         &file.transforms,
     );
-    Ok(Still {
+    let still = Still {
         file,
         color,
         alpha,
         cicp,
         matrix,
         view,
+        limits,
         threads: 1,
-    })
+    };
+    still.check_least_memory()?;
+    Ok(still)
 }
 
 impl Still<'_> {
@@ -110,6 +138,76 @@ impl Still<'_> {
     pub fn with_threads(mut self, threads: u16) -> Self {
         self.threads = threads;
         self
+    }
+
+    /// The most bytes that decoding the picture to `output` takes, on the
+    /// threads that [`Self::with_threads`] set.
+    ///
+    /// It is worked out from the headers of the file, and nothing is decoded.
+    /// [`DecodeLimits::with_max_memory`] holds a decode to it.
+    ///
+    /// Counted is what this crate has allocated at one time during the call,
+    /// what the call returns included. Not counted are the caller's buffers,
+    /// the bytes of the file, what [`read`] keeps in this `Still`, the stacks of
+    /// threads, and what the allocator adds to an allocation.
+    ///
+    /// It is an estimate, made to be no less than what is taken. That is tested
+    /// with pictures of each layout and bit depth, with alpha, in grids and with
+    /// each filter, on one and on four threads. The estimates were at most twice
+    /// what those took, and 1 MiB.
+    ///
+    /// ```
+    /// use dav1fe::{DecodeLimits, DecodeOutput, EncodeOptions, encode_rgba8, read};
+    ///
+    /// let pixels = [90; 640 * 480 * 4];
+    /// let file = encode_rgba8(&pixels, 640, 480, &EncodeOptions::new(9, 80))?;
+    /// let still = read(&file, DecodeLimits::default())?;
+    /// let rows = still.memory_estimate(DecodeOutput::WriteRgba)?;
+    /// let planes = still.memory_estimate(DecodeOutput::Planes)?;
+    /// assert!(rows < planes);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Refuses AV1 data whose headers are damaged or need something out of
+    /// scope.
+    pub fn memory_estimate(&self, output: DecodeOutput) -> Result<u64, DecodeError> {
+        memory::estimate(self, output, self.threads)
+    }
+
+    /// Holds a decode to `output` to the limit on memory.
+    fn check_memory(&self, output: DecodeOutput) -> Result<(), DecodeError> {
+        if self.limits.max_memory() == u64::MAX {
+            return Ok(());
+        }
+        self.within_memory(self.memory_estimate(output)?)
+    }
+
+    /// Refuses a picture that is over the limit whatever it is decoded to.
+    fn check_least_memory(&self) -> Result<(), DecodeError> {
+        if self.limits.max_memory() == u64::MAX {
+            return Ok(());
+        }
+        let outputs = [
+            DecodeOutput::WriteRgba,
+            DecodeOutput::Planes,
+            DecodeOutput::Rows,
+        ];
+        // What is wrong with the AV1 data shows when it is decoded.
+        let estimates = outputs.map(|output| memory::estimate(self, output, 1).ok());
+        let least = estimates.into_iter().flatten().min();
+        least.map_or(Ok(()), |least| self.within_memory(least))
+    }
+
+    fn within_memory(&self, estimate: u64) -> Result<(), DecodeError> {
+        if estimate <= self.limits.max_memory() {
+            return Ok(());
+        }
+        Err(DecodeError::TooMuchMemory {
+            estimate,
+            limits: self.limits,
+        })
     }
 
     /// The width in pixels, after the file's crop and rotation.
@@ -145,6 +243,11 @@ impl Still<'_> {
         self.file.premultiplied && self.has_alpha()
     }
 
+    /// The planes the colour has and how its chroma is subsampled.
+    pub fn layout(&self) -> Layout {
+        Format::color(&self.color, self.cicp.full_range).layout
+    }
+
     /// True when the picture is luma only.
     pub fn is_monochrome(&self) -> bool {
         self.color.monochrome
@@ -155,7 +258,7 @@ impl Still<'_> {
         self.cicp
     }
 
-    /// The ICC profile, when the file has one.
+    /// The ICC profile, when the file has one that is not empty.
     pub fn icc_profile(&self) -> Option<&[u8]> {
         self.file.icc
     }
@@ -165,7 +268,8 @@ impl Still<'_> {
         self.file.exif.as_deref().and_then(exif_tiff)
     }
 
-    /// The XMP metadata, when the file has any that can be read.
+    /// The XMP metadata, when the file has any that can be read and is not
+    /// empty.
     pub fn xmp(&self) -> Option<&[u8]> {
         self.file.xmp.as_deref()
     }
@@ -182,8 +286,10 @@ impl Still<'_> {
     /// # Errors
     ///
     /// Refuses AV1 data that is damaged, is not what the container declares
-    /// or needs something out of scope.
+    /// or needs something out of scope, and a picture that is over the limit on
+    /// memory.
     pub fn decode(self) -> Result<Picture, DecodeError> {
+        self.check_memory(DecodeOutput::Planes)?;
         let owned = |bytes: Option<&[u8]>| bytes.map(<[u8]>::to_vec);
         Ok(Picture {
             icc: owned(self.icc_profile()),
@@ -212,7 +318,7 @@ impl Still<'_> {
     /// Refuses a buffer that is not [`Self::rgba_len`] bytes, and what
     /// [`Self::decode`] refuses. Part of the picture may be in `out` then.
     pub fn write_rgba(&self, out: &mut [u8], alpha: AlphaOutput) -> Result<(), DecodeError> {
-        self.write(out, alpha)
+        self.write(out, alpha, Some(DecodeOutput::WriteRgba))
     }
 
     /// Decodes the picture into `out` as RGBA of 16-bit samples in native byte
@@ -224,7 +330,35 @@ impl Still<'_> {
     /// Refuses a buffer that is not [`Self::rgba_len`] samples, and what
     /// [`Self::decode`] refuses. Part of the picture may be in `out` then.
     pub fn write_rgba16(&self, out: &mut [u16], alpha: AlphaOutput) -> Result<(), DecodeError> {
-        self.write(out, alpha)
+        self.write(out, alpha, Some(DecodeOutput::WriteRgba16))
+    }
+
+    /// Decodes the picture as RGBA8, as [`Self::write_rgba`] writes it, in a
+    /// buffer of its own.
+    ///
+    /// # Errors
+    ///
+    /// Refuses what [`Self::decode`] refuses, and gives
+    /// [`DecodeError::OutOfMemory`] when there is no memory for the buffer.
+    pub fn to_rgba(&self, alpha: AlphaOutput) -> Result<Vec<u8>, DecodeError> {
+        self.check_memory(DecodeOutput::ToRgba)?;
+        let mut out = zeroed(self.rgba_len())?;
+        self.write::<u8>(&mut out, alpha, None)?;
+        Ok(out)
+    }
+
+    /// Decodes the picture as RGBA of 16-bit samples, as
+    /// [`Self::write_rgba16`] writes it, in a buffer of its own.
+    ///
+    /// # Errors
+    ///
+    /// Refuses what [`Self::decode`] refuses, and gives
+    /// [`DecodeError::OutOfMemory`] when there is no memory for the buffer.
+    pub fn to_rgba16(&self, alpha: AlphaOutput) -> Result<Vec<u16>, DecodeError> {
+        self.check_memory(DecodeOutput::ToRgba16)?;
+        let mut out = zeroed(self.rgba_len())?;
+        self.write::<u16>(&mut out, alpha, None)?;
+        Ok(out)
     }
 
     /// Decodes the picture and hands `take` its samples as the file stores
@@ -248,7 +382,7 @@ impl Still<'_> {
     /// apart.
     ///
     /// ```
-    /// use dav1fe::{Channel, DecodeError, EncodeOptions, Samples, Stop, encode_rgba8, read};
+    /// use dav1fe::{Channel, DecodeError, EncodeOptions, Samples, encode_rgba8, read};
     ///
     /// let file = encode_rgba8(&[90; 40 * 30 * 4], 40, 30, &EncodeOptions::new(8, 80))?;
     /// let still = read(&file, 1_000_000)?;
@@ -260,15 +394,26 @@ impl Still<'_> {
     ///     for y in luma.rows() {
     ///         match luma.row(y) {
     ///             Some(Samples::U8(row)) => total += row.len(),
-    ///             _ => return Err(Stop(1)),
+    ///             _ => unreachable!("the file has 8 bits"),
     ///         }
     ///     }
-    ///     Ok(())
+    ///     Ok::<_, DecodeError>(())
     /// })?;
     /// assert_eq!(total, 40 * 30);
     ///
-    /// let stopped = still.decode_rows(|_| Err(Stop(7)));
-    /// assert_eq!(stopped, Err(DecodeError::Stopped(Stop(7))));
+    /// /// The caller's own error, which has to take in this crate's.
+    /// #[derive(Debug, PartialEq)]
+    /// enum Error {
+    ///     Decode(DecodeError),
+    ///     Enough,
+    /// }
+    /// impl From<DecodeError> for Error {
+    ///     fn from(error: DecodeError) -> Self {
+    ///         Self::Decode(error)
+    ///     }
+    /// }
+    /// let stopped = still.decode_rows(|_| Err(Error::Enough));
+    /// assert_eq!(stopped, Err(Error::Enough));
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     ///
@@ -276,38 +421,53 @@ impl Still<'_> {
     ///
     /// Refuses what [`Self::decode`] refuses, some of it only after rows were
     /// handed out, and a grid whose tiles cut through chroma samples. When
-    /// `take` fails it is not called again, and its [`Stop`] comes back in
-    /// [`DecodeError::Stopped`].
-    pub fn decode_rows(
+    /// `take` fails it is not called again, and its error comes back.
+    pub fn decode_rows<E: From<DecodeError>>(
         &self,
-        mut take: impl FnMut(&CodedRows<'_>) -> Result<(), Stop>,
+        mut take: impl FnMut(&CodedRows<'_>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let mut reason = None;
+        let result = self.hand_out(&mut |rows| {
+            take(rows).map_err(|error| {
+                reason = Some(error);
+                Refused
+            })
+        });
+        match reason {
+            Some(error) => Err(error),
+            None => Ok(result?),
+        }
+    }
+
+    fn hand_out(
+        &self,
+        take: &mut dyn FnMut(&CodedRows<'_>) -> Result<(), Refused>,
     ) -> Result<(), DecodeError> {
+        self.check_memory(DecodeOutput::Rows)?;
         let format = Format::color(&self.color, self.cicp.full_range);
-        bands::hand_out(
-            &self.file.color,
-            &self.color,
-            format,
-            self.threads,
-            &mut take,
-        )?;
+        bands::hand_out(&self.file.color, &self.color, format, self.threads, take)?;
         if let (Some(image), Some(header)) = (&self.file.alpha, &self.alpha) {
-            bands::hand_out(
-                image,
-                header,
-                Format::alpha(header),
-                self.threads,
-                &mut take,
-            )?;
+            bands::hand_out(image, header, Format::alpha(header), self.threads, take)?;
         }
         Ok(())
     }
 
-    fn write<T: Output>(&self, out: &mut [T], output: AlphaOutput) -> Result<(), DecodeError> {
+    /// Holds the decode to the limit on memory as `counted`, unless that was
+    /// done.
+    fn write<T: Output>(
+        &self,
+        out: &mut [T],
+        output: AlphaOutput,
+        counted: Option<DecodeOutput>,
+    ) -> Result<(), DecodeError> {
         if out.len() != self.rgba_len() {
             return Err(DecodeError::BufferLength {
                 expected: self.rgba_len(),
                 actual: out.len(),
             });
+        }
+        if let Some(counted) = counted {
+            self.check_memory(counted)?;
         }
         let image = &self.file.color;
         let mut canvas = Canvas::new(self.view, image.width as usize, out);
@@ -393,7 +553,13 @@ impl<T: Output> Writer<'_, T> {
             rest = others;
             (still, cells)
         });
-        let at_once = self.stills_at_once(threads);
+        // What is wrong with a still shows when it is decoded.
+        let at_once = stills_at_once(self.image, threads, || {
+            let first = self.image.coded.first()?;
+            let settings = settings_for(first, 1).ok()?;
+            let frame = FrameMemory::new(&first.data.joined().ok()?, &settings);
+            Some(frame.ok()?.n_tiles())
+        });
         if at_once > 1 {
             return self.write_at_once(at_once, &mut stills, canvas);
         }
@@ -402,32 +568,6 @@ impl<T: Output> Writer<'_, T> {
             streams.decode(still, |rows| self.put(rows, cells, canvas))?;
         }
         Ok(())
-    }
-
-    /// How many stills are to be decoded at the same time, each by a thread.
-    fn stills_at_once(&self, threads: u16) -> usize {
-        /// The rows of narrower ones are not worth a list of their own.
-        const NARROWEST: u32 = 64;
-        let threads = threads.clamp(1, 256).into();
-        let stills = &self.image.coded;
-        let at_once = stills.len().min(threads);
-        let Some(first) = stills.first().filter(|still| still.width >= NARROWEST) else {
-            return 1;
-        };
-        if at_once == threads {
-            return threads;
-        }
-        // More threads may find work in the tiles of one still. What is wrong
-        // with it shows when it is decoded.
-        let tiles = first.data.joined().and_then(|data| {
-            let decoder = RowDecoder::new(&data, &settings_for(first, 1)?).map_err(av1_failed)?;
-            Ok(decoder.n_tiles())
-        });
-        if tiles.is_ok_and(|tiles| tiles <= stills.len()) {
-            at_once
-        } else {
-            1
-        }
     }
 
     /// Has `threads` threads decode a still each until none is left.
@@ -564,6 +704,33 @@ impl<T: Output> Writer<'_, T> {
             }
         }
         Ok(())
+    }
+}
+
+/// How many of the stills of `image` are to be decoded at the same time, each by
+/// a thread. `tiles` finds how many tiles the first one has.
+pub(super) fn stills_at_once(
+    image: &Image<'_>,
+    threads: u16,
+    tiles: impl FnOnce() -> Option<usize>,
+) -> usize {
+    /// The rows of narrower ones are not worth a list of their own.
+    const NARROWEST: u32 = 64;
+    let threads = threads.clamp(1, 256).into();
+    let stills = image.coded.len();
+    let at_once = stills.min(threads);
+    if image
+        .coded
+        .first()
+        .is_none_or(|still| still.width < NARROWEST)
+    {
+        return 1;
+    }
+    // More threads may find work in the tiles of one still.
+    if at_once == threads || tiles().is_some_and(|tiles| tiles <= stills) {
+        at_once
+    } else {
+        1
     }
 }
 

@@ -18,6 +18,7 @@
 use crate::api::DirectSettings;
 use crate::context::*;
 use crate::cpu_features::CpuFeatureLevel;
+use crate::dist::satd_of_sides;
 use crate::ec::*;
 use crate::encoder::*;
 use crate::frame::*;
@@ -28,7 +29,7 @@ use crate::predict::{
   PredictionMode, RAV1E_INTRA_MODES,
 };
 use crate::rdo::*;
-use crate::segmentation::select_segment;
+use crate::segmentation::pick_segment;
 use crate::tiling::*;
 use crate::transform::{TxSize, TxType};
 use crate::util::*;
@@ -112,6 +113,31 @@ impl<'a, T: Pixel> Trials<'a, T> {
       bit_depth: fi.sequence.bit_depth,
       cpu: fi.cpu_feature_level,
     }
+  }
+
+  /// The transformed differences that the DC, V and H predictions leave, where
+  /// they are to be had for less than one by one.
+  fn sides(&mut self, edge: &IntraEdge<'_, T>) -> Option<[u32; 3]> {
+    let (left, _, above) = edge.as_slices();
+    let (w, h) = (self.tx_size.width(), self.tx_size.height());
+    let dc = || {
+      let mode = PredictionMode::DC_PRED;
+      let (tile_rect, depth) = (self.tile_rect, self.bit_depth);
+      let (param, rec) = (IntraParam::None, &mut self.rec);
+      mode.predict_intra(
+        tile_rect,
+        rec,
+        self.tx_size,
+        depth,
+        &[],
+        param,
+        None,
+        edge,
+        self.cpu,
+      );
+      rec[0][0]
+    };
+    satd_of_sides(&self.source, above, left, dc, w, h, self.cpu)
   }
 
   /// The transformed difference that `mode` leaves of the block.
@@ -209,10 +235,13 @@ fn lay_out<T: Pixel>(
     );
     let ief = IntraEdgeFilterParameters::new(0, None, None);
     let mut trials = Trials::new(fi, ts, 0, bo, tx_size);
+    let sides = trials.sides(&edge);
     let mut best = u32::MAX;
     for &mode in &LAYOUT_MODES {
-      let param = IntraParam::None;
-      best = best.min(trials.difference(&edge, mode, param, &[], ief));
+      let known = sides.and_then(|s| s.get(mode as usize).copied());
+      best = best.min(known.unwrap_or_else(|| {
+        trials.difference(&edge, mode, IntraParam::None, &[], ief)
+      }));
     }
     let area = (bsize.width() * bsize.height()) as f32;
     whole = best as f32 + bit * BLOCK_BITS;
@@ -419,14 +448,15 @@ fn encode_block<T: Pixel, W: Writer>(
 
   let bit = bit_cost(fi, ts, bo, bsize);
   let PlaneConfig { xdec, ydec, .. } = ts.input.planes[1].cfg;
-  let luma = pick_luma(fi, ts, cw, bsize, bo, bit);
+  let mut edges = BlockEdges::default();
+  let luma = pick_luma(fi, ts, cw, bsize, bo, bit, &mut edges);
   let (chroma, cfl) = if fi.sequence.chroma_sampling == ChromaSampling::Cs400 {
     (luma, CFLParams::default())
   } else {
-    pick_chroma(fi, ts, bsize, bo, xdec, ydec, luma, bit)
+    pick_chroma(fi, ts, bsize, bo, xdec, ydec, luma, bit, &mut edges)
   };
   let modes = Modes { luma, chroma, cfl };
-  let coded = code_block(fi, ts, cw, w, bsize, bo, modes, again);
+  let coded = code_block(fi, ts, cw, w, bsize, bo, modes, again, &mut edges);
   if again {
     ts.kept.keep_recorded(bo, bsize);
   }
@@ -440,7 +470,7 @@ fn encode_block<T: Pixel, W: Writer>(
 fn code_block<T: Pixel, W: Writer>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
   cw: &mut ContextWriter, w: &mut W, bsize: BlockSize, bo: TileBlockOffset,
-  modes: Modes, again: bool,
+  modes: Modes, again: bool, edges: &mut BlockEdges<T>,
 ) -> Coded {
   cw.fc_log.keep();
   let start =
@@ -457,6 +487,7 @@ fn code_block<T: Pixel, W: Writer>(
     false,
     None,
     record.as_deref_mut(),
+    Some(edges),
   );
   if let Some(record) = record {
     ts.kept.recorded(record);
@@ -466,7 +497,19 @@ fn code_block<T: Pixel, W: Writer>(
     cw.rollback(&start.0);
     w.rollback(&start.1);
     cw.fc_log.settle();
-    code_block_as(fi, ts, cw, w, bsize, bo, modes, true, None, None);
+    code_block_as(
+      fi,
+      ts,
+      cw,
+      w,
+      bsize,
+      bo,
+      modes,
+      true,
+      None,
+      None,
+      Some(edges),
+    );
   }
   Coded { modes, skip: !has_coeff }
 }
@@ -479,7 +522,8 @@ fn code_block_again<T: Pixel, W: Writer>(
 ) {
   let Coded { modes, skip } = coded;
   let kept = ts.kept.take(bo, bsize);
-  code_block_as(fi, ts, cw, w, bsize, bo, modes, skip, kept.as_deref(), None);
+  let kept_block = kept.as_deref();
+  code_block_as(fi, ts, cw, w, bsize, bo, modes, skip, kept_block, None, None);
   ts.kept.put(bo, bsize, kept);
 }
 
@@ -489,9 +533,9 @@ fn code_block_as<T: Pixel, W: Writer>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
   cw: &mut ContextWriter, w: &mut W, bsize: BlockSize, bo: TileBlockOffset,
   modes: Modes, skip: bool, kept: Option<&KeptBlock<T>>,
-  record: Option<&mut KeptBlock<T>>,
+  record: Option<&mut KeptBlock<T>>, edges: Option<&mut BlockEdges<T>>,
 ) -> bool {
-  let sidx = *select_segment(fi, ts, bo, bsize, false).start();
+  let sidx = pick_segment(fi, ts, cw, bo, bsize);
   cw.bc.blocks.set_segmentation_idx(bo, bsize, sidx);
   encode_block_pre_cdef(&fi.sequence, ts, cw, w, bsize, bo, skip);
   let decision = PartitionParameters {
@@ -517,24 +561,22 @@ fn code_block_as<T: Pixel, W: Writer>(
     TxType::DCT_DCT,
     kept,
     record,
+    edges,
   )
 }
 
 fn pick_luma<T: Pixel>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>, cw: &ContextWriter,
-  bsize: BlockSize, bo: TileBlockOffset, bit: f32,
+  bsize: BlockSize, bo: TileBlockOffset, bit: f32, edges: &mut BlockEdges<T>,
 ) -> (PredictionMode, i8) {
   let probs = cdf_to_pdf(cw.get_cdf_intra_mode_kf(bo));
   let total: f32 = probs.iter().map(|&p| f32::from(p)).sum();
   let tx_size = max_txsize_rect_lookup[bsize as usize];
-  let mut edge_buf = Aligned::uninit_array();
   let rec = ts.rec.planes[0].as_const();
-  let edge = get_intra_edges(
-    &mut edge_buf,
+  let edge = edges.get(
+    0,
     &rec,
     bo,
-    0,
-    0,
     bsize,
     bo.plane_offset(rec.plane_cfg),
     tx_size,
@@ -548,30 +590,40 @@ fn pick_luma<T: Pixel>(
     ts.left_block_info(bo, 0, 0),
   );
   let mut trials = Trials::new(fi, ts, 0, bo, tx_size);
-  let mut cost = |mode: PredictionMode, delta| {
-    let param = IntraParam::AngleDelta(delta);
-    let left = trials.difference(&edge, mode, param, &[], ief);
-    let bits = (total / f32::from(probs[mode as usize].max(1))).log2();
-    left as f32 + bit * bits
-  };
+  // Those of DC, V and H, which are the first modes
+  let sides = trials.sides(&edge);
   let mut best = (f32::INFINITY, (PredictionMode::DC_PRED, 0_i8));
-  let mut consider = |cost: f32, mode: PredictionMode, delta: i8| {
-    if cost < best.0 {
-      best = (cost, (mode, delta));
+  let mut consider = |mode: PredictionMode, delta: i8, best: &mut (f32, _)| {
+    let odds = total / f32::from(probs[mode as usize].max(1));
+    // The exponent is at most the logarithm, and saves it for a mode that
+    // costs too much whatever it leaves.
+    let least = (odds.to_bits() >> 23) as f32 - 127.0;
+    if bit * least >= best.0 {
+      return;
     }
-    best
+    let rate = bit * odds.log2();
+    if rate >= best.0 {
+      return;
+    }
+    let known = sides.filter(|_| delta == 0);
+    let known = known.and_then(|s| s.get(mode as usize).copied());
+    let left = known.unwrap_or_else(|| {
+      let param = IntraParam::AngleDelta(delta);
+      trials.difference(&edge, mode, param, &[], ief)
+    });
+    let cost = left as f32 + rate;
+    if cost < best.0 {
+      *best = (cost, (mode, delta));
+    }
   };
-  let mut found = (f32::INFINITY, (PredictionMode::DC_PRED, 0));
   for &mode in RAV1E_INTRA_MODES {
-    let cost = cost(mode, 0);
-    found = consider(cost, mode, 0);
+    consider(mode, 0, &mut best);
   }
-  if found.1 .0.is_directional() {
+  if best.1 .0.is_directional() {
     for at in [2, 1] {
-      let (mode, center) = found.1;
+      let (mode, center) = best.1;
       for delta in [center - at, center + at] {
-        let cost = cost(mode, delta);
-        found = consider(cost, mode, delta);
+        consider(mode, delta, &mut best);
       }
     }
   }
@@ -582,7 +634,7 @@ fn pick_luma<T: Pixel>(
 fn pick_chroma<T: Pixel>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>, bsize: BlockSize,
   bo: TileBlockOffset, xdec: usize, ydec: usize, luma: (PredictionMode, i8),
-  bit: f32,
+  bit: f32, edges: &mut BlockEdges<T>,
 ) -> ((PredictionMode, i8), CFLParams) {
   let tx_size = bsize.largest_chroma_tx_size(xdec, ydec);
   let uv_bsize = bsize.subsampled_size(xdec, ydec).unwrap();
@@ -606,30 +658,20 @@ fn pick_chroma<T: Pixel>(
   };
   let energy = products::<T>(ac, uv_bsize.width(), bit_depth, None);
 
-  let sides =
-    if luma.0.is_directional() || luma.0 == PredictionMode::PAETH_PRED {
-      None
-    } else {
-      BOTH_SIDES
-    };
-
   let mut alphas = [0_i16; 2];
   // Luma's mode, no mode, and luma itself.
   let mut costs = [bit * 1.0, bit * 3.0, bit * 6.0];
   for p in 1..3 {
-    let mut edge_buf = Aligned::uninit_array();
     let rec = ts.rec.planes[p].as_const();
-    let edge = get_intra_edges(
-      &mut edge_buf,
+    let edge = edges.get(
+      p,
       &rec,
       bo,
-      0,
-      0,
       bsize,
       bo.plane_offset(rec.plane_cfg),
       tx_size,
       bit_depth,
-      sides,
+      None,
       IntraParam::None,
     );
     let ief = IntraEdgeFilterParameters::new(

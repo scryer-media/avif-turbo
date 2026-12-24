@@ -33,6 +33,11 @@ pub struct SpeedSettings {
   /// factor of what the quantizer asks for.
   pub rate_weight: f32,
 
+  /// How far the activity of a block may be from what its neighbours'
+  /// segment stands for, as a factor, for the screened and the direct search
+  /// to code it in that segment. At one they never do.
+  pub segment_slack: f32,
+
   // NOTE: put enums and basic type fields above
   /// Speed settings related to partition decision
   pub partition: PartitionSpeedSettings,
@@ -85,6 +90,7 @@ impl Default for SpeedSettings {
       cdef: true,
       segmentation: SegmentationLevel::Complex,
       rate_weight: 1.,
+      segment_slack: 1.,
       partition: PartitionSpeedSettings {
         non_square_partition_max_threshold: BlockSize::BLOCK_64X64,
         partition_range: PartitionRange::new(
@@ -252,6 +258,15 @@ pub struct ScreeningSettings {
   /// An 8x8 block is tried as four of 4x4 when more luma coefficients than
   /// this are coded, counted in the same way. `None` never tries it.
   pub split_8x8: Option<u16>,
+  /// An 8x8 block whose luma was tried in smaller transform blocks is tried
+  /// as four of 4x4 only when that cost at most this many times what the whole
+  /// did: where the one is far off, the other is too.
+  pub divide_within: f32,
+  /// The luma of a block of up to 16x16 is tried in transform blocks of the
+  /// next smaller size, in the mode chosen for the whole, when more of its
+  /// coefficients than this in 64 are coded, counted in the same way. `None`
+  /// never tries it.
+  pub split_transforms: Option<u16>,
   /// Ranks only DC, vertical, horizontal, Paeth, smooth and the mode of the
   /// 8x8 block for a 4x4 block.
   pub few_4x4_modes: bool,
@@ -295,6 +310,8 @@ impl Default for ScreeningSettings {
       transform_window: None,
       min_coefficients: 0.4,
       split_8x8: None,
+      divide_within: f32::INFINITY,
+      split_transforms: None,
       few_4x4_modes: false,
       level_choice: 0.,
       chroma_modes: 2,
