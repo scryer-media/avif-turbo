@@ -44,7 +44,24 @@ const HALF: u16 = 16384;
 /// `Writer`) to write actual final bits out using a range encoder
 /// (using a new `WriterEncoder` as a `Writer`).  A `WriterRecorder`'s
 /// contents can be replayed into a `WriterEncoder`.
+///
+/// A run of symbols whose adaptation nothing takes back goes faster through
+/// [`Self::start_run`], [`Self::symbol_in`], [`Self::bit_in`] and
+/// [`Self::end_run`]: the state of the coder is with the caller for as long.
 pub trait Writer {
+  /// The state of the coder during a run.
+  type Run: Copy;
+  /// Hand out the state. Until `end_run` takes it back, only `symbol_in` and
+  /// `bit_in` may be called.
+  fn start_run(&self) -> Self::Run;
+  /// Write a symbol `s` in a run and update `cdf`
+  fn symbol_in<const CDF_LEN: usize>(
+    &mut self, run: &mut Self::Run, s: u32, cdf: &mut [u16; CDF_LEN],
+  );
+  /// Write a single bit with flat probability in a run
+  fn bit_in(&mut self, run: &mut Self::Run, bit: bool);
+  /// Take the state back.
+  fn end_run(&mut self, run: Self::Run);
   /// Write a symbol `s`, using the passed in cdf reference; leaves `cdf` unchanged
   fn symbol<const CDF_LEN: usize>(&mut self, s: u32, cdf: &[u16; CDF_LEN]);
   /// return approximate number of fractional bits in `OD_BITRES`
@@ -64,8 +81,6 @@ pub trait Writer {
   fn bit(&mut self, bit: u16);
   /// Write literal `bits` with flat probability
   fn literal(&mut self, bits: u8, s: u32);
-  /// Write passed `level` as a golomb code
-  fn write_golomb(&mut self, level: u32);
   /// Write a value `v` in `[0, n-1]` quasi-uniformly
   fn write_quniform(&mut self, n: u32, v: u32);
   /// Return current length of range-coded bitstream in integer bits
@@ -86,6 +101,23 @@ pub trait Writer {
 /// private, but Rust is deprecating 'private trait in a public
 /// interface' support.
 pub trait StorageBackend {
+  /// What a run keeps out of the backend; nothing unless it says otherwise.
+  type Run: Copy;
+  /// See `Writer::start_run`.
+  fn start_run(&self) -> Self::Run;
+  /// `store` in a run
+  #[inline(always)]
+  fn store_in(&mut self, _run: &mut Self::Run, fl: u16, fh: u16, nms: u16) {
+    self.store(fl, fh, nms);
+  }
+  /// `store_bit` in a run
+  #[inline(always)]
+  fn store_bit_in(&mut self, _run: &mut Self::Run, bit: bool) {
+    self.store_bit(bit);
+  }
+  /// See `Writer::end_run`.
+  #[inline(always)]
+  fn end_run(&mut self, _run: Self::Run) {}
   /// Whether the backend keeps no tokens and produces no bitstream.
   #[inline]
   fn is_counter(&self) -> bool {
@@ -181,6 +213,56 @@ pub struct WriterEncoder {
   low: ec_window,
 }
 
+/// The state of an encoder in a run
+#[derive(Clone, Copy)]
+pub struct EncoderRun {
+  rng: u16,
+  cnt: i16,
+  low: ec_window,
+}
+
+impl EncoderRun {
+  /// Take the part of the range that starts at `l` and is `r` wide.
+  #[inline(always)]
+  fn narrow(&mut self, precarry: &mut Vec<u16>, l: u32, r: u16) {
+    let d = r.leading_zeros();
+    // `low` holds `cnt + 26` bits, the carry included, so it has room for the
+    // shift by at most 15 bits as long as `cnt` is below `DRAIN_AT`.
+    self.low = (self.low + ec_window::from(l)) << d;
+    self.rng = r << d;
+    self.cnt += d as i16;
+    if self.cnt >= DRAIN_AT {
+      (self.cnt, self.low) = drain(precarry, self.cnt, self.low);
+    }
+  }
+}
+
+/// Move the whole bytes of `low` to the stream, for a `cnt` of at least
+/// `DRAIN_AT`, and return what is left of the two. Each byte may hold a carry
+/// for the one before it.
+// By value, so that a run stays in registers, and called for one symbol in
+// many. The bytes are three to five, which is hard to predict: all five are
+// written, and those that are not whole are cut off again.
+#[inline(never)]
+fn drain(
+  precarry: &mut Vec<u16>, cnt: i16, low: ec_window,
+) -> (i16, ec_window) {
+  debug_assert!((DRAIN_AT..DRAIN_AT + 15).contains(&cnt));
+  let top = cnt as u32 + 16;
+  let bytes = cnt as u32 / 8 + 1;
+  let byte = |i: u32| (low >> (top - 8 * i)) as u16 & 0xff;
+  precarry.extend_from_slice(&[
+    (low >> top) as u16,
+    byte(1),
+    byte(2),
+    byte(3),
+    byte(4),
+  ]);
+  precarry.truncate(precarry.len() - 5 + bytes as usize);
+  let left = top + 8 - 8 * bytes;
+  (cnt - 8 * bytes as i16, low & ((1 << left) - 1))
+}
+
 /// What `store` makes of the range `rng`: the start of the symbol's part of it,
 /// and the width of that part.
 #[inline(always)]
@@ -196,6 +278,18 @@ const fn lr_compute(rng: u16, fl: u16, fh: u16, nms: u16) -> (u32, u16) {
   let v = (((r >> 8) * (fh as u32 >> EC_PROB_SHIFT)) >> (7 - EC_PROB_SHIFT))
     + EC_MIN_PROB * (nms - 1) as u32;
   (r - u, (u - v) as u16)
+}
+
+/// `lr_compute` for a bit that is as likely set as not
+#[inline(always)]
+const fn half_compute(rng: u16, bit: bool) -> (u32, u16) {
+  let upper = ((rng >> 8) << 7) + EC_MIN_PROB as u16;
+  let lower = rng - upper;
+  if bit {
+    (lower as u32, upper)
+  } else {
+    (0, lower)
+  }
 }
 
 #[derive(Clone)]
@@ -251,6 +345,9 @@ impl WriterEncoder {
 /// The Counter stores nothing we write to it, it merely counts the
 /// bit usage like in an Encoder for cost analysis.
 impl StorageBackend for WriterBase<WriterCounter> {
+  type Run = ();
+  #[inline(always)]
+  fn start_run(&self) {}
   #[inline]
   fn is_counter(&self) -> bool {
     true
@@ -290,6 +387,9 @@ impl StorageBackend for WriterBase<WriterCounter> {
 /// neds to be able to report bit costs for RDO decisions.  It stores a
 /// pair of mostly-computed range coding values per token recorded.
 impl StorageBackend for WriterBase<WriterRecorder> {
+  type Run = ();
+  #[inline(always)]
+  fn start_run(&self) {}
   #[inline]
   fn store(&mut self, fl: u16, fh: u16, nms: u16) {
     let (_l, r) = self.lr_compute(fl, fh, nms);
@@ -326,6 +426,25 @@ impl StorageBackend for WriterBase<WriterRecorder> {
 /// tokens, only the resulting bitstream, and so it cannot be replayed
 /// (only checkpointed and rolled back).
 impl StorageBackend for WriterBase<WriterEncoder> {
+  type Run = EncoderRun;
+  #[inline(always)]
+  fn start_run(&self) -> EncoderRun {
+    EncoderRun { rng: self.rng, cnt: self.cnt, low: self.s.low }
+  }
+  #[inline(always)]
+  fn store_in(&mut self, run: &mut EncoderRun, fl: u16, fh: u16, nms: u16) {
+    let (l, r) = lr_compute(run.rng, fl, fh, nms);
+    run.narrow(&mut self.s.precarry, l, r);
+  }
+  #[inline(always)]
+  fn store_bit_in(&mut self, run: &mut EncoderRun, bit: bool) {
+    let (l, r) = half_compute(run.rng, bit);
+    run.narrow(&mut self.s.precarry, l, r);
+  }
+  #[inline(always)]
+  fn end_run(&mut self, run: EncoderRun) {
+    (self.rng, self.cnt, self.s.low) = (run.rng, run.cnt, run.low);
+  }
   #[inline]
   fn store(&mut self, fl: u16, fh: u16, nms: u16) {
     let (l, r) = self.lr_compute(fl, fh, nms);
@@ -333,29 +452,16 @@ impl StorageBackend for WriterBase<WriterEncoder> {
   }
   #[inline]
   fn store_bit(&mut self, bit: bool) {
-    // What `lr_compute` makes of the two halves
-    let upper = ((self.rng >> 8) << 7) + EC_MIN_PROB as u16;
-    let lower = self.rng - upper;
-    let (l, r) = if bit { (lower, upper) } else { (0, lower) };
-    self.narrow(l.into(), r);
+    let (l, r) = half_compute(self.rng, bit);
+    self.narrow(l, r);
   }
   fn store_recorded(&mut self, tokens: &[Token]) {
-    // `store` for each, with the state in registers between the drains
-    let (mut rng, mut cnt, mut low) = (self.rng, self.cnt, self.s.low);
+    let mut run = StorageBackend::start_run(self);
     for token in tokens {
       let (fl, fh, nms) = token.parts();
-      let (l, r) = lr_compute(rng, fl, fh, nms);
-      let d = r.leading_zeros();
-      low = (low + ec_window::from(l)) << d;
-      rng = r << d;
-      cnt += d as i16;
-      if cnt >= DRAIN_AT {
-        (self.cnt, self.s.low) = (cnt, low);
-        self.drain();
-        (cnt, low) = (self.cnt, self.s.low);
-      }
+      self.store_in(&mut run, fl, fh, nms);
     }
-    (self.rng, self.cnt, self.s.low) = (rng, cnt, low);
+    StorageBackend::end_run(self, run);
   }
   #[inline]
   fn stream_bits(&mut self) -> usize {
@@ -481,20 +587,10 @@ impl WriterBase<WriterEncoder> {
     }
   }
 
-  /// Move the whole bytes of `low` to the stream. Each may hold a carry for
-  /// the one before it.
   // Called for one symbol in many, so that the others need no stack frame
   #[inline(never)]
   fn drain(&mut self) {
-    let WriterEncoder { precarry, low } = &mut self.s;
-    let mut cnt = self.cnt;
-    while cnt >= 0 {
-      let below = cnt + 16;
-      precarry.push((*low >> below) as u16);
-      *low &= (1 << below) - 1;
-      cnt -= 8;
-    }
-    self.cnt = cnt;
+    (self.cnt, self.s.low) = drain(&mut self.s.precarry, self.cnt, self.s.low);
   }
 
   /// Indicates that there are no more symbols to encode.  Flushes
@@ -503,7 +599,12 @@ impl WriterBase<WriterEncoder> {
   pub fn done(&mut self) -> Vec<u8> {
     // We output the minimum number of bits that ensures that the symbols encoded
     // thus far will be decoded correctly regardless of the bits that follow.
-    self.drain();
+    while self.cnt >= 0 {
+      let below = self.cnt + 16;
+      self.s.precarry.push((self.s.low >> below) as u16);
+      self.s.low &= (1 << below) - 1;
+      self.cnt -= 8;
+    }
     let l = self.s.low;
     let mut c = self.cnt;
     let mut s = 10;
@@ -553,12 +654,11 @@ fn part_of<const CDF_LEN: usize>(
   debug_assert!(s < cdf.len());
   // The above is stricter than the following overflow check: s <= cdf.len()
   let nms = cdf.len() - s;
-  let fl = if s > 0 {
-    // SAFETY: We asserted that s is less than the length of the cdf
-    unsafe { *cdf.get_unchecked(s - 1) }
-  } else {
-    32768
-  };
+  // Whether a symbol is the first is hard to predict, so what is before it is
+  // read in any case.
+  // SAFETY: We asserted that s is less than the length of the cdf
+  let before = unsafe { *cdf.get_unchecked(s.saturating_sub(1)) };
+  let fl = if s > 0 { before } else { 32768 };
   // SAFETY: We asserted that s is less than the length of the cdf
   let fh = unsafe { *cdf.get_unchecked(s) };
   debug_assert!((fh >> EC_PROB_SHIFT) <= (fl >> EC_PROB_SHIFT));
@@ -572,6 +672,27 @@ impl<S> Writer for WriterBase<S>
 where
   WriterBase<S>: StorageBackend,
 {
+  type Run = <Self as StorageBackend>::Run;
+  #[inline(always)]
+  fn start_run(&self) -> Self::Run {
+    StorageBackend::start_run(self)
+  }
+  #[inline(always)]
+  fn symbol_in<const CDF_LEN: usize>(
+    &mut self, run: &mut Self::Run, s: u32, cdf: &mut [u16; CDF_LEN],
+  ) {
+    let (fl, fh, nms) = part_of(s, cdf);
+    update_cdf(cdf, s);
+    self.store_in(run, fl, fh, nms);
+  }
+  #[inline(always)]
+  fn bit_in(&mut self, run: &mut Self::Run, bit: bool) {
+    self.store_bit_in(run, bit);
+  }
+  #[inline(always)]
+  fn end_run(&mut self, run: Self::Run) {
+    StorageBackend::end_run(self, run);
+  }
   /// Encode a single binary value.
   /// `val`: The value to encode (0 or 1).
   /// `f`: The probability that the val is one, scaled by 32768.
@@ -678,21 +799,6 @@ where
     let pre = Self::frac_compute(1, u32::from(self.rng));
     let d = r.leading_zeros() - 16;
     Self::frac_compute(1 + d, r << d) - pre
-  }
-  /// Encode a golomb to the bitstream.
-  ///
-  /// - 'level': passed in value to encode
-  fn write_golomb(&mut self, level: u32) {
-    let x = level + 1;
-    let length = 32 - x.leading_zeros();
-
-    for _ in 0..length - 1 {
-      self.bit(0);
-    }
-
-    for i in (0..length).rev() {
-      self.bit(((x >> i) & 0x01) as u16);
-    }
   }
   /// Write a value `v` in `[0, n-1]` quasi-uniformly
   /// - `n`: size of interval
@@ -1024,6 +1130,51 @@ mod test {
       assert_eq!(w.tell_frac(), other.tell_frac());
     }
     assert_eq!(w.done(), other.done());
+  }
+
+  /// Runs make the same bytes, bits and probabilities as single symbols, for
+  /// all writers.
+  #[test]
+  fn runs_are_their_symbols() {
+    fn check<W: Writer>(mut single: W, mut runs: W) -> (W, W) {
+      let mut cdfs = [[24000, 12000, 6000, 0_u16]; 3];
+      let mut pairs = [[1000, 0_u16], [31000, 0]];
+      let (mut cdfs_in, mut pairs_in) = (cdfs, pairs);
+      let mut x = 1_u32;
+      for len in 0..300 {
+        let mut run = runs.start_run();
+        for _ in 0..len {
+          x = x.wrapping_mul(0x9e37_79b9).rotate_left(13).wrapping_add(77);
+          let i = (x >> 4) as usize;
+          // Mostly likely symbols, and runs of unlikely ones
+          let s = if x >> 28 == 0 { 3 } else { (x >> 8 & 3) * (x >> 12 & 1) };
+          single.symbol(s, &cdfs[i % 3]);
+          update_cdf(&mut cdfs[i % 3], s);
+          runs.symbol_in(&mut run, s, &mut cdfs_in[i % 3]);
+          single.bit((x >> 16 & 1) as u16);
+          runs.bit_in(&mut run, x >> 16 & 1 == 1);
+          single.symbol(s & 1, &pairs[i % 2]);
+          update_cdf(&mut pairs[i % 2], s & 1);
+          runs.symbol_in(&mut run, s & 1, &mut pairs_in[i % 2]);
+        }
+        runs.end_run(run);
+        assert_eq!(single.tell_frac(), runs.tell_frac());
+        assert_eq!((cdfs, pairs), (cdfs_in, pairs_in));
+      }
+      (single, runs)
+    }
+    check(WriterCounter::new(), WriterCounter::new());
+    let (single, runs) = check(WriterRecorder::new(), WriterRecorder::new());
+    let (mut coded, mut coded_runs) =
+      check(WriterEncoder::new(), WriterEncoder::new());
+    let mut replayed = WriterEncoder::new();
+    single.replay_to(&mut replayed);
+    let coded = coded.done();
+    assert_eq!(coded, coded_runs.done());
+    assert_eq!(coded, replayed.done());
+    let mut replayed = WriterEncoder::new();
+    runs.replay_to(&mut replayed);
+    assert_eq!(coded, replayed.done());
   }
 
   #[test]

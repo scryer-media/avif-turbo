@@ -775,11 +775,21 @@ impl ContextWriter<'_> {
     }
 
     self.encode_eob(eob, tx_size, tx_class, txs_ctx, plane_type, w);
-    let cul_level = self.encode_coeffs(
-      levels, scan, tx_size, tx_class, txs_ctx, plane_type, w, cpu,
-    );
-    let cul_level = self
-      .encode_coeff_signs(coeffs_in, scan, w, plane_type, txb_ctx, cul_level);
+    let block = CoeffBlock {
+      coeffs: coeffs_in,
+      levels,
+      scan,
+      tx_size,
+      tx_class,
+      txs_ctx,
+      plane_type,
+      dc_sign_ctx: txb_ctx.dc_sign_ctx,
+    };
+    let cul_level = if w.counts_only() || self.fc_log.keeps() {
+      self.encode_coeffs::<T, W, true>(&block, w, cpu)
+    } else {
+      self.encode_coeffs::<T, W, false>(&block, w, cpu)
+    };
     self.bc.set_coeff_context(plane, bo, tx_size, xdec, ydec, cul_level as u8);
     true
   }
@@ -838,49 +848,139 @@ impl ContextWriter<'_> {
     }
   }
 
-  /// Codes the levels of the coefficients of `scan` up to 14 and returns the
-  /// sum of the levels, each of which counts for 127 at most.
-  fn encode_coeffs<W: Writer>(
-    &mut self, levels: &[u8], scan: &[u16], tx_size: TxSize,
-    tx_class: TxClass, txs_ctx: usize, plane_type: usize, w: &mut W,
-    cpu: CpuFeatureLevel,
+  /// Codes the coefficients of a block, for symbols that are `KEPT` in the log
+  /// or not, and returns the context that they are to the blocks after it.
+  #[inline(never)]
+  fn encode_coeffs<T: Coefficient, W: Writer, const KEPT: bool>(
+    &mut self, block: &CoeffBlock<'_, T>, w: &mut W, cpu: CpuFeatureLevel,
   ) -> u32 {
-    let area = av1_get_coded_tx_size(tx_size).area();
+    let area = av1_get_coded_tx_size(block.tx_size).area();
     let mut contexts =
       Aligned::<[MaybeUninit<u8>; MAX_CODED_TX_SQUARE]>::uninit_array();
     let contexts = init_slice_repeat_mut(&mut contexts.data[..area], 0);
     Self::nz_map_contexts_raster(
-      levels, scan, tx_size, tx_class, contexts, cpu,
+      block.levels,
+      block.scan,
+      block.tx_size,
+      block.tx_class,
+      contexts,
+      cpu,
     );
 
-    let bhl = Self::get_txb_bhl(tx_size);
-    let br_txs_ctx = txs_ctx.min(TxSize::TX_32X32 as usize);
-    let last = scan.len() - 1;
-    let mut cul_level = 0;
+    let mut coder = CoeffCoder::<W, KEPT> {
+      run: w.start_run(),
+      w,
+      fc: &mut *self.fc,
+      log: &mut self.fc_log,
+    };
+    let level =
+      coder.levels(block, contexts, Self::eob_ctx(area, block.last()));
+    coder.signs(block);
+    if !KEPT {
+      coder.w.end_run(coder.run);
+    }
 
-    for (c, &pos) in scan.iter().enumerate().rev() {
+    let mut cul_level = cmp::min(COEFF_CONTEXT_MASK as u32, level);
+    BlockContext::set_dc_sign(&mut cul_level, i32::cast_from(block.coeffs[0]));
+    cul_level
+  }
+}
+
+/// What there is to code of a transform block with coefficients
+struct CoeffBlock<'b, T> {
+  /// In raster order
+  coeffs: &'b [T],
+  /// Their padded magnitudes, each of which counts for 127 at most
+  levels: &'b [u8],
+  /// The positions up to the last coefficient that is not zero
+  scan: &'b [u16],
+  tx_size: TxSize,
+  tx_class: TxClass,
+  txs_ctx: usize,
+  plane_type: usize,
+  dc_sign_ctx: usize,
+}
+
+impl<T> CoeffBlock<'_, T> {
+  const fn last(&self) -> usize {
+    self.scan.len() - 1
+  }
+}
+
+/// Writes the coefficients of a block, in a run of the writer unless its
+/// symbols are `KEPT` in the log.
+struct CoeffCoder<'c, W: Writer, const KEPT: bool> {
+  run: W::Run,
+  w: &'c mut W,
+  fc: &'c mut CDFContext,
+  log: &'c mut CDFContextLog,
+}
+
+impl<W: Writer, const KEPT: bool> CoeffCoder<'_, W, KEPT> {
+  #[inline(always)]
+  fn symbol<const CDF_LEN: usize>(&mut self, s: u32, cdf: CDFOffset<CDF_LEN>) {
+    if KEPT {
+      self.w.symbol_with_update(s, cdf, self.log, self.fc);
+    } else {
+      self.w.symbol_in(&mut self.run, s, self.log.pass(self.fc, cdf));
+    }
+  }
+
+  #[inline(always)]
+  fn bit(&mut self, bit: bool) {
+    if KEPT {
+      self.w.bit(bit.into());
+    } else {
+      self.w.bit_in(&mut self.run, bit);
+    }
+  }
+
+  /// Codes `level` as an Exp-Golomb code: one zero for each bit after the
+  /// first of what is one more than it, then those bits.
+  #[inline(always)]
+  fn golomb(&mut self, level: u32) {
+    let x = level + 1;
+    let length = 32 - x.leading_zeros();
+    for i in (0..2 * length - 1).rev() {
+      self.bit(u64::from(x) >> i & 1 == 1);
+    }
+  }
+
+  /// Codes the levels up to 14 and returns the sum of the levels.
+  #[inline(always)]
+  fn levels<T>(
+    &mut self, block: &CoeffBlock<'_, T>, contexts: &[u8], eob_ctx: usize,
+  ) -> u32 {
+    let &CoeffBlock { levels, tx_size, txs_ctx, plane_type, .. } = block;
+    let bhl = ContextWriter::get_txb_bhl(tx_size);
+    let br_txs_ctx = txs_ctx.min(TxSize::TX_32X32 as usize);
+    let br_contexts = BrContexts::new(bhl, block.tx_class);
+    let last = block.last();
+    let mut sum = 0;
+
+    for (c, &pos) in block.scan.iter().enumerate().rev() {
       let pos = usize::from(pos);
       let level = u32::from(levels[pos + ((pos >> bhl) << TX_PAD_HOR_LOG2)]);
-      cul_level += level;
+      sum += level;
 
       if c == last {
-        let ctx = Self::eob_ctx(area, last);
-        let cdf = &self.fc.coeff_base_eob_cdf[txs_ctx][plane_type][ctx];
-        symbol_with_update!(self, w, level.min(3) - 1, cdf);
+        let cdf = &self.fc.coeff_base_eob_cdf[txs_ctx][plane_type][eob_ctx];
+        self.symbol(level.min(3) - 1, self.fc.offset(cdf));
       } else {
         let ctx = usize::from(contexts[pos]);
         let cdf = &self.fc.coeff_base_cdf[txs_ctx][plane_type][ctx];
-        symbol_with_update!(self, w, level.min(3), cdf);
+        self.symbol(level.min(3), self.fc.offset(cdf));
       }
 
       if level > NUM_BASE_LEVELS as u32 {
-        let br_ctx = Self::get_br_ctx(levels, pos, bhl, tx_class);
+        let ctx = br_contexts.get(levels, pos);
+        let cdf = &self.fc.coeff_br_cdf[br_txs_ctx][plane_type][ctx];
+        let cdf = self.fc.offset(cdf);
         let mut rest =
           (level - 1 - NUM_BASE_LEVELS as u32).min(COEFF_BASE_RANGE as u32);
         for _ in 0..COEFF_BASE_RANGE / (BR_CDF_SIZE - 1) {
           let k = rest.min(BR_CDF_SIZE as u32 - 1);
-          let cdf = &self.fc.coeff_br_cdf[br_txs_ctx][plane_type][br_ctx];
-          symbol_with_update!(self, w, k, cdf);
+          self.symbol(k, cdf);
           if k < BR_CDF_SIZE as u32 - 1 {
             break;
           }
@@ -888,32 +988,25 @@ impl ContextWriter<'_> {
         }
       }
     }
-    cul_level
+    sum
   }
 
-  fn encode_coeff_signs<T: Coefficient, W: Writer>(
-    &mut self, coeffs: &[T], scan: &[u16], w: &mut W, plane_type: usize,
-    txb_ctx: TXB_CTX, orig_cul_level: u32,
-  ) -> u32 {
+  /// Codes the signs, starting with that of DC, each with what the level is
+  /// over 14.
+  #[inline(always)]
+  fn signs<T: Coefficient>(&mut self, block: &CoeffBlock<'_, T>) {
     let base = T::cast_from(COEFF_BASE_RANGE + NUM_BASE_LEVELS);
     let zero = T::cast_from(0);
-    // What a level is over the base goes in its own golomb code.
-    let write_rest = |w: &mut W, v: T| {
-      let level = v.abs();
-      if level > base {
-        w.write_golomb(u32::cast_from(level - base) - 1);
-      }
+    let Some((&first, scan)) = block.scan.split_first() else {
+      return;
     };
-
-    // The signs of the transform block, starting with that of DC.
-    let Some((&first, scan)) = scan.split_first() else {
-      return 0;
-    };
-    let dc = coeffs[usize::from(first)];
+    let dc = block.coeffs[usize::from(first)];
     if dc != zero {
-      let cdf = &self.fc.dc_sign_cdf[plane_type][txb_ctx.dc_sign_ctx];
-      symbol_with_update!(self, w, u32::from(dc < zero), cdf);
-      write_rest(w, dc);
+      let cdf = &self.fc.dc_sign_cdf[block.plane_type][block.dc_sign_ctx];
+      self.symbol(u32::from(dc < zero), self.fc.offset(cdf));
+      if dc.abs() > base {
+        self.golomb(u32::cast_from(dc.abs() - base) - 1);
+      }
     }
 
     // Which levels are zero is hard to predict, so the others are gathered
@@ -923,21 +1016,16 @@ impl ContextWriter<'_> {
     for scan in scan.chunks(GATHERED) {
       let mut len = 0;
       for &pos in scan {
-        let v = coeffs[usize::from(pos)];
+        let v = block.coeffs[usize::from(pos)];
         gathered[len % GATHERED] = v;
         len += usize::from(v != zero);
       }
       for &v in &gathered[..len] {
-        w.bit(u16::from(v < zero));
-        write_rest(w, v);
+        self.bit(v < zero);
+        if v.abs() > base {
+          self.golomb(u32::cast_from(v.abs() - base) - 1);
+        }
       }
     }
-
-    let mut new_cul_level =
-      cmp::min(COEFF_CONTEXT_MASK as u32, orig_cul_level);
-
-    BlockContext::set_dc_sign(&mut new_cul_level, i32::cast_from(coeffs[0]));
-
-    new_cul_level
   }
 }

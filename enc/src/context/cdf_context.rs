@@ -98,6 +98,7 @@ const _: () = assert!(
       == mem::size_of::<CDFContext>()
 );
 
+#[derive(Clone, Copy)]
 pub struct CDFOffset<const CDF_LEN: usize> {
   offset: usize,
   phantom: PhantomData<[u16; CDF_LEN]>,
