@@ -935,6 +935,7 @@ fn decode_b(
             rav1d_create_lf_mask_intra(
                 &f.lf.mask[t.lf_mask.unwrap()],
                 &f.lf.level,
+                [f.level_row(t.b.y, 0), f.level_row(t.b.y, ss_ver)],
                 f.b4_stride,
                 &lflvl[b.seg_id.get()],
                 t.b,
@@ -1650,7 +1651,7 @@ fn rav1d_decode_tile_sbrow(
     t.pal_sz_uv[1] = Default::default();
     let sb128y = t.b.y >> 5;
     t.a = (col_sb128_start + tile_row * f.sb128w) as usize;
-    t.lf_mask = Some((sb128y * f.sb128w + col_sb128_start) as usize);
+    t.lf_mask = Some((f.mask_row(sb128y) + col_sb128_start) as usize);
     for bx in (ts.tiling.col_start..ts.tiling.col_end).step_by(sb_step as usize) {
         t.b.x = bx;
         let cdef_idx = &f.lf.mask[t.lf_mask.unwrap()].cdef_idx;
@@ -1824,12 +1825,24 @@ fn rav1d_decode_frame_init(c: &Rav1dContext, f: &mut Rav1dFrameData) -> Rav1dRes
         ];
     }
 
-    try_resize_with(&mut f.lf.mask, num_sb128 as usize, Default::default)?;
+    // Several threads decode tiles all over the frame before any filter runs.
+    f.lf.by_sbrow = n_tile_threads(c, &frame_hdr.tiling) == 1;
+    let num_masks = if f.lf.by_sbrow {
+        2 * f.sb128w
+    } else {
+        num_sb128
+    };
+    try_resize_with(&mut f.lf.mask, num_masks as usize, Default::default)?;
     if f.has_deblocking() {
+        let level_rows = if f.lf.by_sbrow {
+            1 + f.sb_step
+        } else {
+            f.sb128h * 32
+        };
         // over-allocate by 3 bytes since some of the SIMD implementations
         // index this from the level type and can thus over-read by up to 3 bytes.
         f.lf.level
-            .try_resize(4 * num_sb128 as usize * 32 * 32 + 3, 0)?;
+            .try_resize(4 * f.b4_stride as usize * level_rows as usize + 3, 0)?;
         // Right edges of all tile columns but the last one.
         let n_edges = f.sb128h as usize * (frame_hdr.tiling.cols as usize - 1);
         f.lf.tx_lpf_right_edge.try_resize(n_edges, 0)?;
@@ -2035,9 +2048,9 @@ fn rav1d_decode_frame_main(
         reset_context(ctx);
     }
 
-    let f = &*f;
     let bd_fn = f.bd_fn();
-    let tiling = &f.frame_hdr().tiling;
+    let frame_hdr = f.frame_hdr.clone().unwrap();
+    let tiling = &frame_hdr.tiling;
 
     let n_threads = n_tile_threads(c, tiling);
     if n_threads > 1 {
@@ -2060,6 +2073,7 @@ fn rav1d_decode_frame_main(
         let sby_start = tiling.row_start_sb[tile_row] as c_int;
         let sby_end = cmp::min(tiling.row_start_sb[tile_row + 1] as c_int, f.sbh);
         for sby in sby_start..sby_end {
+            f.begin_sbrow(sby);
             t.b.y = sby << f.sb_shift;
             for col in 0..cols {
                 t.ts = tile_row * cols + col;

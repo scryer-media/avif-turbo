@@ -1933,7 +1933,7 @@ fn rav1d_filter_sbrow_deblock_cols<BD: BitDepth>(f: &Rav1dFrameData, sby: c_int)
     let y = sby * f.sb_step * 4;
     let p = f.cur.lf_offsets::<BD>(y);
     let seq_hdr = &**f.seq_hdr.as_ref().unwrap();
-    let mask_offset = (sby >> (seq_hdr.sb128 == 0) as c_int) * f.sb128w;
+    let mask_offset = f.mask_row(sby >> (seq_hdr.sb128 == 0) as c_int);
     rav1d_loopfilter_sbrow_cols::<BD>(
         f,
         p,
@@ -1948,7 +1948,7 @@ fn rav1d_filter_sbrow_deblock_rows<BD: BitDepth>(f: &Rav1dFrameData, sby: c_int)
     let p = f.cur.lf_offsets::<BD>(y);
     let seq_hdr = &**f.seq_hdr.as_ref().unwrap();
     let sb128 = seq_hdr.sb128;
-    let mask_offset = (sby >> (sb128 == 0) as c_int) * f.sb128w;
+    let mask_offset = f.mask_row(sby >> (sb128 == 0) as c_int);
     if f.has_deblocking() {
         rav1d_loopfilter_sbrow_rows::<BD>(f, p, mask_offset as usize, sby);
     }
@@ -1967,8 +1967,8 @@ fn rav1d_filter_sbrow_cdef<BD: BitDepth>(
     let y = sby * sbsz * 4;
     let p = f.cur.lf_offsets::<BD>(y);
     let seq_hdr = &**f.seq_hdr.as_ref().unwrap();
-    let prev_mask = (sby - 1 >> (seq_hdr.sb128 == 0) as c_int) * f.sb128w;
-    let mask_offset = (sby >> (seq_hdr.sb128 == 0) as c_int) * f.sb128w;
+    let prev_mask = f.mask_row(sby - 1 >> (seq_hdr.sb128 == 0) as c_int);
+    let mask_offset = f.mask_row(sby >> (seq_hdr.sb128 == 0) as c_int);
     let start = sby * sbsz;
     if sby != 0 {
         let p_up = array::from_fn(|i| {
