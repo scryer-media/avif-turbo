@@ -71,6 +71,8 @@ impl<T: Pixel> InterleavedFrame<T> {
     // The planes take less than the source did. An allocator that moves the
     // samples to give the rest back may break their alignment.
     samples.truncate(len);
+    #[cfg(target_vendor = "apple")]
+    release_spare(&mut samples);
     samples.shrink_to_fit();
     let aligned = Self::alignment_offset(&samples).unwrap_or(start);
     samples.copy_within(start..start + rows * row_stride, aligned);
@@ -131,6 +133,34 @@ impl<T: Pixel> InterleavedFrame<T> {
   fn plane(&self, pli: usize) -> &[T] {
     let stride = self.cfg.stride / MAX_PLANES;
     &self.samples[self.start + pli * stride..]
+  }
+}
+
+/// Tells the system that what is in the memory past the end of `samples` is no
+/// longer needed.
+///
+/// The allocator of macOS keeps the tail of a buffer that shrinks for later,
+/// and until then its pages count as used.
+#[cfg(target_vendor = "apple")]
+fn release_spare<T: Pixel>(samples: &mut Vec<T>) {
+  // SAFETY: `sysconf` only reads a constant of the system.
+  let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+  if !page.is_power_of_two() {
+    return;
+  }
+  let spare = samples.spare_capacity_mut();
+  let bytes = size_of_val(spare);
+  let ptr = spare.as_mut_ptr().cast::<u8>();
+  let skipped = (ptr as usize).wrapping_neg() & (page - 1);
+  let len = bytes.saturating_sub(skipped) & !(page - 1);
+  if len != 0 {
+    // SAFETY: these are whole pages of the spare capacity of the vector, which
+    // it alone refers to. The call may change what is in them, and nothing
+    // reads that: it is uninitialized memory. They stay mapped and writable.
+    // Whether the call succeeds makes no difference to the samples.
+    unsafe {
+      libc::madvise(ptr.add(skipped).cast(), len, libc::MADV_FREE_REUSABLE);
+    }
   }
 }
 
