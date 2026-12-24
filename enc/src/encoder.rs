@@ -2309,7 +2309,7 @@ type TileEdges<T> = (DeblockTallies, TileBorders<T>);
 /// With `deferred` the loop filters are left to the caller, together with the
 /// queue of superblocks to write. Otherwise the tile's reconstruction ends up
 /// deblocked with the levels that suit the tile, or as it was before the
-/// filter when `restore_rec` is set.
+/// filter when `restore_rec` is set or nothing reads the filtered one.
 fn encode_tile<'a, T: Pixel, W: Writer + StorageBackend>(
   fi: &FrameInvariants<T>, ts: &'a mut TileStateMut<'_, T>,
   fc: &'a mut CDFContext, blocks: &'a mut TileBlocksMut<'a>, mut w: W,
@@ -2430,7 +2430,12 @@ fn encode_tile<'a, T: Pixel, W: Writer + StorageBackend>(
     }
   };
 
-  if deblock_levels[0] != 0 || deblock_levels[1] != 0 {
+  // Only the restoration search and the finished reconstruction read the
+  // deblocked tile, and the caller filters what `restore_rec` hands back.
+  let deblock = fi.sequence.enable_restoration
+    || (fi.config.reconstruction && !restore_rec);
+
+  if deblock && (deblock_levels[0] != 0 || deblock_levels[1] != 0) {
     // copy reconstruction to a temp frame to restore it later
     let rec_copy: Vec<_> = ts.rec.planes[..planes]
       .iter()

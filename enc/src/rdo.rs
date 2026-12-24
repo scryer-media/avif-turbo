@@ -2173,8 +2173,20 @@ pub fn rdo_loop_decision<T: Pixel, W: Writer>(
     }
   }
 
-  // Return early if all blocks are skipped for lru and cdef.
-  if lru_skip_all && cdef_skip_all {
+  // Each superblock has one CDEF index here: the strengths follow from the
+  // quantizer, or a search over the whole frame picks them later.
+  for sby in 0..sb_h {
+    for sbx in 0..sb_w {
+      if !cdef_skip[sby * MAX_SB_SIZE + sbx] {
+        let loop_sbo =
+          TileSuperBlockOffset(SuperBlockOffset { x: sbx, y: sby });
+        tileblocks_subset.set_cdef(loop_sbo, 0);
+      }
+    }
+  }
+
+  // The filters run here only for the restoration search to read.
+  if lru_skip_all {
     return;
   }
 
@@ -2206,19 +2218,15 @@ pub fn rdo_loop_decision<T: Pixel, W: Writer>(
 
   let mut cdef_work =
     if !cdef_skip_all { Some(rec_subset.clone()) } else { None };
-  let mut lrf_work = if !lru_skip_all {
-    Some(Frame {
-      planes: {
-        let new_plane = |pli: usize| {
-          let PlaneConfig { xdec, ydec, width, height, .. } =
-            rec_subset.planes[pli].cfg;
-          Plane::new(width, height, xdec, ydec, 0, 0)
-        };
-        [new_plane(0), new_plane(1), new_plane(2)]
-      },
-    })
-  } else {
-    None
+  let mut lrf_work = Frame {
+    planes: {
+      let new_plane = |pli: usize| {
+        let PlaneConfig { xdec, ydec, width, height, .. } =
+          rec_subset.planes[pli].cfg;
+        Plane::new(width, height, xdec, ydec, 0, 0)
+      };
+      [new_plane(0), new_plane(1), new_plane(2)]
+    },
   };
 
   // Precompute directional analysis for CDEF
@@ -2232,9 +2240,8 @@ pub fn rdo_loop_decision<T: Pixel, W: Writer>(
     )
   });
 
-  // CDEF comes first. Each superblock has one CDEF index here: the strengths
-  // follow from the quantizer, or a search over the whole frame picks them
-  // later. So the restoration filters are searched once, on its output.
+  // CDEF comes first, and the restoration filters are searched once, on its
+  // output.
   if let (Some(cdef_dirs), Some(cdef_ref)) = (&cdef_dirs, &mut cdef_work) {
     for sby in 0..sb_h {
       for sbx in 0..sb_w {
@@ -2243,7 +2250,6 @@ pub fn rdo_loop_decision<T: Pixel, W: Writer>(
         }
         let loop_sbo =
           TileSuperBlockOffset(SuperBlockOffset { x: sbx, y: sby });
-        tileblocks_subset.set_cdef(loop_sbo, 0);
         cdef_filter_superblock(
           fi,
           &rec_subset,
@@ -2257,180 +2263,176 @@ pub fn rdo_loop_decision<T: Pixel, W: Writer>(
     }
   }
 
-  // search for improved restoration filter parameters if restoration is enabled
-  if let Some(lrf_ref) = &mut lrf_work {
-    // When CDEF is enabled, we pull from the CDEF output; when it is not, from
-    // the [optionally deblocked] reconstruction.
-    let lrf_input = cdef_work.as_ref().unwrap_or(&rec_subset);
-    for pli in 0..planes {
-      // Nominal size of LRU in pixels before clipping to visible frame
-      let unit_size = ts.restoration.planes[pli].rp_cfg.unit_size;
-      // width, in sb, of an LRU in this plane
-      let lru_sb_w = 1 << ts.restoration.planes[pli].rp_cfg.sb_h_shift;
-      // height, in sb, of an LRU in this plane
-      let lru_sb_h = 1 << ts.restoration.planes[pli].rp_cfg.sb_v_shift;
-      let PlaneConfig { xdec, ydec, .. } = lrf_ref.planes[pli].cfg;
-      for lru_y in 0..lru_h[pli] {
-        // number of LRUs vertically
-        for lru_x in 0..lru_w[pli] {
-          // number of LRUs horizontally
+  // search for improved restoration filter parameters
+  let lrf_ref = &mut lrf_work;
+  // When CDEF is enabled, we pull from the CDEF output; when it is not, from
+  // the [optionally deblocked] reconstruction.
+  let lrf_input = cdef_work.as_ref().unwrap_or(&rec_subset);
+  for pli in 0..planes {
+    // Nominal size of LRU in pixels before clipping to visible frame
+    let unit_size = ts.restoration.planes[pli].rp_cfg.unit_size;
+    // width, in sb, of an LRU in this plane
+    let lru_sb_w = 1 << ts.restoration.planes[pli].rp_cfg.sb_h_shift;
+    // height, in sb, of an LRU in this plane
+    let lru_sb_h = 1 << ts.restoration.planes[pli].rp_cfg.sb_v_shift;
+    let PlaneConfig { xdec, ydec, .. } = lrf_ref.planes[pli].cfg;
+    for lru_y in 0..lru_h[pli] {
+      // number of LRUs vertically
+      for lru_x in 0..lru_w[pli] {
+        // number of LRUs horizontally
 
-          // determine whether this lru should be skipped
-          if lru_skip[lru_y * MAX_LRU_SIZE + lru_x][pli] {
-            continue;
+        // determine whether this lru should be skipped
+        if lru_skip[lru_y * MAX_LRU_SIZE + lru_x][pli] {
+          continue;
+        }
+
+        let loop_sbo = TileSuperBlockOffset(SuperBlockOffset {
+          x: lru_x * lru_sb_w,
+          y: lru_y * lru_sb_h,
+        });
+        if ts.restoration.has_restoration_unit(base_sbo + loop_sbo, pli, false)
+        {
+          let src_plane = &src_subset.planes[pli]; // uncompressed input for reference
+          let lrf_in_plane = &lrf_input.planes[pli];
+          let lrf_po = loop_sbo.plane_offset(src_plane.plane_cfg);
+
+          // Check the no filter option
+          let mut best_lrf = RestorationFilter::None;
+          let mut best_cost = {
+            let err = rdo_loop_plane_error(
+              loop_sbo,
+              lru_sb_w,
+              lru_sb_h,
+              fi,
+              &tileblocks_subset.as_const(),
+              lrf_input,
+              &src_subset,
+              pli,
+            );
+            let rate = cw.fc.count_lrf_switchable(
+              w,
+              &ts.restoration.as_const(),
+              best_lrf,
+              pli,
+            );
+            compute_rd_cost(fi, rate, err)
+          };
+
+          // Look for a self guided filter
+          // We need the cropped-to-visible-frame computation area of this LRU
+          let vis_width = unit_size.min(
+            (crop_w >> xdec)
+              - loop_sbo.plane_offset(&lrf_ref.planes[pli].cfg).x as usize,
+          );
+          let vis_height = unit_size.min(
+            (crop_h >> ydec)
+              - loop_sbo.plane_offset(&lrf_ref.planes[pli].cfg).y as usize,
+          );
+
+          // todo: experiment with borrowing border pixels
+          // rather than edge-extending. Right now this is
+          // hard-clipping to the superblock boundary.
+          let unit = LrUnit {
+            x: lrf_po.x as usize,
+            y: lrf_po.y as usize,
+            w: vis_width,
+            h: vis_height,
+            crop_w: lrf_po.x as usize + vis_width,
+            crop_h: lrf_po.y as usize + vis_height,
+          };
+          let kernels = sgrproj_unit_kernels(fi, &unit);
+          if kernels {
+            sgrproj_unit_search_load(
+              fi,
+              lrf_in_plane,
+              &unit,
+              &mut ts.lr_scratch,
+            );
+          } else {
+            setup_integral_image(
+              &mut ts.integral_buffer,
+              SOLVE_IMAGE_STRIDE,
+              vis_width,
+              vis_height,
+              vis_width,
+              vis_height,
+              &lrf_in_plane.slice(lrf_po),
+              &lrf_in_plane.slice(lrf_po),
+            );
           }
 
-          let loop_sbo = TileSuperBlockOffset(SuperBlockOffset {
-            x: lru_x * lru_sb_w,
-            y: lru_y * lru_sb_h,
-          });
-          if ts.restoration.has_restoration_unit(
-            base_sbo + loop_sbo,
-            pli,
-            false,
-          ) {
-            let src_plane = &src_subset.planes[pli]; // uncompressed input for reference
-            let lrf_in_plane = &lrf_input.planes[pli];
-            let lrf_po = loop_sbo.plane_offset(src_plane.plane_cfg);
-
-            // Check the no filter option
-            let mut best_lrf = RestorationFilter::None;
-            let mut best_cost = {
-              let err = rdo_loop_plane_error(
-                loop_sbo,
-                lru_sb_w,
-                lru_sb_h,
+          for &set in get_sgr_sets(fi.config.speed_settings.sgr_complexity) {
+            let input = src_plane
+              .subregion(Area::StartingAt { x: lrf_po.x, y: lrf_po.y });
+            let mut out = lrf_ref.planes[pli].region_mut(Area::Rect {
+              x: lrf_po.x,
+              y: lrf_po.y,
+              width: vis_width,
+              height: vis_height,
+            });
+            let xqd = if kernels {
+              // One pass: the filter is applied from the outputs the
+              // solve saved.
+              let (xqd0, xqd1) = sgrproj_unit_search(
+                set,
                 fi,
-                &tileblocks_subset.as_const(),
-                lrf_input,
-                &src_subset,
-                pli,
-              );
-              let rate = cw.fc.count_lrf_switchable(
-                w,
-                &ts.restoration.as_const(),
-                best_lrf,
-                pli,
-              );
-              compute_rd_cost(fi, rate, err)
-            };
-
-            // Look for a self guided filter
-            // We need the cropped-to-visible-frame computation area of this LRU
-            let vis_width = unit_size.min(
-              (crop_w >> xdec)
-                - loop_sbo.plane_offset(&lrf_ref.planes[pli].cfg).x as usize,
-            );
-            let vis_height = unit_size.min(
-              (crop_h >> ydec)
-                - loop_sbo.plane_offset(&lrf_ref.planes[pli].cfg).y as usize,
-            );
-
-            // todo: experiment with borrowing border pixels
-            // rather than edge-extending. Right now this is
-            // hard-clipping to the superblock boundary.
-            let unit = LrUnit {
-              x: lrf_po.x as usize,
-              y: lrf_po.y as usize,
-              w: vis_width,
-              h: vis_height,
-              crop_w: lrf_po.x as usize + vis_width,
-              crop_h: lrf_po.y as usize + vis_height,
-            };
-            let kernels = sgrproj_unit_kernels(fi, &unit);
-            if kernels {
-              sgrproj_unit_search_load(
-                fi,
-                lrf_in_plane,
+                &input,
                 &unit,
                 &mut ts.lr_scratch,
+                &mut out,
               );
+              [xqd0, xqd1]
             } else {
-              setup_integral_image(
-                &mut ts.integral_buffer,
-                SOLVE_IMAGE_STRIDE,
-                vis_width,
-                vis_height,
-                vis_width,
-                vis_height,
-                &lrf_in_plane.slice(lrf_po),
-                &lrf_in_plane.slice(lrf_po),
-              );
-            }
-
-            for &set in get_sgr_sets(fi.config.speed_settings.sgr_complexity) {
-              let input = src_plane
-                .subregion(Area::StartingAt { x: lrf_po.x, y: lrf_po.y });
-              let mut out = lrf_ref.planes[pli].region_mut(Area::Rect {
-                x: lrf_po.x,
-                y: lrf_po.y,
-                width: vis_width,
-                height: vis_height,
-              });
-              let xqd = if kernels {
-                // One pass: the filter is applied from the outputs the
-                // solve saved.
-                let (xqd0, xqd1) = sgrproj_unit_search(
-                  set,
-                  fi,
-                  &input,
-                  &unit,
-                  &mut ts.lr_scratch,
-                  &mut out,
-                );
-                [xqd0, xqd1]
-              } else {
-                let (xqd0, xqd1) = sgrproj_solve(
-                  set,
-                  fi,
-                  &ts.integral_buffer,
-                  &input,
-                  &lrf_in_plane.slice(lrf_po),
-                  vis_width,
-                  vis_height,
-                );
-                sgrproj_stripe_filter(
-                  set,
-                  [xqd0, xqd1],
-                  fi,
-                  &ts.integral_buffer,
-                  SOLVE_IMAGE_STRIDE,
-                  &lrf_in_plane.slice(lrf_po),
-                  &mut out,
-                );
-                [xqd0, xqd1]
-              };
-              drop(out);
-              let current_lrf = RestorationFilter::Sgrproj { set, xqd };
-              let err = rdo_loop_plane_error(
-                loop_sbo,
-                lru_sb_w,
-                lru_sb_h,
+              let (xqd0, xqd1) = sgrproj_solve(
+                set,
                 fi,
-                &tileblocks_subset.as_const(),
-                lrf_ref,
-                &src_subset,
-                pli,
+                &ts.integral_buffer,
+                &input,
+                &lrf_in_plane.slice(lrf_po),
+                vis_width,
+                vis_height,
               );
-              let rate = cw.fc.count_lrf_switchable(
-                w,
-                &ts.restoration.as_const(),
-                current_lrf,
-                pli,
+              sgrproj_stripe_filter(
+                set,
+                [xqd0, xqd1],
+                fi,
+                &ts.integral_buffer,
+                SOLVE_IMAGE_STRIDE,
+                &lrf_in_plane.slice(lrf_po),
+                &mut out,
               );
-              let cost = compute_rd_cost(fi, rate, err);
-              if cost < best_cost {
-                best_cost = cost;
-                best_lrf = current_lrf;
-              }
+              [xqd0, xqd1]
+            };
+            drop(out);
+            let current_lrf = RestorationFilter::Sgrproj { set, xqd };
+            let err = rdo_loop_plane_error(
+              loop_sbo,
+              lru_sb_w,
+              lru_sb_h,
+              fi,
+              &tileblocks_subset.as_const(),
+              lrf_ref,
+              &src_subset,
+              pli,
+            );
+            let rate = cw.fc.count_lrf_switchable(
+              w,
+              &ts.restoration.as_const(),
+              current_lrf,
+              pli,
+            );
+            let cost = compute_rd_cost(fi, rate, err);
+            if cost < best_cost {
+              best_cost = cost;
+              best_lrf = current_lrf;
             }
+          }
 
-            if best_lrf != RestorationFilter::None {
-              if let Some(ru) = ts.restoration.planes[pli]
-                .restoration_unit_mut(base_sbo + loop_sbo)
-              {
-                ru.filter = best_lrf;
-              }
+          if best_lrf != RestorationFilter::None {
+            if let Some(ru) = ts.restoration.planes[pli]
+              .restoration_unit_mut(base_sbo + loop_sbo)
+            {
+              ru.filter = best_lrf;
             }
           }
         }
