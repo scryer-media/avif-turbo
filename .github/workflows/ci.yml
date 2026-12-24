@@ -17,6 +17,8 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   RUST_TOOLCHAIN: 1.97.1
+  # The compiler fuzz/rust-toolchain.toml names.
+  FUZZ_TOOLCHAIN: nightly-2026-11-23
 
 # Every check is a command of `cargo xtask ci`, which runs it the same way on
 # any machine.
@@ -200,10 +202,30 @@ jobs:
           tool: cargo-nextest@0.9.143
       - run: cargo run --locked --quiet -p xtask -- ci tools
 
+  # Builds the fuzz targets, with their sanitizer; it runs none.
+  fuzz-build:
+    name: fuzz-build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: ${{ env.FUZZ_TOOLCHAIN }}
+      - name: Install NASM
+        run: sudo apt-get update && sudo apt-get install -y nasm
+      - run: cargo install cargo-fuzz --version 0.13.2 --locked
+      - run: cargo run --locked --quiet -p xtask -- ci fuzz
+
   ci-complete:
     name: ci-complete
     if: always()
-    needs: [hygiene, fmt, clippy, docs, test, test-scalar, tools]
+    needs: [hygiene, fmt, clippy, docs, test, test-scalar, tools, fuzz-build]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
