@@ -18,6 +18,8 @@ env:
   CARGO_TERM_COLOR: always
   RUST_TOOLCHAIN: 1.97.1
 
+# Every check is a command of `cargo xtask ci`, which runs it the same way on
+# any machine.
 jobs:
   hygiene:
     name: hygiene
@@ -120,8 +122,9 @@ jobs:
           Add-Content -Path $env:GITHUB_PATH -Value 'C:\Program Files\NASM'
       - run: cargo doc --locked --no-deps -p dav1fe
 
-  # Builds the encoder and the decoder with their assembly on every platform,
-  # then runs the crate's tests.
+  # The tests of the crate, the encoder, the decoder and the reference decoder,
+  # on every platform with its assembly. The encoder's bytes and the decoder's
+  # samples are compared with the same recorded values everywhere.
   test:
     name: test (${{ matrix.os }})
     strategy:
@@ -129,7 +132,10 @@ jobs:
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel, windows-2025]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 60
+    env:
+      # The reference decoder is C11. Read on Windows only.
+      CC_x86_64_pc_windows_msvc: clang-cl
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -153,13 +159,31 @@ jobs:
       - uses: taiki-e/install-action@b6b84cf49ebfe0176417bdce007c624f0db37f20 # v2.86.2
         with:
           tool: cargo-nextest@0.9.143
-      - run: cargo nextest run --locked -p dav1fe --no-fail-fast --no-tests=pass
-      - run: cargo test --doc --locked -p dav1fe --no-fail-fast
+      - run: cargo run --locked --quiet -p xtask -- ci test
+
+  # The same tests and the same recorded values, without the assembly.
+  test-scalar:
+    name: test (ubuntu-24.04, scalar)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - name: Install NASM
+        run: sudo apt-get update && sudo apt-get install -y nasm
+      - uses: taiki-e/install-action@b6b84cf49ebfe0176417bdce007c624f0db37f20 # v2.86.2
+        with:
+          tool: cargo-nextest@0.9.143
+      - run: cargo run --locked --quiet -p xtask -- ci test-scalar
 
   ci-complete:
     name: ci-complete
     if: always()
-    needs: [hygiene, fmt, clippy, docs, test]
+    needs: [hygiene, fmt, clippy, docs, test, test-scalar]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
