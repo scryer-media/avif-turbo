@@ -7,7 +7,8 @@ use rav1e::prelude::{ChromaSampling, MatrixCoefficients, PixelRange};
 use super::*;
 use crate::{
     EncodeOptions,
-    container::{DIMG, GRID},
+    av1::SequenceHeader,
+    container::{Coded, DIMG, GRID},
     encode_rgba8,
     plane::Samples,
     testing::{Item, Still, TestFile, grid, ispe},
@@ -114,8 +115,8 @@ fn stills_of_every_kind_decode_to_the_samples_dav1d_gives() {
                     matrix: MatrixCoefficients::BT601,
                 };
                 let av1 = still.encode_at(quantizer, |x, y| texture(x, y, depth));
-                let file = TestFile::single(Item::av1(1, &av1, 75, 67)).build();
                 let case = format!("{depth}-bit {layout:?} {range:?} quantizer {quantizer}");
+                let file = written(&av1, 75, 67, &case);
                 let picture = decode_like_dav1d(&file, &case);
                 assert_eq!(usize::from(picture.bit_depth()), depth, "{case}");
             }
@@ -270,12 +271,36 @@ fn streams_dir() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/streams")
 }
 
+/// A still as the crate's own writer puts it in a file, with the colour
+/// description of its sequence header.
+fn written(av1: &[u8], width: u32, height: u32, case: &str) -> Vec<u8> {
+    let header = SequenceHeader::find(av1).expect(case);
+    let color = Coded { data: av1, header };
+    let file = container::write(&container::Still {
+        width,
+        height,
+        color,
+        alpha: None,
+        cicp: Some(header.cicp),
+        icc: None,
+        exif: None,
+        xmp: None,
+    })
+    .expect(case);
+    let read = container::read(&file).expect(case);
+    let channels = if header.monochrome { 1 } else { 3 };
+    let depths = vec![header.bit_depth; channels];
+    assert_eq!(read.color.coded[0].depths, depths, "{case}");
+    assert_eq!(read.cicp, Some(header.cicp), "{case}");
+    file
+}
+
 /// Decodes a stream as an AVIF file against dav1d. Returns the pixels.
 fn decode_stream(name: &str) -> Vec<u8> {
     let av1 = std::fs::read(streams_dir().join(name).with_extension("obu")).expect(name);
     let expected = dav1d_oracle::decode(&av1, &Options::default()).expect(name);
     let (width, height) = (expected.width() as u32, expected.height() as u32);
-    let file = TestFile::single(Item::av1(1, &av1, width, height)).build();
+    let file = written(&av1, width, height, name);
     let picture = decode_like_dav1d(&file, name);
     let planes = picture.color_planes().expect(name);
     assert_eq!(planes.planes().len(), expected.layout().planes(), "{name}");
