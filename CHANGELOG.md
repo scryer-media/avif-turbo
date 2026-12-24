@@ -144,7 +144,7 @@ changes that lower its memory use on still pictures), under `enc/`, and
   blocks further than speed 4 (smaller transforms, and halves of 8x8 and
   16x16 blocks): files are 1% to 5% smaller at the same score.
 - Every speed weights the quantizer with quantization matrices and fits it to
-  the texture of the picture, so that a quality number gives about the same
+  the detail and the film grain in the picture, so that a quality number gives about the same
   SSIMULACRA 2 score as before in a smaller file. Alpha is not weighted.
 - A mask has a finer quantizer than its picture at speeds 3 to 10, which
   bounds the error at the edges of a logo.
