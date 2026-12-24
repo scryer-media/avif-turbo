@@ -194,28 +194,6 @@ path = "benches/bench.rs"
 required-features = ["bench"]
 harness = false
 
-[profile.dev]
-opt-level = 1
-
-[profile.release]
-debug = true
-incremental = true
-lto = "thin"
-
-[profile.release-no-lto]
-inherits = "release"
-lto = "off"
-
-[profile.release-strip]
-inherits = "release"
-strip = "symbols"
-
-[profile.bench]
-incremental = true
-
-[workspace]
-members = [".", "ivf"]
-
 [package.metadata.docs.rs]
 no-default-features = true
 

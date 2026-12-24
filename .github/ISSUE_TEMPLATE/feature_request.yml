@@ -1,0 +1,20 @@
+name: Feature request
+description: Something the AVIF decoder or encoder should do that it does not.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: What you need and why
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: Scope check
+      description: >
+        This crate reads and writes AVIF still pictures. Video, image
+        sequences and layered images are out of scope. Say whether libavif
+        does what you are asking for, and with which option.
+    validations:
+      required: true
