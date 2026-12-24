@@ -188,6 +188,11 @@ pub enum Unsupported {
     },
     /// A crop that does not fall on whole pixels.
     FractionalCrop,
+    /// A colour matrix, by its H.273 `MatrixCoefficients` code, that is
+    /// reserved or needs more than a matrix over each pixel's samples: among
+    /// them BT.2020 constant luminance (10), the ones derived from the
+    /// primaries (12, 13) and ICtCp (14).
+    Matrix(u16),
     /// An AV1 feature the decoder does not implement.
     Av1,
 }
@@ -314,6 +319,7 @@ impl fmt::Display for Unsupported {
             Self::ProtectedItem => f.write_str("protected item"),
             Self::BoxVersion { kind, version } => write!(f, "version {version} of box '{kind}'"),
             Self::FractionalCrop => f.write_str("crop that is not on whole pixels"),
+            Self::Matrix(code) => write!(f, "colour matrix {code}"),
             Self::Av1 => f.write_str("AV1 feature"),
         }
     }

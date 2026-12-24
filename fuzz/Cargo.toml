@@ -10,6 +10,7 @@ cargo-fuzz = true
 
 [dependencies]
 dav1d-oracle = { path = "../tools/dav1d-oracle" }
+dav1fe = { path = ".." }
 libfuzzer-sys = "0.4.13"
 rav1d = { path = "../dec" }
 
@@ -28,6 +29,13 @@ bench = false
 [[bin]]
 name = "decode_av1_like_dav1d"
 path = "fuzz_targets/decode_av1_like_dav1d.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_avif"
+path = "fuzz_targets/decode_avif.rs"
 test = false
 doc = false
 bench = false

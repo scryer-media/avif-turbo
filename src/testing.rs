@@ -20,14 +20,23 @@ impl Still {
     /// Encodes near-losslessly. `sample` gives the Y, Cb and Cr at a luma
     /// position; subsampled chroma takes the sample at each block's corner.
     pub fn encode(self, sample: impl Fn(usize, usize) -> [u16; 3]) -> Vec<u8> {
+        self.encode_at(8, sample)
+    }
+
+    /// Encodes with a quantizer from 1, the finest, to 255.
+    pub fn encode_at(self, quantizer: u8, sample: impl Fn(usize, usize) -> [u16; 3]) -> Vec<u8> {
         if self.depth == 8 {
-            self.encode_as::<u8>(sample)
+            self.encode_as::<u8>(quantizer, sample)
         } else {
-            self.encode_as::<u16>(sample)
+            self.encode_as::<u16>(quantizer, sample)
         }
     }
 
-    fn encode_as<T: Pixel>(self, sample: impl Fn(usize, usize) -> [u16; 3]) -> Vec<u8> {
+    fn encode_as<T: Pixel>(
+        self,
+        quantizer: u8,
+        sample: impl Fn(usize, usize) -> [u16; 3],
+    ) -> Vec<u8> {
         let config = Config::new().with_encoder_config(EncoderConfig {
             width: self.width,
             height: self.height,
@@ -40,8 +49,8 @@ impl Still {
                 matrix_coefficients: self.matrix,
             }),
             still_picture: true,
-            quantizer: 8,
-            min_quantizer: 8,
+            quantizer: quantizer.into(),
+            min_quantizer: quantizer,
             ..EncoderConfig::with_speed_preset(8)
         });
         let mut ctx: Context<T> = config.new_context().expect("the test configuration");

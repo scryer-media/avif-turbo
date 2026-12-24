@@ -4,13 +4,15 @@
 
 mod convert;
 #[cfg(test)]
+mod reference_tests;
+#[cfg(test)]
 mod tests;
 mod view;
 
 use rav1d::{Decoder, Picture as Planar, Rav1dError, Settings};
 
 use self::{
-    convert::{AlphaScale, Conversion, Planes, demultiply, premultiply},
+    convert::{AlphaScale, Conversion, Matrix, Planes, demultiply, premultiply},
     view::View,
 };
 use crate::{
@@ -35,6 +37,7 @@ pub struct Picture {
     alpha: Option<Layer>,
     alpha_premultiplied: bool,
     cicp: Cicp,
+    matrix: Matrix,
     view: View,
     icc: Option<Vec<u8>>,
     exif: Option<Vec<u8>>,
@@ -101,8 +104,7 @@ impl Picture {
     /// the same bytes.
     ///
     /// Deeper samples are scaled to 8 bits. Subsampled chroma is taken from
-    /// the nearest sample. A matrix that is unspecified or that this crate
-    /// has no weights for is read as BT.601.
+    /// the nearest sample. An unspecified matrix is read as BT.601.
     ///
     /// # Errors
     ///
@@ -179,10 +181,14 @@ pub fn decode(bytes: &[u8], max_pixels: u64) -> Result<Picture, DecodeError> {
         .transpose()?;
     // The container's colour description takes precedence.
     let cicp = file.cicp.unwrap_or(color_header.cicp);
-    if cicp.matrix == convert::MATRIX_IDENTITY
-        && !color_header.monochrome
-        && color_header.subsampling != (false, false)
-    {
+    let matrix = if color_header.monochrome {
+        // Without chroma there is only the luma scale, whatever the matrix.
+        Matrix::BT601
+    } else {
+        Matrix::from_code(cicp.matrix)?
+    };
+    let subsampled = !color_header.monochrome && color_header.subsampling != (false, false);
+    if matrix == Matrix::Identity && subsampled {
         return Err(Malformed::IdentityMatrix.into());
     }
     let view = View::new(
@@ -201,6 +207,7 @@ pub fn decode(bytes: &[u8], max_pixels: u64) -> Result<Picture, DecodeError> {
             .transpose()?,
         alpha_premultiplied: file.premultiplied,
         cicp,
+        matrix,
         view,
     })
 }
@@ -391,10 +398,10 @@ impl<'a> Source<'a> {
         Ok(Self {
             color,
             planes: color.planes()?,
-            conversion: Conversion::new(
+            conversion: Conversion::of(
                 color.header.bit_depth,
                 picture.cicp.full_range,
-                picture.cicp.matrix,
+                picture.matrix,
             ),
             alpha,
             adjust,

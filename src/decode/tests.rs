@@ -142,6 +142,78 @@ fn the_identity_matrix_holds_green_blue_and_red() {
     assert!(error[..3].iter().all(|e| *e < 2.0), "{error:?}");
 }
 
+/// An 8-bit file of green, blue and red, each sample within a step or two.
+#[test]
+fn an_8_bit_identity_file_holds_each_sample() {
+    let still = Still {
+        width: 40,
+        height: 24,
+        depth: 8,
+        layout: ChromaSampling::Cs444,
+        range: PixelRange::Full,
+        matrix: MatrixCoefficients::Identity,
+    };
+    let av1 = still.encode_at(1, |x, y| {
+        let [red, green, blue] = colour_at(x, y, 40, 24);
+        [green, blue, red].map(u16::from)
+    });
+    let decoded = decode_straight(&TestFile::single(Item::av1(1, &av1, 40, 24)).build());
+    let source = gradient(40, 24, |_, _| 255);
+    assert!(
+        source
+            .iter()
+            .zip(&decoded)
+            .all(|(a, b)| a.abs_diff(*b) <= 2)
+    );
+}
+
+#[test]
+fn ycgco_files_decode_at_every_depth_and_range() {
+    let source = gradient(64, 64, |_, _| 255);
+    for (depth, range) in [
+        (8, PixelRange::Full),
+        (8, PixelRange::Limited),
+        (10, PixelRange::Limited),
+        (12, PixelRange::Full),
+    ] {
+        let still = Still {
+            width: 64,
+            height: 64,
+            depth,
+            layout: ChromaSampling::Cs444,
+            range,
+            matrix: MatrixCoefficients::YCgCo,
+        };
+        let step = f64::from(1u32 << (depth - 8));
+        let (black, span) = match range {
+            PixelRange::Full => (0.0, f64::from((1u32 << depth) - 1)),
+            PixelRange::Limited => (16.0 * step, 219.0 * step),
+        };
+        let av1 = still.encode(|x, y| {
+            let [r, g, b] = colour_at(x, y, 64, 64).map(|v| f64::from(v) / 255.0 * span);
+            let luma = g / 2.0 + (r + b) / 4.0;
+            let green = g / 2.0 - (r + b) / 4.0;
+            let orange = (r - b) / 2.0;
+            let middle = 128.0 * step;
+            [luma + black, green + middle, orange + middle].map(|v| v.round() as u16)
+        });
+        let file = TestFile::single(Item::av1(1, &av1, 64, 64)).build();
+        let error = mean_error(&source, &decode_straight(&file));
+        assert!(error[..3].iter().all(|e| *e < 2.0), "{depth}: {error:?}");
+    }
+}
+
+#[test]
+fn a_matrix_that_cannot_be_undone_is_refused() {
+    for code in [10, 12, 13, 14] {
+        let file = TestFile::single(flat(1, 90).with(nclx(code, true), false)).build();
+        assert_eq!(
+            decode(&file, u64::MAX).err(),
+            Some(Unsupported::Matrix(code.into()).into())
+        );
+    }
+}
+
 fn grey(depth: usize, range: PixelRange) -> Still {
     Still {
         width: 64,
@@ -163,8 +235,9 @@ fn a_monochrome_picture_is_grey() {
         let level = |x: usize| (x * 4) as u8;
         let av1 = grey(depth, range)
             .encode(|x, _| to_ycbcr([level(x); 3], depth, BT601, range == PixelRange::Full));
-        // An identity matrix means nothing without chroma.
-        for matrix in [6, 0] {
+        // The matrix means nothing without chroma, even one that is refused
+        // with it.
+        for matrix in [6, 0, 14] {
             let full = range == PixelRange::Full;
             let item = Item::av1(1, &av1, 64, 32).with(nclx(matrix, full), false);
             let file = TestFile::single(item).build();

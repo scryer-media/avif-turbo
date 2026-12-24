@@ -10,6 +10,8 @@
 // - `SpeedTweaks` is folded into one function that sets the encoder's fields
 //   directly and returns the smallest tile side beside them.
 // - The two quality flags are named for the quality they stand for.
+// - `area_tiles` is the area limit on the tile count, apart from the thread
+//   count it was combined with.
 
 //! Maps speed and quality to encoder settings.
 
@@ -86,4 +88,12 @@ pub(super) fn speed_settings(speed: u8, quantizer: u8) -> (SpeedSettings, usize)
         _ => 128,
     } * if quality_below_80 { 2 } else { 1 };
     (s, min_tile)
+}
+
+/// The most tiles the speed and quality allow: the image area over the
+/// smallest tile area [`speed_settings`] permits.
+pub(super) fn area_tiles(width: u32, height: u32, speed: u8, quality: u8) -> usize {
+    let quantizer = quality_to_quantizer(f32::from(quality));
+    let (_, min_tile) = speed_settings(speed.min(10), quantizer);
+    (width as usize * height as usize) / (min_tile * min_tile)
 }

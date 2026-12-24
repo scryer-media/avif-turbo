@@ -26,7 +26,7 @@ use rav1e::prelude::{ChromaSampling, Frame};
 
 use self::{
     still::{fill_alpha, fill_color, finish_av1, prepare_av1},
-    tuning::{quality_to_quantizer, speed_settings},
+    tuning::area_tiles,
 };
 use crate::{container, error::EncodeError};
 
@@ -155,14 +155,6 @@ fn rav1e_tiles(width: u32, height: u32, requested: usize) -> usize {
         }
     }
     tiling.rows * tiling.cols
-}
-
-/// The most tiles the speed and quality allow: the image area over the
-/// smallest tile area [`speed_settings`] permits.
-fn area_tiles(width: u32, height: u32, speed: u8, quality: u8) -> usize {
-    let quantizer = quality_to_quantizer(f32::from(quality));
-    let (_, min_tile) = speed_settings(speed.min(10), quantizer);
-    (width as usize * height as usize) / (min_tile * min_tile)
 }
 
 fn encode_source(
