@@ -54,6 +54,73 @@ fn by_rows(rgba: &[u8], width: u32, height: u32, options: &EncodeOptions<'_>) ->
     file.expect("encodes")
 }
 
+/// Encodes `rgba` from its rows, which are asked for more than once, and gives
+/// how often.
+fn rereading(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    options: &EncodeOptions<'_>,
+) -> (Vec<u8>, usize) {
+    let row = width as usize * 4;
+    let (mut next, mut passes) = (height, 0);
+    let file = encode_rgba8_reread(width, height, options, |rows, out| {
+        if next == height {
+            next = 0;
+            passes += 1;
+        }
+        assert_eq!(rows.start, next);
+        assert!(!rows.is_empty() && rows.len() <= 64);
+        next = rows.end;
+        out.copy_from_slice(&rgba[rows.start as usize * row..rows.end as usize * row]);
+        Ok::<_, EncodeError>(())
+    });
+    assert_eq!(next, height);
+    (file.expect("encodes"), passes)
+}
+
+/// Tiles coded one row of them at a time are those of the picture that is all
+/// there, whichever thread codes them.
+#[test]
+fn rows_of_tiles_give_the_file_of_the_whole_picture() {
+    let (width, height) = (701, 1003);
+    let pools = [1, 3].map(|threads| {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads);
+        pool.build().expect("a pool")
+    });
+    for alpha in [
+        Alpha::Opaque,
+        Alpha::From(0),
+        Alpha::From(129),
+        Alpha::Veil(500),
+        Alpha::Last,
+    ] {
+        let rgba = card(width, height, alpha);
+        for speed in 3..=10 {
+            // All shapes with tallied seams and without, the rest for one.
+            if !matches!(alpha, Alpha::Opaque) && ![4, 10].contains(&speed) {
+                continue;
+            }
+            let case = format!("{alpha:?}, speed {speed}");
+            let options = EncodeOptions::new(speed, 70);
+            let whole = pools[1].install(|| by_rows(&rgba, width, height, &options));
+            for pool in &pools {
+                let threads = pool.current_num_threads();
+                let (file, passes) = pool.install(|| rereading(&rgba, width, height, &options));
+                assert!(file == whole, "{case}, {threads} threads");
+                let expected = match alpha {
+                    _ if speed == 3 => 1,
+                    Alpha::Opaque => 2,
+                    _ => 3,
+                };
+                assert_eq!(passes, expected, "{case}");
+                let slice = pool.install(|| encode_rgba8(&rgba, width, height, &options));
+                assert!(slice.expect(&case) == whole, "{case}, {threads} threads");
+            }
+        }
+    }
+}
+
 #[test]
 fn rows_give_the_file_of_the_whole_picture() {
     let sizes = [
@@ -91,6 +158,8 @@ fn rows_give_the_file_of_the_whole_picture() {
                 assert!(rows == borrowed, "{case}");
                 let owned = encode_rgba8(rgba.clone(), width, height, &options).expect(&case);
                 assert!(owned == borrowed, "{case}, owned");
+                let (file, _) = rereading(&rgba, width, height, &options);
+                assert!(file == borrowed, "{case}, read again");
             }
         }
     }
@@ -145,9 +214,15 @@ fn planes_are_those_of_the_whole_picture() {
 
 #[test]
 fn rows_of_planes_give_the_file_of_the_planes() {
-    let (width, height) = (75, 131);
+    planes_by_rows(75, 131, &[8, 10, 12]);
+    // The planes of the caller are coded by rows of tiles here, those that come
+    // once are not.
+    planes_by_rows(701, 603, &[8, 10]);
+}
+
+fn planes_by_rows(width: u32, height: u32, depths: &[u8]) {
     let cicp = Cicp::new(1, 13, 6, true);
-    for depth in [8, 10, 12] {
+    for &depth in depths {
         for layout in [Layout::I400, Layout::I420, Layout::I422, Layout::I444] {
             for with_alpha in [false, true] {
                 let case = format!("{depth}-bit {layout:?}, alpha {with_alpha}");
@@ -238,6 +313,22 @@ fn a_source_that_fails_is_not_asked_again() {
         }
     });
     assert_eq!((stopped, calls), (Err(Failure::Source), 2));
+
+    // Whichever time the rows are asked for.
+    let rgba = card(400, 601, Alpha::From(300));
+    let bands = 601_usize.div_ceil(64);
+    for stop in [1, bands, bands + 3, 2 * bands + 1, 2 * bands + 9] {
+        let mut calls = 0;
+        let stopped = encode_rgba8_reread(400, 601, &options, |rows, out| {
+            calls += 1;
+            if calls == stop {
+                return Err(Failure::Source);
+            }
+            out.copy_from_slice(&rgba[rows.start as usize * 1600..rows.end as usize * 1600]);
+            Ok(())
+        });
+        assert_eq!((stopped, calls), (Err(Failure::Source), stop));
+    }
 
     let format = PlanarFormat::new(20, 200, Layout::I400, 10, Cicp::new(1, 13, 6, true));
     let mut calls = 0;

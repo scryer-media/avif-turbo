@@ -85,6 +85,11 @@ pub(super) fn color_row(rgba: &[u8], luma: &mut [u8], cb: &mut [u8], cr: &mut [u
     convert(Kernel::best(), rgba.as_chunks().0, luma, cb, cr);
 }
 
+/// Writes only the luma of a row of RGBA8 pixels.
+pub(super) fn luma_row(rgba: &[u8], luma: &mut [u8]) {
+    convert(Kernel::best(), rgba.as_chunks().0, luma, &mut [], &mut []);
+}
+
 fn convert(kernel: Kernel, pixels: &[[u8; 4]], luma: &mut [u8], cb: &mut [u8], cr: &mut [u8]) {
     let len = pixels.len();
     let luma = &mut luma[..len];

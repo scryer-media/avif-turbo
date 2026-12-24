@@ -2335,6 +2335,131 @@ impl<T: Pixel> BufferPool<T> {
   }
 }
 
+/// Codes one tile, and returns its bytes and its edges. `tb` are its blocks
+/// when those of the frame are kept. `keeps_input` is whether the source is
+/// there for the seams between the tiles.
+fn code_tile<T: Pixel>(
+  fi: &FrameInvariants<T>, pool: &BufferPool<T>, ts: TileStateMut<'_, T>,
+  tb: Option<TileBlocksMut<'_>>, keeps_input: bool,
+) -> (Vec<u8>, Option<TileEdges<T>>) {
+  let mut cdf = CDFContext::new(fi.base_q_idx);
+  let mut buffers = pool.take();
+  let mut own_rec = buffers.rec.take();
+  let mut own_blocks =
+    mem::replace(&mut buffers.blocks, FrameBlocks::new(0, 0));
+  let w = WriterEncoder::with_buffer(mem::take(&mut buffers.stream));
+  let one_tile = fi.sequence.tiling.tile_count() == 1;
+  let restore_rec = fi.keeps_reconstruction() && !one_tile;
+  let (mut w, edges) = if let Some(mut tb) = tb {
+    let mut ts = ts;
+    encode_tile(
+      fi,
+      &mut ts,
+      &mut buffers,
+      &mut cdf,
+      &mut tb,
+      w,
+      None,
+      restore_rec,
+      keeps_input,
+    )
+  } else {
+    // As long as the reconstruction it gets.
+    let mut ts = ts;
+    let planes = ts.input.planes.each_ref().map(|p| &p.cfg);
+    let rect = ts.superblock_rect();
+    let rec = TileFrame::reusing(own_rec.take(), planes, rect);
+    ts.rec = own_rec.insert(rec).as_tile_mut();
+    own_blocks.reset(ts.mi_width, ts.mi_height);
+    encode_tile(
+      fi,
+      &mut ts,
+      &mut buffers,
+      &mut cdf,
+      &mut own_blocks.as_tile_blocks_mut(),
+      w,
+      None,
+      restore_rec,
+      keeps_input,
+    )
+  };
+  let tile = w.done();
+  buffers.rec = own_rec;
+  buffers.blocks = own_blocks;
+  buffers.stream = w.into_buffer();
+  pool.give_back(buffers);
+  (tile, edges)
+}
+
+/// A frame whose tiles are coded one by one, each from a picture that holds
+/// its samples. Nothing of the frame is there but what the tiles left.
+pub(crate) struct TileCoder<T: Pixel> {
+  fi: FrameInvariants<T>,
+  segmentation: SegmentationState,
+  pool: BufferPool<T>,
+  /// The bytes and edges of the tiles, in raster order.
+  coded: Mutex<Vec<Option<(Vec<u8>, Option<TileEdges<T>>)>>>,
+}
+
+impl<T: Pixel> TileCoder<T> {
+  /// Whether a tile is coded from its own samples and written at once, so
+  /// that this can code the frame.
+  pub fn applies(fi: &FrameInvariants<T>) -> bool {
+    !fi.keeps_reconstruction() && !fi.sequence.enable_restoration
+  }
+
+  /// `fi` has its quantizers.
+  pub fn new(fi: FrameInvariants<T>) -> Self {
+    assert!(Self::applies(&fi));
+    let mut segmentation = SegmentationState::default();
+    if fi.enable_segmentation {
+      let mut fs = Self::state(&fi, segmentation, Picture::empty());
+      segmentation_optimize(&fi, &mut fs);
+      segmentation = fs.segmentation;
+    }
+    let tiles = fi.sequence.tiling.tile_count();
+    let coded = Mutex::new((0..tiles).map(|_| None).collect());
+    Self { fi, segmentation, pool: BufferPool::new(), coded }
+  }
+
+  fn state(
+    fi: &FrameInvariants<T>, segmentation: SegmentationState,
+    input: Picture<T>,
+  ) -> FrameState<T> {
+    FrameState { segmentation, ..FrameState::with_picture(fi, input) }
+  }
+
+  pub fn invariants(&self) -> &FrameInvariants<T> {
+    &self.fi
+  }
+
+  pub fn tiling(&self) -> &TilingInfo {
+    &self.fi.sequence.tiling
+  }
+
+  /// Codes the tile at `index` in raster order.
+  pub fn code(&self, index: usize, input: Picture<T>) {
+    let mut fs = Self::state(&self.fi, self.segmentation, input);
+    let ts = self.tiling().tile_state_mut(&mut fs, index);
+    let tile = code_tile(&self.fi, &self.pool, ts, None, false);
+    self.coded.lock().unwrap()[index] = Some(tile);
+  }
+
+  /// The temporal unit, once every tile is coded.
+  pub fn finish(self) -> Vec<u8> {
+    let Self { fi, segmentation, pool, coded } = self;
+    drop(pool);
+    let (tiles, edges): (Vec<_>, Vec<_>) =
+      coded.into_inner().unwrap().into_iter().map(Option::unwrap).unzip();
+    let planes =
+      if fi.sequence.chroma_sampling == ChromaSampling::Cs400 { 1 } else { 3 };
+    let mut fs = Self::state(&fi, segmentation, Picture::empty());
+    fs.deblock.levels = quantizer_deblock_levels(&fi)
+      .unwrap_or_else(|| tally_tiles(&fi, edges, None).levels(planes));
+    write_frame(&fi, &mut fs, tiles, &[])
+  }
+}
+
 /// Codes the tiles of the frame, and returns the bytes of each.
 fn encode_tiles<T: Pixel>(
   fi: &mut FrameInvariants<T>, fs: &mut FrameState<T>,
@@ -2381,6 +2506,7 @@ fn encode_tiles<T: Pixel>(
           WriterRecorder::new(),
           Some(&mut queue),
           false,
+          true,
         );
         pool.give_back(buffers);
         queue
@@ -2388,59 +2514,17 @@ fn encode_tiles<T: Pixel>(
       .collect();
     Vec::new()
   } else {
-    let code = |ts: TileStateMut<'_, T>, tb: Option<TileBlocksMut<'_>>| {
-      let mut cdf = CDFContext::new(fi.base_q_idx);
-      let mut buffers = pool.take();
-      let mut own_rec = buffers.rec.take();
-      let mut own_blocks =
-        mem::replace(&mut buffers.blocks, FrameBlocks::new(0, 0));
-      let w = WriterEncoder::with_buffer(mem::take(&mut buffers.stream));
-      let restore_rec = keep_rec && !one_tile;
-      let (mut w, edges) = if let Some(mut tb) = tb {
-        let mut ts = ts;
-        encode_tile(
-          fi,
-          &mut ts,
-          &mut buffers,
-          &mut cdf,
-          &mut tb,
-          w,
-          None,
-          restore_rec,
-        )
-      } else {
-        let mut ts = ts;
-        let planes = ts.input.planes.each_ref().map(|p| &p.cfg);
-        let rect = ts.superblock_rect();
-        let rec = TileFrame::reusing(own_rec.take(), planes, rect);
-        ts.rec = own_rec.insert(rec).as_tile_mut();
-        own_blocks.reset(ts.mi_width, ts.mi_height);
-        encode_tile(
-          fi,
-          &mut ts,
-          &mut buffers,
-          &mut cdf,
-          &mut own_blocks.as_tile_blocks_mut(),
-          w,
-          None,
-          restore_rec,
-        )
-      };
-      let tile = w.done();
-      buffers.rec = own_rec;
-      buffers.blocks = own_blocks;
-      buffers.stream = w.into_buffer();
-      pool.give_back(buffers);
-      (tile, edges)
-    };
     let (tiles, edges) = if keep_rec {
       ti.tile_iter_mut(fs, &mut blocks)
         .collect::<Vec<_>>()
         .into_par_iter()
-        .map(|ctx| code(ctx.ts, Some(ctx.tb)))
+        .map(|ctx| code_tile(fi, &pool, ctx.ts, Some(ctx.tb), true))
         .unzip()
     } else {
-      ti.tile_states_mut(fs).into_par_iter().map(|ts| code(ts, None)).unzip()
+      ti.tile_states_mut(fs)
+        .into_par_iter()
+        .map(|ts| code_tile(fi, &pool, ts, None, true))
+        .unzip()
     };
     tile_edges = edges;
     tiles
@@ -2463,16 +2547,7 @@ fn encode_tiles<T: Pixel>(
       let blocks = blocks.as_tile_blocks();
       tally_edges(fi, &fs.rec.as_tile(), &input, &blocks)
     } else {
-      // The edges inside the tiles are counted. Add those between them.
-      let (counted, borders): (Vec<_>, Vec<_>) =
-        tile_edges.into_iter().flatten().unzip();
-      let mut counted = counted.into_iter();
-      let mut tallies = counted.next().unwrap();
-      counted.for_each(|tile| tallies.add(&tile));
-      if !one_tile {
-        tally_seams(fi, &borders, &input, &mut tallies);
-      }
-      tallies
+      tally_tiles(fi, tile_edges, Some(&input))
     };
     tallies.levels(planes)
   });
@@ -2568,12 +2643,24 @@ fn encode_tiles<T: Pixel>(
       .collect();
   }
 
-  let max_len = tiles.iter().map(Vec::len).max().unwrap();
-  let max_tile_size_bytes = ILog::ilog(max_len).div_ceil(8) as u32;
-  debug_assert!(max_tile_size_bytes > 0 && max_tile_size_bytes <= 4);
-  fs.max_tile_size_bytes = max_tile_size_bytes;
-
   tiles
+}
+
+/// The tallies of a frame from those of its tiles, whose edges are counted
+/// inside them. `input` is the source, unless the borders have it.
+fn tally_tiles<T: Pixel>(
+  fi: &FrameInvariants<T>, edges: Vec<Option<TileEdges<T>>>,
+  input: Option<&Tile<'_, T>>,
+) -> DeblockTallies {
+  let (counted, borders): (Vec<_>, Vec<_>) =
+    edges.into_iter().flatten().unzip();
+  let mut counted = counted.into_iter();
+  let mut tallies = counted.next().unwrap();
+  counted.for_each(|tile| tallies.add(&tile));
+  if borders.len() > 1 {
+    tally_seams(fi, &borders, input, &mut tallies);
+  }
+  tallies
 }
 
 /// The length of the tile group that `write_tile_group` makes of `tiles`.
@@ -2708,12 +2795,14 @@ type TileEdges<T> = (DeblockTallies, TileBorders<T>);
 /// With `deferred` the loop filters are left to the caller, together with the
 /// queue of superblocks to write. Otherwise the tile's reconstruction ends up
 /// deblocked with the levels that suit the tile, or as it was before the
-/// filter when `restore_rec` is set or nothing reads the filtered one.
+/// filter when `restore_rec` is set or nothing reads the filtered one. Without
+/// `keeps_input` the edges come with the source beside them.
 fn encode_tile<'a, T: Pixel, W: Writer + StorageBackend>(
   fi: &FrameInvariants<T>, ts: &'a mut TileStateMut<'_, T>,
   buffers: &mut TileBuffers<T>, fc: &'a mut CDFContext,
   blocks: &'a mut TileBlocksMut<'a>, mut w: W,
   deferred: Option<&mut VecDeque<SBSQueueEntry>>, restore_rec: bool,
+  keeps_input: bool,
 ) -> (W, Option<TileEdges<T>>) {
   // Tiles that wait for a thread hold no working buffers.
   ts.coded_block_info =
@@ -2849,8 +2938,9 @@ fn encode_tile<'a, T: Pixel, W: Writer + StorageBackend>(
         tally_edges(fi, &rec, &ts.input_tile, &cw.bc.blocks.as_const());
       let shared = fi.sequence.tiling.tile_count() > 1;
       let blocks = cw.bc.blocks.as_const();
-      let borders =
-        TileBorders::new(&rec, &blocks, if shared { planes } else { 0 });
+      let source = (!keeps_input).then_some(&ts.input_tile);
+      let shared_planes = if shared { planes } else { 0 };
+      let borders = TileBorders::new(&rec, source, &blocks, shared_planes);
       (tallies.levels(planes), Some((tallies, borders)))
     }
   };
@@ -2916,13 +3006,24 @@ fn encode_tile<'a, T: Pixel, W: Writer + StorageBackend>(
 pub fn encode_frame<T: Pixel>(
   fi: &mut FrameInvariants<T>, fs: &mut FrameState<T>, t35_metadata: &[T35],
 ) -> Vec<u8> {
-  let mut packet = TEMPORAL_DELIMITER.to_vec();
-
   if fi.enable_segmentation {
     fs.segmentation = SegmentationState::default();
     segmentation_optimize(fi, fs);
   }
   let tiles = encode_tiles(fi, fs);
+  write_frame(fi, fs, tiles, t35_metadata)
+}
+
+/// The temporal unit of a frame whose tiles are coded.
+fn write_frame<T: Pixel>(
+  fi: &FrameInvariants<T>, fs: &mut FrameState<T>, tiles: Vec<Vec<u8>>,
+  t35_metadata: &[T35],
+) -> Vec<u8> {
+  let mut packet = TEMPORAL_DELIMITER.to_vec();
+  let max_len = tiles.iter().map(Vec::len).max().unwrap();
+  let max_tile_size_bytes = ILog::ilog(max_len).div_ceil(8) as u32;
+  debug_assert!(max_tile_size_bytes > 0 && max_tile_size_bytes <= 4);
+  fs.max_tile_size_bytes = max_tile_size_bytes;
   let tile_group_len = tile_group_len(&tiles, fs.max_tile_size_bytes);
 
   write_key_frame_obus(&mut packet, fi).unwrap();

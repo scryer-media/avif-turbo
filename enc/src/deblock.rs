@@ -1485,6 +1485,7 @@ pub fn deblock_filter_frame<T: Pixel>(
 
 /// The distortion each filter level gives, for vertical and horizontal edges
 /// of each plane. Tallies of separate edges add up.
+#[cfg_attr(test, derive(Clone))]
 pub(crate) struct DeblockTallies([[Tally; 2]; MAX_PLANES]);
 
 impl DeblockTallies {

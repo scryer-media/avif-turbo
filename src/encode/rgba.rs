@@ -6,10 +6,10 @@ use std::ops::Range;
 use rav1e::prelude::{Context, Frame, Plane};
 
 use super::{
-    BAND_ROWS, EncodeOptions,
-    clean::{Cleaner, Pixels},
+    EncodeOptions, bands,
+    clean::{Background, Cleaner, Pixels},
     convert::color_row,
-    still::{Format, encoder, finish_av1, prepare_av1, ycbcr},
+    still::{Format, encoder, finish_av1, prepare_av1},
 };
 use crate::error::EncodeError;
 
@@ -17,7 +17,8 @@ use crate::error::EncodeError;
 pub(super) trait Source {
     type Error: From<EncodeError>;
     /// The pixels of some rows, one after the other. They are asked for from
-    /// the top down, each once.
+    /// the top down, each once, and by [`Streamed`](super::streamed::Streamed)
+    /// then from the top again.
     fn rows(&mut self, rows: Range<usize>) -> Result<&[u8], Self::Error>;
 }
 
@@ -103,9 +104,10 @@ pub(super) fn gather<S: Source>(
         color: color_encoder.new_frame(),
         translucent: None,
     };
-    for first in (0..height).step_by(BAND_ROWS) {
-        let rows = first..height.min(first + BAND_ROWS);
-        planes.push(first, source.rows(rows)?, || encoder(Format::RGBA8.alpha()))?;
+    for rows in bands(0..height) {
+        planes.push(rows.start, source.rows(rows)?, || {
+            encoder(Format::RGBA8.alpha())
+        })?;
     }
     let (color, translucent) = planes.finish();
     Ok(Gathered {
@@ -178,9 +180,7 @@ impl Planes {
             }
             if let Some(translucent) = &mut self.translucent {
                 let alpha = alpha_row(&mut translucent.alpha, first + at, self.width);
-                for (alpha, px) in alpha.iter_mut().zip(source.as_chunks::<4>().0) {
-                    *alpha = px[3];
-                }
+                split_alpha(source, alpha);
             }
         }
         Ok(())
@@ -189,8 +189,13 @@ impl Planes {
     /// Turns a row of red, green and blue into YCbCr.
     fn convert(&mut self, row: usize) {
         let [y, u, v] = color_rows(&mut self.color, row, self.width);
-        for ((y, u), v) in y.iter_mut().zip(u).zip(v) {
-            [*y, *u, *v] = ycbcr(*y, *u, *v);
+        let mut pixels = [[0; 4]; 64];
+        for ((y, u), v) in y.chunks_mut(64).zip(u.chunks_mut(64)).zip(v.chunks_mut(64)) {
+            let pixels = &mut pixels[..y.len()];
+            for (x, px) in pixels.iter_mut().enumerate() {
+                *px = [y[x], u[x], v[x], 0];
+            }
+            color_row(pixels.as_flattened(), y, u, v);
         }
     }
 
@@ -203,14 +208,18 @@ impl Planes {
         let raw = translucent.raw;
         let count = self.height - raw;
         let alpha = &translucent.alpha.planes[0];
-        match Cleaner::new(&pixels(&self.color, alpha, raw), self.width, count) {
-            Some(mut cleaner) => {
+        let mut background = Background::default();
+        for y in 0..count {
+            background.add_row(&pixels(&self.color, alpha, raw), y, self.width, count);
+        }
+        match background.color() {
+            Some(background) => {
+                let first = pixels(&self.color, alpha, raw);
+                let mut cleaner = Cleaner::new(&first, background, self.width, count);
                 for at in 0..count {
                     let cleaned = cleaner.row(&pixels(&self.color, alpha, raw), at);
                     let [y, u, v] = color_rows(&mut self.color, raw + at, self.width);
-                    for (x, &[r, g, b]) in cleaned.iter().enumerate() {
-                        [y[x], u[x], v[x]] = ycbcr(r, g, b);
-                    }
+                    color_row(cleaned.as_flattened(), y, u, v);
                 }
             }
             None => (raw..self.height).for_each(|row| self.convert(row)),
@@ -223,7 +232,11 @@ impl Planes {
 /// planes.
 fn pixels<'a>(color: &'a Frame<u8>, alpha: &'a Plane<u8>, from: usize) -> Pixels<'a> {
     let [r, g, b] = &color.planes;
-    Pixels([r, g, b, alpha].map(|p| (&p.data[from * p.cfg.stride..], p.cfg.stride)))
+    Pixels {
+        channels: [r, g, b, alpha].map(|p| (&p.data[from * p.cfg.stride..], p.cfg.stride)),
+        step: 1,
+        first: 0,
+    }
 }
 
 pub(super) fn is_opaque(rgba: &[u8]) -> bool {
@@ -240,14 +253,20 @@ fn split_row(rgba: &[u8], r: &mut [u8], g: &mut [u8], b: &mut [u8]) {
     }
 }
 
-fn alpha_row(frame: &mut Frame<u8>, row: usize, width: usize) -> &mut [u8] {
+pub(super) fn split_alpha(rgba: &[u8], out: &mut [u8]) {
+    for (alpha, px) in out.iter_mut().zip(rgba.as_chunks::<4>().0) {
+        *alpha = px[3];
+    }
+}
+
+pub(super) fn alpha_row(frame: &mut Frame<u8>, row: usize, width: usize) -> &mut [u8] {
     let plane = &mut frame.planes[0];
     // The encoder's planes have no margin above or to the left.
     let start = row * plane.cfg.stride;
     &mut plane.data[start..start + width]
 }
 
-fn color_rows(frame: &mut Frame<u8>, row: usize, width: usize) -> [&mut [u8]; 3] {
+pub(super) fn color_rows(frame: &mut Frame<u8>, row: usize, width: usize) -> [&mut [u8]; 3] {
     frame.planes.each_mut().map(|plane| {
         let start = row * plane.cfg.stride;
         &mut plane.data[start..start + width]

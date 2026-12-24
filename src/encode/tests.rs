@@ -1,7 +1,7 @@
 use rav1e::prelude::*;
 
 use super::{
-    clean::{Cleaner, Pixels, reference::reference_clean},
+    clean::{Background, Cleaner, Pixels, reference::reference_clean},
     tuning::{quality_to_quantizer, speed_settings},
     *,
 };
@@ -1024,13 +1024,21 @@ fn streamed_clean_up_matches_the_whole_image_passes() {
             let mut planes: [Vec<u8>; 4] =
                 std::array::from_fn(|c| rgba.iter().skip(c).step_by(4).copied().collect());
             fn pixels(planes: &[Vec<u8>; 4], width: usize) -> Pixels<'_> {
-                Pixels(planes.each_ref().map(|plane| (&plane[..], width)))
+                Pixels {
+                    channels: planes.each_ref().map(|plane| (&plane[..], width)),
+                    step: 1,
+                    first: 0,
+                }
             }
+            let mut background = Background::default();
+            (0..h).for_each(|y| background.add_row(&pixels(&planes, w), y, w, h));
             // Each row is overwritten as soon as the clean-up gave it.
-            let got = Cleaner::new(&pixels(&planes, w), w, h).map(|mut cleaner| {
+            let got = background.color().map(|background| {
+                let mut cleaner = Cleaner::new(&pixels(&planes, w), background, w, h);
                 let mut got = Vec::new();
                 for y in 0..h {
-                    got.extend_from_slice(cleaner.row(&pixels(&planes, w), y));
+                    let row = cleaner.row(&pixels(&planes, w), y);
+                    got.extend(row.iter().map(|&[r, g, b, _]| [r, g, b]));
                     for plane in &mut planes[..3] {
                         plane[y * w..][..w].fill(0x55);
                     }

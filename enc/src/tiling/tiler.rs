@@ -205,7 +205,13 @@ impl TilingInfo {
     // SAFETY: The caller keeps `fs` valid. Multiple tiles mutably access this
     // struct. The dimensions must be configured correctly to ensure the tiles
     // do not overlap.
-    let fs = unsafe { &mut *fs };
+    self.tile_state_mut(unsafe { &mut *fs }, tile)
+  }
+
+  /// The view of one tile, by its place in raster order.
+  pub fn tile_state_mut<'a, T: Pixel>(
+    &self, fs: &'a mut FrameState<T>, tile: usize,
+  ) -> TileStateMut<'a, T> {
     let sbo = PlaneSuperBlockOffset(SuperBlockOffset {
       x: tile % self.cols * self.tile_width_sb,
       y: tile / self.cols * self.tile_height_sb,

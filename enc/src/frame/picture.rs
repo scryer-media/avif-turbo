@@ -191,6 +191,8 @@ fn release_spare<T: Pixel>(samples: &mut Vec<T>) {
 pub struct Picture<T: Pixel> {
   pub planes: [PicturePlane; MAX_PLANES],
   samples: Samples<T>,
+  /// The row of luma the samples start with.
+  first_row: usize,
 }
 
 /// The layout of one plane.
@@ -206,8 +208,34 @@ enum Samples<T: Pixel> {
 }
 
 impl<T: Pixel> Picture<T> {
+  /// Rows of a picture of `height` rows from `first_row` on, which starts a
+  /// superblock. No others can be read.
+  pub fn from_row(
+    frame: Arc<Frame<T>>, first_row: usize, height: usize,
+  ) -> Self {
+    let mut picture = Self { first_row, ..frame.into() };
+    // The layout is that of the whole picture, by which blocks at its end are
+    // told. A region is checked against the samples there are.
+    let height = height.align_power_of_two(3);
+    for PicturePlane { cfg } in &mut picture.planes {
+      if cfg.height != 0 {
+        cfg.height = height >> cfg.ydec;
+        cfg.alloc_height =
+          cfg.height.align_power_of_two(SB_SIZE_LOG2 - cfg.ydec) + 1;
+        cfg.ypad = cfg.alloc_height - cfg.height;
+      }
+    }
+    picture
+  }
+
+  /// A picture without samples.
+  pub fn empty() -> Self {
+    Arc::new(Frame::new(0, 0, ChromaSampling::Cs444)).into()
+  }
+
   /// The samples of a rectangle.
   pub fn tile(&self, luma_rect: TileRect) -> Tile<'_, T> {
+    let luma_rect = TileRect { y: luma_rect.y - self.first_row, ..luma_rect };
     let region = |pli: usize| {
       let cfg = &self.planes[pli].cfg;
       let rect = luma_rect.decimated(cfg.xdec, cfg.ydec).into();
@@ -231,7 +259,7 @@ impl<T: Pixel> From<Arc<Frame<T>>> for Picture<T> {
   fn from(frame: Arc<Frame<T>>) -> Self {
     let planes =
       frame.planes.each_ref().map(|p| PicturePlane { cfg: p.cfg.clone() });
-    Self { planes, samples: Samples::Planes(frame) }
+    Self { planes, samples: Samples::Planes(frame), first_row: 0 }
   }
 }
 
@@ -239,7 +267,7 @@ impl<T: Pixel> From<InterleavedFrame<T>> for Picture<T> {
   fn from(frame: InterleavedFrame<T>) -> Self {
     let planes =
       std::array::from_fn(|_| PicturePlane { cfg: frame.cfg.clone() });
-    Self { planes, samples: Samples::Interleaved(frame) }
+    Self { planes, samples: Samples::Interleaved(frame), first_row: 0 }
   }
 }
 

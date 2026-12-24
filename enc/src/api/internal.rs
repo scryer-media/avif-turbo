@@ -17,6 +17,20 @@ use crate::rate::QuantizerParameters;
 use crate::util::Pixel;
 use std::sync::Arc;
 
+/// Sets the quantizers of a frame whose activity scales are known.
+pub(crate) fn choose_quantizers<T: Pixel>(fi: &mut FrameInvariants<T>) {
+  let log_isqrt_mean_scale = fi.coded_frame_data.compute_distortion_scale();
+  let config = &fi.config;
+  let qps = QuantizerParameters::new(
+    config.quantizer as u8,
+    config.bit_depth,
+    config.chroma_sampling,
+    log_isqrt_mean_scale,
+    config.shared_dc_quantizer,
+  );
+  fi.set_quantizers(&qps);
+}
+
 /// The picture waiting to be encoded, with the parameters sent along with it.
 struct PendingFrame<T: Pixel> {
   picture: Picture<T>,
@@ -29,7 +43,7 @@ pub(crate) struct ContextInner<T: Pixel> {
   /// Whether the input has ended.
   pub(crate) flushed: bool,
   pub(crate) config: Arc<EncoderConfig>,
-  seq: Arc<Sequence>,
+  pub(crate) seq: Arc<Sequence>,
   pending: Option<PendingFrame<T>>,
 }
 
@@ -117,16 +131,7 @@ impl<T: Pixel> ContextInner<T> {
         &mut coded_data.activity_scales,
       );
     }
-    let log_isqrt_mean_scale = coded_data.compute_distortion_scale();
-
-    let qps = QuantizerParameters::new(
-      self.config.quantizer as u8,
-      self.config.bit_depth,
-      self.config.chroma_sampling,
-      log_isqrt_mean_scale,
-      self.config.shared_dc_quantizer,
-    );
-    fi.set_quantizers(&qps);
+    choose_quantizers(&mut fi);
 
     let data = encode_frame(&mut fi, &mut fs, &t35_metadata);
 

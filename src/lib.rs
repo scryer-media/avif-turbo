@@ -26,7 +26,8 @@
 //!
 //! [`encode_rgba8_rows`] and [`encode_planes_rows`] ask for a picture a few
 //! rows at a time, so that a caller which makes the rows as it goes never holds
-//! all of them.
+//! all of them. When the rows can be made more than once,
+//! [`encode_rgba8_reread`] does not hold all of the picture either.
 //!
 //! Only stills are read and written: one AV1 intra frame for the colour, one
 //! for the alpha, and grids of them. An image sequence is read for its
@@ -56,7 +57,8 @@ pub use decode::{
 };
 pub use encode::{
     EncodeOptions, InputPlane, InputPlaneRows, InputRows, MAX_DIMENSION, MAX_PIXELS, PlanarFormat,
-    PlanarImage, encode_planes, encode_planes_rows, encode_rgba8, encode_rgba8_rows,
+    PlanarImage, encode_planes, encode_planes_rows, encode_rgba8, encode_rgba8_reread,
+    encode_rgba8_rows,
 };
 pub use error::{Av1Error, DecodeError, EncodeError, FourCc, Limit, Malformed, Stop, Unsupported};
 pub use plane::{Channel, Layout, Samples, SamplesMut};
