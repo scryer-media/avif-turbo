@@ -18,7 +18,7 @@ include = ["/src", "LICENSE", "PATENTS", "README.md", "CHANGELOG.md", "CONTRIBUT
 # workspace members until their code is folded into this crate; the fuzz and
 # tool crates inside them keep workspaces and toolchains of their own.
 [workspace]
-members = ["enc", "dec", "xtask"]
+members = ["enc", "dec", "tools/dav1d-oracle", "xtask"]
 exclude = ["enc/fuzz", "dec/tools"]
 resolver = "3"
 
