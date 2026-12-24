@@ -71,26 +71,6 @@ pub use block_unit::*;
 
 mod frame_header;
 
-#[derive(Debug, Default)]
-pub struct FieldMap {
-  map: Vec<(&'static str, usize, usize)>,
-}
-
-impl FieldMap {
-  /// Print the field the address belong to
-  fn lookup(&self, addr: usize) {
-    for (name, start, end) in &self.map {
-      if addr >= *start && addr < *end {
-        println!(" CDF {name}");
-        println!();
-        return;
-      }
-    }
-
-    println!("  CDF address not found: {addr}");
-  }
-}
-
 #[inline]
 pub const fn av1_get_coded_tx_size(tx_size: TxSize) -> TxSize {
   match tx_size {

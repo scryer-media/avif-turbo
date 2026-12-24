@@ -29,9 +29,6 @@ use arrayvec::ArrayVec;
 use av_scenechange::SceneChangeDetector;
 use std::cmp;
 use std::collections::{BTreeMap, BTreeSet};
-use std::env;
-use std::fs;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 /// The set of options that controls frame re-ordering and reference picture
@@ -334,7 +331,6 @@ impl<T: Pixel> ContextInner<T> {
     }
   }
 
-  #[profiling::function]
   pub fn send_frame(
     &mut self, mut frame: Option<Arc<Frame<T>>>,
     params: Option<FrameParameters>,
@@ -495,18 +491,6 @@ impl<T: Pixel> ContextInner<T> {
   }
 
   #[allow(unused)]
-  pub fn build_dump_properties() -> PathBuf {
-    let mut data_location = PathBuf::new();
-    if env::var_os("RAV1E_DATA_PATH").is_some() {
-      data_location.push(env::var_os("RAV1E_DATA_PATH").unwrap());
-    } else {
-      data_location.push(env::current_dir().unwrap());
-      data_location.push(".lookahead_data");
-    }
-    fs::create_dir_all(&data_location).unwrap();
-    data_location
-  }
-
   fn build_frame_properties(
     &mut self, output_frameno: u64,
   ) -> Result<Option<FrameInvariants<T>>, EncoderStatus> {
@@ -666,7 +650,6 @@ impl<T: Pixel> ContextInner<T> {
   /// `rec_buffer` and `lookahead_rec_buffer` on the `FrameInvariants`. This
   /// function must be called after every new `FrameInvariants` is initially
   /// computed.
-  #[profiling::function]
   fn compute_lookahead_motion_vectors(&mut self, output_frameno: u64) {
     let frame_data = self.frame_data.get(&output_frameno).unwrap();
 
@@ -698,32 +681,6 @@ impl<T: Pixel> ContextInner<T> {
     let fi = &mut frame_data.fi;
     let coded_data = fi.coded_frame_data.as_mut().unwrap();
 
-    #[cfg(feature = "dump_lookahead_data")]
-    {
-      let data_location = Self::build_dump_properties();
-      let plane = &fs.input_qres;
-      let mut file_name = format!("{:010}-qres", fi.input_frameno);
-      let buf: Vec<_> = plane.iter().map(|p| p.as_()).collect();
-      image::GrayImage::from_vec(
-        plane.cfg.width as u32,
-        plane.cfg.height as u32,
-        buf,
-      )
-      .unwrap()
-      .save(data_location.join(file_name).with_extension("png"))
-      .unwrap();
-      let plane = &fs.input_hres;
-      file_name = format!("{:010}-hres", fi.input_frameno);
-      let buf: Vec<_> = plane.iter().map(|p| p.as_()).collect();
-      image::GrayImage::from_vec(
-        plane.cfg.width as u32,
-        plane.cfg.height as u32,
-        buf,
-      )
-      .unwrap()
-      .save(data_location.join(file_name).with_extension("png"))
-      .unwrap();
-    }
 
     // Do not modify the next output frame's FrameInvariants.
     if self.output_frameno == output_frameno {
@@ -771,42 +728,6 @@ impl<T: Pixel> ContextInner<T> {
 
     let coded_data = fi.coded_frame_data.as_mut().unwrap();
 
-    #[cfg(feature = "dump_lookahead_data")]
-    {
-      use crate::partition::RefType::*;
-      let data_location = Self::build_dump_properties();
-      let file_name = format!("{:010}-mvs", fi.input_frameno);
-      let second_ref_frame = if !self.inter_cfg.multiref {
-        LAST_FRAME // make second_ref_frame match first
-      } else if fi.idx_in_group_output == 0 {
-        LAST2_FRAME
-      } else {
-        ALTREF_FRAME
-      };
-
-      // Use the default index, it corresponds to the last P-frame or to the
-      // backwards lower reference (so the closest previous frame).
-      let index = if second_ref_frame.to_index() != 0 { 0 } else { 1 };
-
-      let me_stats = &fs.frame_me_stats.read().expect("poisoned lock")[index];
-      use byteorder::{NativeEndian, WriteBytesExt};
-      // dynamic allocation: debugging only
-      let mut buf = vec![];
-      buf.write_u64::<NativeEndian>(me_stats.rows as u64).unwrap();
-      buf.write_u64::<NativeEndian>(me_stats.cols as u64).unwrap();
-      for y in 0..me_stats.rows {
-        for x in 0..me_stats.cols {
-          let mv = me_stats[y][x].mv;
-          buf.write_i16::<NativeEndian>(mv.row).unwrap();
-          buf.write_i16::<NativeEndian>(mv.col).unwrap();
-        }
-      }
-      ::std::fs::write(
-        data_location.join(file_name).with_extension("bin"),
-        buf,
-      )
-      .unwrap();
-    }
 
     // Set lookahead_rec_buffer on this FrameInvariants for future
     // FrameInvariants to pick it up.
@@ -876,7 +797,6 @@ impl<T: Pixel> ContextInner<T> {
       });
   }
 
-  #[profiling::function]
   pub fn compute_keyframe_placement(
     lookahead_frames: &[&Arc<Frame<T>>], keyframes_forced: &BTreeSet<u64>,
     keyframe_detector: &mut SceneChangeDetector<T>,
@@ -895,7 +815,6 @@ impl<T: Pixel> ContextInner<T> {
     *next_lookahead_frame += 1;
   }
 
-  #[profiling::function]
   pub fn compute_frame_invariants(&mut self) {
     while self.set_frame_properties(self.next_lookahead_output_frameno).is_ok()
     {
@@ -908,7 +827,6 @@ impl<T: Pixel> ContextInner<T> {
     }
   }
 
-  #[profiling::function]
   fn update_block_importances(
     fi: &FrameInvariants<T>, me_stats: &crate::me::FrameMEStats,
     frame: &Frame<T>, reference_frame: &Frame<T>, bit_depth: usize,
@@ -1071,7 +989,6 @@ impl<T: Pixel> ContextInner<T> {
   }
 
   /// Computes the block importances for the current output frame.
-  #[profiling::function]
   fn compute_block_importances(&mut self) {
     // SEF don't need block importances.
     if self.frame_data[&self.output_frameno]
@@ -1228,33 +1145,6 @@ impl<T: Pixel> ContextInner<T> {
           intra_cost as f64,
         );
       }
-      #[cfg(feature = "dump_lookahead_data")]
-      {
-        use byteorder::{NativeEndian, WriteBytesExt};
-
-        let coded_data = fi.coded_frame_data.as_ref().unwrap();
-
-        let mut buf = vec![];
-        let data_location = Self::build_dump_properties();
-        let file_name = format!("{:010}-imps", fi.input_frameno);
-        buf.write_u64::<NativeEndian>(coded_data.h_in_imp_b as u64).unwrap();
-        buf.write_u64::<NativeEndian>(coded_data.w_in_imp_b as u64).unwrap();
-        buf.write_u64::<NativeEndian>(fi.get_frame_subtype() as u64).unwrap();
-        for y in 0..coded_data.h_in_imp_b {
-          for x in 0..coded_data.w_in_imp_b {
-            buf
-              .write_f32::<NativeEndian>(f64::from(
-                coded_data.distortion_scales[y * coded_data.w_in_imp_b + x],
-              ) as f32)
-              .unwrap();
-          }
-        }
-        ::std::fs::write(
-          data_location.join(file_name).with_extension("bin"),
-          buf,
-        )
-        .unwrap();
-      }
     }
   }
 
@@ -1295,7 +1185,6 @@ impl<T: Pixel> ContextInner<T> {
     }
   }
 
-  #[profiling::function]
   pub fn encode_show_existing_packet(
     &mut self, cur_output_frameno: u64,
   ) -> Result<Packet<T>, EncoderStatus> {
@@ -1331,7 +1220,6 @@ impl<T: Pixel> ContextInner<T> {
     self.finalize_packet(rec, source, input_frameno, frame_type, qp, enc_stats)
   }
 
-  #[profiling::function]
   pub fn encode_normal_packet(
     &mut self, cur_output_frameno: u64,
   ) -> Result<Packet<T>, EncoderStatus> {
@@ -1353,28 +1241,6 @@ impl<T: Pixel> ContextInner<T> {
       } else {
         coded_data.activity_mask = ActivityMask::default();
         log_isqrt_mean_scale = coded_data.compute_temporal_scores();
-      }
-      #[cfg(feature = "dump_lookahead_data")]
-      {
-        use crate::encoder::Scales::*;
-        let input_frameno = frame_data.fi.input_frameno;
-        if self.config.tune == Tune::Psychovisual {
-          coded_data.dump_scales(
-            Self::build_dump_properties(),
-            ActivityScales,
-            input_frameno,
-          );
-          coded_data.dump_scales(
-            Self::build_dump_properties(),
-            SpatiotemporalScales,
-            input_frameno,
-          );
-        }
-        coded_data.dump_scales(
-          Self::build_dump_properties(),
-          DistortionScales,
-          input_frameno,
-        );
       }
     }
 
@@ -1412,12 +1278,6 @@ impl<T: Pixel> ContextInner<T> {
 
     let data =
       encode_frame(&mut frame_data.fi, &mut frame_data.fs, &self.inter_cfg);
-    #[cfg(feature = "dump_lookahead_data")]
-    {
-      let input_frameno = frame_data.fi.input_frameno;
-      let data_location = Self::build_dump_properties();
-      frame_data.fs.segmentation.dump_threshold(data_location, input_frameno);
-    }
     let enc_stats = frame_data.fs.enc_stats.clone();
     self.maybe_prev_log_base_q = Some(qps.log_base_q);
     // TODO: Add support for dropping frames.
@@ -1495,7 +1355,6 @@ impl<T: Pixel> ContextInner<T> {
     }
   }
 
-  #[profiling::function]
   pub fn receive_packet(&mut self) -> Result<Packet<T>, EncoderStatus> {
     if self.done_processing() {
       return Err(EncoderStatus::LimitReached);
@@ -1561,7 +1420,6 @@ impl<T: Pixel> ContextInner<T> {
     })
   }
 
-  #[profiling::function]
   fn garbage_collect(&mut self, cur_input_frameno: u64) {
     if cur_input_frameno == 0 {
       return;

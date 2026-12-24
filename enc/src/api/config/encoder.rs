@@ -13,7 +13,6 @@ use crate::api::color::*;
 use crate::api::config::GrainTableSegment;
 use crate::api::{Rational, SpeedSettings};
 use crate::encoder::Tune;
-use crate::serialize::{Deserialize, Serialize};
 
 use std::fmt;
 
@@ -23,7 +22,7 @@ pub(crate) const MAX_RDO_LOOKAHEAD_FRAMES: usize = usize::MAX - 1;
 pub(crate) const MAX_MAX_KEY_FRAME_INTERVAL: u64 = i32::MAX as u64 / 3;
 
 /// Encoder settings which impact the produced bitstream.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 pub struct EncoderConfig {
   // output size
   /// Width of the frames in pixels.
@@ -84,10 +83,8 @@ pub struct EncoderConfig {
   /// The base quantizer to use.
   pub quantizer: usize,
   /// Search frame-level CDEF strengths and damping on the deblocked picture.
-  #[cfg_attr(feature = "serialize", serde(default))]
   pub cdef_search: bool,
   /// Search and signal separate vertical and horizontal interpolation filters.
-  #[cfg_attr(feature = "serialize", serde(default))]
   pub switchable_filters: bool,
   /// The minimum allowed base quantizer to use in bitrate mode.
   pub min_quantizer: u8,

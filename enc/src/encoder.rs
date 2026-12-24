@@ -42,12 +42,10 @@ use crate::rate::{
 };
 use crate::rdo::*;
 use crate::segmentation::*;
-use crate::serialize::{Deserialize, Serialize};
 use crate::stats::EncoderStats;
 use crate::tiling::*;
 use crate::transform::*;
 use crate::util::*;
-use crate::wasm_bindgen::*;
 
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,9 +99,8 @@ impl<T: Pixel> ReferenceFramesSet<T> {
   }
 }
 
-#[wasm_bindgen]
 #[derive(
-  ArgEnum, Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default,
+  ArgEnum, Copy, Clone, Debug, PartialEq, Eq, Default,
 )]
 #[repr(C)]
 pub enum Tune {
@@ -576,7 +573,6 @@ pub struct SegmentationState {
 }
 
 impl SegmentationState {
-  #[profiling::function]
   pub fn update_threshold(&mut self, base_q_idx: u8, bd: usize) {
     let base_ac_q = ac_q(base_q_idx, 0, bd).get() as u64;
     let real_ac_q = ArrayVec::<_, MAX_SEGMENTS>::from_iter(
@@ -593,22 +589,6 @@ impl SegmentationState {
     }
   }
 
-  #[cfg(feature = "dump_lookahead_data")]
-  pub fn dump_threshold(
-    &self, data_location: std::path::PathBuf, input_frameno: u64,
-  ) {
-    use byteorder::{NativeEndian, WriteBytesExt};
-    let file_name = format!("{:010}-thresholds", input_frameno);
-    let max_segment = self.max_segment;
-    // dynamic allocation: debugging only
-    let mut buf = vec![];
-    buf.write_u64::<NativeEndian>(max_segment as u64).unwrap();
-    for &v in &self.threshold[..max_segment as usize] {
-      buf.write_u32::<NativeEndian>(v.0).unwrap();
-    }
-    ::std::fs::write(data_location.join(file_name).with_extension("bin"), buf)
-      .unwrap();
-  }
 }
 
 // Frame Invariants are invariant inside a frame
@@ -754,7 +734,6 @@ impl<T: Pixel> CodedFrameData<T> {
 
   // Assumes that we have already computed activity scales and distortion scales
   // Returns -0.5 log2(mean(scale))
-  #[profiling::function]
   pub fn compute_spatiotemporal_scores(&mut self) -> i64 {
     let mut scores = self
       .distortion_scales
@@ -780,7 +759,6 @@ impl<T: Pixel> CodedFrameData<T> {
 
   // Assumes that we have already computed distortion_scales
   // Returns -0.5 log2(mean(scale))
-  #[profiling::function]
   pub fn compute_temporal_scores(&mut self) -> i64 {
     let inv_mean = DistortionScale::inv_mean(&self.distortion_scales);
     for scale in self.distortion_scales.iter_mut() {
@@ -790,43 +768,8 @@ impl<T: Pixel> CodedFrameData<T> {
     inv_mean.blog64() >> 1
   }
 
-  #[cfg(feature = "dump_lookahead_data")]
-  pub fn dump_scales(
-    &self, data_location: std::path::PathBuf, scales: Scales,
-    input_frameno: u64,
-  ) {
-    use byteorder::{NativeEndian, WriteBytesExt};
-    let file_name = format!(
-      "{:010}-{}",
-      input_frameno,
-      match scales {
-        Scales::ActivityScales => "activity_scales",
-        Scales::DistortionScales => "distortion_scales",
-        Scales::SpatiotemporalScales => "spatiotemporal_scales",
-      }
-    );
-    // dynamic allocation: debugging only
-    let mut buf = vec![];
-    buf.write_u64::<NativeEndian>(self.w_in_imp_b as u64).unwrap();
-    buf.write_u64::<NativeEndian>(self.h_in_imp_b as u64).unwrap();
-    for &v in match scales {
-      Scales::ActivityScales => &self.activity_scales[..],
-      Scales::DistortionScales => &self.distortion_scales[..],
-      Scales::SpatiotemporalScales => &self.spatiotemporal_scores[..],
-    } {
-      buf.write_u32::<NativeEndian>(v.0).unwrap();
-    }
-    ::std::fs::write(data_location.join(file_name).with_extension("bin"), buf)
-      .unwrap();
-  }
 }
 
-#[cfg(feature = "dump_lookahead_data")]
-pub enum Scales {
-  ActivityScales,
-  DistortionScales,
-  SpatiotemporalScales,
-}
 
 pub(crate) const fn pos_to_lvl(pos: u64, pyramid_depth: u64) -> u64 {
   // Derive level within pyramid for a frame with a given coding order position
@@ -1666,7 +1609,6 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
 /// # Panics
 ///
 /// - If the block size is invalid for subsampling
-#[profiling::function]
 pub fn motion_compensate<T: Pixel>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
   cw: &mut ContextWriter, luma_mode: PredictionMode, ref_frames: [RefType; 2],
@@ -1809,7 +1751,6 @@ pub fn save_block_motion<T: Pixel>(
   }
 }
 
-#[profiling::function]
 pub fn encode_block_pre_cdef<T: Pixel, W: Writer>(
   seq: &Sequence, ts: &TileStateMut<'_, T>, cw: &mut ContextWriter, w: &mut W,
   bsize: BlockSize, tile_bo: TileBlockOffset, skip: bool,
@@ -1850,7 +1791,6 @@ pub fn encode_block_pre_cdef<T: Pixel, W: Writer>(
 ///
 /// - If chroma and luma do not match for inter modes
 /// - If an invalid motion vector is found
-#[profiling::function]
 pub fn encode_block_post_cdef<T: Pixel, W: Writer>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
   cw: &mut ContextWriter, w: &mut W, luma_mode: PredictionMode,
@@ -2495,7 +2435,6 @@ pub fn write_tx_tree<T: Pixel, W: Writer>(
   (partition_has_coeff, tx_dist)
 }
 
-#[profiling::function]
 pub fn encode_block_with_modes<T: Pixel, W: Writer>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
   cw: &mut ContextWriter, w_pre_cdef: &mut W, w_post_cdef: &mut W,
@@ -2572,7 +2511,6 @@ pub fn encode_block_with_modes<T: Pixel, W: Writer>(
   );
 }
 
-#[profiling::function]
 fn encode_partition_bottomup<T: Pixel, W: Writer>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
   cw: &mut ContextWriter, w_pre_cdef: &mut W, w_post_cdef: &mut W,
@@ -3250,7 +3188,6 @@ fn unanimous_interp_filter(mask: u16) -> Option<FilterMode> {
   }
 }
 
-#[profiling::function]
 fn encode_tile_group<T: Pixel>(
   fi: &mut FrameInvariants<T>, fs: &mut FrameState<T>, inter_cfg: &InterConfig,
 ) -> (Vec<u8>, Option<FilterMode>) {
@@ -3588,7 +3525,6 @@ pub struct SBSQueueEntry {
   pub w_post_cdef: WriterBase<WriterRecorder>,
 }
 
-#[profiling::function]
 fn check_lf_queue<T: Pixel, W: Writer + StorageBackend>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
   cw: &mut ContextWriter, w: &mut W, sbs_q: &mut VecDeque<SBSQueueEntry>,
@@ -3683,7 +3619,6 @@ fn replay_tile<'a, T: Pixel, W: Writer + StorageBackend>(
   }
 }
 
-#[profiling::function]
 fn encode_tile<'a, T: Pixel, W: Writer + StorageBackend>(
   fi: &FrameInvariants<T>, ts: &'a mut TileStateMut<'_, T>,
   fc: &'a mut CDFContext, blocks: &'a mut TileBlocksMut<'a>,
@@ -3923,7 +3858,6 @@ fn write_tile_group_header(tile_start_and_end_present_flag: bool) -> Vec<u8> {
 /// # Panics
 ///
 /// - If the frame packets cannot be written
-#[profiling::function]
 pub fn encode_show_existing_frame<T: Pixel>(
   fi: &FrameInvariants<T>, fs: &mut FrameState<T>, inter_cfg: &InterConfig,
 ) -> Vec<u8> {
@@ -3998,7 +3932,6 @@ fn get_initial_segmentation<T: Pixel>(
 /// # Panics
 ///
 /// - If the frame packets cannot be written
-#[profiling::function]
 pub fn encode_frame<T: Pixel>(
   fi: &mut FrameInvariants<T>, fs: &mut FrameState<T>, inter_cfg: &InterConfig,
 ) -> Vec<u8> {

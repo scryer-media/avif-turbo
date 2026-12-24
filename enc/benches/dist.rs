@@ -120,26 +120,6 @@ fn run_dist_bench<T: Pixel>(
   })
 }
 
-fn bench_get_sad(b: &mut Bencher, &(bs, bit_depth): &(BlockSize, usize)) {
-  if bit_depth <= 8 {
-    run_dist_bench::<u8>(b, &(bs, bit_depth), dist::get_sad::<u8>)
-  } else {
-    run_dist_bench::<u16>(b, &(bs, bit_depth), dist::get_sad::<u16>)
-  }
-}
-
-pub fn get_sad(c: &mut Criterion) {
-  let mut b = c.benchmark_group("get_sad");
-
-  for i in DIST_BENCH_SET.iter() {
-    b.bench_with_input(
-      BenchmarkId::new(i.0.to_string(), i.1),
-      i,
-      bench_get_sad,
-    );
-  }
-}
-
 fn bench_get_satd(b: &mut Bencher, &(bs, bit_depth): &(BlockSize, usize)) {
   if bit_depth <= 8 {
     run_dist_bench::<u8>(b, &(bs, bit_depth), dist::get_satd::<u8>)

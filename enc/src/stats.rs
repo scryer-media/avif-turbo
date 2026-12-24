@@ -9,32 +9,24 @@
 
 use crate::partition::BlockSize;
 use crate::predict::PREDICTION_MODES;
-use crate::serialize::{Deserialize, Serialize};
 use crate::transform::TX_TYPES;
 
-#[cfg(feature = "serialize")]
-use serde_big_array::BigArray;
 
 use std::ops::{Add, AddAssign};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EncoderStats {
   /// Switchable filter selections on axes with fractional motion in any plane.
-  #[serde(default)]
   pub interp_filter_counts: [usize; 3],
   /// Switchable inter blocks with integer or fractional luma motion, respectively.
-  #[serde(default)]
   pub interp_motion_counts: [usize; 2],
   /// Coded inter frames using regular, smooth, sharp, or switchable filters.
   /// Packet statistics cover the displayed frame. A show-existing packet
   /// contributes no new frame header choice.
-  #[serde(default)]
   pub interp_frame_counts: [usize; 4],
   #[cfg(test)]
-  #[serde(skip)]
   pub(crate) interp_filter_masks: [u16; 2],
   #[cfg(test)]
-  #[serde(skip)]
   pub(crate) inferred_global_modes: u8,
   /// Stores count of pixels belonging to each block size in this frame
   pub block_size_counts: [usize; BlockSize::BLOCK_SIZES_ALL],
@@ -43,16 +35,12 @@ pub struct EncoderStats {
   /// Stores count of pixels belonging to each transform type in this frame
   pub tx_type_counts: [usize; TX_TYPES],
   /// Stores count of pixels belonging to each luma prediction mode in this frame
-  #[serde(with = "BigArray")]
   pub luma_pred_mode_counts: [usize; PREDICTION_MODES],
   /// Stores count of pixels belonging to each chroma prediction mode in this frame
-  #[serde(with = "BigArray")]
   pub chroma_pred_mode_counts: [usize; PREDICTION_MODES],
   #[cfg(test)]
-  #[serde(skip)]
   pub(crate) cdef_indices_used: u8,
   #[cfg(test)]
-  #[serde(skip)]
   pub(crate) perceptual_distortion: u64,
 }
 

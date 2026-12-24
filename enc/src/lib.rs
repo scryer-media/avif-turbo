@@ -49,34 +49,6 @@ use crate::encoder::*;
 pub use crate::frame::Frame;
 pub use crate::util::{CastFromPrimitive, Pixel, PixelType};
 
-pub(crate) mod built_info {
-  // The file has been placed there by the build script.
-  include!(concat!(env!("OUT_DIR"), "/built.rs"));
-}
-
-mod serialize {
-  cfg_if::cfg_if! {
-    if #[cfg(feature="serialize")] {
-      pub use serde::*;
-    } else {
-      pub use noop_proc_macro::{Deserialize, Serialize};
-    }
-  }
-}
-
-mod wasm_bindgen {
-  cfg_if::cfg_if! {
-    if #[cfg(feature="wasm")] {
-      pub use wasm_bindgen::prelude::*;
-    } else {
-      pub use noop_proc_macro::wasm_bindgen;
-    }
-  }
-}
-
-#[cfg(any(cargo_c, feature = "capi"))]
-pub mod capi;
-
 #[macro_use]
 mod transform;
 #[macro_use]
@@ -154,7 +126,7 @@ pub mod config {
 
 /// Version information
 ///
-/// The information is recovered from `Cargo.toml` and `git describe`, when available.
+/// The information is recovered from `Cargo.toml`.
 ///
 /// ```
 /// use rav1e::version;
@@ -215,66 +187,7 @@ pub mod version {
   pub fn short() -> String {
     env!("CARGO_PKG_VERSION").to_string()
   }
-
-  /// Version information as presented in `[package] version` followed by the
-  /// short commit hash if present.
-  ///
-  /// e.g. `0.1.0 - g743d464`
-  ///
-  pub fn long() -> String {
-    let s = short();
-    let hash = hash();
-
-    if hash.is_empty() {
-      s
-    } else {
-      format!("{s} - {hash}")
-    }
-  }
-
-  cfg_if::cfg_if! {
-    if #[cfg(feature="git_version")] {
-      fn git_version() -> &'static str {
-        crate::built_info::GIT_VERSION.unwrap_or_default()
-      }
-
-      fn git_hash() -> &'static str {
-        crate::built_info::GIT_COMMIT_HASH.unwrap_or_default()
-      }
-    } else {
-      fn git_version() -> &'static str {
-        "UNKNOWN"
-      }
-
-      fn git_hash() -> &'static str {
-        "UNKNOWN"
-      }
-    }
-  }
-  /// Commit hash (short)
-  ///
-  /// Short hash of the git commit used by this build
-  ///
-  /// e.g. `g743d464`
-  ///
-  pub fn hash() -> String {
-    git_hash().to_string()
-  }
-
-  /// Version information with the information
-  /// provided by `git describe --tags`.
-  ///
-  /// e.g. `0.1.0 (v0.1.0-1-g743d464)`
-  ///
-  pub fn full() -> String {
-    format!("{} ({})", short(), git_version(),)
-  }
 }
-#[cfg(all(
-  any(test, fuzzing),
-  any(feature = "decode_test", feature = "decode_test_dav1d")
-))]
-mod test_encode_decode;
 
 #[cfg(feature = "bench")]
 pub mod bench {
@@ -295,9 +208,6 @@ pub mod bench {
   }
   pub mod encoder {
     pub use crate::encoder::*;
-  }
-  pub mod mc {
-    pub use crate::mc::*;
   }
   pub mod partition {
     pub use crate::partition::*;
@@ -324,6 +234,3 @@ pub mod bench {
     pub use crate::cpu_features::*;
   }
 }
-
-#[cfg(fuzzing)]
-pub mod fuzzing;
