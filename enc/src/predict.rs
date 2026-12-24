@@ -343,13 +343,12 @@ pub fn luma_ac<'ac, T: Pixel>(
 /// The errors of predicting a chroma block from luma, for any scale, found
 /// without predicting it: what a sample differs from the DC prediction by is
 /// matched against its share of luma, and the sums give both signs of a scale.
-pub(crate) struct CflFit {
+pub(crate) struct CflFit<'a> {
   /// Magnitudes of the luma part, with 3 bits of fraction, by row. Zero where
   /// the error does not count.
-  luma: Aligned<[MaybeUninit<i16>; 32 * 32]>,
+  luma: &'a [i16],
   /// The source less the DC prediction, negated where luma was negative.
-  diff: Aligned<[MaybeUninit<i16>; 32 * 32]>,
-  area: usize,
+  diff: &'a [i16],
   /// The largest magnitude of the luma part.
   peak: i32,
   /// How far the DC prediction is from the nearer end of the sample range.
@@ -358,34 +357,31 @@ pub(crate) struct CflFit {
   flat: u64,
 }
 
-impl CflFit {
+/// Room for the samples of a `CflFit`.
+pub(crate) type CflFitBuffer = Aligned<[MaybeUninit<i16>; 2 * 32 * 32]>;
+
+impl<'a> CflFit<'a> {
   /// `dc` is the DC prediction and `ac` the luma part of a `width` wide
   /// block. The error counts in the whole 4x4 blocks among the first
   /// `visible.0` columns and `visible.1` rows of `source`, as in
   /// `get_weighted_sse`.
   pub(crate) fn new<T: Pixel>(
-    source: &PlaneRegion<'_, T>, ac: &[i16], dc: T, width: usize,
-    visible: (usize, usize), bit_depth: usize,
+    buffer: &'a mut CflFitBuffer, source: &PlaneRegion<'_, T>, ac: &[i16],
+    dc: T, width: usize, visible: (usize, usize), bit_depth: usize,
   ) -> Self {
     let area = ac.len();
     assert!(area % 16 == 0 && area % width == 0);
-    let mut fit = Self {
-      luma: Aligned::uninit_array(),
-      diff: Aligned::uninit_array(),
-      area,
-      peak: 0,
-      room: i32::cast_from(dc).min((1 << bit_depth) - 1 - i32::cast_from(dc)),
-      flat: 0,
-    };
     let columns = (visible.0 & !3).min(width).min(source.rect().width);
     let rows = (visible.1 & !3).min(area / width).min(source.rect().height);
-    let luma = &mut fit.luma.data[..area];
-    let diff = &mut fit.diff.data[..area];
+    let (luma, diff) = buffer.data.split_at_mut(32 * 32);
+    let (all_luma, all_diff) = (&mut luma[..area], &mut diff[..area]);
+    let (luma, diff) = (&mut *all_luma, &mut *all_diff);
     // Nothing counts below, nor to the right.
     init_slice_repeat_mut(&mut luma[rows * width..], 0);
     init_slice_repeat_mut(&mut diff[rows * width..], 0);
     let dc = i16::cast_from(dc);
     let mut peak = 0;
+    let mut total = 0;
     let mut written = 0;
     for (((luma, diff), ac), source) in luma
       .chunks_exact_mut(width)
@@ -412,12 +408,20 @@ impl CflFit {
         peak = peak.max(ac.abs());
         flat += (i32::from(d) * i32::from(d)) as u32;
       }
-      fit.flat += u64::from(flat);
+      total += u64::from(flat);
     }
-    // `errors` reads every element.
     assert_eq!(written, rows);
-    fit.peak = i32::from(peak);
-    fit
+    let dc = i32::from(dc);
+    Self {
+      // SAFETY: the loop has written the first `rows` rows of both, as
+      // asserted, and the rows below were cleared before it.
+      luma: unsafe { slice_assume_init(all_luma) },
+      // SAFETY: as above.
+      diff: unsafe { slice_assume_init(all_diff) },
+      peak: i32::from(peak),
+      room: dc.min((1 << bit_depth) - 1 - dc),
+      flat: total,
+    }
   }
 
   /// The error with a scale of zero.
@@ -462,13 +466,7 @@ impl CflFit {
     if largest >> 6 > self.room {
       return None;
     }
-    // SAFETY: `new` wrote the first `area` elements of both.
-    let (luma, diff) = unsafe {
-      (
-        slice_assume_init(&self.luma.data[..self.area]),
-        slice_assume_init(&self.diff.data[..self.area]),
-      )
-    };
+    let (luma, diff) = (self.luma, self.diff);
     // With `s` below 512, the sums over a block fit 32 bits if the samples
     // have 8 bits, which `room` tells.
     let (squares, products) =
@@ -1321,7 +1319,9 @@ mod test {
       let source = Plane::from_slice(&source, w);
       let source = source.as_region();
       let dc = T::cast_from(rng.random_range(0..=top));
-      let fit = CflFit::new(&source, &ac, dc, w, visible, bit_depth);
+      let mut buffer = Aligned::uninit_array();
+      let fit =
+        CflFit::new(&mut buffer, &source, &ac, dc, w, visible, bit_depth);
       let error = |alpha| {
         let mut output = Plane::from_slice(&vec![dc; w * h], w);
         pred_cfl_inner(

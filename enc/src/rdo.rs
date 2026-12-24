@@ -1709,7 +1709,9 @@ pub fn rdo_cfl_alpha<T: Pixel>(
         fi.cpu_feature_level,
       );
       let area = Area::BlockStartingAt { bo: tile_bo.0 };
+      let mut buffer = Aligned::uninit_array();
       let fit = CflFit::new(
+        &mut buffer,
         &input.subregion(area),
         ac,
         rec.subregion(area)[0][0],
@@ -1995,10 +1997,11 @@ fn rdo_partition_simple<T: Pixel, W: Writer>(
   ];
 
   let partitions = get_sub_partitions(&four_partitions, partition);
+  let last = partitions.len() - 1;
 
   let mut rd_cost_sum = 0.0;
 
-  for offset in partitions {
+  for (i, offset) in partitions.into_iter().enumerate() {
     let hbs = subsize.width_mi() >> 1;
     let has_cols = offset.0.x + hbs < ts.mi_width;
     let has_rows = offset.0.y + hbs < ts.mi_height;
@@ -2012,6 +2015,11 @@ fn rdo_partition_simple<T: Pixel, W: Writer>(
 
       if mode_decision.rd_cost >= budget || rd_cost_sum > best_rd {
         return None;
+      }
+      if i == last {
+        // Coding a part is for the parts after it, and rolled back then.
+        child_modes.push(mode_decision);
+        break;
       }
       if subsize >= BlockSize::BLOCK_8X8 && subsize.is_sqr() {
         let w: &mut W =
