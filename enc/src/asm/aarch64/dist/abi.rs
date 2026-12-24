@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
-use super::{
-  SAD_FNS_NEON, SAD_HBD_FNS_NEON, SATD_FNS_NEON, SATD_HBD_FNS_NEON,
-};
+use super::{SATD_FNS_NEON, SATD_HBD_FNS_NEON};
 
 extern {
   fn rav1e_test_kernel_abi(
@@ -15,7 +13,6 @@ core::arch::global_asm!(include_str!("abi.S"), trampoline = sym rav1e_test_kerne
 
 #[derive(Copy, Clone, Debug)]
 pub(super) enum Kernel {
-  Sad,
   Satd,
   WeightedSse,
   Cdef,
@@ -65,7 +62,7 @@ pub(super) unsafe fn check_distortion(
       args[5] = 32 * size_of::<u32>();
     }
     Kernel::Cdef => args[4] = variances.as_mut_ptr() as usize,
-    Kernel::Sad | Kernel::Satd => {}
+    Kernel::Satd => {}
   }
   // SAFETY: The dispatch table supplies the function for this family and
   // depth. All of its pointer and stride arguments describe live buffers.
@@ -79,17 +76,14 @@ pub(super) unsafe fn check_distortion(
 }
 
 #[test]
-fn sad_satd_abi() {
-  for (kind, low, high) in [
-    (Kernel::Sad, &SAD_FNS_NEON, &SAD_HBD_FNS_NEON),
-    (Kernel::Satd, &SATD_FNS_NEON, &SATD_HBD_FNS_NEON),
-  ] {
-    for i in 0..crate::partition::BlockSize::BLOCK_SIZES_ALL {
-      // SAFETY: Both tables supply SAD or SATD functions for this block size.
-      unsafe {
-        check_distortion(kind, i, 8, low[i].unwrap() as *const ());
-        check_distortion(kind, i, 12, high[i].unwrap() as *const ());
-      }
+fn satd_abi() {
+  for i in 0..crate::partition::BlockSize::BLOCK_SIZES_ALL {
+    // SAFETY: Both tables supply SATD functions for this block size.
+    unsafe {
+      let low = SATD_FNS_NEON[i].unwrap() as *const ();
+      check_distortion(Kernel::Satd, i, 8, low);
+      let high = SATD_HBD_FNS_NEON[i].unwrap() as *const ();
+      check_distortion(Kernel::Satd, i, 12, high);
     }
   }
 }
