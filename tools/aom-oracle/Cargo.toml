@@ -22,3 +22,8 @@ cc = "1.0.79"
 # Reads back what the tests encode.
 [dev-dependencies]
 dav1d-oracle = { path = "../dav1d-oracle" }
+
+# Writes the streams in `tests/streams` at the root of the repository.
+[[test]]
+name = "streams"
+required-features = ["inspect"]
