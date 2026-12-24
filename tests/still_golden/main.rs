@@ -11,6 +11,8 @@
 //! was imported, but without loop restoration. A change that only removes code
 //! leaves every one alone.
 
+#![allow(clippy::manual_is_multiple_of)]
+
 use dav1fe::enc::prelude::*;
 use ChromaSampling::{Cs400, Cs420, Cs422, Cs444};
 

@@ -114,8 +114,7 @@ pub fn temporal_units(path: &str, data: &[u8]) -> Vec<Vec<u8>> {
             let standalone = [&sequence_header[..], &unit[..]].concat();
             if let Some((_, obu)) = obus(&unit)
                 .into_iter()
-                .filter(|&(kind, _)| kind == OBU_SEQUENCE_HEADER)
-                .last()
+                .rfind(|&(kind, _)| kind == OBU_SEQUENCE_HEADER)
             {
                 sequence_header = obu.to_vec();
             }

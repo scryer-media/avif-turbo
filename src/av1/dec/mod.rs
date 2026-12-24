@@ -1,5 +1,6 @@
-#![allow(clippy::derivable_impls, clippy::erasing_op, clippy::ptr_eq)]
-#![expect(
+// What the code imported from rav1d does not keep to. Some of it is in code
+// for one architecture only.
+#![allow(
     clippy::arc_with_non_send_sync,
     clippy::borrow_deref_ref,
     clippy::borrowed_box,
@@ -7,8 +8,10 @@
     clippy::clone_on_copy,
     clippy::collapsible_else_if,
     clippy::collapsible_if,
+    clippy::derivable_impls,
     clippy::doc_overindented_list_items,
     clippy::duplicate_underscore_argument,
+    clippy::erasing_op,
     clippy::explicit_auto_deref,
     clippy::identity_op,
     clippy::int_plus_one,
@@ -20,8 +23,10 @@
     clippy::let_and_return,
     clippy::let_underscore_lock,
     clippy::manual_div_ceil,
+    clippy::manual_is_multiple_of,
     clippy::manual_range_contains,
     clippy::manual_saturating_arithmetic,
+    clippy::match_overlapping_arm,
     clippy::module_inception,
     clippy::misrefactored_assign_op,
     clippy::needless_borrow,
@@ -35,6 +40,7 @@
     clippy::option_map_unit_fn,
     clippy::partialeq_to_none,
     clippy::precedence,
+    clippy::ptr_eq,
     clippy::redundant_closure,
     clippy::redundant_pattern_matching,
     clippy::redundant_static_lifetimes,

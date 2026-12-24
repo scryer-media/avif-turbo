@@ -35,17 +35,31 @@
 
 #![warn(
   clippy::doc_link_with_quotes,
-  clippy::doc_markdown,
   clippy::missing_errors_doc,
   clippy::missing_panics_doc,
   clippy::missing_safety_doc
 )]
+// What the code imported from rav1e does not keep to.
 #![allow(
+  clippy::collapsible_if,
   clippy::comparison_chain,
+  clippy::drop_non_drop,
+  clippy::empty_line_after_outer_attr,
   clippy::enum_variant_names,
+  clippy::field_reassign_with_default,
+  clippy::items_after_test_module,
+  clippy::legacy_numeric_constants,
+  clippy::manual_is_multiple_of,
+  clippy::manual_range_contains,
+  clippy::manual_repeat_n,
+  clippy::needless_borrow,
   clippy::needless_range_loop,
+  clippy::precedence,
   clippy::too_many_arguments,
-  clippy::upper_case_acronyms
+  clippy::unnecessary_cast,
+  clippy::unnecessary_lazy_evaluations,
+  clippy::upper_case_acronyms,
+  clippy::useless_vec
 )]
 #![allow(missing_abi)]
 #![allow(unused_unsafe)]
