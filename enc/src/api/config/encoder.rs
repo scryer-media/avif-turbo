@@ -61,6 +61,9 @@ pub struct EncoderConfig {
   /// The encoded bytes are the same without it, and the encoder then skips
   /// the filter passes that only finish the decoded picture.
   pub reconstruction: bool,
+  /// Weighs the quantizer step of each coefficient by a matrix chosen from
+  /// the quantizer, coarser for the higher frequencies. Off by default.
+  pub quant_matrices: bool,
   /// Metric to tune the quality for.
   pub tune: Tune,
   /// Parameters for grain synthesis.
@@ -128,6 +131,7 @@ impl EncoderConfig {
       quantizer: 100,
       cdef_search: false,
       reconstruction: true,
+      quant_matrices: false,
       tune: Tune::default(),
       film_grain_params: None,
       tile_cols: 0,

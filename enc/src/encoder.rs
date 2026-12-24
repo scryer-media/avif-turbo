@@ -292,6 +292,9 @@ pub struct FrameInvariants<T: Pixel> {
   pub base_q_idx: u8,
   pub dc_delta_q: [i8; 3],
   pub ac_delta_q: [i8; 3],
+  /// Quantization matrix level of each plane, all `QM_LEVEL_FLAT` when
+  /// matrices are off.
+  pub(crate) qm_levels: [u8; 3],
   pub lambda: f64,
   pub dist_scale: [DistortionScale; 3],
   pub use_tx_domain_distortion: bool,
@@ -397,6 +400,7 @@ impl<T: Pixel> FrameInvariants<T> {
       cdef_y_strengths: [0; 8],
       cdef_uv_strengths: [0; 8],
       base_q_idx: config.quantizer as u8,
+      qm_levels: [QM_LEVEL_FLAT; 3],
       dc_delta_q: [0; 3],
       ac_delta_q: [0; 3],
       lambda: 0.0,
@@ -438,6 +442,11 @@ impl<T: Pixel> FrameInvariants<T> {
       self.dc_delta_q[pi] = (qps.dc_qi[pi] as i32 - base_q_idx) as i8;
       self.ac_delta_q[pi] = (qps.ac_qi[pi] as i32 - base_q_idx) as i8;
     }
+    self.qm_levels = quant_matrix_levels(
+      self.base_q_idx,
+      self.ac_delta_q,
+      self.config.quant_matrices,
+    );
     self.lambda =
       qps.lambda * ((1 << (2 * (self.sequence.bit_depth - 8))) as f64);
     self.dist_scale = qps.dist_scale.map(DistortionScale::from);
@@ -707,8 +716,20 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
   // SAFETY: forward_transform initialized coeffs
   let coeffs = unsafe { slice_assume_init_mut(coeffs) };
 
-  let eob =
-    ts.qc.quantize(coeffs, qcoeffs, tx_size, tx_type, fi.cpu_feature_level);
+  // Only two-dimensional transform types are weighted.
+  let matrix = if tx_type < TxType::IDTX {
+    quant_matrix(fi.qm_levels[p], p != 0, tx_size)
+  } else {
+    None
+  };
+  let eob = match matrix {
+    Some(matrix) => {
+      ts.qc.quantize_with_matrix(coeffs, qcoeffs, tx_size, tx_type, matrix)
+    }
+    None => {
+      ts.qc.quantize(coeffs, qcoeffs, tx_size, tx_type, fi.cpu_feature_level)
+    }
+  };
 
   let has_coeff = if need_recon_pixel || rdo_type.needs_coeff_rate() {
     debug_assert!((((fi.w_in_b - frame_bo.0.x) << MI_SIZE_LOG2) >> xdec) >= 4);
@@ -769,18 +790,30 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
   };
 
   // Reconstruct
-  dequantize(
-    qidx,
-    qcoeffs,
-    eob,
-    rcoeffs,
-    tx_size,
-    fi.sequence.bit_depth,
-    fi.dc_delta_q[p],
-    fi.ac_delta_q[p],
-    fi.cpu_feature_level,
-  );
-  // SAFETY: dequantize initialized rcoeffs
+  match matrix {
+    Some(matrix) => dequantize_with_matrix(
+      qidx,
+      qcoeffs,
+      rcoeffs,
+      tx_size,
+      fi.sequence.bit_depth,
+      fi.dc_delta_q[p],
+      fi.ac_delta_q[p],
+      matrix,
+    ),
+    None => dequantize(
+      qidx,
+      qcoeffs,
+      eob,
+      rcoeffs,
+      tx_size,
+      fi.sequence.bit_depth,
+      fi.dc_delta_q[p],
+      fi.ac_delta_q[p],
+      fi.cpu_feature_level,
+    ),
+  }
+  // SAFETY: both forms of dequantize initialized rcoeffs
   let rcoeffs = unsafe { slice_assume_init_mut(rcoeffs) };
 
   if eob == 0 {

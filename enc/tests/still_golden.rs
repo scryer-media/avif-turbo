@@ -357,6 +357,21 @@ fn optional_tool_bytes() {
     },
     (13539, 0xd15d_25f0_61d9_4f48),
   );
+  case(
+    "quantization matrices",
+    &|c| c.quant_matrices = true,
+    (11353, 0xf286_134b_570e_bb51),
+  );
+  case(
+    "quantization matrices, 4:2:0 10-bit preset 6",
+    &|c| {
+      c.speed_settings = SpeedSettings::from_preset(6);
+      c.chroma_sampling = Cs420;
+      c.bit_depth = 10;
+      c.quant_matrices = true;
+    },
+    (7206, 0x3426_5e12_bd7b_3c78),
+  );
   case("quantizer 0", &|c| c.quantizer = 0, (33975, 0x9117_f0fa_0d2f_05c3));
   case("quantizer 255", &|c| c.quantizer = 255, (561, 0x96b4_b2a1_6b56_12c4));
   case(
