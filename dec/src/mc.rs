@@ -1,7 +1,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use std::ffi::c_int;
-use std::mem;
+use std::{array, mem};
 
 use crate::align::AlignedVec64;
 #[cfg(debug_assertions)]
@@ -243,16 +243,16 @@ fn resize_rust<BD: BitDepth>(
         };
         for dst_x in 0..dst_w {
             let f = &dav1d_resize_filter[(mx >> 8) as usize];
-            dst[dst_x] = bd.iclip_pixel(
-                -(0..f.len())
-                    .map(|i| {
-                        f[i] as i32
-                            * Into::<i32>::into(src[iclip(src_x + i as i32, 0, max) as usize])
-                    })
-                    .sum::<i32>()
-                    + 64
-                    >> 7,
-            );
+            let inside = usize::try_from(src_x).ok();
+            let inside = inside.and_then(|x| src.get(x..)?.first_chunk::<8>());
+            // Only the first and the last few pixels reach past the edges.
+            let samples = match inside {
+                Some(samples) => *samples,
+                None => array::from_fn(|i| src[iclip(src_x + i as i32, 0, max) as usize]),
+            };
+            let sum = f.iter().zip(samples);
+            let sum = sum.map(|(&f, sample)| f as i32 * Into::<i32>::into(sample));
+            dst[dst_x] = bd.iclip_pixel(-sum.sum::<i32>() + 64 >> 7);
             mx += dx;
             src_x += mx >> 14;
             mx &= 0x3fff;
