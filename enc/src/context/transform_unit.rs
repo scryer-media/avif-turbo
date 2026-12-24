@@ -790,34 +790,6 @@ impl ContextWriter<'_> {
     }
   }
 
-  /// `coeff_contexts_no_scan` is not in the scan order.
-  /// Value for `pos = scan[i]` is at `coeff[i]`, not at `coeff[pos]`.
-  pub fn get_nz_map_contexts<'c>(
-    &self, levels: &mut [u8], scan: &[u16], eob: u16, tx_size: TxSize,
-    tx_class: TxClass, coeff_contexts_no_scan: &'c mut [MaybeUninit<i8>],
-    cpu: CpuFeatureLevel,
-  ) -> &'c mut [i8] {
-    let area = av1_get_coded_tx_size(tx_size).area();
-    let scan = &scan[..usize::from(eob)];
-    let coeffs = &mut coeff_contexts_no_scan[..usize::from(eob)];
-
-    // The contexts are found in raster order, as libaom stores them, and
-    // gathered here into scan order.
-    let mut raster =
-      Aligned::<[MaybeUninit<u8>; MAX_CODED_TX_SQUARE]>::uninit_array();
-    let raster = init_slice_repeat_mut(&mut raster.data[..area], 0);
-    Self::nz_map_contexts_raster(levels, scan, tx_size, tx_class, raster, cpu);
-    for (coeff, &pos) in coeffs.iter_mut().zip(scan) {
-      coeff.write(raster[usize::from(pos)] as i8);
-    }
-    if let Some(coeff) = coeffs.last_mut() {
-      coeff.write(Self::eob_ctx(area, scan.len() - 1) as i8);
-    }
-    // SAFETY: `coeffs` and `scan` are as long as each other, so every element
-    // has been initialized.
-    unsafe { slice_assume_init_mut(coeffs) }
-  }
-
   #[inline]
   pub fn get_br_ctx(
     levels: &[u8],

@@ -735,14 +735,6 @@ impl ContextWriter<'_> {
       .scan[..usize::from(eob)];
     let height = av1_get_coded_tx_size(tx_size).height();
 
-    // Create a slice with coeffs in scan order
-    let mut coeffs_storage: Aligned<ArrayVec<T, { 32 * 32 }>> =
-      Aligned::new(ArrayVec::new());
-    let coeffs = &mut coeffs_storage.data;
-    coeffs.extend(scan.iter().map(|&scan_idx| coeffs_in[scan_idx as usize]));
-
-    let cul_level: u32 = coeffs.iter().map(|c| u32::cast_from(c.abs())).sum();
-
     let txs_ctx = Self::get_txsize_entropy_ctx(tx_size);
     let txb_ctx = self.bc.get_txb_ctx(
       plane_bsize,
@@ -779,12 +771,11 @@ impl ContextWriter<'_> {
     }
 
     self.encode_eob(eob, tx_size, tx_class, txs_ctx, plane_type, w);
-    self.encode_coeffs(
-      coeffs, levels, scan, eob, tx_size, tx_class, txs_ctx, plane_type, w,
-      cpu,
+    let cul_level = self.encode_coeffs(
+      levels, scan, tx_size, tx_class, txs_ctx, plane_type, w, cpu,
     );
-    let cul_level =
-      self.encode_coeff_signs(coeffs, w, plane_type, txb_ctx, cul_level);
+    let cul_level = self
+      .encode_coeff_signs(coeffs_in, scan, w, plane_type, txb_ctx, cul_level);
     self.bc.set_coeff_context(plane, bo, tx_size, xdec, ydec, cul_level as u8);
     true
   }
@@ -843,81 +834,67 @@ impl ContextWriter<'_> {
     }
   }
 
-  fn encode_coeffs<T: Coefficient, W: Writer>(
-    &mut self, coeffs: &[T], levels: &mut [u8], scan: &[u16], eob: u16,
-    tx_size: TxSize, tx_class: TxClass, txs_ctx: usize, plane_type: usize,
-    w: &mut W, cpu: CpuFeatureLevel,
-  ) {
-    let mut coeff_contexts =
-      Aligned::<[MaybeUninit<i8>; MAX_CODED_TX_SQUARE]>::uninit_array();
-
-    // get_nz_map_contexts sets coeff_contexts contiguously as a parallel array for scan, not in scan order
-    let coeff_contexts = self.get_nz_map_contexts(
-      levels,
-      scan,
-      eob,
-      tx_size,
-      tx_class,
-      &mut coeff_contexts.data,
-      cpu,
+  /// Codes the levels of the coefficients of `scan` up to 14 and returns the
+  /// sum of the levels, each of which counts for 127 at most.
+  fn encode_coeffs<W: Writer>(
+    &mut self, levels: &[u8], scan: &[u16], tx_size: TxSize,
+    tx_class: TxClass, txs_ctx: usize, plane_type: usize, w: &mut W,
+    cpu: CpuFeatureLevel,
+  ) -> u32 {
+    let area = av1_get_coded_tx_size(tx_size).area();
+    let mut contexts =
+      Aligned::<[MaybeUninit<u8>; MAX_CODED_TX_SQUARE]>::uninit_array();
+    let contexts = init_slice_repeat_mut(&mut contexts.data[..area], 0);
+    Self::nz_map_contexts_raster(
+      levels, scan, tx_size, tx_class, contexts, cpu,
     );
 
     let bhl = Self::get_txb_bhl(tx_size);
+    let br_txs_ctx = txs_ctx.min(TxSize::TX_32X32 as usize);
+    let last = scan.len() - 1;
+    let mut cul_level = 0;
 
-    let scan_with_ctx =
-      scan.iter().copied().zip(coeff_contexts.iter().copied());
-    for (c, ((pos, coeff_ctx), v)) in
-      scan_with_ctx.zip(coeffs.iter().copied()).enumerate().rev()
-    {
-      let pos = pos as usize;
-      let coeff_ctx = coeff_ctx as usize;
-      let level = v.abs();
+    for (c, &pos) in scan.iter().enumerate().rev() {
+      let pos = usize::from(pos);
+      let level = u32::from(levels[pos + ((pos >> bhl) << TX_PAD_HOR_LOG2)]);
+      cul_level += level;
 
-      if c == usize::from(eob) - 1 {
-        symbol_with_update!(
-          self,
-          w,
-          cmp::min(u32::cast_from(level), 3) - 1,
-          &self.fc.coeff_base_eob_cdf[txs_ctx][plane_type][coeff_ctx]
-        );
+      if c == last {
+        let ctx = Self::eob_ctx(area, last);
+        let cdf = &self.fc.coeff_base_eob_cdf[txs_ctx][plane_type][ctx];
+        symbol_with_update!(self, w, level.min(3) - 1, cdf);
       } else {
-        symbol_with_update!(
-          self,
-          w,
-          cmp::min(u32::cast_from(level), 3),
-          &self.fc.coeff_base_cdf[txs_ctx][plane_type][coeff_ctx]
-        );
+        let ctx = usize::from(contexts[pos]);
+        let cdf = &self.fc.coeff_base_cdf[txs_ctx][plane_type][ctx];
+        symbol_with_update!(self, w, level.min(3), cdf);
       }
 
-      if level > T::cast_from(NUM_BASE_LEVELS) {
-        let base_range = level - T::cast_from(1 + NUM_BASE_LEVELS);
+      if level > NUM_BASE_LEVELS as u32 {
         let br_ctx = Self::get_br_ctx(levels, pos, bhl, tx_class);
-        let mut idx: T = T::cast_from(0);
-
-        loop {
-          if idx >= T::cast_from(COEFF_BASE_RANGE) {
+        let mut rest =
+          (level - 1 - NUM_BASE_LEVELS as u32).min(COEFF_BASE_RANGE as u32);
+        for _ in 0..COEFF_BASE_RANGE / (BR_CDF_SIZE - 1) {
+          let k = rest.min(BR_CDF_SIZE as u32 - 1);
+          let cdf = &self.fc.coeff_br_cdf[br_txs_ctx][plane_type][br_ctx];
+          symbol_with_update!(self, w, k, cdf);
+          if k < BR_CDF_SIZE as u32 - 1 {
             break;
           }
-          let k = cmp::min(base_range - idx, T::cast_from(BR_CDF_SIZE - 1));
-          let cdf = &self.fc.coeff_br_cdf
-            [txs_ctx.min(TxSize::TX_32X32 as usize)][plane_type][br_ctx];
-          symbol_with_update!(self, w, u32::cast_from(k), cdf);
-          if k < T::cast_from(BR_CDF_SIZE - 1) {
-            break;
-          }
-          idx += T::cast_from(BR_CDF_SIZE - 1);
+          rest -= k;
         }
       }
     }
+    cul_level
   }
 
   fn encode_coeff_signs<T: Coefficient, W: Writer>(
-    &mut self, coeffs: &[T], w: &mut W, plane_type: usize, txb_ctx: TXB_CTX,
-    orig_cul_level: u32,
+    &mut self, coeffs: &[T], scan: &[u16], w: &mut W, plane_type: usize,
+    txb_ctx: TXB_CTX, orig_cul_level: u32,
   ) -> u32 {
     // Loop to code all signs in the transform block,
     // starting with the sign of DC (if applicable)
-    for (c, &v) in coeffs.iter().enumerate() {
+    for (c, &pos) in scan.iter().enumerate() {
+      let v = coeffs[usize::from(pos)];
       if v == T::cast_from(0) {
         continue;
       }

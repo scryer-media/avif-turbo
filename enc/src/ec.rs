@@ -13,6 +13,8 @@
 cfg_if::cfg_if! {
   if #[cfg(nasm_x86_64)] {
     pub use crate::asm::x86::ec::*;
+  } else if #[cfg(asm_neon)] {
+    pub use crate::asm::aarch64::ec::*;
   } else {
     pub use self::rust::*;
   }
@@ -306,6 +308,7 @@ impl StorageBackend for WriterBase<WriterRecorder> {
 /// tokens, only the resulting bitstream, and so it cannot be replayed
 /// (only checkpointed and rolled back).
 impl StorageBackend for WriterBase<WriterEncoder> {
+  #[inline]
   fn store(&mut self, fl: u16, fh: u16, nms: u16) {
     let (l, r) = self.lr_compute(fl, fh, nms);
     let mut low = l + self.s.low;
@@ -436,7 +439,7 @@ impl WriterBase<WriterRecorder> {
   }
 
   /// Replay without consuming the tokens, e.g. to count a deferred tile.
-  pub(crate) fn replay_to(&self, dest: &mut dyn StorageBackend) {
+  pub(crate) fn replay_to<S: StorageBackend>(&self, dest: &mut S) {
     for token in &self.s.storage {
       let (fl, fh, nms) = token.parts();
       dest.store(fl, fh, nms);
