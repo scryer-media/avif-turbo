@@ -29,3 +29,6 @@ default = ["asm", "bitdepth_8", "bitdepth_16"]
 asm = []
 bitdepth_8 = []
 bitdepth_16 = []
+# Reads the environment variable `RAV1D_CPU_TARGET`, which holds the decoder to the
+# assembly of an older CPU. For tests and benchmarks only: nothing else enables it.
+cpu-target = []

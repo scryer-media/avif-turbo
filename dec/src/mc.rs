@@ -555,24 +555,9 @@ mod tests {
     use super::*;
     use crate::align::Align64;
     use crate::bitdepth::{BitDepth16, BitDepth8};
-    use crate::cpu::rav1d_get_cpu_flags;
 
     const STRIDE: usize = 192;
     const LEN: usize = STRIDE * 130;
-
-    /// What the CPU has, and on x86-64 also less: code for an older CPU is only
-    /// reached here on a newer one.
-    fn cpu_levels() -> Vec<CpuFlags> {
-        let all = rav1d_get_cpu_flags();
-        #[cfg(target_arch = "x86_64")]
-        return vec![
-            all - CpuFlags::AVX512ICL - CpuFlags::AVX2,
-            all - CpuFlags::AVX512ICL,
-            all,
-        ];
-        #[cfg(not(target_arch = "x86_64"))]
-        vec![all]
-    }
 
     fn put_bilin<BD: BitDepth>(
         dsp: &Rav1dMCDSPContext,
@@ -607,7 +592,7 @@ mod tests {
             })
         }));
         let portable = Rav1dMCDSPContext::default::<BD>();
-        let levels = cpu_levels();
+        let levels = CpuFlags::levels();
         for w in [2, 4, 8, 16, 32, 64, 128] {
             for h in [2, w] {
                 for mx in [0, 1, 8, 15] {

@@ -153,14 +153,137 @@ impl CpuFlags {
     }
 }
 
+/// The CPUs that there is assembly for, from the oldest to the newest, by what
+/// each adds to the one before it.
+///
+/// The names are those that the encoder has for them.
+#[cfg(any(test, feature = "cpu-target"))]
+const CPU_LEVELS: &[(&str, CpuFlags)] = &[
+    #[cfg(target_arch = "x86_64")]
+    ("sse2", CpuFlags::SSE2),
+    #[cfg(target_arch = "x86_64")]
+    ("ssse3", CpuFlags::SSSE3),
+    #[cfg(target_arch = "x86_64")]
+    ("sse4_1", CpuFlags::SSE41),
+    #[cfg(target_arch = "x86_64")]
+    ("avx2", CpuFlags::AVX2.union(CpuFlags::SLOW_GATHER)),
+    // Only the encoder has code for this one.
+    #[cfg(target_arch = "x86_64")]
+    ("avx512", CpuFlags::empty()),
+    #[cfg(target_arch = "x86_64")]
+    ("avx512icl", CpuFlags::AVX512ICL),
+    #[cfg(target_arch = "aarch64")]
+    ("neon", CpuFlags::NEON),
+];
+
+#[cfg(any(test, feature = "cpu-target"))]
+impl CpuFlags {
+    /// What is left of these flags on a CPU of the level that is called `name`.
+    ///
+    /// # Panics
+    ///
+    /// If there is no such level, or this CPU is below it: a test that was to run
+    /// some code must not pass by running other code.
+    fn held_to(self, name: &str) -> Self {
+        let Some(level) = CPU_LEVELS.iter().position(|(level, _)| *level == name) else {
+            let names: Vec<_> = CPU_LEVELS.iter().map(|(name, _)| *name).collect();
+            panic!("no CPU level is called '{name}'; there are {names:?}");
+        };
+        // Not a feature that a CPU has to have.
+        #[cfg(target_arch = "x86_64")]
+        let has = self | Self::SLOW_GATHER;
+        #[cfg(not(target_arch = "x86_64"))]
+        let has = self;
+        assert!(has.contains(CPU_LEVELS[level].1), "this CPU has no {name}");
+        CPU_LEVELS[..=level]
+            .iter()
+            .fold(Self::empty(), |flags, (_, added)| flags | self & *added)
+    }
+
+    /// The flags of every level that this CPU is at or above.
+    #[cfg(test)]
+    pub(crate) fn levels() -> Vec<Self> {
+        let mut levels = Vec::new();
+        let mut flags = Self::empty();
+        for (_, added) in CPU_LEVELS {
+            let added = rav1d_get_cpu_flags() & *added;
+            if !added.is_empty() {
+                flags |= added;
+                levels.push(flags);
+            }
+        }
+        levels
+    }
+}
+
 /// What the code was compiled for and what the CPU was found to have.
-#[inline(always)]
+///
+/// With the `cpu-target` feature, `RAV1D_CPU_TARGET` takes away what the CPU level it
+/// names does not have. Functions that are chosen when compiling stay as they are.
 pub(crate) fn rav1d_get_cpu_flags() -> CpuFlags {
     static CPU_FLAGS: OnceLock<CpuFlags> = OnceLock::new();
-    *CPU_FLAGS.get_or_init(CpuFlags::run_time_detect) | CpuFlags::compile_time_detect()
+    *CPU_FLAGS.get_or_init(|| {
+        let flags = CpuFlags::run_time_detect() | CpuFlags::compile_time_detect();
+        #[cfg(feature = "cpu-target")]
+        if let Some(name) = std::env::var_os("RAV1D_CPU_TARGET") {
+            return flags.held_to(&name.to_string_lossy());
+        }
+        flags
+    })
 }
 
 #[cold]
 pub(crate) fn rav1d_num_logical_processors() -> NonZero<usize> {
     available_parallelism().unwrap_or(NonZero::new(1).unwrap())
+}
+
+#[cfg(all(
+    test,
+    feature = "asm",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_level_has_what_those_below_it_have() {
+        let levels = CpuFlags::levels();
+        assert!(!levels.is_empty());
+        for pair in levels.windows(2) {
+            assert!(pair[1].contains(pair[0]) && pair[1].bits() != pair[0].bits());
+        }
+        assert_eq!(levels.last().unwrap().bits(), rav1d_get_cpu_flags().bits());
+        let all = CPU_LEVELS
+            .iter()
+            .fold(CpuFlags::empty(), |all, (_, added)| all | *added);
+        let mut expected = CpuFlags::empty();
+        for (name, added) in CPU_LEVELS {
+            expected |= *added;
+            assert_eq!(all.held_to(name).bits(), expected.bits(), "{name}");
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "no CPU level is called")]
+    fn an_unknown_level_is_refused() {
+        rav1d_get_cpu_flags().held_to("sse5");
+    }
+
+    #[test]
+    #[should_panic(expected = "this CPU has no")]
+    fn a_level_above_that_of_the_cpu_is_refused() {
+        CpuFlags::empty().held_to(CPU_LEVELS[0].0);
+    }
+
+    /// Were the variable not read, every level would pass by running the code of the last.
+    #[cfg(feature = "cpu-target")]
+    #[test]
+    fn the_variable_holds_the_decoder_to_a_level() {
+        let Some(name) = std::env::var_os("RAV1D_CPU_TARGET") else {
+            return;
+        };
+        let all = CpuFlags::run_time_detect() | CpuFlags::compile_time_detect();
+        let expected = all.held_to(name.to_str().unwrap());
+        assert_eq!(rav1d_get_cpu_flags().bits(), expected.bits());
+    }
 }
