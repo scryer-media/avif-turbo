@@ -6,9 +6,9 @@
 // Copyright (c) 2020, Kornel
 //
 // Changes made here:
-// - RGB input is 8-bit and goes through the BT.601 matrix, a row at a time in
-//   `convert.rs`, which was written here. Other depths,
-//   layouts and matrices come as planes, with their description.
+// - RGB input is 8-bit and goes through the BT.601 matrix. The vector forms of
+//   that conversion are in `convert.rs`. Other depths, layouts and matrices come
+//   as planes, with their description.
 // - The planes are filled by the caller, which has the pixels a few rows at a
 //   time and cleans up transparent colour in the planes.
 // - Setting up and filling an encoder is split from running it, so a caller
@@ -30,7 +30,7 @@
 use rav1e::prelude::*;
 
 use super::{
-    convert::color_row,
+    color::color_row,
     screening::{fitted_quantizer, weighted_quantizer},
     small::for_size,
     tuning::{quality_to_quantizer, speed_settings},

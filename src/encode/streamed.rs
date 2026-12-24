@@ -8,7 +8,7 @@ use rav1e::prelude::{Frame, StreamedEncoder};
 use super::{
     BAND_ROWS, EncodeOptions, bands,
     clean::{Background, Cleaner, Pixels},
-    convert::{color_row, luma_row},
+    color::{color_row, luma_row},
     rgba::{Source, alpha_row, color_rows, is_opaque, split_alpha},
     still::{Format, encoder},
 };

@@ -17,6 +17,8 @@
 //! on the pool or the host.
 
 mod clean;
+mod color;
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 mod convert;
 mod direct;
 mod planar;

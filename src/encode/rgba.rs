@@ -8,7 +8,7 @@ use rav1e::prelude::{Context, Frame, Plane};
 use super::{
     EncodeOptions, bands,
     clean::{Background, Cleaner, Pixels},
-    convert::color_row,
+    color::color_row,
     still::{Format, encoder, finish_av1, prepare_av1},
 };
 use crate::error::EncodeError;

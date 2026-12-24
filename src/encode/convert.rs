@@ -1,9 +1,26 @@
-//! Vector forms of the conversion of RGBA8 rows to the planes of the encoder.
-//!
-//! They give what [`ycbcr`] gives for every colour, for which they round as
-//! it does: once for a product and a sum, and halves away from zero.
+// SPDX-License-Identifier: BSD-3-Clause
+//
+// Derived from the `ravif` crate, version 0.13.0
+// (https://github.com/kornelski/cavif-rs), `src/av1encoder.rs`.
+//
+// Copyright (c) 2020, Kornel
+//
+// Changes made here:
+// - The conversion of one 8-bit RGB pixel to YCbCr, which `still.rs` has too,
+//   is done for 16 pixels at a time with NEON or with AVX2 and FMA, and for 8
+//   with SSE4.1. Only the BT.601 matrix is here.
+// - The pixels are RGBA8, and the planes are rows of bytes. Chroma is left out
+//   when it is not asked for.
+// - SSE4.1 multiplies and adds in double precision, as it has no operation that
+//   rounds once. The result is the same.
 
-use super::still::ycbcr;
+//! Vector forms of [`ycbcr`](super::still::ycbcr).
+//!
+//! They give what it gives for every colour, for which they round as it does:
+//! once for a product and a sum, and halves away from zero.
+//!
+//! Each converts as many pixels as it can and returns how many. The planes are
+//! as long as the pixels, or for chroma empty when only luma is asked for.
 
 /// 0.5 less the least it can be, which added to a positive number before the
 /// fraction is dropped rounds it as [`f32::round`] does. With 0.5 the number
@@ -11,7 +28,7 @@ use super::still::ycbcr;
 #[cfg(target_arch = "x86_64")]
 const HALF: f32 = 0.5_f32.next_down();
 
-/// The matrix, as [`ycbcr`] applies it: the shares of red, green and blue in
+/// The matrix, as `ycbcr` applies it: the shares of red, green and blue in
 /// luma, and the scales of blue and red less luma.
 #[derive(Clone, Copy)]
 struct Matrix {
@@ -30,86 +47,8 @@ const BT601: Matrix = Matrix {
     cr: 0.5 / (1. - 0.2990),
 };
 
-/// The code that is used.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Kernel {
-    Portable,
-    #[cfg(target_arch = "aarch64")]
-    Neon,
-    #[cfg(target_arch = "x86_64")]
-    Sse41,
-    #[cfg(target_arch = "x86_64")]
-    Avx2,
-}
-
-impl Kernel {
-    /// Those this processor has, the best first.
-    fn all() -> impl Iterator<Item = Self> {
-        #[cfg(target_arch = "x86_64")]
-        let vector = [
-            (is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma"))
-                .then_some(Self::Avx2),
-            is_x86_feature_detected!("sse4.1").then_some(Self::Sse41),
-        ];
-        // Every processor with this architecture has it.
-        #[cfg(target_arch = "aarch64")]
-        let vector = [Some(Self::Neon)];
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-        let vector = [None];
-        vector.into_iter().flatten().chain([Self::Portable])
-    }
-
-    fn best() -> Self {
-        Self::all().next().unwrap_or(Self::Portable)
-    }
-
-    /// Converts as many pixels as it can and returns how many. The planes are
-    /// as long as `pixels`, or for chroma empty when only luma is asked for.
-    fn convert(self, pixels: &[[u8; 4]], luma: &mut [u8], cb: &mut [u8], cr: &mut [u8]) -> usize {
-        match self {
-            Self::Portable => 0,
-            #[cfg(target_arch = "aarch64")]
-            Self::Neon => neon::convert(pixels, luma, cb, cr),
-            // SAFETY: `all` found that the processor has what it needs.
-            #[cfg(target_arch = "x86_64")]
-            Self::Sse41 => unsafe { x86::convert_sse41(pixels, luma, cb, cr) },
-            // SAFETY: as above.
-            #[cfg(target_arch = "x86_64")]
-            Self::Avx2 => unsafe { x86::convert_avx2(pixels, luma, cb, cr) },
-        }
-    }
-}
-
-/// Writes the colour of a row of RGBA8 pixels to a row of each plane.
-pub(super) fn color_row(rgba: &[u8], luma: &mut [u8], cb: &mut [u8], cr: &mut [u8]) {
-    convert(Kernel::best(), rgba.as_chunks().0, luma, cb, cr);
-}
-
-/// Writes only the luma of a row of RGBA8 pixels.
-pub(super) fn luma_row(rgba: &[u8], luma: &mut [u8]) {
-    convert(Kernel::best(), rgba.as_chunks().0, luma, &mut [], &mut []);
-}
-
-fn convert(kernel: Kernel, pixels: &[[u8; 4]], luma: &mut [u8], cb: &mut [u8], cr: &mut [u8]) {
-    let len = pixels.len();
-    let luma = &mut luma[..len];
-    if cb.is_empty() {
-        let done = kernel.convert(pixels, luma, &mut [], &mut []);
-        for (px, luma) in pixels[done..].iter().zip(&mut luma[done..]) {
-            [*luma, ..] = ycbcr(px[0], px[1], px[2]);
-        }
-        return;
-    }
-    let (cb, cr) = (&mut cb[..len], &mut cr[..len]);
-    let done = kernel.convert(pixels, luma, cb, cr);
-    let planes = luma.iter_mut().zip(cb).zip(cr);
-    for (px, ((luma, cb), cr)) in pixels.iter().zip(planes).skip(done) {
-        [*luma, *cb, *cr] = ycbcr(px[0], px[1], px[2]);
-    }
-}
-
 #[cfg(target_arch = "aarch64")]
-mod neon {
+pub(super) mod neon {
     use std::arch::aarch64::*;
 
     use super::{BT601, Matrix};
@@ -117,12 +56,7 @@ mod neon {
     /// Pixels converted at a time.
     const LANES: usize = 16;
 
-    pub(super) fn convert(
-        pixels: &[[u8; 4]],
-        luma: &mut [u8],
-        cb: &mut [u8],
-        cr: &mut [u8],
-    ) -> usize {
+    pub fn convert(pixels: &[[u8; 4]], luma: &mut [u8], cb: &mut [u8], cr: &mut [u8]) -> usize {
         let chroma = !cb.is_empty();
         let len = pixels.len();
         assert!(luma.len() == len && cb.len() == cr.len() && (!chroma || cb.len() == len));
@@ -189,7 +123,7 @@ mod neon {
 }
 
 #[cfg(target_arch = "x86_64")]
-mod x86 {
+pub(super) mod x86 {
     use std::arch::x86_64::*;
 
     use super::{BT601, HALF};
@@ -215,7 +149,7 @@ mod x86 {
     }
 
     #[target_feature(enable = "avx2,fma")]
-    pub(super) fn convert_avx2(
+    pub fn convert_avx2(
         pixels: &[[u8; 4]],
         luma: &mut [u8],
         cb: &mut [u8],
@@ -287,7 +221,7 @@ mod x86 {
     }
 
     #[target_feature(enable = "sse4.1")]
-    pub(super) fn convert_sse41(
+    pub fn convert_sse41(
         pixels: &[[u8; 4]],
         luma: &mut [u8],
         cb: &mut [u8],
@@ -336,45 +270,5 @@ mod x86 {
             }
         }
         whole
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Each kernel gives what the portable code gives.
-    fn compare(pixels: &[[u8; 4]]) {
-        let planes = |kernel, chroma: bool| {
-            let mut planes =
-                [0, 1, 2].map(|p| vec![7; if p == 0 || chroma { pixels.len() } else { 0 }]);
-            let [y, u, v] = &mut planes;
-            convert(kernel, pixels, y, u, v);
-            planes
-        };
-        for chroma in [false, true] {
-            let expected = planes(Kernel::Portable, chroma);
-            for kernel in Kernel::all() {
-                assert!(planes(kernel, chroma) == expected, "{kernel:?}, {chroma}");
-            }
-        }
-    }
-
-    #[test]
-    fn every_color_converts_alike() {
-        let mut row = Vec::with_capacity(1 << 16);
-        for red in 0..=255 {
-            row.clear();
-            row.extend((0..=255).flat_map(|g| (0..=255).map(move |b| [red, g, b, g ^ b])));
-            compare(&row);
-        }
-    }
-
-    #[test]
-    fn every_length_converts_alike() {
-        for len in 1..=67_u8 {
-            let row: Vec<_> = (0..len).map(|x| [x * 3, 255 - x, x ^ 0x5a, x]).collect();
-            compare(&row);
-        }
     }
 }
