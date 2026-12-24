@@ -117,6 +117,9 @@ const AC_BIAS_EOB: u32 = 88;
 
 #[derive(Debug, Clone, Copy)]
 pub struct QuantizationContext {
+  /// The quantizer index, bit depth and DC and AC offsets of the fields
+  /// below, which do not depend on the transform size.
+  steps: Option<(u8, usize, i8, i8)>,
   log_tx_scale: usize,
   dc_quant: NonZeroU16,
   dc_offset: u32,
@@ -132,6 +135,7 @@ pub struct QuantizationContext {
 impl Default for QuantizationContext {
   fn default() -> Self {
     QuantizationContext {
+      steps: None,
       dc_quant: NonZeroU16::new(1).expect("Not zero"),
       ac_quant: NonZeroU16::new(1).expect("Not zero"),
       log_tx_scale: Default::default(),
@@ -762,6 +766,12 @@ impl QuantizationContext {
     ac_delta_q: i8,
   ) {
     self.log_tx_scale = get_log_tx_scale(tx_size);
+
+    let steps = Some((qindex, bit_depth, dc_delta_q, ac_delta_q));
+    if self.steps == steps {
+      return;
+    }
+    self.steps = steps;
 
     self.dc_quant = dc_q(qindex, dc_delta_q, bit_depth);
     self.dc_mul_add = divu_gen(self.dc_quant.into());
