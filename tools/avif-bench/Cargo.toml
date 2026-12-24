@@ -3,7 +3,7 @@ name = "avif-bench"
 description = "Measures what encoding and decoding AVIF stills costs, beside a reference implementation"
 version = "0.0.0"
 edition = "2024"
-rust-version = "1.97.1"
+rust-version = "1.94"
 # BSD-3-Clause is for src/codec/bt601.rs alone, which says where it is from.
 license = "BSD-2-Clause AND BSD-3-Clause"
 publish = false

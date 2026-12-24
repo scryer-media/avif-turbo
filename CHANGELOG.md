@@ -124,7 +124,7 @@ changes that lower its memory use on still pictures), under `enc/`, and
 - The licence is `BSD-2-Clause AND BSD-3-Clause`. The still-picture encoder
   settings come from the ravif crate, whose `LICENSE-BSD-3-Clause` ships
   beside the BSD 2-Clause text.
-- The minimum Rust version of the `dav1fe` crate is 1.97.1 and its edition is
+- The minimum Rust version of the `dav1fe` crate is 1.94 and its edition is
   2024.
 
 ## 0.1.0 (unreleased)

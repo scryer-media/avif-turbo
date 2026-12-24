@@ -22,7 +22,7 @@ are refused with an error that says so.
 dav1fe = "0.1"
 ```
 
-The build needs Rust 1.97.1 or newer, NASM 2.14 or newer on x86-64, and clang
+The build needs Rust 1.94 or newer, NASM 2.14 or newer on x86-64, and clang
 on ARM64, for the assembly. There are no feature flags.
 
 Encode:
