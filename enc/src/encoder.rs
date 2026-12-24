@@ -1753,10 +1753,14 @@ pub fn encode_block_with_modes<T: Pixel, W: Writer>(
   ts.kept.put(tile_bo, bsize, kept);
 }
 
+/// Codes the block at `tile_bo` in the cheapest way found.
+///
+/// One that costs `budget` or more is of no use to the caller: it is left
+/// uncoded, with an infinite cost.
 fn encode_partition_bottomup<T: Pixel, W: Writer>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
   cw: &mut ContextWriter, w_pre_cdef: &mut W, w_post_cdef: &mut W,
-  bsize: BlockSize, tile_bo: TileBlockOffset, ref_rd_cost: f64,
+  bsize: BlockSize, tile_bo: TileBlockOffset, budget: f64,
 ) -> PartitionGroupParameters {
   let mut rd_cost = f64::MAX;
   let mut best_rd = f64::MAX;
@@ -1813,6 +1817,10 @@ fn encode_partition_bottomup<T: Pixel, W: Writer>(
     rdo_output.part_modes.push(mode_decision.clone());
 
     if !can_split {
+      if best_rd >= budget {
+        rdo_output.rd_cost = f64::INFINITY;
+        return rdo_output;
+      }
       encode_block_with_modes(
         fi,
         ts,
@@ -1901,6 +1909,9 @@ fn encode_partition_bottomup<T: Pixel, W: Writer>(
         if offset.0.x >= ts.mi_width || offset.0.y >= ts.mi_height {
           continue;
         }
+        // A child that takes the partition past the best is one too many.
+        let left =
+          if must_split { f64::MAX } else { best_rd.min(budget) - rd_cost };
         let child_rdo_output = encode_partition_bottomup(
           fi,
           ts,
@@ -1909,14 +1920,14 @@ fn encode_partition_bottomup<T: Pixel, W: Writer>(
           w_post_cdef,
           subsize,
           offset,
-          best_rd,
+          left,
         );
         let cost = child_rdo_output.rd_cost;
         assert!(cost >= 0.0);
 
         if cost != f64::MAX {
           rd_cost += cost;
-          if !must_split && (rd_cost >= best_rd || rd_cost >= ref_rd_cost) {
+          if !must_split && (rd_cost >= best_rd || rd_cost >= budget) {
             assert!(cost != f64::MAX);
             early_exit = true;
             break;
@@ -1939,6 +1950,11 @@ fn encode_partition_bottomup<T: Pixel, W: Writer>(
     debug_assert!(
       early_exit || best_partition != PartitionType::PARTITION_INVALID
     );
+
+    if best_rd >= budget && !must_split {
+      rdo_output.rd_cost = f64::INFINITY;
+      return rdo_output;
+    }
 
     // If the best partition is not PARTITION_SPLIT, recode it
     if best_partition != PartitionType::PARTITION_SPLIT {
