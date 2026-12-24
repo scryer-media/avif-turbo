@@ -1,7 +1,7 @@
 use rav1e::prelude::*;
 
 use super::{
-    clean::{Background, Cleaner, Pixels, reference::reference_clean},
+    clean::{Background, Cleaner, Pixels, Samples, reference::reference_clean},
     tuning::{quality_to_quantizer, speed_settings},
     *,
 };
@@ -1025,8 +1025,7 @@ fn streamed_clean_up_matches_the_whole_image_passes() {
                 std::array::from_fn(|c| rgba.iter().skip(c).step_by(4).copied().collect());
             fn pixels(planes: &[Vec<u8>; 4], width: usize) -> Pixels<'_> {
                 Pixels {
-                    channels: planes.each_ref().map(|plane| (&plane[..], width)),
-                    step: 1,
+                    samples: Samples::Planes(planes.each_ref().map(|plane| (&plane[..], width))),
                     first: 0,
                 }
             }
@@ -1046,6 +1045,20 @@ fn streamed_clean_up_matches_the_whole_image_passes() {
                 got
             });
             assert_eq!(got, expected, "{shape:?} {w}x{h}");
+
+            let pixels = Pixels {
+                samples: Samples::Rgba(&rgba),
+                first: 0,
+            };
+            let mut background = Background::default();
+            (0..h).for_each(|y| background.add_row(&pixels, y, w, h));
+            let got: Option<Vec<_>> = background.color().map(|background| {
+                let mut cleaner = Cleaner::new(&pixels, background, w, h);
+                let mut row = |y| cleaner.row(&pixels, y).to_vec();
+                let cleaned = (0..h).flat_map(&mut row);
+                cleaned.map(|[r, g, b, _]| [r, g, b]).collect()
+            });
+            assert_eq!(got, expected, "RGBA8, {shape:?} {w}x{h}");
             if (w, h) == (31, 17) {
                 let cleaned = expected.expect("the colour is cleaned");
                 let source = rgba.as_chunks::<4>().0;

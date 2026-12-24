@@ -7,7 +7,7 @@ use rav1e::prelude::{Frame, StreamedEncoder};
 
 use super::{
     BAND_ROWS, EncodeOptions, bands,
-    clean::{Background, Cleaner, Pixels},
+    clean::{Background, Cleaner, Pixels, Samples},
     color::{color_row, luma_row},
     rgba::{Source, alpha_row, color_rows, is_opaque, split_alpha},
     still::{Format, encoder},
@@ -161,8 +161,7 @@ impl Window {
             self.rows.end = next.end;
         }
         Ok(Pixels {
-            channels: std::array::from_fn(|c| (&self.rgba[c..], row)),
-            step: 4,
+            samples: Samples::Rgba(&self.rgba),
             first: self.rows.start,
         })
     }

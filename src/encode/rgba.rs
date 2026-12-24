@@ -7,7 +7,7 @@ use rav1e::prelude::{Context, Frame, Plane};
 
 use super::{
     EncodeOptions, bands,
-    clean::{Background, Cleaner, Pixels},
+    clean::{Background, Cleaner, Pixels, Samples},
     color::color_row,
     still::{Format, encoder, finish_av1, prepare_av1},
 };
@@ -233,8 +233,9 @@ impl Planes {
 fn pixels<'a>(color: &'a Frame<u8>, alpha: &'a Plane<u8>, from: usize) -> Pixels<'a> {
     let [r, g, b] = &color.planes;
     Pixels {
-        channels: [r, g, b, alpha].map(|p| (&p.data[from * p.cfg.stride..], p.cfg.stride)),
-        step: 1,
+        samples: Samples::Planes(
+            [r, g, b, alpha].map(|p| (&p.data[from * p.cfg.stride..], p.cfg.stride)),
+        ),
         first: 0,
     }
 }

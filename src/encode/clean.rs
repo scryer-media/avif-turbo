@@ -45,13 +45,17 @@ pub(super) struct Cleaner {
 
 /// Some rows of a picture.
 pub(super) struct Pixels<'a> {
-    /// The red, green, blue and alpha samples, with the distance between the
-    /// rows of each.
-    pub channels: [(&'a [u8], usize); 4],
-    /// The distance between the samples of a row.
-    pub step: usize,
+    pub samples: Samples<'a>,
     /// The row these start with.
     pub first: usize,
+}
+
+pub(super) enum Samples<'a> {
+    /// The red, green, blue and alpha samples, with the distance between the
+    /// rows of each.
+    Planes([(&'a [u8], usize); 4]),
+    /// RGBA8, one row after the other.
+    Rgba(&'a [u8]),
 }
 
 /// A row of pixels between copies of its first and its last.
@@ -84,24 +88,21 @@ impl Row {
 
     fn load(&mut self, pixels: &Pixels<'_>, y: usize) {
         let width = self.px.len() - 2;
-        let row = pixels.channels.map(|(samples, stride)| {
-            let row = &samples[(y - pixels.first) * stride..];
-            &row[..(width - 1) * pixels.step + 1]
-        });
-        let step = pixels.step;
+        let at = y - pixels.first;
         let out = &mut self.px[1..=width];
         let (mut all, mut any) = (255, 0);
-        if step == 1 {
-            let [r, g, b, a] = row;
-            let samples = r.iter().zip(g).zip(b).zip(a);
-            for (px, (((&r, &g), &b), &a)) in out.iter_mut().zip(samples) {
-                *px = [r, g, b, a];
+        match &pixels.samples {
+            Samples::Planes(planes) => {
+                let row = planes.map(|(samples, stride)| &samples[at * stride..][..width]);
+                let [r, g, b, a] = row;
+                let samples = r.iter().zip(g).zip(b).zip(a);
+                for (px, (((&r, &g), &b), &a)) in out.iter_mut().zip(samples) {
+                    *px = [r, g, b, a];
+                }
             }
-        } else {
-            let samples = row.map(|row| row.chunks(step));
-            let [r, g, b, a] = samples;
-            for (px, (((r, g), b), a)) in out.iter_mut().zip(r.zip(g).zip(b).zip(a)) {
-                *px = [r[0], g[0], b[0], a[0]];
+            Samples::Rgba(rgba) => {
+                let row = &rgba[at * width * 4..][..width * 4];
+                out.as_flattened_mut().copy_from_slice(row);
             }
         }
         for px in out {
