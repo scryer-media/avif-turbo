@@ -5,6 +5,7 @@ use rav1e::prelude::*;
 
 use super::{
     planar::Sample,
+    small::for_size,
     still::{Format, StillRole, encoder, finish_av1, prepare_av1},
     tuning::{quality_to_quantizer, speed_settings},
 };
@@ -73,7 +74,7 @@ fn check<T: Sample>(size: (usize, usize), tiles: usize, speed: u8, quality: u8, 
         quantizer: quantizer.into(),
         tune: Tune::Psychovisual,
         tiles,
-        speed_settings: speed_settings(speed, quantizer).0,
+        speed_settings: for_size(speed_settings(speed, quantizer).0, width, height),
         reconstruction: true,
         ..EncoderConfig::with_speed_preset(speed)
     });

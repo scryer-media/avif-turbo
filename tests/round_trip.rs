@@ -98,8 +98,8 @@ fn the_encoded_bytes_are_these() {
             300,
             EncodeOptions::new(4, 85),
             false,
-            8447,
-            "007fa69b27ab1d5808ba384c146fc81c43727705a12bb1d0595228635c8a1417",
+            8498,
+            "bfe7745fe595f48ff2577908a68f68ccdaf4d7ab585d835382c9c47ac1e05b96",
         ),
         (
             200,

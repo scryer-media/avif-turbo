@@ -17,6 +17,7 @@
 //   defaults.
 // - The settings and statuses only a video encoder has are gone from the
 //   encoder, and from here with them.
+// - The settings are adjusted to the size of the picture.
 // - The encoder does not finish its decoded picture, which nothing reads.
 // - An owned RGBA8 buffer is turned into planes in its own memory.
 // - Failures map to this crate's error type.
@@ -27,6 +28,7 @@ use rav1e::prelude::*;
 
 use super::{
     clean::Cleaner,
+    small::for_size,
     tuning::{quality_to_quantizer, speed_settings},
 };
 use crate::error::EncodeError;
@@ -119,7 +121,7 @@ pub(super) fn encoder<T: Pixel>(
         quantizer: quantizer.into(),
         tune: Tune::Psychovisual,
         tiles,
-        speed_settings,
+        speed_settings: for_size(speed_settings, width, height),
         reconstruction: false,
         ..EncoderConfig::with_speed_preset(speed)
     });
