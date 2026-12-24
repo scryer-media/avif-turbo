@@ -34,7 +34,7 @@ pub struct StreamedEncoder<T: Pixel> {
 
 impl<T: Pixel> StreamedEncoder<T> {
   /// `None` when the configuration needs the whole picture: for the finished
-  /// reconstruction, for loop restoration or for the CDEF search.
+  /// reconstruction or for the CDEF search.
   pub fn new(context: &Context<T>) -> Option<Self> {
     let inner = &context.inner;
     let fi = FrameInvariants::new(inner.config.clone(), inner.seq.clone());

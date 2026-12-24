@@ -68,34 +68,6 @@ pub trait Writer {
   fn write_golomb(&mut self, level: u32);
   /// Write a value `v` in `[0, n-1]` quasi-uniformly
   fn write_quniform(&mut self, n: u32, v: u32);
-  /// Return fractional bits needed to write a value `v` in `[0, n-1]`
-  /// quasi-uniformly
-  fn count_quniform(&self, n: u32, v: u32) -> u32;
-  /// Write symbol `v` in `[0, n-1]` with parameter `k` as finite subexponential
-  fn write_subexp(&mut self, n: u32, k: u8, v: u32);
-  /// Return fractional bits needed to write symbol v in `[0, n-1]` with
-  /// parameter k as finite subexponential
-  fn count_subexp(&self, n: u32, k: u8, v: u32) -> u32;
-  /// Write symbol `v` in `[0, n-1]` with parameter `k` as finite
-  /// subexponential based on a reference `r` also in `[0, n-1]`.
-  fn write_unsigned_subexp_with_ref(&mut self, v: u32, mx: u32, k: u8, r: u32);
-  /// Return fractional bits needed to write symbol `v` in `[0, n-1]` with
-  /// parameter `k` as finite subexponential based on a reference `r`
-  /// also in `[0, n-1]`.
-  fn count_unsigned_subexp_with_ref(
-    &self, v: u32, mx: u32, k: u8, r: u32,
-  ) -> u32;
-  /// Write symbol v in `[-(n-1), n-1]` with parameter k as finite
-  /// subexponential based on a reference ref also in `[-(n-1), n-1]`.
-  fn write_signed_subexp_with_ref(
-    &mut self, v: i32, low: i32, high: i32, k: u8, r: i32,
-  );
-  /// Return fractional bits needed to write symbol `v` in `[-(n-1), n-1]`
-  /// with parameter `k` as finite subexponential based on a reference
-  /// `r` also in `[-(n-1), n-1]`.
-  fn count_signed_subexp_with_ref(
-    &self, v: i32, low: i32, high: i32, k: u8, r: i32,
-  ) -> u32;
   /// Return current length of range-coded bitstream in integer bits
   fn tell(&mut self) -> u32;
   /// Return current length of range-coded bitstream in fractional
@@ -455,16 +427,6 @@ impl<S> WriterBase<S> {
     }
     nbits - l
   }
-
-  const fn recenter(r: u32, v: u32) -> u32 {
-    if v > (r << 1) {
-      v
-    } else if v >= r {
-      (v - r) << 1
-    } else {
-      ((r - v) << 1) - 1
-    }
-  }
 }
 
 impl<S> WriterBase<S>
@@ -485,15 +447,6 @@ where
 
 /// Replay implementation specific to the Recorder
 impl WriterBase<WriterRecorder> {
-  /// Takes the recording out in a buffer of its exact length, and leaves the
-  /// recorder as new but with its memory, so that the next recording does not
-  /// grow a buffer again.
-  pub(crate) fn take(&mut self) -> Self {
-    let recording = self.clone();
-    self.clear();
-    recording
-  }
-
   /// Leaves the recorder as new, but with its memory.
   pub(crate) fn clear(&mut self) {
     let mut storage = std::mem::take(&mut self.s.storage);
@@ -755,144 +708,6 @@ where
         self.literal(1, (v - m) & 1);
       }
     }
-  }
-  /// Returns `QOD_BITRES` bits for a value `v` in `[0, n-1]` quasi-uniformly
-  /// - `n`: size of interval
-  /// - `v`: value to encode
-  fn count_quniform(&self, n: u32, v: u32) -> u32 {
-    let mut bits = 0;
-    if n > 1 {
-      let l = 32 - n.leading_zeros();
-      let m = (1 << l) - n;
-      bits += (l - 1) << OD_BITRES;
-      if v >= m {
-        bits += 1 << OD_BITRES;
-      }
-    }
-    bits
-  }
-  /// Write symbol `v` in `[0, n-1]` with parameter `k` as finite subexponential
-  ///
-  /// - `n`: size of interval
-  /// - `k`: "parameter"
-  /// - `v`: value to encode
-  fn write_subexp(&mut self, n: u32, k: u8, v: u32) {
-    let mut i = 0;
-    let mut mk = 0;
-    loop {
-      let b = if i != 0 { k + i - 1 } else { k };
-      let a = 1 << b;
-      if n <= mk + 3 * a {
-        self.write_quniform(n - mk, v - mk);
-        break;
-      } else {
-        let t = v >= mk + a;
-        self.bool(t, 16384);
-        if t {
-          i += 1;
-          mk += a;
-        } else {
-          self.literal(b, v - mk);
-          break;
-        }
-      }
-    }
-  }
-  /// Returns `QOD_BITRES` bits for symbol `v` in `[0, n-1]` with parameter `k`
-  /// as finite subexponential
-  ///
-  /// - `n`: size of interval
-  /// - `k`: "parameter"
-  /// - `v`: value to encode
-  fn count_subexp(&self, n: u32, k: u8, v: u32) -> u32 {
-    let mut i = 0;
-    let mut mk = 0;
-    let mut bits = 0;
-    loop {
-      let b = if i != 0 { k + i - 1 } else { k };
-      let a = 1 << b;
-      if n <= mk + 3 * a {
-        bits += self.count_quniform(n - mk, v - mk);
-        break;
-      } else {
-        let t = v >= mk + a;
-        bits += 1 << OD_BITRES;
-        if t {
-          i += 1;
-          mk += a;
-        } else {
-          bits += (b as u32) << OD_BITRES;
-          break;
-        }
-      }
-    }
-    bits
-  }
-  /// Write symbol `v` in `[0, n-1]` with parameter `k` as finite
-  /// subexponential based on a reference `r` also in `[0, n-1]`.
-  ///
-  /// - `v`: value to encode
-  /// - `n`: size of interval
-  /// - `k`: "parameter"
-  /// - `r`: reference
-  fn write_unsigned_subexp_with_ref(&mut self, v: u32, n: u32, k: u8, r: u32) {
-    if (r << 1) <= n {
-      self.write_subexp(n, k, Self::recenter(r, v));
-    } else {
-      self.write_subexp(n, k, Self::recenter(n - 1 - r, n - 1 - v));
-    }
-  }
-  /// Returns `QOD_BITRES` bits for symbol `v` in `[0, n-1]`
-  /// with parameter `k` as finite subexponential based on a
-  /// reference `r` also in `[0, n-1]`.
-  ///
-  /// - `v`: value to encode
-  /// - `n`: size of interval
-  /// - `k`: "parameter"
-  /// - `r`: reference
-  fn count_unsigned_subexp_with_ref(
-    &self, v: u32, n: u32, k: u8, r: u32,
-  ) -> u32 {
-    if (r << 1) <= n {
-      self.count_subexp(n, k, Self::recenter(r, v))
-    } else {
-      self.count_subexp(n, k, Self::recenter(n - 1 - r, n - 1 - v))
-    }
-  }
-  /// Write symbol `v` in `[-(n-1), n-1]` with parameter `k` as finite
-  /// subexponential based on a reference `r` also in `[-(n-1), n-1]`.
-  ///
-  /// - `v`: value to encode
-  /// - `n`: size of interval
-  /// - `k`: "parameter"
-  /// - `r`: reference
-  fn write_signed_subexp_with_ref(
-    &mut self, v: i32, low: i32, high: i32, k: u8, r: i32,
-  ) {
-    self.write_unsigned_subexp_with_ref(
-      (v - low) as u32,
-      (high - low) as u32,
-      k,
-      (r - low) as u32,
-    );
-  }
-  /// Returns `QOD_BITRES` bits for symbol `v` in `[-(n-1), n-1]`
-  /// with parameter `k` as finite subexponential based on a
-  /// reference `r` also in `[-(n-1), n-1]`.
-  ///
-  /// - `v`: value to encode
-  /// - `n`: size of interval
-  /// - `k`: "parameter"
-  /// - `r`: reference
-  fn count_signed_subexp_with_ref(
-    &self, v: i32, low: i32, high: i32, k: u8, r: i32,
-  ) -> u32 {
-    self.count_unsigned_subexp_with_ref(
-      (v - low) as u32,
-      (high - low) as u32,
-      k,
-      (r - low) as u32,
-    )
   }
   /// Returns the number of bits "used" by the encoded symbols so far.
   /// This same number can be computed in either the encoder or the
@@ -1249,10 +1064,9 @@ mod test {
         part,
       );
       assert_eq!(recorder.tell_frac(), fresh.tell_frac());
-      let recording = recorder.take();
-      assert_eq!(recording.s.storage.capacity(), recording.s.storage.len());
+      recorder.replay_to(&mut replayed);
+      recorder.clear();
       assert_eq!(recorder.tell_frac(), WriterRecorder::new().tell_frac());
-      recording.replay_to(&mut replayed);
     }
     assert_eq!(direct.done(), replayed.done());
   }

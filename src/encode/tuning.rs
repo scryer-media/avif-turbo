@@ -16,7 +16,7 @@
 //   search are gone from the encoder, and from here with them.
 // - The transform search is pruned, and the rate of coefficients comes from
 //   cost tables.
-// - Loop restoration is off.
+// - Loop restoration is gone from the encoder, and from here with it.
 // - Halves of a 16x16 are searched at speeds 1 and 2, which are the same.
 // - Speeds 8 to 10 decide blocks directly, down to 8x8, and run CDEF.
 // - Speeds 3 to 7 screen the modes and blocks up to 32x32 of a picture.
@@ -59,7 +59,6 @@ pub(super) fn speed_settings(speed: u8, quantizer: u8) -> (SpeedSettings, usize)
     s.transform.prune_tx_search = speed <= 2;
     s.transform.coeff_rate_tables = speed <= 7;
     s.cdef = quality_above_55;
-    s.lrf = false;
     s.prediction.fine_directional_intra = speed <= 6;
     s.prediction.prediction_modes = if speed <= 2 {
         PredictionModesSetting::ComplexAll

@@ -29,8 +29,6 @@ pub struct CDFContext {
   pub dc_sign_cdf: [[[u16; 2]; DC_SIGN_CONTEXTS]; PLANE_TYPES],
   pub eob_extra_cdf:
     [[[[u16; 2]; EOB_COEF_CONTEXTS]; PLANE_TYPES]; TxSize::TX_SIZES],
-  pub lrf_sgrproj_cdf: [u16; 2],
-  pub lrf_wiener_cdf: [u16; 2],
   pub palette_uv_mode_cdfs: [[u16; 2]; PALETTE_UV_MODE_CONTEXTS],
   pub palette_y_mode_cdfs:
     [[[u16; 2]; PALETTE_Y_MODE_CONTEXTS]; PALETTE_BSIZE_CTXS],
@@ -42,7 +40,6 @@ pub struct CDFContext {
 
   pub coeff_base_eob_cdf:
     [[[[u16; 3]; SIG_COEF_CONTEXTS_EOB]; PLANE_TYPES]; TxSize::TX_SIZES],
-  pub lrf_switchable_cdf: [u16; 3],
   pub tx_size_cdf: [[[u16; MAX_TX_DEPTH + 1]; TX_SIZE_CONTEXTS]; BIG_TX_CATS],
   pub palette_color_3_cdf:
     [[[u16; 3]; PALETTE_COLOR_INDEX_CONTEXTS]; PLANE_TYPES],
@@ -139,9 +136,6 @@ impl CDFContext {
       palette_color_7_cdf: default_palette_color_7_cdf,
       palette_color_8_cdf: default_palette_color_8_cdf,
       spatial_segmentation_cdfs: default_spatial_pred_seg_tree_cdf,
-      lrf_switchable_cdf: default_switchable_restore_cdf,
-      lrf_sgrproj_cdf: default_sgrproj_restore_cdf,
-      lrf_wiener_cdf: default_wiener_restore_cdf,
 
       // lv_map
       txb_skip_cdf: av1_default_txb_skip_cdfs[qctx],
@@ -220,9 +214,6 @@ impl CDFContext {
     reset_3d!(self.palette_color_7_cdf);
     reset_3d!(self.palette_color_8_cdf);
     reset_2d!(self.spatial_segmentation_cdfs);
-    reset_1d!(self.lrf_switchable_cdf);
-    reset_1d!(self.lrf_sgrproj_cdf);
-    reset_1d!(self.lrf_wiener_cdf);
 
     // lv_map
     reset_3d!(self.txb_skip_cdf);

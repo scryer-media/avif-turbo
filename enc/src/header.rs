@@ -10,7 +10,6 @@
 use crate::api::*;
 use crate::context::*;
 use crate::ec::*;
-use crate::lrf::*;
 use crate::quantize::QM_LEVEL_FLAT;
 use crate::tiling::MAX_TILE_WIDTH;
 use crate::util::Fixed;
@@ -118,9 +117,6 @@ pub trait UncompressedHeader {
   ) -> io::Result<()>;
   fn write_frame_cdef<T: Pixel>(
     &mut self, fi: &FrameInvariants<T>,
-  ) -> io::Result<()>;
-  fn write_frame_lrf<T: Pixel>(
-    &mut self, fi: &FrameInvariants<T>, rs: &RestorationState,
   ) -> io::Result<()>;
   fn write_segment_data<T: Pixel>(
     &mut self, fi: &FrameInvariants<T>, segmentation: &SegmentationState,
@@ -241,7 +237,7 @@ impl<W: io::Write> UncompressedHeader for BitWriter<W, BigEndian> {
     // A reduced still picture header leaves out every inter coding tool.
     self.write_bit(false)?; // enable_superres
     self.write_bit(seq.enable_cdef)?;
-    self.write_bit(seq.enable_restoration)?;
+    self.write_bit(false)?; // no loop restoration
 
     Ok(())
   }
@@ -431,9 +427,6 @@ impl<W: io::Write> UncompressedHeader for BitWriter<W, BigEndian> {
     // cdef
     self.write_frame_cdef(fi)?;
 
-    // loop restoration
-    self.write_frame_lrf(fi, &fs.restoration)?;
-
     self.write_bit(fi.tx_mode_select)?; // tx mode
 
     self.write_bit(fi.use_reduced_tx_set)?; // reduced tx
@@ -601,47 +594,6 @@ impl<W: io::Write> UncompressedHeader for BitWriter<W, BigEndian> {
       self.write::<6, u8>(fi.cdef_y_strength)?; // cdef y strength
       if fi.sequence.chroma_sampling != ChromaSampling::Cs400 {
         self.write::<6, u8>(fi.cdef_uv_strength)?; // cdef uv strength
-      }
-    }
-    Ok(())
-  }
-
-  fn write_frame_lrf<T: Pixel>(
-    &mut self, fi: &FrameInvariants<T>, rs: &RestorationState,
-  ) -> io::Result<()> {
-    if fi.sequence.enable_restoration {
-      // && !self.lossless
-      let planes = if fi.sequence.chroma_sampling == ChromaSampling::Cs400 {
-        1
-      } else {
-        MAX_PLANES
-      };
-      let mut use_lrf = false;
-      let mut use_chroma_lrf = false;
-      for i in 0..planes {
-        self.write::<2, u8>(rs.planes[i].cfg.lrf_type)?; // filter type by plane
-        if rs.planes[i].cfg.lrf_type != RESTORE_NONE {
-          use_lrf = true;
-          if i > 0 {
-            use_chroma_lrf = true;
-          }
-        }
-      }
-      if use_lrf {
-        // The Y shift value written here indicates shift up from superblock size
-        self.write::<1, u8>(u8::from(rs.planes[0].cfg.unit_size > 64))?;
-
-        if rs.planes[0].cfg.unit_size > 64 {
-          self.write::<1, u8>(u8::from(rs.planes[0].cfg.unit_size > 128))?;
-        }
-
-        if use_chroma_lrf
-          && fi.sequence.chroma_sampling == ChromaSampling::Cs420
-        {
-          self.write::<1, u8>(u8::from(
-            rs.planes[0].cfg.unit_size > rs.planes[1].cfg.unit_size,
-          ))?;
-        }
       }
     }
     Ok(())

@@ -24,16 +24,6 @@ pub struct SpeedSettings {
   /// Enables CDEF.
   pub cdef: bool,
 
-  /// Enables LRF.
-  pub lrf: bool,
-
-  /// Enable searching loop restoration units when no transforms have been coded
-  /// restoration unit.
-  pub lru_on_skip: bool,
-
-  /// The amount of search done for self guided restoration.
-  pub sgr_complexity: SGRComplexityLevel,
-
   /// Search level for segmentation.
   ///
   /// Full search is at least twice as slow.
@@ -93,9 +83,6 @@ impl Default for SpeedSettings {
     SpeedSettings {
       fast_deblock: false,
       cdef: true,
-      lrf: true,
-      lru_on_skip: true,
-      sgr_complexity: SGRComplexityLevel::Full,
       segmentation: SegmentationLevel::Complex,
       rate_weight: 1.,
       partition: PartitionSpeedSettings {
@@ -132,7 +119,6 @@ impl SpeedSettings {
     let mut settings = SpeedSettings::default();
 
     if speed >= 1 {
-      settings.lru_on_skip = false;
       settings.segmentation = SegmentationLevel::Simple;
     }
 
@@ -146,10 +132,6 @@ impl SpeedSettings {
         PartitionRange::new(BlockSize::BLOCK_8X8, BlockSize::BLOCK_64X64);
     }
 
-    if speed >= 5 {
-      settings.sgr_complexity = SGRComplexityLevel::Reduced;
-    }
-
     if speed >= 6 {
       settings.transform.rdo_tx_decision = false;
       settings.transform.reduced_tx_set = true;
@@ -158,10 +140,6 @@ impl SpeedSettings {
     if speed >= 7 {
       settings.prediction.prediction_modes = PredictionModesSetting::Simple;
       settings.fast_deblock = true;
-    }
-
-    if speed >= 8 {
-      settings.lrf = false;
     }
 
     if speed >= 9 {
@@ -383,28 +361,6 @@ impl fmt::Display for PredictionModesSetting {
       match self {
         PredictionModesSetting::Simple => "Simple",
         PredictionModesSetting::ComplexAll => "Complex-All",
-      }
-    )
-  }
-}
-
-/// Search level for self guided restoration
-#[derive(Clone, Copy, Debug, PartialOrd, PartialEq, Eq, FromPrimitive)]
-pub enum SGRComplexityLevel {
-  /// Search all sgr parameters
-  Full,
-  /// Search a reduced set of sgr parameters
-  Reduced,
-}
-
-impl fmt::Display for SGRComplexityLevel {
-  fn fmt(&self, f: &mut fmt::Formatter) -> Result<(), fmt::Error> {
-    write!(
-      f,
-      "{}",
-      match self {
-        SGRComplexityLevel::Full => "Full",
-        SGRComplexityLevel::Reduced => "Reduced",
       }
     )
   }

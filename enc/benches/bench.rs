@@ -57,7 +57,6 @@ fn write_b_bench(b: &mut Bencher, tx_size: TxSize, qindex: usize) {
   let mut tb = fb.as_tile_blocks_mut();
   let bc = BlockContext::new(&mut tb);
   let mut fs = FrameState::new(&fi);
-  // For now, restoration unit size is locked to superblock size.
   let mut cw = ContextWriter::new(&mut fc, bc);
 
   fs.apply_tile_state_mut(|ts| {

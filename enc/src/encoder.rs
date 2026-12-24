@@ -7,7 +7,7 @@
 // Media Patent License 1.0 was not distributed with this source code in the
 // PATENTS file, you can obtain it at www.aomedia.org/license/patent.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
@@ -24,12 +24,11 @@ use crate::api::*;
 use crate::cdef::*;
 use crate::context::*;
 use crate::deblock::*;
-use crate::direct::{encode_superblock, Output};
+use crate::direct::encode_superblock;
 use crate::ec::*;
 use crate::frame::*;
 use crate::header::*;
 use crate::kept::{CodedPlanes, KeptBlock, KeptBlocks, KeptLevels};
-use crate::lrf::*;
 use crate::palette::{self, allow_palette, BlockDims, PaletteInfo};
 use crate::partition::*;
 use crate::predict::{
@@ -77,8 +76,6 @@ pub struct Sequence {
   pub content_light: Option<ContentLight>,
   /// To turn on/off CDEF
   pub enable_cdef: bool,
-  /// To turn on/off loop restoration
-  pub enable_restoration: bool,
   pub level_idx: u8,
   pub film_grain_params_present: bool,
   pub tiling: TilingInfo,
@@ -102,9 +99,8 @@ impl Sequence {
       u8::from(config.chroma_sampling == ChromaSampling::Cs444)
     };
 
-    // Restoration filters are not useful for very small frame sizes,
-    // so disable them in that case.
-    let enable_restoration_filters = config.width >= 32 && config.height >= 32;
+    // CDEF is not useful for very small frame sizes.
+    let large_enough = config.width >= 32 && config.height >= 32;
 
     let frame_rate = config.frame_rate();
 
@@ -159,9 +155,7 @@ impl Sequence {
       color_description: config.color_description,
       mastering_display: config.mastering_display,
       content_light: config.content_light,
-      enable_cdef: config.speed_settings.cdef && enable_restoration_filters,
-      enable_restoration: config.speed_settings.lrf
-        && enable_restoration_filters,
+      enable_cdef: config.speed_settings.cdef && large_enough,
       level_idx: config.level_idx.unwrap_or(31),
       film_grain_params_present: config
         .film_grain_params
@@ -182,7 +176,6 @@ pub struct FrameState<T: Pixel> {
   pub max_tile_size_bytes: u32,
   pub deblock: DeblockState,
   pub segmentation: SegmentationState,
-  pub restoration: RestorationState,
 }
 
 impl<T: Pixel> FrameState<T> {
@@ -193,7 +186,6 @@ impl<T: Pixel> FrameState<T> {
   }
 
   pub fn with_picture(fi: &FrameInvariants<T>, input: Picture<T>) -> Self {
-    let rs = RestorationState::new(fi, &input.planes[1].cfg);
     let PlaneConfig { width, height, .. } = input.planes[0].cfg;
     let (rec_width, rec_height) =
       if fi.config.reconstruction { (width, height) } else { (0, 0) };
@@ -209,7 +201,6 @@ impl<T: Pixel> FrameState<T> {
       max_tile_size_bytes: 0,
       deblock: Default::default(),
       segmentation: Default::default(),
-      restoration: rs,
     }
   }
 
@@ -2174,7 +2165,7 @@ impl<T: Pixel> TileCoder<T> {
   /// Whether a tile is coded from its own samples and written at once, so
   /// that this can code the frame.
   pub fn applies(fi: &FrameInvariants<T>) -> bool {
-    !fi.config.reconstruction && !fi.sequence.enable_restoration
+    !fi.config.reconstruction
   }
 
   /// `fi` has its quantizers.
@@ -2358,26 +2349,15 @@ fn encode_tiles<T: Pixel>(
     });
   }
 
-  if keep_rec && (fi.sequence.enable_cdef || fi.sequence.enable_restoration) {
-    // Until the loop filters are better pipelined, we'll need to keep
-    // around a copy of both the deblocked and cdeffed frame.
+  if keep_rec && fi.sequence.enable_cdef {
+    // The filter reads the deblocked frame.
     let deblocked_frame = (*fs.rec).clone();
-
     /* TODO: Don't apply if lossless */
-    if fi.sequence.enable_cdef {
-      fs.apply_tile_state_mut(|ts| {
-        let rec = &mut ts.rec;
-        let tb = blocks.as_tile_blocks();
-        cdef_filter_tile(fi, &deblocked_frame, &tb, rec);
-      });
-    }
-    if fi.sequence.enable_restoration {
-      fs.restoration.lrf_filter_frame(
-        Arc::get_mut(&mut fs.rec).unwrap(),
-        &deblocked_frame,
-        fi,
-      );
-    }
+    fs.apply_tile_state_mut(|ts| {
+      let rec = &mut ts.rec;
+      let tb = blocks.as_tile_blocks();
+      cdef_filter_tile(fi, &deblocked_frame, &tb, rec);
+    });
   }
 
   tiles
@@ -2409,49 +2389,6 @@ fn tile_size(
   let is_last = index + 1 == lens.len();
   let size = u32::try_from(lens[index] - 1).unwrap();
   (!is_last).then(|| (size.to_le_bytes(), max_tile_size_bytes as usize))
-}
-
-pub struct SBSQueueEntry {
-  pub sbo: TileSuperBlockOffset,
-  pub lru_index: [i32; MAX_PLANES],
-  pub w_pre_cdef: WriterBase<WriterRecorder>,
-  pub w_post_cdef: WriterBase<WriterRecorder>,
-}
-
-/// Decides the loop restoration of the queued superblocks and codes them. Only
-/// a tile with loop restoration has a queue.
-fn code_recorded_superblocks<T: Pixel, W: Writer + StorageBackend>(
-  fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
-  cw: &mut ContextWriter, w: &mut W, sbs_q: VecDeque<SBSQueueEntry>,
-) {
-  let planes = if fi.sequence.chroma_sampling == ChromaSampling::Cs400 {
-    1
-  } else {
-    MAX_PLANES
-  };
-  let mut last_rdo = [-1; 3];
-  let mut last_coded = [-1; 3];
-  // An entry is freed as soon as it is coded.
-  for entry in sbs_q {
-    // The largest restoration unit encloses the smaller units in other
-    // planes. Deciding any of its planes decides that whole area once.
-    let decided = (0..planes)
-      .any(|p| entry.lru_index[p] >= 0 && entry.lru_index[p] <= last_rdo[p]);
-    if !decided {
-      rdo_loop_decision(entry.sbo, fi, ts, cw, w);
-      for p in 0..planes {
-        last_rdo[p] = last_rdo[p].max(entry.lru_index[p]);
-      }
-    }
-    for p in 0..planes {
-      if entry.lru_index[p] > last_coded[p] {
-        cw.write_lrf(w, &mut ts.restoration, entry.sbo, p);
-        last_coded[p] = entry.lru_index[p];
-      }
-    }
-    entry.w_pre_cdef.replay_to(w);
-    entry.w_post_cdef.replay_to(w);
-  }
 }
 
 /// The deblocking tallies of the edges inside a tile, and what the edges it
@@ -2487,11 +2424,6 @@ fn encode_tile<'a, T: Pixel, W: Writer + StorageBackend>(
   }
   let mut cw = ContextWriter::new(fc, bc);
   cw.coeff_costs = buffers.coeff_costs.take();
-  // Without loop restoration there is nothing to decide after the tile is
-  // reconstructed, so that a superblock is written when it is coded.
-  let at_once = !fi.sequence.enable_restoration;
-  let mut sbs_q: VecDeque<SBSQueueEntry> = VecDeque::new();
-
   // main loop
   for sby in 0..ts.sb_height {
     cw.bc.reset_left_contexts(planes);
@@ -2508,13 +2440,7 @@ fn encode_tile<'a, T: Pixel, W: Writer + StorageBackend>(
 
       // Encode SuperBlock
       if let Some(settings) = fi.config.speed_settings.direct {
-        if at_once {
-          let mut out = Output { before: &mut w, after: None };
-          encode_superblock(fi, ts, &mut cw, &mut out, settings, tile_bo);
-          continue;
-        }
-        let mut out = Output { before: w_pre_cdef, after: Some(w_post_cdef) };
-        encode_superblock(fi, ts, &mut cw, &mut out, settings, tile_bo);
+        encode_superblock(fi, ts, &mut cw, &mut w, settings, tile_bo);
       } else {
         encode_partition_bottomup(
           fi,
@@ -2526,40 +2452,14 @@ fn encode_tile<'a, T: Pixel, W: Writer + StorageBackend>(
           tile_bo,
           f64::MAX,
         );
-      }
-
-      if at_once {
         w_pre_cdef.replay_to(&mut w);
         w_post_cdef.replay_to(&mut w);
         w_pre_cdef.clear();
         w_post_cdef.clear();
-        continue;
       }
-
-      let mut sbs_qe = SBSQueueEntry {
-        sbo: tile_sbo,
-        lru_index: [-1; MAX_PLANES],
-        w_pre_cdef: w_pre_cdef.take(),
-        w_post_cdef: w_post_cdef.take(),
-      };
-      for pli in 0..planes {
-        // A superblock without a unit of its own is likely in an area
-        // stretched into a new tile. It keeps the index that leaves it out of
-        // the restoration decisions.
-        if let Some((lru_x, lru_y)) =
-          ts.restoration.planes[pli].restoration_unit_index(tile_sbo, false)
-        {
-          sbs_qe.lru_index[pli] = ts.restoration.planes[pli]
-            .restoration_unit_countable(lru_x, lru_y)
-            as i32;
-        }
-      }
-      // The loop filters are decided once the whole tile is reconstructed.
-      sbs_q.push_back(sbs_qe);
     }
   }
 
-  // The loop filters need the recordings only.
   cw.fc_log.clear();
   buffers.coeff_costs = cw.coeff_costs.take();
   buffers.coded_block_info =
@@ -2584,25 +2484,17 @@ fn encode_tile<'a, T: Pixel, W: Writer + StorageBackend>(
     }
   };
 
-  // Only the restoration search and the finished reconstruction read the
-  // deblocked tile, and the caller filters what `restore_rec` hands back.
-  let deblock = fi.sequence.enable_restoration
-    || (fi.config.reconstruction && !restore_rec);
+  // Only the finished reconstruction reads the deblocked tile, and the caller
+  // filters what `restore_rec` hands back.
+  let deblock = fi.config.reconstruction && !restore_rec;
 
   if deblock && (deblock_levels[0] != 0 || deblock_levels[1] != 0) {
-    // copy reconstruction to a temp frame to restore it later
-    let rec_copy: Vec<_> = ts.rec.planes[..planes]
-      .iter()
-      .filter(|_| restore_rec)
-      .map(|plane| plane.scratch_copy())
-      .collect();
-
     // copy ts.deblock because we need to set some of our own values here
     let mut deblock_copy = *ts.deblock;
     deblock_copy.levels = deblock_levels;
 
-    // temporarily deblock the reference. The planes stay on this thread: one
-    // that waits for others would start another tile beside this one.
+    // The planes stay on this thread: one that waits for others would start
+    // another tile beside this one.
     for (pli, plane) in ts.rec.planes[..planes].iter_mut().enumerate() {
       deblock_plane(
         &deblock_copy,
@@ -2615,25 +2507,8 @@ fn encode_tile<'a, T: Pixel, W: Writer + StorageBackend>(
         fi.cpu_feature_level,
       );
     }
-
-    // rdo lf and write
-    code_recorded_superblocks(fi, ts, &mut cw, &mut w, sbs_q);
-
-    // copy original reference back in
-    for (dst, src) in ts.rec.planes.iter_mut().zip(&rec_copy) {
-      for (dst_row, src_row) in dst.rows_iter_mut().zip(src.rows_iter()) {
-        for (out, input) in dst_row.iter_mut().zip(src_row) {
-          *out = *input;
-        }
-      }
-    }
-  } else {
-    // rdo lf and write
-    code_recorded_superblocks(fi, ts, &mut cw, &mut w, sbs_q);
   }
 
-  ts.integral_buffer = IntegralImageBuffer::default();
-  ts.lr_scratch = LrScratch::default();
   (w, edges)
 }
 

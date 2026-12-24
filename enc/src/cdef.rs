@@ -321,20 +321,6 @@ fn adjust_strength(strength: i32, var: i32) -> i32 {
   }
 }
 
-pub fn cdef_analyze_superblock_range<T: Pixel>(
-  fi: &FrameInvariants<T>, in_frame: &Frame<T>, blocks: &TileBlocks<'_>,
-  sb_w: usize, sb_h: usize,
-) -> Vec<CdefDirections> {
-  let mut ret = Vec::<CdefDirections>::with_capacity(sb_h * sb_w);
-  for sby in 0..sb_h {
-    for sbx in 0..sb_w {
-      let sbo = TileSuperBlockOffset(SuperBlockOffset { x: sbx, y: sby });
-      ret.push(cdef_analyze_superblock(fi, in_frame, blocks, sbo));
-    }
-  }
-  ret
-}
-
 pub fn cdef_analyze_superblock<T: Pixel>(
   fi: &FrameInvariants<T>, in_frame: &Frame<T>, blocks: &TileBlocks<'_>,
   sbo: TileSuperBlockOffset,

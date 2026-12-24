@@ -11,10 +11,9 @@
 #![allow(non_camel_case_types)]
 
 use crate::color::ChromaSampling;
-use crate::ec::{Writer, OD_BITRES};
+use crate::ec::Writer;
 use crate::entropymode::*;
 use crate::frame::*;
-use crate::lrf::*;
 use crate::partition::BlockSize::*;
 use crate::partition::*;
 use crate::scan_order::*;
@@ -54,8 +53,6 @@ pub use transform_unit::*;
 
 mod block_unit;
 pub use block_unit::*;
-
-mod frame_header;
 
 #[inline]
 pub const fn av1_get_coded_tx_size(tx_size: TxSize) -> TxSize {

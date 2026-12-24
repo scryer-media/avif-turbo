@@ -223,7 +223,6 @@ impl fmt::Display for EncoderConfig {
       ("tune", self.tune.to_string()),
       ("fast_deblock", self.speed_settings.fast_deblock.to_string()),
       ("cdef", self.speed_settings.cdef.to_string()),
-      ("lrf", self.speed_settings.lrf.to_string()),
       (
         "min_block_size",
         self.speed_settings.partition.partition_range.min.to_string(),

@@ -539,27 +539,27 @@ fn sequence_headers_describe_the_picture() {
 }
 
 /// Each speed's filter choices show in the sequence header: above quality
-/// 55, CDEF runs at every speed, and at 55 or below it does not. Loop
-/// restoration never runs. A side under 32 pixels turns both off.
+/// 55, CDEF runs at every speed, and at 55 or below it does not, nor with a
+/// side under 32 pixels. Loop restoration never runs.
 #[test]
 fn speed_and_quality_choose_the_loop_filters() {
     let (w, h) = (64, 48);
     let rgba = test_card(w, h, 2);
     let cases = [
-        // (speed, quality, CDEF, loop restoration)
-        (1, 85, true, false),
-        (4, 85, true, false),
-        (9, 85, true, false),
-        (10, 85, true, false),
-        (4, 40, false, false),
-        (10, 40, false, false),
+        // (speed, quality, CDEF)
+        (1, 85, true),
+        (4, 85, true),
+        (9, 85, true),
+        (10, 85, true),
+        (4, 40, false),
+        (10, 40, false),
     ];
-    for (speed, quality, cdef, restoration) in cases {
+    for (speed, quality, cdef) in cases {
         let file = pool(1).install(|| encode(&rgba, w, h, speed, quality, None).unwrap());
         let seq = sequence(&item_bytes(&file, COLOR_ID));
         assert_eq!(
             (seq.cdef, seq.restoration),
-            (cdef, restoration),
+            (cdef, false),
             "speed {speed} quality {quality}"
         );
     }
@@ -652,9 +652,6 @@ fn settings_fields(s: &SpeedSettings) -> Vec<(&'static str, String)> {
     vec![
         ("fast_deblock", format!("{:?}", s.fast_deblock)),
         ("cdef", format!("{:?}", s.cdef)),
-        ("lrf", format!("{:?}", s.lrf)),
-        ("lru_on_skip", format!("{:?}", s.lru_on_skip)),
-        ("sgr_complexity", format!("{:?}", s.sgr_complexity)),
         ("segmentation", format!("{:?}", s.segmentation)),
         (
             "non_square_partition_max_threshold",
@@ -717,7 +714,7 @@ fn speed_1_is_speed_2() {
 /// per-speed setting changes the output, so it must change this table too.
 #[test]
 fn speeds_use_these_settings() {
-    let cases: [(u8, u8, usize, [&str; 18]); 4] = [
+    let cases: [(u8, u8, usize, [&str; 15]); 4] = [
         (
             4,
             85,
@@ -725,9 +722,6 @@ fn speeds_use_these_settings() {
             [
                 "false",
                 "true",
-                "false",
-                "false",
-                "Full",
                 "Simple",
                 "BLOCK_8X8",
                 "PartitionRange { min: BLOCK_8X8, max: BLOCK_32X32 }",
@@ -750,9 +744,6 @@ fn speeds_use_these_settings() {
             [
                 "false",
                 "true",
-                "false",
-                "false",
-                "Reduced",
                 "Simple",
                 "BLOCK_8X8",
                 "PartitionRange { min: BLOCK_8X8, max: BLOCK_32X32 }",
@@ -775,9 +766,6 @@ fn speeds_use_these_settings() {
             [
                 "true",
                 "true",
-                "false",
-                "false",
-                "Reduced",
                 "Simple",
                 "BLOCK_8X8",
                 "PartitionRange { min: BLOCK_8X8, max: BLOCK_32X32 }",
@@ -800,9 +788,6 @@ fn speeds_use_these_settings() {
             [
                 "true",
                 "true",
-                "false",
-                "false",
-                "Reduced",
                 "Simple",
                 "BLOCK_8X8",
                 "PartitionRange { min: BLOCK_8X8, max: BLOCK_16X16 }",

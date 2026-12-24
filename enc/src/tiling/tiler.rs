@@ -95,18 +95,8 @@ impl TilingInfo {
     let tile_width_sb_pre =
       sb_cols.align_power_of_two_and_shift(tile_cols_log2);
 
-    // If this is 4:2:2, our UV horizontal is subsampled but not our
-    // vertical.  Loop Restoration Units must be square, so they
-    // will always have an even number of horizontal superblocks. For
-    // tiles and LRUs to align, tile_width_sb must be even in 4:2:2
-    // video.
-
-    // This is only relevant when doing loop restoration RDO inline
-    // with block/superblock encoding, that is, where tiles are
-    // relevant.  If (when) we introduce optionally delaying loop-filter
-    // encode to after the partitioning loop, we won't need to make
-    // any 4:2:2 adjustment.
-
+    // Tiles of 4:2:2 are an even number of superblocks wide, so that their
+    // chroma is whole superblocks too.
     let tile_width_sb = if is_422_p {
       (tile_width_sb_pre + 1) >> 1 << 1
     } else {
@@ -288,7 +278,6 @@ impl<T: Pixel> FusedIterator for TileContextIterMut<'_, T> {}
 pub mod test {
   use super::*;
   use crate::api::*;
-  use crate::lrf::*;
   use crate::predict::PredictionMode;
   use std::sync::Arc;
 
@@ -385,8 +374,6 @@ pub mod test {
       chroma_sampling,
       ..Default::default()
     });
-    // These tests assume restoration units the size of a superblock, which the
-    // default quantizer selects.
     let sequence = Sequence::new(&config);
     let frame_rate = config.frame_rate();
     let fi = FrameInvariants::new(config, Arc::new(sequence));
@@ -647,104 +634,6 @@ pub mod test {
     let x = plane.cfg.xorigin + offset.0 + 11;
     let idx = y * plane.cfg.stride + x;
     assert_eq!(&[6, 5, 2, 11, 8], &plane.data[idx..idx + 5]);
-  }
-
-  #[test]
-  fn test_tile_restoration_edges() {
-    let (fi, mut fs, mut fb, frame_rate) = setup(64, 80);
-
-    let ti = TilingInfo::from_target_tiles(
-      fi.sb_size_log2(),
-      fi.width,
-      fi.height,
-      frame_rate,
-      2,
-      2,
-      false,
-    );
-    let iter = ti.tile_iter_mut(&mut fs, &mut fb);
-    let mut tile_states = iter.map(|ctx| ctx.ts).collect::<Vec<_>>();
-
-    assert_eq!(tile_states.len(), 2);
-
-    {
-      let trs = &mut tile_states[0].restoration;
-      let units = &trs.planes[0].units;
-      assert_eq!(units.x(), 0);
-      assert_eq!(units.y(), 0);
-      assert_eq!(units.cols(), 1);
-      assert_eq!(units.rows(), 1);
-    }
-
-    {
-      let trs = &mut tile_states[1].restoration;
-      let units = &trs.planes[0].units;
-      assert_eq!(units.x(), 0);
-      assert_eq!(units.y(), 1);
-      // no units, the tile is too small (less than 1/2 super-block)
-      assert_eq!(units.cols() * units.rows(), 0);
-    }
-  }
-
-  #[test]
-  fn test_tile_restoration_write() {
-    let (fi, mut fs, mut fb, frame_rate) = setup(256, 256);
-
-    {
-      // 2x2 tiles, each one containing 2×2 restoration units (1 super-block per restoration unit)
-      let ti = TilingInfo::from_target_tiles(
-        fi.sb_size_log2(),
-        fi.width,
-        fi.height,
-        frame_rate,
-        1,
-        1,
-        false,
-      );
-      let iter = ti.tile_iter_mut(&mut fs, &mut fb);
-      let mut tile_states = iter.map(|ctx| ctx.ts).collect::<Vec<_>>();
-
-      {
-        // unit (1, 0) of Y-plane of the top-left tile
-        let units = &mut tile_states[0].restoration.planes[0].units;
-        units[0][1].filter =
-          RestorationFilter::Wiener { coeffs: [[1, 2, 3], [4, 5, 6]] };
-      }
-
-      {
-        // unit (0, 1) of U-plane of the bottom-right tile
-        let units = &mut tile_states[3].restoration.planes[1].units;
-        units[1][0].filter =
-          RestorationFilter::Sgrproj { set: 42, xqd: [10, 20] };
-      }
-
-      {
-        // unit (1, 1) of V-plane of the bottom-left tile
-        let units = &mut tile_states[2].restoration.planes[2].units;
-        units[1][1].filter =
-          RestorationFilter::Sgrproj { set: 5, xqd: [1, 2] };
-      }
-    }
-
-    // check that writes on tiles correctly affected the underlying restoration units
-
-    let units = &mut fs.restoration.planes[0].units;
-    assert_eq!(
-      units[0][1].filter,
-      RestorationFilter::Wiener { coeffs: [[1, 2, 3], [4, 5, 6]] }
-    );
-
-    let units = &mut fs.restoration.planes[1].units;
-    assert_eq!(
-      units[3][2].filter,
-      RestorationFilter::Sgrproj { set: 42, xqd: [10, 20] }
-    );
-
-    let units = &mut fs.restoration.planes[2].units;
-    assert_eq!(
-      units[3][1].filter,
-      RestorationFilter::Sgrproj { set: 5, xqd: [1, 2] }
-    );
   }
 
   #[test]

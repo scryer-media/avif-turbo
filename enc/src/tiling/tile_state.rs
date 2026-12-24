@@ -13,7 +13,6 @@ use crate::context::*;
 use crate::encoder::*;
 use crate::frame::*;
 use crate::kept::KeptBlocks;
-use crate::lrf::{IntegralImageBuffer, LrScratch};
 use crate::predict::PredictionMode;
 use crate::quantize::*;
 use crate::util::*;
@@ -56,10 +55,7 @@ pub struct TileStateMut<'a, T: Pixel> {
   pub rec: TileMut<'a, T>,
   pub qc: QuantizationContext,
   pub segmentation: &'a SegmentationState,
-  pub restoration: TileRestorationStateMut<'a>,
   pub coded_block_info: MiTileState,
-  pub integral_buffer: IntegralImageBuffer,
-  pub(crate) lr_scratch: LrScratch<T>,
   pub(crate) quick: Option<Box<crate::quick::QuickState<T>>>,
   pub(crate) kept: KeptBlocks<T>,
 }
@@ -162,16 +158,8 @@ impl<'a, T: Pixel> TileStateMut<'a, T> {
       rec: TileMut::new(Arc::make_mut(&mut fs.rec), luma_rect),
       qc: Default::default(),
       segmentation: &fs.segmentation,
-      restoration: TileRestorationStateMut::new(
-        &mut fs.restoration,
-        sbo,
-        sb_width,
-        sb_height,
-      ),
       // `encode_tile` allocates these for the tile it encodes.
       coded_block_info: MiTileState::new(0, 0),
-      integral_buffer: IntegralImageBuffer::default(),
-      lr_scratch: LrScratch::default(),
       quick: None,
       kept: KeptBlocks::default(),
     }

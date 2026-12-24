@@ -67,39 +67,6 @@ fn slot(bsize: BlockSize, bo: TileBlockOffset) -> (usize, u64) {
   (bsize.width_log2() - 3, 1 << bit)
 }
 
-/// What the symbols of a superblock are written to. They are kept apart
-/// before and after the place of the CDEF index when they are recorded.
-pub(crate) struct Output<'a, W> {
-  pub(crate) before: &'a mut W,
-  pub(crate) after: Option<&'a mut W>,
-}
-
-impl<W: Writer> Output<'_, W> {
-  fn at(&mut self, cdef_coded: bool) -> &mut W {
-    match &mut self.after {
-      Some(after) if cdef_coded => after,
-      _ => self.before,
-    }
-  }
-
-  fn tell_frac(&mut self) -> u32 {
-    let after = self.after.as_mut().map_or(0, |w| w.tell_frac());
-    self.before.tell_frac() + after
-  }
-
-  fn checkpoint(&mut self) -> (WriterCheckpoint, Option<WriterCheckpoint>) {
-    let after = self.after.as_mut().map(|w| w.checkpoint());
-    (self.before.checkpoint(), after)
-  }
-
-  fn rollback(&mut self, to: &(WriterCheckpoint, Option<WriterCheckpoint>)) {
-    self.before.rollback(&to.0);
-    if let (Some(after), Some(to)) = (&mut self.after, &to.1) {
-      after.rollback(to);
-    }
-  }
-}
-
 fn child(bo: TileBlockOffset, bsize: BlockSize, i: usize) -> TileBlockOffset {
   let half = bsize.width_mi() / 2;
   TileBlockOffset(BlockOffset {
@@ -292,7 +259,7 @@ struct Plan {
 /// Codes the superblock at `bo`.
 pub(crate) fn encode_superblock<T: Pixel, W: Writer>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
-  cw: &mut ContextWriter, w: &mut Output<'_, W>, settings: DirectSettings,
+  cw: &mut ContextWriter, w: &mut W, settings: DirectSettings,
   bo: TileBlockOffset,
 ) {
   let mut layout = Layout::default();
@@ -307,7 +274,7 @@ pub(crate) fn encode_superblock<T: Pixel, W: Writer>(
 
 /// The cost of what was coded at `bo` since `tell`.
 fn coded_cost<T: Pixel, W: Writer>(
-  fi: &FrameInvariants<T>, ts: &TileStateMut<'_, T>, w: &mut Output<'_, W>,
+  fi: &FrameInvariants<T>, ts: &TileStateMut<'_, T>, w: &mut W,
   bsize: BlockSize, bo: TileBlockOffset, tell: u32,
 ) -> f64 {
   let mut distortion = compute_luma_distortion(fi, ts, bsize, bo);
@@ -324,12 +291,12 @@ fn coded_cost<T: Pixel, W: Writer>(
 /// `code` is told whether what it codes may have to be coded again.
 fn code_cheaper<T: Pixel, W: Writer, C: Copy>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
-  cw: &mut ContextWriter, w: &mut Output<'_, W>, bsize: BlockSize,
-  bo: TileBlockOffset, [likely, other]: [C; 2],
+  cw: &mut ContextWriter, w: &mut W, bsize: BlockSize, bo: TileBlockOffset,
+  [likely, other]: [C; 2],
   mut code: impl FnMut(
     &mut TileStateMut<'_, T>,
     &mut ContextWriter,
-    &mut Output<'_, W>,
+    &mut W,
     C,
     bool,
   ),
@@ -360,8 +327,8 @@ fn code_cheaper<T: Pixel, W: Writer, C: Copy>(
 #[allow(clippy::too_many_arguments)]
 fn encode_partition<T: Pixel, W: Writer>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
-  cw: &mut ContextWriter, w: &mut Output<'_, W>, bsize: BlockSize,
-  bo: TileBlockOffset, plan: &mut Plan, again: bool,
+  cw: &mut ContextWriter, w: &mut W, bsize: BlockSize, bo: TileBlockOffset,
+  plan: &mut Plan, again: bool,
 ) {
   if bo.0.x >= ts.mi_width || bo.0.y >= ts.mi_height {
     return;
@@ -400,16 +367,15 @@ fn encode_partition<T: Pixel, W: Writer>(
 #[allow(clippy::too_many_arguments)]
 fn encode_partition_as<T: Pixel, W: Writer>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
-  cw: &mut ContextWriter, w: &mut Output<'_, W>, bsize: BlockSize,
-  bo: TileBlockOffset, plan: &mut Plan, split: bool, again: bool,
+  cw: &mut ContextWriter, w: &mut W, bsize: BlockSize, bo: TileBlockOffset,
+  plan: &mut Plan, split: bool, again: bool,
 ) {
   let partition = if split {
     PartitionType::PARTITION_SPLIT
   } else {
     PartitionType::PARTITION_NONE
   };
-  let cdef_coded = cw.bc.cdef_coded;
-  cw.write_partition(w.at(cdef_coded), bo, partition, bsize);
+  cw.write_partition(w, bo, partition, bsize);
   let subsize = bsize.subsize(partition).unwrap();
   if split {
     for i in 0..4 {
@@ -440,8 +406,8 @@ struct Coded {
 #[allow(clippy::too_many_arguments)]
 fn encode_block<T: Pixel, W: Writer>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
-  cw: &mut ContextWriter, w: &mut Output<'_, W>, bsize: BlockSize,
-  bo: TileBlockOffset, plan: &mut Plan, again: bool,
+  cw: &mut ContextWriter, w: &mut W, bsize: BlockSize, bo: TileBlockOffset,
+  plan: &mut Plan, again: bool,
 ) {
   let (level, here) = slot(bsize, bo);
   let mut known =
@@ -473,8 +439,8 @@ fn encode_block<T: Pixel, W: Writer>(
 #[allow(clippy::too_many_arguments)]
 fn code_block<T: Pixel, W: Writer>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
-  cw: &mut ContextWriter, w: &mut Output<'_, W>, bsize: BlockSize,
-  bo: TileBlockOffset, modes: Modes, again: bool,
+  cw: &mut ContextWriter, w: &mut W, bsize: BlockSize, bo: TileBlockOffset,
+  modes: Modes, again: bool,
 ) -> Coded {
   cw.fc_log.keep();
   let start =
@@ -508,8 +474,8 @@ fn code_block<T: Pixel, W: Writer>(
 /// Codes a block as before, from what was kept of it.
 fn code_block_again<T: Pixel, W: Writer>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
-  cw: &mut ContextWriter, w: &mut Output<'_, W>, bsize: BlockSize,
-  bo: TileBlockOffset, coded: Coded,
+  cw: &mut ContextWriter, w: &mut W, bsize: BlockSize, bo: TileBlockOffset,
+  coded: Coded,
 ) {
   let Coded { modes, skip } = coded;
   let kept = ts.kept.take(bo, bsize);
@@ -521,15 +487,13 @@ fn code_block_again<T: Pixel, W: Writer>(
 #[allow(clippy::too_many_arguments)]
 fn code_block_as<T: Pixel, W: Writer>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
-  cw: &mut ContextWriter, w: &mut Output<'_, W>, bsize: BlockSize,
-  bo: TileBlockOffset, modes: Modes, skip: bool, kept: Option<&KeptBlock<T>>,
+  cw: &mut ContextWriter, w: &mut W, bsize: BlockSize, bo: TileBlockOffset,
+  modes: Modes, skip: bool, kept: Option<&KeptBlock<T>>,
   record: Option<&mut KeptBlock<T>>,
 ) -> bool {
   let sidx = *select_segment(fi, ts, bo, bsize, false).start();
   cw.bc.blocks.set_segmentation_idx(bo, bsize, sidx);
-  let coded = cw.bc.cdef_coded;
-  let coded =
-    encode_block_pre_cdef(&fi.sequence, ts, cw, w.at(coded), bsize, bo, skip);
+  encode_block_pre_cdef(&fi.sequence, ts, cw, w, bsize, bo, skip);
   let decision = PartitionParameters {
     bo,
     bsize,
@@ -544,7 +508,7 @@ fn code_block_as<T: Pixel, W: Writer>(
     fi,
     ts,
     cw,
-    w.at(coded),
+    w,
     &decision,
     bsize,
     bo,
