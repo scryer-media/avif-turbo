@@ -814,12 +814,12 @@ impl ContextWriter<'_> {
       cost = cost + dc_sign[dc_negative] - (1 << COEFF_RATE_BITS);
     }
 
-    let bhl = Self::get_txb_bhl(tx_size);
+    let br_contexts = BrContexts::new(Self::get_txb_bhl(tx_size), tx_class);
     for pos in &large[..n] {
       // SAFETY: each step of `n` followed a write to the element before it.
       let pos = usize::from(unsafe { pos.assume_init() });
       let level = magnitude(pos);
-      let ctx = Self::get_br_ctx(levels, pos, bhl, tx_class);
+      let ctx = br_contexts.get(levels, pos);
       cost += br_cost(level as usize, &lps[ctx]);
       sum = sum.saturating_add(level - 3);
     }

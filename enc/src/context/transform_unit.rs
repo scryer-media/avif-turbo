@@ -790,54 +790,51 @@ impl ContextWriter<'_> {
     }
   }
 
+  /// The context of what a level is over the base levels, for the coefficient
+  /// at `coeff_idx` in raster order.
   #[inline]
   pub fn get_br_ctx(
-    levels: &[u8],
-    coeff_idx: usize, // raster order
-    bhl: usize,
-    tx_class: TxClass,
+    levels: &[u8], coeff_idx: usize, bhl: usize, tx_class: TxClass,
   ) -> usize {
+    BrContexts::new(bhl, tx_class).get(levels, coeff_idx)
+  }
+}
+
+/// `ContextWriter::get_br_ctx` for the coefficients of one block
+#[derive(Clone, Copy)]
+pub(crate) struct BrContexts {
+  bhl: usize,
+  stride: usize,
+  /// How far on the third neighbour is, after those one row and one column on
+  third: usize,
+  /// How many rows and columns are near DC
+  near: (usize, usize),
+}
+
+impl BrContexts {
+  #[inline]
+  pub(crate) const fn new(bhl: usize, tx_class: TxClass) -> Self {
+    let stride = (1 << bhl) + TX_PAD_HOR;
+    let (third, near) = match tx_class {
+      TX_CLASS_2D => (stride + 1, (2, 2)),
+      TX_CLASS_HORIZ => (stride << 1, (usize::MAX, 1)),
+      TX_CLASS_VERT => (2, (1, usize::MAX)),
+    };
+    BrContexts { bhl, stride, third, near }
+  }
+
+  #[inline(always)]
+  pub(crate) fn get(&self, levels: &[u8], coeff_idx: usize) -> usize {
     // Coefficients and levels are transposed from how they work in the spec
-    let col: usize = coeff_idx >> bhl;
-    let row: usize = coeff_idx - (col << bhl);
-    let stride: usize = (1 << bhl) + TX_PAD_HOR;
-    let pos: usize = col * stride + row;
-    let mut mag: usize = (levels[pos + 1] + levels[pos + stride]) as usize;
-
-    match tx_class {
-      TX_CLASS_2D => {
-        mag += levels[pos + stride + 1] as usize;
-        mag = cmp::min((mag + 1) >> 1, 6);
-        if coeff_idx == 0 {
-          return mag;
-        }
-        if (row < 2) && (col < 2) {
-          return mag + 7;
-        }
-      }
-      TX_CLASS_HORIZ => {
-        mag += levels[pos + (stride << 1)] as usize;
-        mag = cmp::min((mag + 1) >> 1, 6);
-        if coeff_idx == 0 {
-          return mag;
-        }
-        if col == 0 {
-          return mag + 7;
-        }
-      }
-      TX_CLASS_VERT => {
-        mag += levels[pos + 2] as usize;
-        mag = cmp::min((mag + 1) >> 1, 6);
-        if coeff_idx == 0 {
-          return mag;
-        }
-        if row == 0 {
-          return mag + 7;
-        }
-      }
-    }
-
-    mag + 14
+    let col = coeff_idx >> self.bhl;
+    let row = coeff_idx - (col << self.bhl);
+    let pos = col * self.stride + row;
+    let mag = usize::from(levels[pos + 1])
+      + usize::from(levels[pos + self.stride])
+      + usize::from(levels[pos + self.third]);
+    let near = (row < self.near.0) & (col < self.near.1);
+    let first = if near { 7 } else { 14 };
+    ((mag + 1) >> 1).min(6) + if coeff_idx == 0 { 0 } else { first }
   }
 }
 
