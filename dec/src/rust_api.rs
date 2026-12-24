@@ -31,27 +31,26 @@ use std::sync::Arc;
 
 pub use av_data::pixel;
 
+use crate::bitdepth::BitDepth8;
+use crate::data::Data;
 use crate::error::Rav1dError;
-use crate::in_range::InRange;
-use crate::include::common::bitdepth::BitDepth8;
-pub use crate::include::dav1d::dav1d::{
-    Rav1dDecodeFrameType as DecodeFrameType, Rav1dInloopFilterType as InloopFilterType,
-};
-use crate::include::dav1d::headers::Rav1dColorRange;
-pub use crate::include::dav1d::headers::{
+pub use crate::headers::{
     Rav1dContentLightLevel as ContentLightLevel, Rav1dMasteringDisplay as MasteringDisplay,
     Rav1dPixelLayout as PixelLayout,
 };
-use crate::include::dav1d::picture::Rav1dPicture;
-pub use crate::include::dav1d::picture::RAV1D_PICTURE_ALIGNMENT as PICTURE_ALIGNMENT;
+use crate::in_range::InRange;
 use crate::internal::Rav1dContext;
+use crate::picture::Rav1dPicture;
+pub use crate::picture::RAV1D_PICTURE_ALIGNMENT as PICTURE_ALIGNMENT;
+use crate::settings::Rav1dSettings;
+pub use crate::settings::{
+    Rav1dDecodeFrameType as DecodeFrameType, Rav1dInloopFilterType as InloopFilterType,
+};
 use crate::{
-    rav1d_close, rav1d_flush, rav1d_get_frame_delay, rav1d_get_picture, rav1d_open,
-    rav1d_send_data, CRef, Rav1dData, Rav1dSettings,
+    rav1d_close, rav1d_flush, rav1d_get_frame_delay, rav1d_get_picture, rav1d_open, rav1d_send_data,
 };
 
 /// Settings for creating a new [`Decoder`] instance.
-/// See documentation for native `Dav1dSettings` struct.
 #[derive(Default)]
 pub struct Settings {
     pub(crate) inner: Rav1dSettings,
@@ -149,7 +148,7 @@ impl Settings {
 /// A `rav1d` decoder instance.
 pub struct Decoder {
     ctx: Arc<Rav1dContext>,
-    pending_data: Option<Rav1dData>,
+    pending_data: Option<Data>,
     n_threads: InRange<u16, 0, 256>,
     max_frame_delay: InRange<u16, 0, 256>,
 }
@@ -188,29 +187,13 @@ impl Decoder {
     ///
     /// If a previous call returned [`Rav1dError::TryAgain`] then this must not be called again until
     /// [`Decoder::send_pending_data`] has returned `Ok(())`.
-    pub fn send_data(
-        &mut self,
-        buf: Box<[u8]>,
-        offset: Option<i64>,
-        timestamp: Option<i64>,
-        duration: Option<i64>,
-    ) -> Result<(), Rav1dError> {
+    pub fn send_data(&mut self, buf: Box<[u8]>) -> Result<(), Rav1dError> {
         assert!(
             self.pending_data.is_none(),
             "Have pending data that needs to be handled first"
         );
 
-        let mut data = Rav1dData::wrap(CRef::Box(buf))?;
-        if let Some(offset) = offset {
-            data.m.offset = offset;
-        }
-        if let Some(timestamp) = timestamp {
-            data.m.timestamp = timestamp;
-        }
-        if let Some(duration) = duration {
-            data.m.duration = duration;
-        }
-        self.pending_data = Some(data);
+        self.pending_data = Some(buf.into());
         self.send_pending_data()
     }
 
@@ -222,23 +205,14 @@ impl Decoder {
     /// After this returned `Ok(())` or `Err(`[`Rav1dError::TryAgain`]`)` there might be decoded frames
     /// available via [`Decoder::get_picture`].
     pub fn send_pending_data(&mut self) -> Result<(), Rav1dError> {
-        let Some(mut data) = self.pending_data.take() else {
+        if self.pending_data.is_none() {
             return Ok(());
-        };
-
-        if let Err(err) = rav1d_send_data(&self.ctx, &mut data) {
-            if matches!(err, Rav1dError::TryAgain) {
-                self.pending_data = Some(data);
+        }
+        rav1d_send_data(&self.ctx, &mut self.pending_data).inspect_err(|err| {
+            if *err != Rav1dError::TryAgain {
+                self.pending_data = None;
             }
-            return Err(err);
-        }
-
-        if data.data.as_ref().is_some_and(|d| !d.is_empty()) {
-            self.pending_data = Some(data);
-            return Err(Rav1dError::TryAgain);
-        }
-
-        Ok(())
+        })
     }
 
     /// Get the next decoded frame from the decoder.
@@ -335,7 +309,7 @@ impl BitsPerComponent {
 }
 
 impl Picture {
-    /// Stride in pixels of the `component` for the decoded frame.
+    /// Stride in bytes of the `component` for the decoded frame.
     pub fn stride(&self, component: PlanarImageComponent) -> u32 {
         let s = match component {
             PlanarImageComponent::Y => 0,
@@ -387,32 +361,14 @@ impl Picture {
         self.inner.p.layout
     }
 
-    /// Timestamp of the frame.
-    ///
-    /// This is the same timestamp as the one provided to [`Decoder::send_data`].
-    pub fn timestamp(&self) -> Option<i64> {
-        let ts = self.inner.m.timestamp;
-        if ts == i64::MIN {
-            None
-        } else {
-            Some(ts)
-        }
+    /// How bright the content is, when the stream says so.
+    pub fn content_light(&self) -> Option<&ContentLightLevel> {
+        self.inner.content_light.as_deref()
     }
 
-    /// Duration of the frame.
-    ///
-    /// This is the same duration as the one provided to [`Decoder::send_data`] or `0` if none was
-    /// provided.
-    pub fn duration(&self) -> i64 {
-        self.inner.m.duration
-    }
-
-    /// Offset of the frame.
-    ///
-    /// This is the same offset as the one provided to [`Decoder::send_data`] or `-1` if none was
-    /// provided.
-    pub fn offset(&self) -> i64 {
-        self.inner.m.offset
+    /// The display the content was mastered on, when the stream says so.
+    pub fn mastering_display(&self) -> Option<&MasteringDisplay> {
+        self.inner.mastering_display.as_deref()
     }
 
     /// Chromaticity coordinates of the source colour primaries.
@@ -439,7 +395,7 @@ impl Picture {
 
     /// YUV color range.
     pub fn color_range(&self) -> pixel::YUVRange {
-        Rav1dColorRange::from_dav1d(self.inner.seq_hdr.as_ref().unwrap().color_range).into()
+        self.inner.seq_hdr.as_ref().unwrap().color_range.into()
     }
 
     /// Sample position for subsampled chroma.
@@ -455,9 +411,6 @@ impl Debug for Picture {
             .field("height", &self.height())
             .field("bit_depth", &self.bit_depth())
             .field("pixel_layout", &self.pixel_layout())
-            .field("timestamp", &self.timestamp())
-            .field("duration", &self.duration())
-            .field("offset", &self.offset())
             .field("color_primaries", &self.color_primaries())
             .field("transfer_characteristic", &self.transfer_characteristic())
             .field("matrix_coefficients", &self.matrix_coefficients())

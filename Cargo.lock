@@ -1637,14 +1637,12 @@ dependencies = [
  "bitflags 2.13.2",
  "cc",
  "cfg-if",
- "libc",
  "nasm-rs",
  "parking_lot",
  "paste",
  "raw-cpuid",
  "static_assertions",
  "strum",
- "to_method",
  "zerocopy 0.7.35",
 ]
 
@@ -2144,12 +2142,6 @@ dependencies = [
  "serde",
  "serde_json",
 ]
-
-[[package]]
-name = "to_method"
-version = "1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c7c4ceeeca15c8384bbc3e011dbd8fccb7f068a440b752b7d9b32ceb0ca0e2e8"
 
 [[package]]
 name = "toml"

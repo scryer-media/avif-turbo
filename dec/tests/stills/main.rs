@@ -25,7 +25,7 @@ fn temporal_units(path: &str) -> Vec<Vec<u8>> {
 /// The first picture in `data`.
 fn decode(data: &[u8], settings: &Settings) -> Result<Picture, Rav1dError> {
     let mut decoder = Decoder::with_settings(settings)?;
-    match decoder.send_data(data.into(), None, None, None) {
+    match decoder.send_data(data.into()) {
         Ok(()) | Err(Rav1dError::TryAgain) => {}
         Err(e) => return Err(e),
     }

@@ -5,15 +5,14 @@ use std::ffi::c_int;
 
 use assert_matches::assert_matches;
 use bitflags::bitflags;
-use libc::ptrdiff_t;
 
 use crate::align::Align16;
-use crate::include::common::bitdepth::BitDepth;
-use crate::include::dav1d::headers::{Rav1dPixelLayout, Rav1dRestorationType};
-use crate::include::dav1d::picture::Rav1dPictureDataComponentOffset;
+use crate::bitdepth::BitDepth;
+use crate::headers::{Rav1dPixelLayout, Rav1dRestorationType};
 use crate::internal::{Rav1dContext, Rav1dFrameData};
 use crate::lf_mask::Av1RestorationUnit;
 use crate::looprestoration::{LooprestorationParams, LooprestorationParamsSgr, LrEdgeFlags};
+use crate::picture::Rav1dPictureDataComponentOffset;
 use crate::strided::Strided as _;
 use crate::tables::DAV1D_SGR_PARAMS;
 
@@ -43,10 +42,10 @@ fn lr_stripe<BD: BitDepth>(
 ) {
     let bd = BD::from_c(f.bitdepth_max);
 
-    let seq_hdr = &***f.seq_hdr.as_ref().unwrap();
+    let seq_hdr = &**f.seq_hdr.as_ref().unwrap();
     let chroma = (plane != 0) as c_int;
     let ss_ver = chroma & (f.sr_cur.p.p.layout == Rav1dPixelLayout::I420) as c_int;
-    let stride: ptrdiff_t = f.sr_cur.p.stride[chroma as usize];
+    let stride: isize = f.sr_cur.p.stride[chroma as usize];
     let sby = y + (if y != 0 { 8 << ss_ver } else { 0 }) >> 6 - ss_ver + seq_hdr.sb128 as c_int;
     let have_tt = (c.tc.len() > 1) as c_int;
     let lpf_stride = BD::pxstride(stride);
@@ -152,7 +151,7 @@ fn lr_sbrow<BD: BitDepth>(
     let chroma = (plane != 0) as c_int;
     let ss_ver = chroma & (f.sr_cur.p.p.layout == Rav1dPixelLayout::I420) as c_int;
     let ss_hor = chroma & (f.sr_cur.p.p.layout != Rav1dPixelLayout::I444) as c_int;
-    let frame_hdr = &***f.frame_hdr.as_ref().unwrap();
+    let frame_hdr = &**f.frame_hdr.as_ref().unwrap();
     let unit_size_log2 = frame_hdr.restoration.unit_size[(plane != 0) as usize];
     let unit_size = (1 as c_int) << unit_size_log2;
     let half_unit_size = unit_size >> 1;
@@ -252,7 +251,7 @@ pub(crate) fn rav1d_lr_sbrow<BD: BitDepth>(
     let offset_y = 8 * (sby != 0) as c_int;
     let restore_planes = f.lf.restore_planes;
     let not_last = ((sby + 1) < f.sbh) as c_int;
-    let seq_hdr = &***f.seq_hdr.as_ref().unwrap();
+    let seq_hdr = &**f.seq_hdr.as_ref().unwrap();
     if restore_planes.contains(LrRestorePlanes::Y) {
         let h = f.sr_cur.p.p.h;
         let w = f.sr_cur.p.p.w;

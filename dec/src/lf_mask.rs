@@ -2,18 +2,17 @@ use std::cmp;
 use std::ffi::c_int;
 use std::mem::MaybeUninit;
 
-use libc::ptrdiff_t;
 use parking_lot::RwLock;
 use zerocopy::FromBytes;
 
 use crate::align::{Align16, AlignedVec2, ArrayDefault};
 use crate::ctx::CaseSet;
 use crate::disjoint_mut::DisjointMut;
-use crate::include::common::intops::{clip, iclip};
-use crate::include::dav1d::headers::{
+use crate::headers::{
     Rav1dFrameHeader, Rav1dLoopfilterModeRefDeltas, Rav1dPixelLayout, Rav1dRestorationType,
 };
 use crate::internal::Bxy;
+use crate::intops::{clip, iclip};
 use crate::levels::{BlockSize, SegmentId, TxfmSize};
 use crate::relaxed_atomic::RelaxedAtomic;
 use crate::tables::DAV1D_TXFM_DIMENSIONS;
@@ -424,7 +423,7 @@ fn mask_edges_chroma(
 pub(crate) fn rav1d_create_lf_mask_intra(
     lflvl: &Av1Filter,
     level_cache: &DisjointMut<AlignedVec2<u8>>,
-    b4_stride: ptrdiff_t,
+    b4_stride: isize,
     filter_level: &Align16<[[[u8; 2]; 8]; 4]>,
     b: Bxy,
     iw: c_int,
@@ -518,7 +517,7 @@ pub(crate) fn rav1d_create_lf_mask_intra(
 pub(crate) fn rav1d_create_lf_mask_inter(
     lflvl: &Av1Filter,
     level_cache: &DisjointMut<AlignedVec2<u8>>,
-    b4_stride: ptrdiff_t,
+    b4_stride: isize,
     filter_level: &Align16<[[[u8; 2]; 8]; 4]>,
     r#ref: usize,
     is_gmv: bool,

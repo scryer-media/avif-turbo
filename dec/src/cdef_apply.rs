@@ -4,17 +4,16 @@ use std::cmp;
 use std::ffi::{c_int, c_uint};
 
 use bitflags::bitflags;
-use libc::ptrdiff_t;
 
 use crate::align::{Align16, AlignedVec64};
+use crate::bitdepth::{BitDepth, BPC};
 use crate::cdef::CdefEdgeFlags;
 use crate::disjoint_mut::DisjointMut;
-use crate::include::common::bitdepth::{BitDepth, BPC};
-use crate::include::common::intops::ulog2;
-use crate::include::dav1d::headers::Rav1dPixelLayout;
-use crate::include::dav1d::picture::Rav1dPictureDataComponentOffset;
+use crate::headers::Rav1dPixelLayout;
 use crate::internal::{Rav1dContext, Rav1dFrameData, Rav1dTaskContext};
+use crate::intops::ulog2;
 use crate::pic_or_buf::PicOrBuf;
+use crate::picture::Rav1dPictureDataComponentOffset;
 use crate::strided::{Strided as _, WithStride};
 use crate::with_offset::WithOffset;
 
@@ -159,7 +158,7 @@ pub(crate) fn rav1d_cdef_brow<BD: BitDepth>(
     let mut ptrs = p;
     let sbsz = 16;
     let sb64w = f.sb128w << 1;
-    let frame_hdr = &***f.frame_hdr.as_ref().unwrap();
+    let frame_hdr = &**f.frame_hdr.as_ref().unwrap();
     let damping = frame_hdr.cdef.damping + bitdepth_min_8;
     let layout: Rav1dPixelLayout = f.cur.p.layout;
     let uv_idx = (Rav1dPixelLayout::I444 as c_uint).wrapping_sub(layout as c_uint) as c_int;
@@ -172,8 +171,8 @@ pub(crate) fn rav1d_cdef_brow<BD: BitDepth>(
     let have_tt = c.tc.len() > 1;
     let sb128 = f.seq_hdr.as_ref().unwrap().sb128;
     let resize = frame_hdr.size.width[0] != frame_hdr.size.width[1];
-    let y_stride: ptrdiff_t = BD::pxstride(f.cur.stride[0]);
-    let uv_stride: ptrdiff_t = BD::pxstride(f.cur.stride[1]);
+    let y_stride: isize = BD::pxstride(f.cur.stride[0]);
+    let uv_stride: isize = BD::pxstride(f.cur.stride[1]);
 
     let mut bit = false;
 

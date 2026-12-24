@@ -3,11 +3,11 @@
 use std::cmp;
 
 use crate::align::ArrayDefault;
+use crate::bitdepth::{BitDepth, BPC};
 use crate::filmgrain::{Rav1dFilmGrainDSPContext, FG_BLOCK_SIZE};
-use crate::include::common::bitdepth::{BitDepth, BPC};
-use crate::include::dav1d::headers::{Rav1dMatrixCoefficients, Rav1dPixelLayout};
-use crate::include::dav1d::picture::Rav1dPicture;
+use crate::headers::{Rav1dMatrixCoefficients, Rav1dPixelLayout};
 use crate::internal::GrainBD;
+use crate::picture::Rav1dPicture;
 use crate::strided::Strided as _;
 
 fn generate_scaling<BD: BitDepth>(bd: BD, points: &[[u8; 2]]) -> BD::Scaling {
@@ -77,7 +77,7 @@ pub(crate) fn rav1d_prep_grain<BD: BitDepth>(
     grain: &mut GrainBD<BD>,
 ) {
     let GrainBD { grain_lut, scaling } = grain;
-    let frame_hdr = &***out.frame_hdr.as_ref().unwrap();
+    let frame_hdr = &**out.frame_hdr.as_ref().unwrap();
     let data = &frame_hdr.film_grain.data;
     let bitdepth_max = (1 << out.p.bpc) - 1;
     let bd = BD::from_c(bitdepth_max);
@@ -128,8 +128,8 @@ pub(crate) fn rav1d_apply_grain_row<BD: BitDepth>(
 ) {
     // Synthesize grain for the affected planes
     let GrainBD { grain_lut, scaling } = grain;
-    let seq_hdr = &***out.seq_hdr.as_ref().unwrap();
-    let frame_hdr = &***out.frame_hdr.as_ref().unwrap();
+    let seq_hdr = &**out.seq_hdr.as_ref().unwrap();
+    let frame_hdr = &**out.frame_hdr.as_ref().unwrap();
     let data = &frame_hdr.film_grain.data;
     let in_data = &r#in.data.as_ref().unwrap().data;
     let out_data = &out.data.as_ref().unwrap().data;

@@ -5,29 +5,23 @@ use std::ops::Add;
 use std::{cmp, iter, mem, slice};
 
 use bitflags::bitflags;
-use libc::ptrdiff_t;
-use to_method::To;
 use zerocopy::{AsBytes, FromBytes, FromZeroes};
 
 use crate::align::AlignedVec64;
-use crate::cpu::CpuFlags;
-use crate::cursor::CursorMut;
-use crate::disjoint_mut::DisjointMut;
-use crate::ffi_safe::FFISafe;
 #[cfg(all(
     feature = "asm",
     any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")
 ))]
-use crate::include::common::bitdepth::bd_fn;
+use crate::bitdepth::bd_fn;
 #[cfg(all(feature = "asm", any(target_arch = "x86", target_arch = "x86_64")))]
-use crate::include::common::bitdepth::bpc_fn;
-use crate::include::common::bitdepth::{
-    AsPrimitive, BitDepth, DynPixel, LeftPixelRow, ToPrimitive, BPC,
-};
-use crate::include::common::intops::iclip;
-use crate::include::dav1d::picture::{
-    FFISafeRav1dPictureDataComponentOffset, Rav1dPictureDataComponentOffset,
-};
+use crate::bitdepth::bpc_fn;
+use crate::bitdepth::{AsPrimitive, BitDepth, DynPixel, LeftPixelRow, ToPrimitive, BPC};
+use crate::cpu::CpuFlags;
+use crate::cursor::CursorMut;
+use crate::disjoint_mut::DisjointMut;
+use crate::ffi_safe::FFISafe;
+use crate::intops::iclip;
+use crate::picture::{FFISafeRav1dPictureDataComponentOffset, Rav1dPictureDataComponentOffset};
 use crate::strided::Strided as _;
 use crate::tables::dav1d_sgr_x_by_x;
 use crate::wrap_fn_ptr::wrap_fn_ptr;
@@ -103,7 +97,7 @@ impl LooprestorationParams {
 
 wrap_fn_ptr!(pub unsafe extern "C" fn loop_restoration_filter(
     dst_ptr: *mut DynPixel,
-    dst_stride: ptrdiff_t,
+    dst_stride: isize,
     left: *const LeftPixelRow<DynPixel>,
     lpf_ptr: *const DynPixel,
     w: c_int,
@@ -348,7 +342,7 @@ fn reconstruct_lpf_offset<BD: BitDepth>(
 #[deny(unsafe_op_in_unsafe_fn)]
 unsafe extern "C" fn wiener_c_erased<BD: BitDepth>(
     _p_ptr: *mut DynPixel,
-    _stride: ptrdiff_t,
+    _stride: isize,
     left: *const LeftPixelRow<DynPixel>,
     lpf_ptr: *const DynPixel,
     w: c_int,
@@ -413,11 +407,11 @@ fn wiener_rust<BD: BitDepth>(
             let mut sum = 1 << bitdepth + 6;
 
             if BD::BPC == BPC::BPC8 {
-                sum += tmp[i + 3].to::<i32>() * 128;
+                sum += Into::<i32>::into(tmp[i + 3]) * 128;
             }
 
             for (&tmp, &filter) in iter::zip(&tmp[i..i + 7], &filter[0][..7]) {
-                sum += tmp.to::<i32>() * filter as c_int;
+                sum += Into::<i32>::into(tmp) * filter as c_int;
             }
 
             hor[i] = iclip(sum + rounding_off_h >> round_bits_h, 0, clip_limit - 1) as u16;
@@ -764,7 +758,7 @@ fn selfguided_filter<BD: BitDepth>(
 #[deny(unsafe_op_in_unsafe_fn)]
 unsafe extern "C" fn sgr_5x5_c_erased<BD: BitDepth>(
     _p_ptr: *mut DynPixel,
-    _stride: ptrdiff_t,
+    _stride: isize,
     left: *const LeftPixelRow<DynPixel>,
     lpf_ptr: *const DynPixel,
     w: c_int,
@@ -830,7 +824,7 @@ fn sgr_5x5_rust<BD: BitDepth>(
 #[deny(unsafe_op_in_unsafe_fn)]
 unsafe extern "C" fn sgr_3x3_c_erased<BD: BitDepth>(
     _p_ptr: *mut DynPixel,
-    _stride: ptrdiff_t,
+    _stride: isize,
     left: *const LeftPixelRow<DynPixel>,
     lpf_ptr: *const DynPixel,
     w: c_int,
@@ -891,7 +885,7 @@ fn sgr_3x3_rust<BD: BitDepth>(
 #[deny(unsafe_op_in_unsafe_fn)]
 unsafe extern "C" fn sgr_mix_c_erased<BD: BitDepth>(
     _p_ptr: *mut DynPixel,
-    _stride: ptrdiff_t,
+    _stride: isize,
     left: *const LeftPixelRow<DynPixel>,
     lpf_ptr: *const DynPixel,
     w: c_int,
@@ -1146,7 +1140,7 @@ mod neon {
 
     wrap_fn_ptr!(unsafe extern "C" fn sgr_finish_weighted2(
         dst: *mut DynPixel,
-        stride: ptrdiff_t,
+        stride: isize,
         a_ptrs: *mut *mut i32,
         b_ptrs: *mut *mut i16,
         w: c_int,
@@ -1188,7 +1182,7 @@ mod neon {
     wrap_fn_ptr!(unsafe extern "C" fn sgr_finish_filter_2rows(
         tmp: *mut i16,
         src: *const DynPixel,
-        src_stride: ptrdiff_t,
+        src_stride: isize,
         a_ptrs: *mut *mut i32,
         b_ptrs: *mut *mut i16,
         w: c_int,
@@ -1284,7 +1278,7 @@ mod neon {
 
     wrap_fn_ptr!(unsafe extern "C" fn sgr_weighted2(
         dst: *mut DynPixel,
-        dst_stride: ptrdiff_t,
+        dst_stride: isize,
         t1: *const i16,
         t2: *const i16,
         w: c_int,
@@ -2696,7 +2690,7 @@ mod neon_erased {
     #[deny(unsafe_op_in_unsafe_fn)]
     pub unsafe extern "C" fn sgr_filter_5x5_neon_erased<BD: BitDepth>(
         _p_ptr: *mut DynPixel,
-        _stride: ptrdiff_t,
+        _stride: isize,
         left: *const LeftPixelRow<DynPixel>,
         lpf: *const DynPixel,
         w: c_int,
@@ -2725,7 +2719,7 @@ mod neon_erased {
     #[deny(unsafe_op_in_unsafe_fn)]
     pub unsafe extern "C" fn sgr_filter_3x3_neon_erased<BD: BitDepth>(
         _p_ptr: *mut DynPixel,
-        _stride: ptrdiff_t,
+        _stride: isize,
         left: *const LeftPixelRow<DynPixel>,
         lpf: *const DynPixel,
         w: c_int,
@@ -2754,7 +2748,7 @@ mod neon_erased {
     #[deny(unsafe_op_in_unsafe_fn)]
     pub unsafe extern "C" fn sgr_filter_mix_neon_erased<BD: BitDepth>(
         _p_ptr: *mut DynPixel,
-        _stride: ptrdiff_t,
+        _stride: isize,
         left: *const LeftPixelRow<DynPixel>,
         lpf: *const DynPixel,
         w: c_int,

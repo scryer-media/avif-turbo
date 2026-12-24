@@ -2,16 +2,17 @@ use std::ffi::{c_int, c_uint};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::{array, cmp, iter, mem};
 
-use libc::ptrdiff_t;
 use strum::EnumCount;
 
 use crate::align::{Align16, AlignedVec64};
-use crate::c_arc::CArc;
+use crate::attributes::ctz;
+use crate::bitdepth::BPC;
 use crate::cdf::{
     rav1d_cdf_thread_alloc, rav1d_cdf_thread_copy, rav1d_cdf_thread_init_static,
     rav1d_cdf_thread_update, CdfMvComponent, CdfThreadContext,
 };
 use crate::ctx::CaseSet;
+use crate::data::Data;
 use crate::dequant_tables::DAV1D_DQ_TBL;
 use crate::disjoint_mut::{DisjointMut, DisjointMutSlice};
 use crate::enum_map::{enum_map, enum_map_ty, DefaultValue};
@@ -24,22 +25,18 @@ use crate::env::{
 };
 use crate::error::{Rav1dError, Rav1dResult};
 use crate::extensions::OptionError as _;
-use crate::include::common::attributes::ctz;
-use crate::include::common::bitdepth::BPC;
-use crate::include::common::intops::{apply_sign64, clip, clip_u8, iclip};
-use crate::include::dav1d::common::Rav1dDataProps;
-use crate::include::dav1d::headers::{
+use crate::headers::{
     Rav1dFilterMode, Rav1dFrameHeader, Rav1dFrameHeaderTiling, Rav1dPixelLayout,
     Rav1dRestorationType, Rav1dSequenceHeader, Rav1dTxfmMode, Rav1dWarpedMotionParams,
     Rav1dWarpedMotionType, SgrIdx, RAV1D_PRIMARY_REF_NONE,
 };
-use crate::include::dav1d::picture::Rav1dPicture;
 use crate::internal::{
     Bxy, Rav1dBitDepthDSPContext, Rav1dContext, Rav1dContextTaskType, Rav1dFrameContext,
     Rav1dFrameContextFrameThread, Rav1dFrameContextLf, Rav1dFrameData, Rav1dState,
     Rav1dTaskContext, Rav1dTileState, Rav1dTileStateContext, ScalableMotionParams, ScratchPal,
     TileStateRef,
 };
+use crate::intops::{apply_sign64, clip, clip_u8, iclip};
 use crate::intra_edge::{EdgeFlags, EdgeIndex, IntraEdges};
 use crate::levels::{
     Av1Block, Av1BlockInter, Av1BlockInter1d, Av1BlockInter2d, Av1BlockInterNd, Av1BlockIntra,
@@ -53,7 +50,6 @@ use crate::lf_mask::{
     rav1d_calc_eih, rav1d_calc_lf_values, rav1d_create_lf_mask_inter, rav1d_create_lf_mask_intra,
     Av1RestorationUnit,
 };
-use crate::log::Rav1dLog as _;
 use crate::lr_apply::LrRestorePlanes;
 use crate::msac::{
     rav1d_msac_decode_bool, rav1d_msac_decode_bool_adapt, rav1d_msac_decode_bool_equi,
@@ -62,7 +58,8 @@ use crate::msac::{
     MsacContext,
 };
 use crate::pal::Rav1dPalDSPContext;
-use crate::picture::{rav1d_picture_alloc_copy, rav1d_thread_picture_alloc, Rav1dThreadPicture};
+use crate::picture::Rav1dPicture;
+use crate::picture::{rav1d_thread_picture_alloc, Rav1dThreadPicture};
 use crate::qm::DAV1D_QM_TBL;
 use crate::refmvs::{
     rav1d_refmvs_find, rav1d_refmvs_init_frame, rav1d_refmvs_tile_sbrow_init, RefMvsBlock,
@@ -711,7 +708,7 @@ fn read_vartx_tree(
     // var-tx tree coding
     let mut tx_split = [0u16; 2];
     let mut max_ytx = DAV1D_MAX_TXFM_SIZE_FOR_BS[bs as usize][0];
-    let frame_hdr = &***f.frame_hdr.as_ref().unwrap();
+    let frame_hdr = &**f.frame_hdr.as_ref().unwrap();
     let txfm_mode = frame_hdr.txfm_mode;
     let uvtx;
     if b.skip == 0 && (frame_hdr.segmentation.lossless[b.seg_id.get()] || max_ytx == TxfmSize::S4x4)
@@ -779,7 +776,7 @@ fn get_prev_frame_segid(
     w4: c_int,
     h4: c_int,
     ref_seg_map: &DisjointMutSlice<SegmentId>,
-    stride: ptrdiff_t,
+    stride: isize,
 ) -> SegmentId {
     assert!(frame_hdr.primary_ref_frame != RAV1D_PRIMARY_REF_NONE);
 
@@ -1052,7 +1049,7 @@ fn decode_b(
     bp: BlockPartition,
     intra_edge_flags: EdgeFlags,
 ) -> Result<(), ()> {
-    let seq_hdr = &***f.seq_hdr.as_ref().unwrap();
+    let seq_hdr = &**f.seq_hdr.as_ref().unwrap();
 
     let mut b_mem = Av1Block::default();
     let b = if t.frame_thread.pass != 0 {
@@ -2805,7 +2802,7 @@ fn decode_b(
     }
 
     // update contexts
-    let frame_hdr = &***f.frame_hdr.as_ref().unwrap();
+    let frame_hdr = &**f.frame_hdr.as_ref().unwrap();
     if frame_hdr.segmentation.enabled != 0 && frame_hdr.segmentation.update_map != 0 {
         // Need checked casts here because we're using `from_raw_parts_mut` and an overflow would be UB.
         let [by, bx, bh4, bw4] = [t.b.y, t.b.x, bh4, bw4].map(|it| usize::try_from(it).unwrap());
@@ -3111,7 +3108,7 @@ fn decode_sb(
         );
     }
 
-    let frame_hdr = &***f.frame_hdr.as_ref().unwrap();
+    let frame_hdr = &**f.frame_hdr.as_ref().unwrap();
 
     let bp;
     let mut bx8 = 0;
@@ -3475,7 +3472,7 @@ fn setup_tile(
     sb128w: i32,
     lf: &mut Rav1dFrameContextLf,
     in_cdf: &CdfThreadContext,
-    data: CArc<[u8]>,
+    data: Data,
     tile_row: usize,
     tile_col: usize,
     tile_start_off: u32,
@@ -3696,7 +3693,7 @@ pub(crate) fn rav1d_decode_tile_sbrow(
     t: &mut Rav1dTaskContext,
     f: &Rav1dFrameData,
 ) -> Result<(), ()> {
-    let seq_hdr = &***f.seq_hdr.as_ref().unwrap();
+    let seq_hdr = &**f.seq_hdr.as_ref().unwrap();
     let root_bl = if seq_hdr.sb128 != 0 {
         BlockLevel::Bl128x128
     } else {
@@ -3706,7 +3703,7 @@ pub(crate) fn rav1d_decode_tile_sbrow(
     let sb_step = f.sb_step;
     let tile_row = ts.tiling.row;
     let tile_col = ts.tiling.col;
-    let frame_hdr = &***f.frame_hdr.as_ref().unwrap();
+    let frame_hdr = &**f.frame_hdr.as_ref().unwrap();
     let col_sb_start = frame_hdr.tiling.col_start_sb[tile_col as usize] as c_int;
     let col_sb128_start = col_sb_start >> (seq_hdr.sb128 == 0) as c_int;
 
@@ -3793,7 +3790,7 @@ pub(crate) fn rav1d_decode_tile_sbrow(
             let cdef_idx = &cdef_idx[t.cur_sb_cdef_idx..];
             cdef_idx[0].set(-1);
         }
-        let frame_hdr = &***f.frame_hdr.as_ref().unwrap();
+        let frame_hdr = &**f.frame_hdr.as_ref().unwrap();
         // Restoration filter
         for p in 0..3 {
             if (f.lf.restore_planes.bits() >> p) & 1 == 0 {
@@ -3935,7 +3932,7 @@ pub(crate) fn rav1d_decode_frame_init(c: &Rav1dContext, fc: &Rav1dFrameContext) 
     // TODO: Fallible allocation
     f.lf.start_of_tile_row.resize(f.sbh as usize, 0);
 
-    let frame_hdr = &***f.frame_hdr.as_ref().unwrap();
+    let frame_hdr = &**f.frame_hdr.as_ref().unwrap();
     let mut sby = 0;
     for tile_row in 0..frame_hdr.tiling.rows {
         f.lf.start_of_tile_row[sby as usize] = tile_row;
@@ -3962,7 +3959,7 @@ pub(crate) fn rav1d_decode_frame_init(c: &Rav1dContext, fc: &Rav1dFrameContext) 
 
     let num_sb128 = f.sb128w * f.sb128h;
     let size_mul = &SS_SIZE_MUL[f.cur.p.layout];
-    let seq_hdr = &***f.seq_hdr.as_ref().unwrap();
+    let seq_hdr = &**f.seq_hdr.as_ref().unwrap();
     let hbd = (seq_hdr.hbd != 0) as c_int;
     if c.fc.len() > 1 {
         let mut tile_idx = 0;
@@ -4242,7 +4239,7 @@ pub(crate) fn rav1d_decode_frame_init_cdf(
     f: &mut Rav1dFrameData,
     in_cdf: &CdfThreadContext,
 ) -> Rav1dResult {
-    let frame_hdr = &***f.frame_hdr.as_ref().unwrap();
+    let frame_hdr = &**f.frame_hdr.as_ref().unwrap();
 
     if frame_hdr.refresh_context != 0 {
         *f.out_cdf.cdf_write() = rav1d_cdf_thread_copy(in_cdf);
@@ -4265,7 +4262,7 @@ pub(crate) fn rav1d_decode_frame_init_cdf(
         let start = tile.hdr.start.try_into().unwrap();
         let end: usize = tile.hdr.end.try_into().unwrap();
 
-        let mut data = tile.data.data.clone().unwrap();
+        let mut data = tile.data.clone();
         for (j, (ts, tile_start_off)) in iter::zip(
             &mut f.ts[..end + 1],
             if uses_2pass {
@@ -4286,7 +4283,7 @@ pub(crate) fn rav1d_decode_frame_init_cdf(
                 if n_bytes > data.len() {
                     return Err(Rav1dError::InvalidArgument);
                 }
-                let (cur_data, rest_data) = CArc::split_at(data, n_bytes);
+                let (cur_data, rest_data) = data.split_at(n_bytes);
                 let tile_sz = cur_data
                     .iter()
                     .enumerate()
@@ -4300,11 +4297,11 @@ pub(crate) fn rav1d_decode_frame_init_cdf(
                 tile_sz
             };
 
-            let (cur_data, rest_data) = CArc::split_at(data, tile_sz);
+            let (cur_data, rest_data) = data.split_at(tile_sz);
             setup_tile(
                 c,
                 ts,
-                &***f.seq_hdr.as_ref().unwrap(),
+                &**f.seq_hdr.as_ref().unwrap(),
                 frame_hdr,
                 f.bitdepth_max,
                 f.sb_shift,
@@ -4362,7 +4359,7 @@ fn rav1d_decode_frame_main(c: &Rav1dContext, f: &mut Rav1dFrameData) -> Rav1dRes
     };
     let mut t = t.lock();
 
-    let frame_hdr = &***f.frame_hdr.as_ref().unwrap();
+    let frame_hdr = &**f.frame_hdr.as_ref().unwrap();
 
     for ctx in &mut f.a[..f.sb128w as usize * frame_hdr.tiling.rows as usize] {
         reset_context(ctx, frame_hdr.frame_type.is_key_or_intra(), 0);
@@ -4381,8 +4378,8 @@ fn rav1d_decode_frame_main(c: &Rav1dContext, f: &mut Rav1dFrameData) -> Rav1dRes
         let sbh_end = cmp::min(sbh_end.into(), f.sbh);
 
         for sby in sbh_start.into()..sbh_end {
-            let seq_hdr = &***f.seq_hdr.as_ref().unwrap();
-            let frame_hdr = &***f.frame_hdr.as_ref().unwrap();
+            let seq_hdr = &**f.seq_hdr.as_ref().unwrap();
+            let frame_hdr = &**f.frame_hdr.as_ref().unwrap();
             t.b.y = sby << 4 + seq_hdr.sb128;
             let by_end = t.b.y + f.sb_step >> 1;
             if frame_hdr.use_ref_frame_mvs != 0 {
@@ -4501,7 +4498,7 @@ pub(crate) fn rav1d_decode_frame(c: &Rav1dContext, fc: &Rav1dFrameContext) -> Ra
                 res = fc.task_thread.retval.try_lock().unwrap().err_or(());
             } else {
                 res = rav1d_decode_frame_main(c, &mut f);
-                let frame_hdr = &***f.frame_hdr.as_ref().unwrap();
+                let frame_hdr = &**f.frame_hdr.as_ref().unwrap();
                 if res.is_ok() && frame_hdr.refresh_context != 0 && fc.task_thread.update_set.get()
                 {
                     rav1d_cdf_thread_update(
@@ -4560,13 +4557,11 @@ pub fn rav1d_submit_frame(c: &Rav1dContext, state: &mut Rav1dState) -> Rav1dResu
         let error = &mut *fc.task_thread.retval.try_lock().unwrap();
         if error.is_some() {
             state.cached_error = mem::take(&mut *error);
-            state.cached_error_props = out_delayed.p.m.clone();
             let _ = mem::take(out_delayed);
         } else if out_delayed.p.data.is_some() {
             let progress = out_delayed.progress.as_ref().unwrap()[1].load(Ordering::Relaxed);
             if (out_delayed.visible || c.output_invisible_frames) && progress != FRAME_ERROR {
                 state.out = out_delayed.clone();
-                state.event_flags |= out_delayed.flags.into();
             }
             let _ = mem::take(out_delayed);
         }
@@ -4580,13 +4575,7 @@ pub fn rav1d_submit_frame(c: &Rav1dContext, state: &mut Rav1dState) -> Rav1dResu
     f.frame_hdr = mem::take(&mut state.frame_hdr);
     let seq_hdr = f.seq_hdr.clone().unwrap();
 
-    fn on_error(
-        fc: &Rav1dFrameContext,
-        f: &mut Rav1dFrameData,
-        out: &mut Rav1dThreadPicture,
-        cached_error_props: &mut Rav1dDataProps,
-        m: &Rav1dDataProps,
-    ) {
+    fn on_error(fc: &Rav1dFrameContext, f: &mut Rav1dFrameData, out: &mut Rav1dThreadPicture) {
         fc.task_thread.error.store(1, Ordering::Relaxed);
         let _ = mem::take(&mut *fc.in_cdf.try_write().unwrap());
         if f.frame_hdr.as_ref().is_some_and(|h| h.refresh_context != 0) {
@@ -4604,7 +4593,6 @@ pub fn rav1d_submit_frame(c: &Rav1dContext, state: &mut Rav1dState) -> Rav1dResu
         let _ = mem::take(&mut f.mvs);
         let _ = mem::take(&mut f.seq_hdr);
         let _ = mem::take(&mut f.frame_hdr);
-        *cached_error_props = m.clone();
 
         f.tiles.clear();
         fc.task_thread.finished.store(true, Ordering::SeqCst);
@@ -4614,14 +4602,7 @@ pub fn rav1d_submit_frame(c: &Rav1dContext, state: &mut Rav1dState) -> Rav1dResu
     match Rav1dBitDepthDSPContext::get(bpc) {
         Some(dsp) => f.dsp = dsp,
         None => {
-            writeln!(c.logger, "Compiled without support for {bpc}-bit decoding",);
-            on_error(
-                fc,
-                &mut f,
-                out,
-                &mut state.cached_error_props,
-                &state.in_0.m,
-            );
+            on_error(fc, &mut f, out);
             return Err(Rav1dError::UnsupportedBitstream);
         }
     };
@@ -4636,13 +4617,7 @@ pub fn rav1d_submit_frame(c: &Rav1dContext, state: &mut Rav1dState) -> Rav1dResu
         if frame_hdr.primary_ref_frame != RAV1D_PRIMARY_REF_NONE {
             let pri_ref = frame_hdr.refidx[frame_hdr.primary_ref_frame as usize] as usize;
             if state.refs[pri_ref].p.p.data.is_none() {
-                on_error(
-                    fc,
-                    &mut f,
-                    out,
-                    &mut state.cached_error_props,
-                    &state.in_0.m,
-                );
+                on_error(fc, &mut f, out);
                 return Err(Rav1dError::InvalidArgument);
             }
         }
@@ -4659,13 +4634,7 @@ pub fn rav1d_submit_frame(c: &Rav1dContext, state: &mut Rav1dState) -> Rav1dResu
                 for j in 0..i {
                     let _ = mem::take(&mut f.refp[j]);
                 }
-                on_error(
-                    fc,
-                    &mut f,
-                    out,
-                    &mut state.cached_error_props,
-                    &state.in_0.m,
-                );
+                on_error(fc, &mut f, out);
                 return Err(Rav1dError::InvalidArgument);
             }
             f.refp[i] = state.refs[refidx].p.clone();
@@ -4706,13 +4675,7 @@ pub fn rav1d_submit_frame(c: &Rav1dContext, state: &mut Rav1dState) -> Rav1dResu
         let res = rav1d_cdf_thread_alloc(c.fc.len() > 1);
         match res {
             Err(e) => {
-                on_error(
-                    fc,
-                    &mut f,
-                    out,
-                    &mut state.cached_error_props,
-                    &state.in_0.m,
-                );
+                on_error(fc, &mut f, out);
                 return Err(e);
             }
             Ok(res) => {
@@ -4730,30 +4693,16 @@ pub fn rav1d_submit_frame(c: &Rav1dContext, state: &mut Rav1dState) -> Rav1dResu
 
     // allocate frame
 
-    // We must take itut_t35 out of the context before the call so borrowck can
-    // see we mutably borrow `c.itut_t35` disjointly from the task thread lock.
-    let itut_t35 = mem::take(&mut state.itut_t35);
     let res = rav1d_thread_picture_alloc(
         &c.fc,
-        &c.logger,
-        &c.allocator,
         state.content_light.clone(),
         state.mastering_display.clone(),
-        c.output_invisible_frames,
-        state.max_spatial_id,
-        &mut state.frame_flags,
+        &mut state.new_temporal_unit,
         &mut f,
         bpc,
-        itut_t35,
     );
     if res.is_err() {
-        on_error(
-            fc,
-            &mut f,
-            out,
-            &mut state.cached_error_props,
-            &state.in_0.m,
-        );
+        on_error(fc, &mut f, out);
         return res;
     }
 
@@ -4763,11 +4712,12 @@ pub fn rav1d_submit_frame(c: &Rav1dContext, state: &mut Rav1dState) -> Rav1dResu
     if frame_hdr.size.width[0] != frame_hdr.size.width[1] {
         // Re-borrow to allow independent borrows of fields
         let f = &mut *f;
-        let res =
-            rav1d_picture_alloc_copy(&c.logger, &mut f.cur, frame_hdr.size.width[0], &f.sr_cur.p);
-        if res.is_err() {
-            on_error(fc, f, out, &mut state.cached_error_props, &state.in_0.m);
-            return res;
+        match f.sr_cur.p.new_like(frame_hdr.size.width[0]) {
+            Ok(cur) => f.cur = cur,
+            Err(e) => {
+                on_error(fc, f, out);
+                return Err(e);
+            }
         }
     } else {
         f.cur = f.sr_cur.p.clone();
@@ -4786,7 +4736,6 @@ pub fn rav1d_submit_frame(c: &Rav1dContext, state: &mut Rav1dState) -> Rav1dResu
     if c.fc.len() == 1 {
         if frame_hdr.show_frame != 0 || c.output_invisible_frames {
             *out = f.sr_cur.clone();
-            state.event_flags |= f.sr_cur.flags.into();
         }
     } else {
         *out = f.sr_cur.clone();
@@ -4801,7 +4750,7 @@ pub fn rav1d_submit_frame(c: &Rav1dContext, state: &mut Rav1dState) -> Rav1dResu
     f.sb_shift = 4 + seq_hdr.sb128 as c_int;
     f.sb_step = 16 << seq_hdr.sb128;
     f.sbh = f.bh + f.sb_step - 1 >> f.sb_shift;
-    f.b4_stride = (f.bw + 31 & !31) as ptrdiff_t;
+    f.b4_stride = (f.bw + 31 & !31) as isize;
     f.bitdepth_max = (1 << f.cur.p.bpc) - 1;
     fc.task_thread.error.store(0, Ordering::Relaxed);
     let uses_2pass = (c.fc.len() > 1) as c_int;
@@ -4935,13 +4884,7 @@ pub fn rav1d_submit_frame(c: &Rav1dContext, state: &mut Rav1dState) -> Rav1dResu
                 }
             }
             let mut f = fc.data.try_write().unwrap();
-            on_error(
-                fc,
-                &mut f,
-                &mut state.out,
-                &mut state.cached_error_props,
-                &state.in_0.m,
-            );
+            on_error(fc, &mut f, &mut state.out);
             return res;
         }
     } else {

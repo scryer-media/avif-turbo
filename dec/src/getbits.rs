@@ -1,7 +1,7 @@
 use std::ffi::{c_int, c_uint};
 use std::ops::Index;
 
-use crate::include::common::intops::{inv_recenter, ulog2};
+use crate::intops::{inv_recenter, ulog2};
 
 #[repr(C)]
 pub struct GetBits<'a> {
@@ -195,10 +195,6 @@ impl<'a> GetBits<'a> {
 
     pub const fn pending_bits(&self) -> u64 {
         self.state
-    }
-
-    pub const fn has_pending_bits(&self) -> bool {
-        self.state != 0 || self.bits_left != 0
     }
 
     pub fn get_bytes(&mut self, n: usize) -> &[u8] {

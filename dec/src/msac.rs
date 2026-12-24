@@ -6,10 +6,10 @@ use std::{mem, ptr, slice};
 
 use cfg_if::cfg_if;
 
-use crate::c_arc::CArc;
+use crate::attributes::clz;
 use crate::cpu::CpuFlags;
-use crate::include::common::attributes::clz;
-use crate::include::common::intops::{inv_recenter, ulog2};
+use crate::data::Data;
+use crate::intops::{inv_recenter, ulog2};
 
 #[cfg(all(feature = "asm", target_feature = "sse2"))]
 extern "C" {
@@ -228,7 +228,7 @@ impl MsacAsmContext {
 #[derive(Default)]
 pub struct MsacContext {
     asm: MsacAsmContext,
-    data: Option<CArc<[u8]>>,
+    data: Option<Data>,
 }
 
 impl Deref for MsacContext {
@@ -499,7 +499,7 @@ fn rav1d_msac_decode_hi_tok_rust(s: &mut MsacContext, cdf: &mut [u16; 4]) -> u8 
 }
 
 impl MsacContext {
-    pub fn new(data: CArc<[u8]>, disable_cdf_update_flag: bool, dsp: &Rav1dMsacDSPContext) -> Self {
+    pub fn new(data: Data, disable_cdf_update_flag: bool, dsp: &Rav1dMsacDSPContext) -> Self {
         let asm = MsacAsmContext {
             buf: data.as_ref().into(),
             dif: 0,

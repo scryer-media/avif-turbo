@@ -4,11 +4,11 @@ use std::ffi::{c_int, c_uint};
 
 use crate::align::Align8;
 use crate::disjoint_mut::{DisjointMut, DisjointMutSlice};
-use crate::include::common::intops::apply_sign;
-use crate::include::dav1d::headers::{
+use crate::headers::{
     Rav1dFilterMode, Rav1dFrameHeader, Rav1dWarpedMotionParams, Rav1dWarpedMotionType,
 };
 use crate::internal::Bxy;
+use crate::intops::apply_sign;
 use crate::levels::{
     BlockLevel, BlockPartition, CompInterType, Mv, SegmentId, TxfmSize, TxfmType, DCT_DCT, H_ADST,
     H_FLIPADST, IDTX, V_ADST, V_FLIPADST,

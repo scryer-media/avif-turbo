@@ -34,10 +34,10 @@
 /// This ensures that the `fn` signature is consistent between all of these
 /// and reduces the need to repeat the `fn` signature many times.
 ///
-/// [`BitDepth`]: crate::include::common::bitdepth::BitDepth
+/// [`BitDepth`]: crate::bitdepth::BitDepth
 /// [`DefaultValue`]: crate::enum_map::DefaultValue
 /// [`enum_map!`]: crate::enum_map::enum_map
-/// [`bd_fn!`]: crate::include::common::bitdepth::bd_fn
+/// [`bd_fn!`]: crate::bitdepth::bd_fn
 macro_rules! wrap_fn_ptr {
     ($vis:vis unsafe extern "C" fn $name:ident(
             $($arg_name:ident: $arg_ty:ty),*$(,)?

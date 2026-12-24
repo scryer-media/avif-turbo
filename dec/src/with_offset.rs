@@ -1,6 +1,6 @@
 use std::ops::{Add, AddAssign, Sub, SubAssign};
 
-use crate::include::common::bitdepth::BitDepth;
+use crate::bitdepth::BitDepth;
 use crate::pixels::Pixels;
 use crate::strided::Strided;
 
@@ -109,10 +109,6 @@ impl<P: Pixels> WithOffset<P> {
 
     pub fn wrapping_as_ptr<BD: BitDepth>(&self) -> *const BD::Pixel {
         self.data.wrapping_as_ptr_at::<BD>(self.offset)
-    }
-
-    pub fn wrapping_as_mut_ptr<BD: BitDepth>(&self) -> *const BD::Pixel {
-        self.data.wrapping_as_mut_ptr_at::<BD>(self.offset)
     }
 }
 

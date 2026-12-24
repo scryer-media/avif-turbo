@@ -3,32 +3,29 @@
 use std::cmp;
 use std::ffi::c_int;
 
-use libc::ptrdiff_t;
 use strum::FromRepr;
 
 use crate::align::{Align16, AlignedVec2};
+#[cfg(feature = "asm")]
+use crate::bitdepth::bd_fn;
+use crate::bitdepth::{AsPrimitive, BitDepth, DynPixel};
 use crate::cpu::CpuFlags;
 use crate::disjoint_mut::DisjointMut;
 use crate::ffi_safe::FFISafe;
-#[cfg(feature = "asm")]
-use crate::include::common::bitdepth::bd_fn;
-use crate::include::common::bitdepth::{AsPrimitive, BitDepth, DynPixel};
-use crate::include::common::intops::iclip;
-use crate::include::dav1d::picture::{
-    FFISafeRav1dPictureDataComponentOffset, Rav1dPictureDataComponentOffset,
-};
 use crate::internal::Rav1dFrameData;
+use crate::intops::iclip;
 use crate::lf_mask::Av1FilterLUT;
+use crate::picture::{FFISafeRav1dPictureDataComponentOffset, Rav1dPictureDataComponentOffset};
 use crate::strided::Strided as _;
 use crate::with_offset::WithOffset;
 use crate::wrap_fn_ptr::wrap_fn_ptr;
 
 wrap_fn_ptr!(pub unsafe extern "C" fn loopfilter_sb(
     dst_ptr: *mut DynPixel,
-    stride: ptrdiff_t,
+    stride: isize,
     mask: &[u32; 3],
     lvl_ptr: *const [u8; 4],
-    b4_stride: ptrdiff_t,
+    b4_stride: isize,
     lut: &Align16<Av1FilterLUT>,
     w: c_int,
     bitdepth_max: c_int,
@@ -90,8 +87,8 @@ fn loop_filter<BD: BitDepth>(
     e: u8,
     i: u8,
     h: u8,
-    stridea: ptrdiff_t,
-    strideb: ptrdiff_t,
+    stridea: isize,
+    strideb: isize,
     wd: c_int,
     bd: BD,
 ) {
@@ -358,7 +355,7 @@ fn loop_filter_sb128_rust<BD: BitDepth, const HV: usize, const YUV: usize>(
 #[deny(unsafe_op_in_unsafe_fn)]
 unsafe extern "C" fn loop_filter_sb128_c_erased<BD: BitDepth, const HV: usize, const YUV: usize>(
     _dst_ptr: *mut DynPixel,
-    _stride: ptrdiff_t,
+    _stride: isize,
     vmask: &[u32; 3],
     _lvl_ptr: *const [u8; 4],
     b4_stride: isize,

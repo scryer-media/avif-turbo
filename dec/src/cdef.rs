@@ -4,24 +4,21 @@ use std::ffi::{c_int, c_uint};
 use std::{cmp, ptr};
 
 use bitflags::bitflags;
-use libc::ptrdiff_t;
 
 use crate::align::AlignedVec64;
+#[cfg(feature = "asm")]
+use crate::bitdepth::bd_fn;
+#[cfg(all(feature = "asm", any(target_arch = "x86", target_arch = "x86_64")))]
+use crate::bitdepth::bpc_fn;
+#[cfg(all(feature = "asm", any(target_arch = "x86", target_arch = "x86_64")))]
+use crate::bitdepth::BPC;
+use crate::bitdepth::{AsPrimitive, BitDepth, DynPixel, LeftPixelRow2px};
 use crate::cpu::CpuFlags;
 use crate::disjoint_mut::DisjointMut;
 use crate::ffi_safe::FFISafe;
-#[cfg(feature = "asm")]
-use crate::include::common::bitdepth::bd_fn;
-#[cfg(all(feature = "asm", any(target_arch = "x86", target_arch = "x86_64")))]
-use crate::include::common::bitdepth::bpc_fn;
-#[cfg(all(feature = "asm", any(target_arch = "x86", target_arch = "x86_64")))]
-use crate::include::common::bitdepth::BPC;
-use crate::include::common::bitdepth::{AsPrimitive, BitDepth, DynPixel, LeftPixelRow2px};
-use crate::include::common::intops::{apply_sign, iclip};
-use crate::include::dav1d::picture::{
-    FFISafeRav1dPictureDataComponentOffset, Rav1dPictureDataComponentOffset,
-};
+use crate::intops::{apply_sign, iclip};
 use crate::pic_or_buf::PicOrBuf;
+use crate::picture::{FFISafeRav1dPictureDataComponentOffset, Rav1dPictureDataComponentOffset};
 use crate::strided::Strided as _;
 use crate::tables::DAV1D_CDEF_DIRECTIONS;
 use crate::with_offset::WithOffset;
@@ -40,7 +37,7 @@ bitflags! {
 
 wrap_fn_ptr!(pub unsafe extern "C" fn cdef(
     dst_ptr: *mut DynPixel,
-    stride: ptrdiff_t,
+    stride: isize,
     left: *const [LeftPixelRow2px<DynPixel>; 8],
     top_ptr: *const DynPixel,
     bottom_ptr: *const DynPixel,
@@ -114,7 +111,7 @@ impl cdef::Fn {
 
 wrap_fn_ptr!(pub unsafe extern "C" fn cdef_dir(
     dst_ptr: *const DynPixel,
-    dst_stride: ptrdiff_t,
+    dst_stride: isize,
     variance: &mut c_uint,
     bitdepth_max: c_int,
     _dst: FFISafeRav1dPictureDataComponentOffset,
@@ -373,7 +370,7 @@ fn cdef_filter_block_rust<BD: BitDepth>(
 #[deny(unsafe_op_in_unsafe_fn)]
 unsafe extern "C" fn cdef_filter_block_c_erased<BD: BitDepth, const W: usize, const H: usize>(
     _dst_ptr: *mut DynPixel,
-    _stride: ptrdiff_t,
+    _stride: isize,
     left: *const [LeftPixelRow2px<DynPixel>; 8],
     _top_ptr: *const DynPixel,
     _bottom_ptr: *const DynPixel,
@@ -422,7 +419,7 @@ unsafe extern "C" fn cdef_filter_block_c_erased<BD: BitDepth, const W: usize, co
 #[deny(unsafe_op_in_unsafe_fn)]
 unsafe extern "C" fn cdef_find_dir_c_erased<BD: BitDepth>(
     _img_ptr: *const DynPixel,
-    _stride: ptrdiff_t,
+    _stride: isize,
     variance: &mut c_uint,
     bitdepth_max: c_int,
     img: FFISafeRav1dPictureDataComponentOffset,
@@ -519,7 +516,7 @@ mod neon {
     wrap_fn_ptr!(unsafe extern "C" fn padding(
         tmp: *mut MaybeUninit<u16>,
         src: *const DynPixel,
-        src_stride: ptrdiff_t,
+        src_stride: isize,
         left: *const [LeftPixelRow2px<DynPixel>; 8],
         top: *const DynPixel,
         bottom: *const DynPixel,
@@ -532,7 +529,7 @@ mod neon {
             &self,
             tmp: &mut [MaybeUninit<u16>],
             src: *const BD::Pixel,
-            src_stride: ptrdiff_t,
+            src_stride: isize,
             left: *const [LeftPixelRow2px<BD::Pixel>; 8],
             top: *const BD::Pixel,
             bottom: *const BD::Pixel,
@@ -560,7 +557,7 @@ mod neon {
 
     wrap_fn_ptr!(unsafe extern "C" fn filter(
         dst: *mut DynPixel,
-        dst_stride: ptrdiff_t,
+        dst_stride: isize,
         tmp: *const MaybeUninit<u16>,
         pri_strength: c_int,
         sec_strength: c_int,
@@ -575,7 +572,7 @@ mod neon {
         fn call<BD: BitDepth>(
             &self,
             dst: *mut BD::Pixel,
-            dst_stride: ptrdiff_t,
+            dst_stride: isize,
             tmp: &[MaybeUninit<u16>],
             pri_strength: c_int,
             sec_strength: c_int,
@@ -625,7 +622,7 @@ mod neon {
         const TMP_LEN: usize,
     >(
         dst: *mut DynPixel,
-        stride: ptrdiff_t,
+        stride: isize,
         left: *const [LeftPixelRow2px<DynPixel>; 8],
         top: *const DynPixel,
         bottom: *const DynPixel,

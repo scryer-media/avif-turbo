@@ -3,33 +3,32 @@
 use std::ffi::c_int;
 use std::{cmp, iter, mem, ptr, slice};
 
-use to_method::To;
-
 use crate::align::AlignedVec64;
-use crate::cpu::CpuFlags;
-use crate::enum_map::{enum_map, enum_map_ty, DefaultValue};
-use crate::ffi_safe::FFISafe;
 #[cfg(feature = "asm")]
-use crate::include::common::bitdepth::bd_fn;
+use crate::bitdepth::bd_fn;
 #[cfg(all(
     feature = "asm",
     any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")
 ))]
-use crate::include::common::bitdepth::bpc_fn;
+use crate::bitdepth::bpc_fn;
 #[cfg(all(feature = "asm", any(target_arch = "x86", target_arch = "x86_64")))]
-use crate::include::common::bitdepth::BPC;
-use crate::include::common::bitdepth::{AsPrimitive, BitDepth, DynPixel};
-use crate::include::common::intops::{clip, iclip};
-use crate::include::dav1d::headers::{Rav1dFilterMode, Rav1dPixelLayoutSubSampled};
-use crate::include::dav1d::picture::{
-    FFISafeRav1dPictureDataComponentOffset, Rav1dPictureDataComponent,
-    Rav1dPictureDataComponentOffset,
-};
+use crate::bitdepth::BPC;
+use crate::bitdepth::{AsPrimitive, BitDepth, DynPixel};
+use crate::cpu::CpuFlags;
+use crate::enum_map::{enum_map, enum_map_ty, DefaultValue};
+use crate::ffi_safe::FFISafe;
+use crate::headers::{Rav1dFilterMode, Rav1dPixelLayoutSubSampled};
 use crate::internal::{
     COMPINTER_LEN, EMU_EDGE_LEN, SCRATCH_INTER_INTRA_BUF_LEN, SCRATCH_LAP_LEN, SEG_MASK_LEN,
 };
+use crate::intops::{clip, iclip};
 use crate::levels::Filter2d;
 use crate::pic_or_buf::PicOrBuf;
+use crate::picture::{
+    FFISafeRav1dPictureDataComponentOffset, Rav1dPictureDataComponent,
+    Rav1dPictureDataComponentOffset,
+};
+use crate::pixels::Pixels;
 use crate::strided::Strided as _;
 use crate::tables::{
     dav1d_mc_subpel_filters, dav1d_mc_warp_filter, dav1d_obmc_masks, dav1d_resize_filter,
@@ -120,7 +119,7 @@ fn filter_8tap<BD: BitDepth>(
     let pixel = (0..f.len())
         .map(|y| {
             let px = *(src + x + (y as isize - 3) * stride).index::<BD>();
-            f[y] as i32 * px.to::<i32>()
+            f[y] as i32 * Into::<i32>::into(px)
         })
         .sum();
     FilterResult { pixel }
@@ -393,7 +392,7 @@ fn filter_bilin<BD: BitDepth>(
     mxy: usize,
     stride: isize,
 ) -> FilterResult {
-    let src = |y: isize, x: usize| -> i32 { (*(src + x + y * stride).index::<BD>()).to::<i32>() };
+    let src = |y: isize, x: usize| -> i32 { (*(src + x + y * stride).index::<BD>()).into() };
     let x0 = src(0, x);
     let x1 = src(1, x);
     let pixel = 16 * x0 + mxy as i32 * (x1 - x0);
@@ -626,9 +625,7 @@ fn avg_rust<BD: BitDepth>(
         let dst = dst + (y as isize * dst.pixel_stride::<BD>());
         let dst = &mut *dst.slice_mut::<BD>(w);
         for x in 0..w {
-            dst[x] = bd.iclip_pixel(
-                ((tmp1[y * w + x] as i32 + tmp2[y * w + x] as i32 + rnd) >> sh).to::<i32>(),
-            );
+            dst[x] = bd.iclip_pixel((tmp1[y * w + x] as i32 + tmp2[y * w + x] as i32 + rnd) >> sh);
         }
     }
 }
@@ -1010,7 +1007,8 @@ fn resize_rust<BD: BitDepth>(
             dst[dst_x] = bd.iclip_pixel(
                 -(0..f.len())
                     .map(|i| {
-                        f[i] as i32 * src[iclip(src_x + i as i32, 0, max) as usize].to::<i32>()
+                        f[i] as i32
+                            * Into::<i32>::into(src[iclip(src_x + i as i32, 0, max) as usize])
                     })
                     .sum::<i32>()
                     + 64
@@ -1470,7 +1468,7 @@ impl emu_edge::Fn {
     ) {
         let dst = dst.as_mut_ptr().cast();
         let dst_stride = (dst_pxstride * mem::size_of::<BD::Pixel>()) as isize;
-        let src_ptr = src.as_strided_ptr::<BD>().cast();
+        let src_ptr = Pixels::as_ptr::<BD>(src).cast();
         let src_stride = src.stride();
         let src = FFISafe::new(src);
         // SAFETY: Fallback `fn emu_edge_rust` is safe; asm is supposed to do the same.

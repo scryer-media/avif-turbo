@@ -6,7 +6,7 @@ use std::ops::{Add, Div, Mul, Rem, Shr};
 use zerocopy::{AsBytes, FromBytes};
 
 use crate::align::{Align16, Align8, ArrayDefault};
-use crate::include::common::intops::clip;
+use crate::intops::clip;
 
 pub trait FromPrimitive<T> {
     fn from_prim(t: T) -> Self;
@@ -202,8 +202,6 @@ pub trait BitDepth: Clone + Copy {
         dest[..n].fill(val);
     }
 
-    fn display(pixel: Self::Pixel) -> Self::DisplayPixel;
-
     fn iclip_pixel<T>(&self, pixel: T) -> Self::Pixel
     where
         T: Copy + Ord + TryInto<Self::Pixel> + ToPrimitive<Self::Pixel>,
@@ -265,10 +263,6 @@ impl BitDepth for BitDepth8 {
         Self::new(())
     }
 
-    fn display(pixel: Self::Pixel) -> Self::DisplayPixel {
-        DisplayPixel8(pixel)
-    }
-
     fn bitdepth(&self) -> u8 {
         Self::BITDEPTH
     }
@@ -314,10 +308,6 @@ impl BitDepth for BitDepth16 {
 
     fn from_c(bitdepth_max: c_int) -> Self {
         Self::new(bitdepth_max.as_())
-    }
-
-    fn display(pixel: Self::Pixel) -> Self::DisplayPixel {
-        DisplayPixel16(pixel)
     }
 
     fn bitdepth(&self) -> u8 {
@@ -425,7 +415,7 @@ pub type LeftPixelRow2px<Pixel> = [Pixel; 2];
 macro_rules! bd_fn {
     ($decl_fn:path, $BD:ty, $name:ident, $asm:ident) => {{
         use paste::paste;
-        use $crate::include::common::bitdepth::BPC;
+        use $crate::bitdepth::BPC;
 
         paste! {
             match $BD::BPC {
@@ -436,7 +426,7 @@ macro_rules! bd_fn {
     }};
 
     ($BD:ty, $name:ident, $asm:ident) => {{
-        use $crate::include::common::bitdepth::fn_identity;
+        use $crate::bitdepth::fn_identity;
 
         bd_fn!(fn_identity, $BD, $name, $asm)
     }};
@@ -452,7 +442,7 @@ macro_rules! bd_fn {
 ))]
 macro_rules! bpc_fn {
     ($bpc:literal bpc, $name:ident, $asm:ident) => {{
-        use $crate::include::common::bitdepth::fn_identity;
+        use $crate::bitdepth::fn_identity;
 
         bpc_fn!(fn_identity, $bpc bpc, $name, $asm)
     }};

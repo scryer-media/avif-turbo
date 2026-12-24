@@ -1,8 +1,8 @@
 use std::mem;
 use std::ops::Deref;
 
+use crate::bitdepth::BitDepth;
 use crate::disjoint_mut::{AsMutPtr, DisjointMut};
-use crate::include::common::bitdepth::BitDepth;
 use crate::strided::WithStride;
 
 pub trait Pixels {
@@ -55,13 +55,6 @@ pub trait Pixels {
     #[cfg_attr(debug_assertions, track_caller)]
     fn as_ptr_at<BD: BitDepth>(&self, pixel_offset: usize) -> *const BD::Pixel {
         self.as_mut_ptr_at::<BD>(pixel_offset).cast_const()
-    }
-
-    /// Absolute ptr to [`BitDepth::Pixel`]s starting at `pixel_offset`.
-    ///
-    /// There is no bounds checking and this ptr may wrap and go out of bounds.
-    fn wrapping_as_mut_ptr_at<BD: BitDepth>(&self, pixel_offset: usize) -> *mut BD::Pixel {
-        self.as_mut_ptr::<BD>().wrapping_add(pixel_offset)
     }
 
     /// Absolute ptr to [`BitDepth::Pixel`]s starting at `pixel_offset`.

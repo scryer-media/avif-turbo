@@ -1,58 +1,47 @@
 use std::error::Error;
-use std::ffi::{c_int, c_uint};
 use std::fmt::{self, Display, Formatter};
 
-use strum::FromRepr;
-
-/// Error enum return by various `rav1d` operations.
-#[derive(Clone, Copy, PartialEq, Eq, FromRepr, Debug)]
-#[repr(u8)]
+/// The errors returned by various `rav1d` operations.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[non_exhaustive]
 pub enum Rav1dError {
-    /// This represents a generic `rav1d` error.
-    /// It has nothing to do with the other `errno`-based ones.
-    ///
-    /// Normally `EPERM = 1`, but `dav1d` never uses `EPERM`,
-    /// but does use `-1`, as opposed to the normal `DAV1D_ERR(E*)`.
-    ///
-    /// Also note that this forces `0` to be the niche,
-    /// which is more optimal since `0` is no error for [`Dav1dResult`].
-    Other = 1,
+    /// Any other error.
+    Other,
 
     /// No entity.
     ///
     /// No Sequence Header OBUs were found in the buffer.
-    NoEntity = libc::ENOENT as u8,
+    NoEntity,
 
     /// Try again.
     ///
-    /// If this is returned by [`rav1d_send_data`], then there
-    /// are decoded frames pending that first have to be retrieved via [`rav1d_get_picture`]
+    /// If this is returned by [`Decoder::send_data`](crate::Decoder::send_data), then there
+    /// are decoded frames pending that first have to be retrieved via [`Decoder::get_picture`](crate::Decoder::get_picture)
     /// before processing any further pending data.
     ///
-    /// If this is returned by [`rav1d_get_picture`], then no decoded frames are pending
+    /// If this is returned by [`Decoder::get_picture`](crate::Decoder::get_picture), then no decoded frames are pending
     /// currently and more data needs to be sent to the decoder.
-    TryAgain = libc::EAGAIN as u8,
+    TryAgain,
 
     /// Out of memory.
     ///
     /// Not enough memory is currently available for performing this operation.
-    OutOfMemory = libc::ENOMEM as u8,
+    OutOfMemory,
 
     /// Invalid argument.
     ///
     /// One of the arguments passed to the function, including the bitstream, is invalid.
-    InvalidArgument = libc::EINVAL as u8,
+    InvalidArgument,
 
     /// Out of range.
     ///
     /// The frame size is larger than the limit.
-    OutOfRange = libc::ERANGE as u8,
+    OutOfRange,
 
     /// Unsupported bitstream.
     ///
     /// The provided bitstream is not supported by `rav1d`.
-    UnsupportedBitstream = libc::ENOPROTOOPT as u8,
+    UnsupportedBitstream,
 }
 
 impl Rav1dError {
@@ -78,47 +67,3 @@ impl Display for Rav1dError {
 impl Error for Rav1dError {}
 
 pub type Rav1dResult<T = ()> = Result<T, Rav1dError>;
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[repr(transparent)]
-pub struct Dav1dResult(pub c_int);
-
-impl From<Rav1dResult> for Dav1dResult {
-    #[inline]
-    fn from(value: Rav1dResult) -> Self {
-        // Doing the `-` negation on both branches
-        // makes the code short and branchless.
-        Dav1dResult(
-            -(match value {
-                Ok(()) => 0,
-                Err(e) => e as c_int,
-            }),
-        )
-    }
-}
-
-impl From<Rav1dResult<c_uint>> for Dav1dResult {
-    #[inline]
-    fn from(value: Rav1dResult<c_uint>) -> Self {
-        Dav1dResult(match value {
-            Ok(value) => value as c_int,
-            Err(e) => e as c_int,
-        })
-    }
-}
-
-impl TryFrom<Dav1dResult> for Rav1dResult {
-    type Error = Dav1dResult;
-
-    #[inline]
-    fn try_from(value: Dav1dResult) -> Result<Self, Self::Error> {
-        match value.0 {
-            0 => Ok(Ok(())),
-            e => {
-                let e = (-e).try_into().map_err(|_| value)?;
-                let e = Rav1dError::from_repr(e).ok_or(value)?;
-                Ok(Err(e))
-            }
-        }
-    }
-}

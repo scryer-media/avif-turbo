@@ -5,25 +5,20 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::{array, cmp, mem};
 
-use crate::c_arc::CArc;
+use crate::data::Data;
 use crate::decode::rav1d_submit_frame;
 use crate::env::get_poc_diff;
 use crate::error::{Rav1dError, Rav1dResult};
 use crate::getbits::GetBits;
-use crate::include::common::intops::{clip_u8, ulog2};
-use crate::include::dav1d::common::Rav1dDataProps;
-use crate::include::dav1d::data::Rav1dData;
-use crate::include::dav1d::dav1d::Rav1dDecodeFrameType;
-use crate::include::dav1d::headers::{
-    DRav1d, Dav1dSequenceHeader, Rav1dAdaptiveBoolean, Rav1dChromaSamplePosition,
-    Rav1dColorPrimaries, Rav1dColorRange, Rav1dContentLightLevel, Rav1dFilmGrainData,
-    Rav1dFilterMode, Rav1dFrameHeader, Rav1dFrameHeaderCdef, Rav1dFrameHeaderDelta,
-    Rav1dFrameHeaderDeltaLF, Rav1dFrameHeaderDeltaQ, Rav1dFrameHeaderFilmGrain,
-    Rav1dFrameHeaderLoopFilter, Rav1dFrameHeaderOperatingPoint, Rav1dFrameHeaderQuant,
-    Rav1dFrameHeaderRestoration, Rav1dFrameHeaderSegmentation, Rav1dFrameHeaderSuperRes,
-    Rav1dFrameHeaderTiling, Rav1dFrameSize, Rav1dFrameSkipMode, Rav1dFrameType, Rav1dITUTT35,
-    Rav1dLoopfilterModeRefDeltas, Rav1dMasteringDisplay, Rav1dMatrixCoefficients, Rav1dObuType,
-    Rav1dPixelLayout, Rav1dProfile, Rav1dRestorationType, Rav1dSegmentationData,
+use crate::headers::{
+    Rav1dAdaptiveBoolean, Rav1dChromaSamplePosition, Rav1dColorPrimaries, Rav1dColorRange,
+    Rav1dContentLightLevel, Rav1dFilmGrainData, Rav1dFilterMode, Rav1dFrameHeader,
+    Rav1dFrameHeaderCdef, Rav1dFrameHeaderDelta, Rav1dFrameHeaderDeltaLF, Rav1dFrameHeaderDeltaQ,
+    Rav1dFrameHeaderFilmGrain, Rav1dFrameHeaderLoopFilter, Rav1dFrameHeaderOperatingPoint,
+    Rav1dFrameHeaderQuant, Rav1dFrameHeaderRestoration, Rav1dFrameHeaderSegmentation,
+    Rav1dFrameHeaderSuperRes, Rav1dFrameHeaderTiling, Rav1dFrameSize, Rav1dFrameSkipMode,
+    Rav1dFrameType, Rav1dLoopfilterModeRefDeltas, Rav1dMasteringDisplay, Rav1dMatrixCoefficients,
+    Rav1dObuType, Rav1dPixelLayout, Rav1dProfile, Rav1dRestorationType, Rav1dSegmentationData,
     Rav1dSegmentationDataSet, Rav1dSequenceHeader, Rav1dSequenceHeaderOperatingParameterInfo,
     Rav1dSequenceHeaderOperatingPoint, Rav1dTransferCharacteristics, Rav1dTxfmMode,
     Rav1dWarpedMotionParams, Rav1dWarpedMotionType, RAV1D_MAX_CDEF_STRENGTHS,
@@ -31,9 +26,9 @@ use crate::include::dav1d::headers::{
     RAV1D_REFS_PER_FRAME,
 };
 use crate::internal::{Rav1dContext, Rav1dState, Rav1dTileGroup, Rav1dTileGroupHeader};
+use crate::intops::{clip_u8, ulog2};
 use crate::levels::ObuMetaType;
-use crate::log::Rav1dLog as _;
-use crate::picture::{rav1d_picture_copy_props, PictureFlags};
+use crate::settings::Rav1dDecodeFrameType;
 use crate::thread_task::FRAME_ERROR;
 
 fn check_trailing_bits(gb: &mut GetBits, strict_std_compliance: bool) -> Rav1dResult {
@@ -412,7 +407,7 @@ fn parse_seq_hdr(
         mtrx,
         chr,
         hbd,
-        color_range: color_range.to_dav1d(),
+        color_range,
         num_operating_points,
         operating_points,
         still_picture,
@@ -457,51 +452,6 @@ fn parse_seq_hdr(
         film_grain_present,
         operating_parameter_info,
     })
-}
-
-pub(crate) fn rav1d_parse_sequence_header(
-    mut data: &[u8],
-) -> Rav1dResult<DRav1d<Rav1dSequenceHeader, Dav1dSequenceHeader>> {
-    let mut res = Err(Rav1dError::NoEntity);
-
-    while !data.is_empty() {
-        let gb = &mut GetBits::new(data);
-
-        gb.get_bit(); // obu_forbidden_bit
-        let r#type = Rav1dObuType::from_repr(gb.get_bits(4) as usize);
-        let has_extension = gb.get_bit();
-        let has_length_field = gb.get_bit();
-        gb.get_bits(1 + has_extension as i32 * 8); // reserved
-
-        // obu length field
-        let obu_end = if has_length_field {
-            let len = gb.get_uleb128() as usize;
-            let len = gb.byte_pos() + len;
-            if len > data.len() {
-                return Err(Rav1dError::InvalidArgument);
-            }
-            len
-        } else {
-            data.len()
-        };
-
-        if r#type == Some(Rav1dObuType::SeqHdr) {
-            res = Ok(parse_seq_hdr(gb, false)?);
-            if gb.byte_pos() > obu_end {
-                return Err(Rav1dError::InvalidArgument);
-            }
-            gb.bytealign();
-        }
-
-        if gb.has_error() != 0 {
-            return Err(Rav1dError::InvalidArgument);
-        }
-        assert!(!gb.has_pending_bits());
-
-        data = &data[obu_end..]
-    }
-
-    res.map(DRav1d::from_rav1d)
 }
 
 fn parse_frame_size(
@@ -2006,8 +1956,7 @@ fn parse_tile_hdr(tiling: &Rav1dFrameHeaderTiling, gb: &mut GetBits) -> Rav1dTil
 fn parse_obus(
     c: &Rav1dContext,
     state: &mut Rav1dState,
-    r#in: &CArc<[u8]>,
-    props: &Rav1dDataProps,
+    r#in: &Data,
     gb: &mut GetBits,
 ) -> Rav1dResult<()> {
     fn skip(state: &mut Rav1dState) {
@@ -2029,8 +1978,7 @@ fn parse_obus(
     if c.strict_std_compliance && obu_forbidden_bit {
         return Err(Rav1dError::InvalidArgument);
     }
-    let raw_type = gb.get_bits(4);
-    let r#type = Rav1dObuType::from_repr(raw_type as usize);
+    let r#type = Rav1dObuType::from_repr(gb.get_bits(4) as usize);
     let has_extension = gb.get_bit();
     let has_length_field = gb.get_bit();
     gb.get_bit(); // reserved
@@ -2071,12 +2019,7 @@ fn parse_obus(
         }
     }
 
-    fn parse_tile_grp(
-        state: &mut Rav1dState,
-        r#in: &CArc<[u8]>,
-        props: &Rav1dDataProps,
-        gb: &mut GetBits,
-    ) -> Rav1dResult {
+    fn parse_tile_grp(state: &mut Rav1dState, r#in: &Data, gb: &mut GetBits) -> Rav1dResult {
         let hdr = parse_tile_hdr(
             &state
                 .frame_hdr
@@ -2091,9 +2034,8 @@ fn parse_obus(
             return Err(Rav1dError::InvalidArgument);
         }
 
-        let mut data = r#in.clone();
-        data.slice_in_place(gb.byte_pos()..);
-        data.slice_in_place(..gb.remaining_len());
+        let (_, data) = r#in.clone().split_at(gb.byte_pos());
+        let (data, _) = data.split_at(gb.remaining_len());
         // Ensure tile groups are in order and sane; see 6.10.1.
         if hdr.start > hdr.end || hdr.start != state.n_tiles {
             state.tiles.clear();
@@ -2104,24 +2046,14 @@ fn parse_obus(
             return Err(Rav1dError::InvalidArgument);
         }
         state.n_tiles += 1 + hdr.end - hdr.start;
-        state.tiles.push(Rav1dTileGroup {
-            data: Rav1dData {
-                data: Some(data),
-                // TODO(kkysen) Are props needed here?
-                // Also, if it's not needed, we don't need the `Option` for `CArc<[u8]>` either.
-                m: props.clone(),
-            },
-            hdr,
-        });
+        state.tiles.push(Rav1dTileGroup { data, hdr });
 
         Ok(())
     }
 
     match r#type {
         Some(Rav1dObuType::SeqHdr) => {
-            let seq_hdr = parse_seq_hdr(gb, c.strict_std_compliance).inspect_err(|_| {
-                writeln!(c.logger, "Error parsing sequence header");
-            })?;
+            let seq_hdr = parse_seq_hdr(gb, c.strict_std_compliance)?;
             if gb.has_error() != 0 {
                 return Err(Rav1dError::InvalidArgument);
             }
@@ -2146,7 +2078,6 @@ fn parse_obus(
             match &state.seq_hdr {
                 None => {
                     state.frame_hdr = None;
-                    state.frame_flags |= PictureFlags::NEW_SEQUENCE;
                 }
                 Some(c_seq_hdr) if !seq_hdr.eq_without_operating_parameter_info(&c_seq_hdr) => {
                     // See 7.5, `operating_parameter_info` is allowed to change in
@@ -2162,17 +2093,10 @@ fn parse_obus(
                         let _ = mem::take(&mut state.refs[i as usize].refmvs);
                         let _ = mem::take(&mut state.cdf[i]);
                     }
-                    state.frame_flags |= PictureFlags::NEW_SEQUENCE;
-                }
-                Some(c_seq_hdr)
-                    if seq_hdr.operating_parameter_info != c_seq_hdr.operating_parameter_info =>
-                {
-                    // If operating_parameter_info changed, signal it
-                    state.frame_flags |= PictureFlags::NEW_OP_PARAMS_INFO;
                 }
                 _ => {}
             }
-            state.seq_hdr = Some(Arc::new(DRav1d::from_rav1d(seq_hdr))); // TODO(kkysen) fallible allocation
+            state.seq_hdr = Some(Arc::new(seq_hdr)); // TODO(kkysen) fallible allocation
         }
         Some(Rav1dObuType::RedundantFrameHdr) if state.frame_hdr.is_some() => {}
         Some(Rav1dObuType::RedundantFrameHdr | Rav1dObuType::Frame | Rav1dObuType::FrameHdr) => {
@@ -2187,8 +2111,7 @@ fn parse_obus(
                 temporal_id,
                 spatial_id,
                 gb,
-            )
-            .inspect_err(|_| writeln!(c.logger, "Error parsing frame header"))?;
+            )?;
 
             state.tiles.clear();
             state.n_tiles = 0;
@@ -2202,11 +2125,6 @@ fn parse_obus(
                 && frame_hdr.size.width[1] as i64 * frame_hdr.size.height as i64
                     > c.frame_size_limit as i64
             {
-                writeln!(
-                    c.logger,
-                    "Frame size {}x{} exceeds limit {}",
-                    frame_hdr.size.width[1], frame_hdr.size.height, c.frame_size_limit,
-                );
                 return Err(Rav1dError::OutOfRange);
             }
 
@@ -2217,18 +2135,18 @@ fn parse_obus(
                 }
             }
 
-            state.frame_hdr = Some(Arc::new(DRav1d::from_rav1d(frame_hdr))); // TODO(kkysen) fallible allocation
+            state.frame_hdr = Some(Arc::new(frame_hdr)); // TODO(kkysen) fallible allocation
 
             if r#type == Some(Rav1dObuType::Frame) {
                 // This is the frame header at the start of a frame OBU.
                 // There's no trailing bit at the end to skip,
                 // but we do need to align to the next byte.
                 gb.bytealign();
-                parse_tile_grp(state, r#in, props, gb)?;
+                parse_tile_grp(state, r#in, gb)?;
             }
         }
         Some(Rav1dObuType::TileGrp) => {
-            parse_tile_grp(state, r#in, props, gb)?;
+            parse_tile_grp(state, r#in, gb)?;
         }
         Some(Rav1dObuType::Metadata) => {
             // obu metadata type field
@@ -2266,54 +2184,18 @@ fn parse_obus(
                         min_luminance,
                     })); // TODO(kkysen) fallible allocation
                 }
-                Some(ObuMetaType::ItutT35) => {
-                    let mut payload_size = gb.remaining_len() as isize;
-                    // Don't take into account all the trailing bits for `payload_size`.
-                    while payload_size > 0 && gb[payload_size as usize - 1] == 0 {
-                        payload_size -= 1; // trailing_zero_bit x 8
-                    }
-                    payload_size -= 1; // trailing_one_bit + trailing_zero_bit x 7
-
-                    let mut country_code_extension_byte = 0;
-                    let country_code = gb.get_bits(8) as c_int;
-                    payload_size -= 1;
-                    if country_code == 0xff {
-                        country_code_extension_byte = gb.get_bits(8) as c_int;
-                        payload_size -= 1;
-                    }
-
-                    if payload_size <= 0 || gb[payload_size as usize] != 0x80 {
-                        writeln!(c.logger, "Malformed ITU-T T.35 metadata message format");
-                    } else {
-                        let country_code = country_code as u8;
-                        let country_code_extension_byte = country_code_extension_byte as u8;
-                        let payload = gb.get_bytes(payload_size as usize).into(); // TODO fallible allocation
-                        let itut_t35 = Rav1dITUTT35 {
-                            country_code,
-                            country_code_extension_byte,
-                            payload,
-                        };
-                        state.itut_t35.push(itut_t35); // TODO fallible allocation
-                    }
-                }
-                Some(ObuMetaType::Scalability | ObuMetaType::Timecode) => {} // Ignore metadata OBUs we don't care about.
-                None => {
-                    // Print a warning, but don't fail for unknown types.
-                    writeln!(c.logger, "Unknown Metadata OBU type {meta_type}");
-                }
+                // Ignore metadata OBUs we don't care about, and don't fail for unknown types.
+                Some(ObuMetaType::ItutT35 | ObuMetaType::Scalability | ObuMetaType::Timecode)
+                | None => {}
             }
         }
-        Some(Rav1dObuType::Td) => state.frame_flags |= PictureFlags::NEW_TEMPORAL_UNIT,
-        Some(Rav1dObuType::Padding) => {} // Ignore OBUs we don't care about.
-        None => {
-            // Print a warning, but don't fail for unknown types.
-            let len = gb.remaining_len();
-            writeln!(c.logger, "Unknown OBU type {raw_type} of size {len}");
-        }
+        Some(Rav1dObuType::Td) => state.new_temporal_unit = true,
+        // Ignore OBUs we don't care about, and don't fail for unknown types.
+        Some(Rav1dObuType::Padding) | None => {}
     }
 
     if let (Some(_), Some(frame_hdr)) = (state.seq_hdr.as_ref(), state.frame_hdr.as_ref()) {
-        let frame_hdr = &***frame_hdr;
+        let frame_hdr = &**frame_hdr;
         if frame_hdr.show_existing_frame != 0 {
             match state.refs[frame_hdr.existing_frame_idx as usize]
                 .p
@@ -2348,18 +2230,8 @@ fn parse_obus(
             }
             if c.fc.len() == 1 {
                 state.out = state.refs[frame_hdr.existing_frame_idx as usize].p.clone();
-                rav1d_picture_copy_props(
-                    &mut state.out.p,
-                    state.content_light.clone(),
-                    state.mastering_display.clone(),
-                    // Must be moved from the context to the frame.
-                    Rav1dITUTT35::vec_to_immut(mem::take(&mut state.itut_t35)),
-                    props.clone(),
-                );
-                state.event_flags |= state.refs[frame_hdr.existing_frame_idx as usize]
-                    .p
-                    .flags
-                    .into();
+                state.out.p.content_light = state.content_light.clone();
+                state.out.p.mastering_display = state.mastering_display.clone();
             } else {
                 let mut task_thread_lock = c.task_thread.lock.lock();
                 // Need to append this to the frame output queue.
@@ -2394,7 +2266,6 @@ fn parse_obus(
                 let error = &mut *fc.task_thread.retval.try_lock().unwrap();
                 if error.is_some() {
                     state.cached_error = mem::take(error);
-                    state.cached_error_props = out_delayed.p.m.clone();
                     let _ = mem::take(out_delayed);
                 } else if out_delayed.p.data.is_some() {
                     let progress =
@@ -2402,20 +2273,13 @@ fn parse_obus(
                     if (out_delayed.visible || c.output_invisible_frames) && progress != FRAME_ERROR
                     {
                         state.out = out_delayed.clone();
-                        state.event_flags |= out_delayed.flags.into();
                     }
                     let _ = mem::take(out_delayed);
                 }
                 *out_delayed = state.refs[frame_hdr.existing_frame_idx as usize].p.clone();
                 out_delayed.visible = true;
-                rav1d_picture_copy_props(
-                    &mut out_delayed.p,
-                    state.content_light.clone(),
-                    state.mastering_display.clone(),
-                    // Must be moved from the context to the frame.
-                    Rav1dITUTT35::vec_to_immut(mem::take(&mut state.itut_t35)),
-                    props.clone(),
-                );
+                out_delayed.p.content_light = state.content_light.clone();
+                out_delayed.p.mastering_display = state.mastering_display.clone();
             }
             if state.refs[frame_hdr.existing_frame_idx as usize]
                 .p
@@ -2479,44 +2343,25 @@ fn parse_obus(
 pub(crate) fn rav1d_parse_obus(
     c: &Rav1dContext,
     state: &mut Rav1dState,
-    r#in: &CArc<[u8]>,
-    props: &Rav1dDataProps,
+    r#in: &Data,
 ) -> Rav1dResult<usize> {
     let gb = &mut GetBits::new(r#in);
 
-    parse_obus(c, state, r#in, props, gb)
-        .inspect_err(|_| {
-            state.cached_error_props = props.clone();
-            writeln!(
-                c.logger,
-                "{}",
-                if gb.has_error() != 0 {
-                    "Overrun in OBU bit buffer"
-                } else {
-                    "Error parsing OBU data"
-                }
-            );
-        })
-        .map(|_| gb.len())
+    parse_obus(c, state, r#in, gb)?;
+    Ok(gb.len())
 }
 
 #[test]
 fn seq_hdr_keeps_reserved_color_values() {
     use av_data::pixel;
 
-    // A sequence header OBU for a reduced still picture
+    // The payload of a sequence header OBU for a reduced still picture
     // with `color_primaries = 3`, `transfer_characteristics = 0` and `matrix_coefficients = 255`,
     // which are all reserved values.
-    let obu = [
-        0x0a, 0x09, 0x18, 0x0c, 0xff, 0xc0, 0x20, 0x60, 0x1f, 0xe0, 0x80,
-    ];
-    let seq_hdr = rav1d_parse_sequence_header(&obu).unwrap();
+    let payload = [0x18, 0x0c, 0xff, 0xc0, 0x20, 0x60, 0x1f, 0xe0, 0x80];
+    let seq_hdr = parse_seq_hdr(&mut GetBits::new(&payload), false).unwrap();
     assert_eq!(seq_hdr.color_description_present, 1);
     assert_eq!((seq_hdr.pri.0, seq_hdr.trc.0, seq_hdr.mtrx.0), (3, 0, 255));
-    let dav1d = &seq_hdr.dav1d;
-    assert_eq!((dav1d.pri, dav1d.trc, dav1d.mtrx), (3, 0, 255));
-    let rav1d = Rav1dSequenceHeader::from(seq_hdr.dav1d.clone());
-    assert_eq!((rav1d.pri.0, rav1d.trc.0, rav1d.mtrx.0), (3, 0, 255));
 
     // Reserved values still convert to `av_data` types.
     let pri = pixel::ColorPrimaries::from(seq_hdr.pri);
