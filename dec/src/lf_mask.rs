@@ -84,7 +84,12 @@ fn edge_masks<const N: usize>(neighbors: &[u8], tx: u8, start: usize) -> [u32; N
     let tx = cmp::min(tx, N as u8 - 1);
     let mut masks = [0; N];
     for (i, &neighbor) in neighbors.iter().enumerate() {
-        masks[cmp::min(tx, neighbor) as usize] |= 1 << (start + i);
+        // Every mask is written, not only the one for this size, so that the masks stay in
+        // registers: reading back what was just stored a part at a time is slow.
+        let size = cmp::min(tx, neighbor);
+        for (mask_size, mask) in masks.iter_mut().enumerate() {
+            *mask |= u32::from(size == mask_size as u8) << (start + i);
+        }
     }
     masks
 }
