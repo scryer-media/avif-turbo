@@ -90,18 +90,13 @@ impl PredictionVariant {
   }
 }
 
+/// The angle of a directional mode, and 0 for the others.
+#[inline]
 pub const fn intra_mode_to_angle(mode: PredictionMode) -> isize {
-  match mode {
-    PredictionMode::V_PRED => 90,
-    PredictionMode::H_PRED => 180,
-    PredictionMode::D45_PRED => 45,
-    PredictionMode::D135_PRED => 135,
-    PredictionMode::D113_PRED => 113,
-    PredictionMode::D157_PRED => 157,
-    PredictionMode::D203_PRED => 203,
-    PredictionMode::D67_PRED => 67,
-    _ => 0,
-  }
+  // By mode, as which mode comes next is hard to predict
+  const ANGLES: [u8; PredictionMode::UV_CFL_PRED as usize + 1] =
+    [0, 90, 180, 45, 135, 113, 157, 203, 67, 0, 0, 0, 0, 0];
+  ANGLES[mode as usize] as isize
 }
 
 impl PredictionMode {
@@ -1047,36 +1042,53 @@ pub(crate) mod rust {
     }
   }
 
+  /// The step along the edge per row or column, by the angle in degrees; 0
+  /// for what is no angle of a mode.
+  const DR_INTRA_DERIVATIVE: [u16; 90] = {
+    const STEPS: [(usize, u16); 27] = [
+      (3, 1023),
+      (6, 547),
+      (9, 372),
+      (14, 273),
+      (17, 215),
+      (20, 178),
+      (23, 151),
+      (26, 132),
+      (29, 116),
+      (32, 102),
+      (36, 90),
+      (39, 80),
+      (42, 71),
+      (45, 64),
+      (48, 57),
+      (51, 51),
+      (54, 45),
+      (58, 40),
+      (61, 35),
+      (64, 31),
+      (67, 27),
+      (70, 23),
+      (73, 19),
+      (76, 15),
+      (81, 11),
+      (84, 7),
+      (87, 3),
+    ];
+    let mut table = [0; 90];
+    let mut i = 0;
+    while i < STEPS.len() {
+      table[STEPS[i].0] = STEPS[i].1;
+      i += 1;
+    }
+    table
+  };
+
+  #[inline]
   pub(crate) const fn dr_intra_derivative(p_angle: usize) -> usize {
-    match p_angle {
-      3 => 1023,
-      6 => 547,
-      9 => 372,
-      14 => 273,
-      17 => 215,
-      20 => 178,
-      23 => 151,
-      26 => 132,
-      29 => 116,
-      32 => 102,
-      36 => 90,
-      39 => 80,
-      42 => 71,
-      45 => 64,
-      48 => 57,
-      51 => 51,
-      54 => 45,
-      58 => 40,
-      61 => 35,
-      64 => 31,
-      67 => 27,
-      70 => 23,
-      73 => 19,
-      76 => 15,
-      81 => 11,
-      84 => 7,
-      87 => 3,
-      _ => 0,
+    if p_angle < DR_INTRA_DERIVATIVE.len() {
+      DR_INTRA_DERIVATIVE[p_angle] as usize
+    } else {
+      0
     }
   }
 
