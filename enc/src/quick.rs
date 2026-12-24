@@ -199,26 +199,17 @@ fn edge_filter<T: Pixel>(
   })
 }
 
-fn edges<'a, T: Pixel>(
-  fi: &FrameInvariants<T>, ts: &TileStateMut<'_, T>, at: &Place,
-  buf: &'a mut IntraEdgeBuffer<T>, mode: Option<PredictionMode>,
+/// The edge of a unit, which is read once for all that is tried on its block.
+fn edge_of<'a, T: Pixel>(
+  fi: &FrameInvariants<T>, ts: &TileStateMut<'_, T>,
+  edges: &'a mut BlockEdges<T>, at: &Place, mode: Option<PredictionMode>,
   param: IntraParam,
 ) -> IntraEdge<'a, T> {
   let rec = ts.rec.planes[at.plane].as_const();
   let po = at.bo.plane_offset(rec.plane_cfg);
-  get_intra_edges(
-    buf,
-    &rec,
-    at.bo,
-    0,
-    0,
-    at.bsize,
-    po,
-    at.tx_size,
-    fi.sequence.bit_depth,
-    mode,
-    param,
-  )
+  let depth = fi.sequence.bit_depth;
+  edges
+    .get(at.plane, &rec, at.bo, at.bsize, po, at.tx_size, depth, mode, param)
 }
 
 fn predict<T: Pixel>(
@@ -304,11 +295,11 @@ fn weigh_levels<T: Pixel>(
 
 /// Puts the prediction of one unit where it will be reconstructed.
 fn predict_unit<T: Pixel>(
-  fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>, at: &Place,
-  mode: PredictionMode, param: IntraParam, ac: &[i16],
+  fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
+  edges: &mut BlockEdges<T>, at: &Place, mode: PredictionMode,
+  param: IntraParam, ac: &[i16],
 ) {
-  let mut buf = Aligned::uninit_array();
-  let edge = edges(fi, ts, at, &mut buf, Some(mode), param);
+  let edge = edge_of(fi, ts, edges, at, Some(mode), param);
   let filter = edge_filter(ts, at, mode);
   predict(fi, ts, at, mode, param, ac, filter, &edge);
 }
@@ -362,10 +353,10 @@ fn weigh_unit<T: Pixel>(
   );
   // SAFETY: forward_transform initialized coeffs
   let coeffs = unsafe { slice_assume_init_mut(coeffs) };
+  let screening = fi.config.speed_settings.screening.unwrap_or_default();
   let qcoeffs = &mut unit.qcoeffs.data[..coded];
   qcoeffs.fill(T::Coeff::cast_from(0));
   let matrix = matrix_of(fi, at, tx_type);
-  let screening = fi.config.speed_settings.screening.unwrap_or_default();
   let choose_levels = screening.level_choice > 0.;
   let cpu = fi.cpu_feature_level;
   let mut rate = None;
@@ -614,10 +605,10 @@ fn decide_with<T: Pixel>(
   };
   let scale =
     root(spatiotemporal_scale(fi, frame_bo, bsize)) * root(fi.dist_scale[0]);
+  let mut edges = BlockEdges::default();
   let mut ranked = ArrayVec::<Candidate, MAX_RANKED>::new();
   {
-    let mut buf = Aligned::uninit_array();
-    let edge = edges(fi, ts, &at, &mut buf, None, IntraParam::None);
+    let edge = edge_of(fi, ts, &mut edges, &at, None, IntraParam::None);
     let filter = edge_filter(ts, &at, PredictionMode::V_PRED);
     let mut rank = |ts: &mut TileStateMut<'_, T>,
                     cw: &ContextWriter,
@@ -717,7 +708,15 @@ fn decide_with<T: Pixel>(
       rate += eighths(angle_cost(cw, bsize, c.mode, c.delta));
     }
     if in_place != Some((c.mode, c.delta)) {
-      predict_unit(fi, ts, &at, c.mode, IntraParam::AngleDelta(c.delta), &[]);
+      predict_unit(
+        fi,
+        ts,
+        &mut edges,
+        &at,
+        c.mode,
+        IntraParam::AngleDelta(c.delta),
+        &[],
+      );
       take_residual(ts, &at, &mut residual.data);
       in_place = Some((c.mode, c.delta));
     }
@@ -806,7 +805,7 @@ fn decide_with<T: Pixel>(
   best.has_coeff = slot.units[0].eob != 0;
   if in_place != Some((best.pred_mode_luma, best.angle_delta.y)) {
     let param = IntraParam::AngleDelta(best.angle_delta.y);
-    predict_unit(fi, ts, &at, best.pred_mode_luma, param, &[]);
+    predict_unit(fi, ts, &mut edges, &at, best.pred_mode_luma, param, &[]);
   }
   reconstruct_unit(fi, ts, &at, best.tx_type, qidx, &slot.units[0]);
   keep_samples(ts, &at, &mut slot.units[0]);
@@ -861,8 +860,7 @@ fn decide_with<T: Pixel>(
     let at = place(p);
     let scale = root(distortion_scale(fi, BlockSize::BLOCK_8X8))
       * root(fi.dist_scale[p]);
-    let mut buf = Aligned::uninit_array();
-    let edge = edges(fi, ts, &at, &mut buf, None, IntraParam::None);
+    let edge = edge_of(fi, ts, &mut edges, &at, None, IntraParam::None);
     let filter = edge_filter(ts, &at, PredictionMode::V_PRED);
     for c in &mut chroma {
       predict(
@@ -959,7 +957,7 @@ fn decide_with<T: Pixel>(
         fi.ac_delta_q[p],
       );
       let (param, ac) = param_of(c, p);
-      predict_unit(fi, ts, &place(p), c.mode, param, ac);
+      predict_unit(fi, ts, &mut edges, &place(p), c.mode, param, ac);
       take_residual(ts, &place(p), &mut residual.data);
       distortion += weigh_unit(
         fi,
@@ -998,7 +996,7 @@ fn decide_with<T: Pixel>(
       let at = place(p);
       if in_place != chosen {
         let (param, ac) = param_of(c, p);
-        predict_unit(fi, ts, &at, c.mode, param, ac);
+        predict_unit(fi, ts, &mut edges, &at, c.mode, param, ac);
       }
       let unit = &mut slot.units[p];
       reconstruct_unit(fi, ts, &at, tx_type_of(c.mode), qidx, unit);
