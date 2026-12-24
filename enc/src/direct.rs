@@ -475,53 +475,19 @@ fn encode_block<T: Pixel, W: Writer>(
 
   let bit = bit_cost(fi, ts, bo, bsize);
   let PlaneConfig { xdec, ydec, .. } = ts.input.planes[1].cfg;
-  let with_chroma = |ts: &mut TileStateMut<'_, T>, luma| {
-    let (chroma, cfl) = if fi.sequence.chroma_sampling == ChromaSampling::Cs400
-    {
-      (luma, CFLParams::default())
-    } else {
-      pick_chroma(fi, ts, bsize, bo, xdec, ydec, luma, bit)
-    };
-    Modes { luma, chroma, cfl }
-  };
-  let (best, second) = pick_luma(fi, ts, cw, plan.settings, bsize, bo, bit);
-  let best = with_chroma(ts, best);
-  let coded = if let Some(second) = second {
-    let second = with_chroma(ts, second);
-    let mut coded = [None; 2];
-    let second_is_cheaper = code_cheaper(
-      fi,
-      ts,
-      cw,
-      w,
-      bsize,
-      bo,
-      [(best, 0), (second, 1)],
-      |ts, cw, w, (modes, which), more| {
-        if let Some(coded) = coded[which] {
-          code_block_again(fi, ts, cw, w, bsize, bo, coded);
-          return;
-        }
-        coded[which] =
-          Some(code_block(fi, ts, cw, w, bsize, bo, modes, again || more));
-        if more {
-          ts.kept.keep_recorded(bo, bsize);
-        }
-      },
-    );
-    if again && !second_is_cheaper {
-      ts.kept.keep_recorded(bo, bsize);
-    }
-    coded[usize::from(second_is_cheaper)]
+  let luma = pick_luma(fi, ts, cw, plan.settings, bsize, bo, bit);
+  let (chroma, cfl) = if fi.sequence.chroma_sampling == ChromaSampling::Cs400 {
+    (luma, CFLParams::default())
   } else {
-    let coded = code_block(fi, ts, cw, w, bsize, bo, best, again);
-    if again {
-      ts.kept.keep_recorded(bo, bsize);
-    }
-    Some(coded)
+    pick_chroma(fi, ts, bsize, bo, xdec, ydec, luma, bit)
   };
+  let modes = Modes { luma, chroma, cfl };
+  let coded = code_block(fi, ts, cw, w, bsize, bo, modes, again);
+  if again {
+    ts.kept.keep_recorded(bo, bsize);
+  }
   if let Some(known) = &mut known {
-    **known = coded;
+    **known = Some(coded);
   }
 }
 
@@ -615,7 +581,7 @@ fn code_block_as<T: Pixel, W: Writer>(
 fn pick_luma<T: Pixel>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>, cw: &ContextWriter,
   settings: DirectSettings, bsize: BlockSize, bo: TileBlockOffset, bit: f32,
-) -> ((PredictionMode, i8), Option<(PredictionMode, i8)>) {
+) -> (PredictionMode, i8) {
   let probs = cdf_to_pdf(cw.get_cdf_intra_mode_kf(bo));
   let total: f32 = probs.iter().map(|&p| f32::from(p)).sum();
   let tx_size = max_txsize_rect_lookup[bsize as usize];
@@ -647,15 +613,9 @@ fn pick_luma<T: Pixel>(
     left as f32 + bit * bits
   };
   let mut best = (f32::INFINITY, (PredictionMode::DC_PRED, 0_i8));
-  let mut second = best;
   let mut consider = |cost: f32, mode: PredictionMode, delta: i8| {
     if cost < best.0 {
-      if mode != best.1 .0 {
-        second = best;
-      }
       best = (cost, (mode, delta));
-    } else if cost < second.0 && mode != best.1 .0 {
-      second = (cost, (mode, delta));
     }
     best
   };
@@ -681,8 +641,7 @@ fn pick_luma<T: Pixel>(
       }
     }
   }
-  let near = 1.0 + f32::from(settings.close_modes) / 100.0;
-  (best.1, (second.0 < best.0 * near).then_some(second.1))
+  best.1
 }
 
 #[allow(clippy::too_many_arguments)]

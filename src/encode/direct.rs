@@ -22,19 +22,16 @@ pub(super) fn settings(speed: u8) -> Option<DirectSettings> {
             fewer_modes: false,
             flat: 400,
             close_layouts: 100,
-            close_modes: 0,
         }),
         9 => Some(DirectSettings {
             fewer_modes: false,
             flat: 800,
             close_layouts: 10,
-            close_modes: 0,
         }),
         _ => Some(DirectSettings {
             fewer_modes: true,
             flat: 1200,
             close_layouts: 0,
-            close_modes: 0,
         }),
     }
 }

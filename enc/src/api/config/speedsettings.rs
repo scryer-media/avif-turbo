@@ -81,11 +81,6 @@ pub struct DirectSettings {
   ///
   /// Higher is slower.
   pub close_layouts: u16,
-
-  /// The same for the two best luma modes of a block.
-  ///
-  /// Higher is slower.
-  pub close_modes: u16,
 }
 
 impl Default for SpeedSettings {
