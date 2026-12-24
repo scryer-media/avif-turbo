@@ -9,6 +9,7 @@
 
 use crate::color::ChromaSampling::Cs400;
 use crate::context::*;
+use crate::cpu_features::CpuFeatureLevel;
 use crate::encoder::FrameInvariants;
 use crate::quantize::*;
 use crate::tiling::*;
@@ -16,6 +17,21 @@ use crate::util::{clamp, ILog, Pixel};
 use crate::DeblockState;
 use rayon::iter::*;
 use std::cmp;
+
+#[cfg(asm_neon)]
+mod neon;
+
+cfg_if::cfg_if! {
+  if #[cfg(asm_neon)] {
+    use neon::{edge_sse, filter_edge};
+  } else {
+    use self::{edge_sse_rust as edge_sse, filter_edge_rust as filter_edge};
+  }
+}
+
+/// Change in distortion on reaching each filter level. The last entry stands
+/// for the edges no level filters.
+type Tally = [i64; MAX_LOOP_FILTER + 2];
 
 #[inline]
 fn deblock_left<'a, T: Pixel>(
@@ -349,8 +365,8 @@ fn deblock_h_size4<T: Pixel>(
 // Assumes rec[0] and src[0] are set 2 taps back from the edge.
 // Accesses four taps, accumulates four pixels into the tally
 fn sse_size4<T: Pixel>(
-  rec: &PlaneRegion<'_, T>, src: &PlaneRegion<'_, T>,
-  tally: &mut [i64; MAX_LOOP_FILTER + 2], horizontal_p: bool, bd: usize,
+  rec: &PlaneRegion<'_, T>, src: &PlaneRegion<'_, T>, tally: &mut Tally,
+  horizontal_p: bool, bd: usize,
 ) {
   for i in 0..4 {
     let (p1, p0, q0, q1, a) = if horizontal_p {
@@ -481,8 +497,8 @@ fn deblock_h_size6<T: Pixel>(
 // Assumes rec[0] and src[0] are set 3 taps back from the edge.
 // Accesses six taps, accumulates four pixels into the tally
 fn sse_size6<T: Pixel>(
-  rec: &PlaneRegion<'_, T>, src: &PlaneRegion<'_, T>,
-  tally: &mut [i64; MAX_LOOP_FILTER + 2], horizontal_p: bool, bd: usize,
+  rec: &PlaneRegion<'_, T>, src: &PlaneRegion<'_, T>, tally: &mut Tally,
+  horizontal_p: bool, bd: usize,
 ) {
   let flat = 1 << (bd - 8);
   for i in 0..4 {
@@ -662,8 +678,8 @@ fn deblock_h_size8<T: Pixel>(
 // Assumes rec[0] and src[0] are set 4 taps back from the edge.
 // Accesses eight taps, accumulates six pixels into the tally
 fn sse_size8<T: Pixel>(
-  rec: &PlaneRegion<'_, T>, src: &PlaneRegion<'_, T>,
-  tally: &mut [i64; MAX_LOOP_FILTER + 2], horizontal_p: bool, bd: usize,
+  rec: &PlaneRegion<'_, T>, src: &PlaneRegion<'_, T>, tally: &mut Tally,
+  horizontal_p: bool, bd: usize,
 ) {
   let flat = 1 << (bd - 8);
 
@@ -863,8 +879,8 @@ fn deblock_h_size14<T: Pixel>(
 // Assumes rec[0] and src[0] are set 7 taps back from the edge.
 // Accesses fourteen taps, accumulates twelve pixels into the tally
 fn sse_size14<T: Pixel>(
-  rec: &PlaneRegion<'_, T>, src: &PlaneRegion<'_, T>,
-  tally: &mut [i64; MAX_LOOP_FILTER + 2], horizontal_p: bool, bd: usize,
+  rec: &PlaneRegion<'_, T>, src: &PlaneRegion<'_, T>, tally: &mut Tally,
+  horizontal_p: bool, bd: usize,
 ) {
   let flat = 1 << (bd - 8);
   for i in 0..4 {
@@ -1027,9 +1043,44 @@ fn sse_size14<T: Pixel>(
   }
 }
 
+/// Filters four pixels along an edge at `level`. `rec` holds the `size` taps
+/// across it.
+fn filter_edge_rust<T: Pixel>(
+  rec: &mut PlaneRegionMut<'_, T>, size: usize, vertical: bool, level: usize,
+  bd: usize, _cpu: CpuFeatureLevel,
+) {
+  match (size, vertical) {
+    (4, true) => deblock_v_size4(rec, level, bd),
+    (6, true) => deblock_v_size6(rec, level, bd),
+    (8, true) => deblock_v_size8(rec, level, bd),
+    (14, true) => deblock_v_size14(rec, level, bd),
+    (4, false) => deblock_h_size4(rec, level, bd),
+    (6, false) => deblock_h_size6(rec, level, bd),
+    (8, false) => deblock_h_size8(rec, level, bd),
+    (14, false) => deblock_h_size14(rec, level, bd),
+    _ => unreachable!(),
+  }
+}
+
+/// Adds the distortion of four pixels along an edge at every level to
+/// `tally`. `rec` and `src` hold the `size` taps across it.
+fn edge_sse_rust<T: Pixel>(
+  rec: &PlaneRegion<'_, T>, src: &PlaneRegion<'_, T>, tally: &mut Tally,
+  size: usize, vertical: bool, bd: usize, _cpu: CpuFeatureLevel,
+) {
+  match size {
+    4 => sse_size4(rec, src, tally, !vertical, bd),
+    6 => sse_size6(rec, src, tally, !vertical, bd),
+    8 => sse_size8(rec, src, tally, !vertical, bd),
+    14 => sse_size14(rec, src, tally, !vertical, bd),
+    _ => unreachable!(),
+  }
+}
+
 fn filter_v_edge<T: Pixel>(
   deblock: &DeblockState, blocks: &TileBlocks, bo: TileBlockOffset,
   p: &mut PlaneRegionMut<T>, pli: usize, bd: usize, xdec: usize, ydec: usize,
+  cpu: CpuFeatureLevel,
 ) {
   let block = &blocks[bo];
   let txsize = if pli == 0 {
@@ -1051,29 +1102,15 @@ fn filter_v_edge<T: Pixel>(
         width: filter_size,
         height: 4,
       });
-      match filter_size {
-        4 => {
-          deblock_v_size4(&mut plane_region, level, bd);
-        }
-        6 => {
-          deblock_v_size6(&mut plane_region, level, bd);
-        }
-        8 => {
-          deblock_v_size8(&mut plane_region, level, bd);
-        }
-        14 => {
-          deblock_v_size14(&mut plane_region, level, bd);
-        }
-        _ => unreachable!(),
-      }
+      filter_edge(&mut plane_region, filter_size, true, level, bd, cpu);
     }
   }
 }
 
 fn sse_v_edge<T: Pixel>(
   blocks: &TileBlocks, bo: TileBlockOffset, rec_plane: &PlaneRegion<T>,
-  src_plane: &PlaneRegion<T>, tally: &mut [i64; MAX_LOOP_FILTER + 2],
-  pli: usize, bd: usize, xdec: usize, ydec: usize,
+  src_plane: &PlaneRegion<T>, tally: &mut Tally, pli: usize, bd: usize,
+  xdec: usize, ydec: usize, cpu: CpuFeatureLevel,
 ) {
   let block = &blocks[bo];
   let txsize = if pli == 0 {
@@ -1098,27 +1135,14 @@ fn sse_v_edge<T: Pixel>(
       width: filter_size,
       height: 4,
     });
-    match filter_size {
-      4 => {
-        sse_size4(&rec_region, &src_region, tally, false, bd);
-      }
-      6 => {
-        sse_size6(&rec_region, &src_region, tally, false, bd);
-      }
-      8 => {
-        sse_size8(&rec_region, &src_region, tally, false, bd);
-      }
-      14 => {
-        sse_size14(&rec_region, &src_region, tally, false, bd);
-      }
-      _ => unreachable!(),
-    }
+    edge_sse(&rec_region, &src_region, tally, filter_size, true, bd, cpu);
   }
 }
 
 fn filter_h_edge<T: Pixel>(
   deblock: &DeblockState, blocks: &TileBlocks, bo: TileBlockOffset,
   p: &mut PlaneRegionMut<T>, pli: usize, bd: usize, xdec: usize, ydec: usize,
+  cpu: CpuFeatureLevel,
 ) {
   let block = &blocks[bo];
   let txsize = if pli == 0 {
@@ -1140,29 +1164,15 @@ fn filter_h_edge<T: Pixel>(
         width: 4,
         height: filter_size,
       });
-      match filter_size {
-        4 => {
-          deblock_h_size4(&mut plane_region, level, bd);
-        }
-        6 => {
-          deblock_h_size6(&mut plane_region, level, bd);
-        }
-        8 => {
-          deblock_h_size8(&mut plane_region, level, bd);
-        }
-        14 => {
-          deblock_h_size14(&mut plane_region, level, bd);
-        }
-        _ => unreachable!(),
-      }
+      filter_edge(&mut plane_region, filter_size, false, level, bd, cpu);
     }
   }
 }
 
 fn sse_h_edge<T: Pixel>(
   blocks: &TileBlocks, bo: TileBlockOffset, rec_plane: &PlaneRegion<T>,
-  src_plane: &PlaneRegion<T>, tally: &mut [i64; MAX_LOOP_FILTER + 2],
-  pli: usize, bd: usize, xdec: usize, ydec: usize,
+  src_plane: &PlaneRegion<T>, tally: &mut Tally, pli: usize, bd: usize,
+  xdec: usize, ydec: usize, cpu: CpuFeatureLevel,
 ) {
   let block = &blocks[bo];
   let txsize = if pli == 0 {
@@ -1188,21 +1198,7 @@ fn sse_h_edge<T: Pixel>(
       height: filter_size,
     });
 
-    match filter_size {
-      4 => {
-        sse_size4(&rec_region, &src_region, tally, true, bd);
-      }
-      6 => {
-        sse_size6(&rec_region, &src_region, tally, true, bd);
-      }
-      8 => {
-        sse_size8(&rec_region, &src_region, tally, true, bd);
-      }
-      14 => {
-        sse_size14(&rec_region, &src_region, tally, true, bd);
-      }
-      _ => unreachable!(),
-    }
+    edge_sse(&rec_region, &src_region, tally, filter_size, false, bd, cpu);
   }
 }
 
@@ -1210,6 +1206,7 @@ fn sse_h_edge<T: Pixel>(
 pub fn deblock_plane<T: Pixel>(
   deblock: &DeblockState, p: &mut PlaneRegionMut<T>, pli: usize,
   blocks: &TileBlocks, crop_w: usize, crop_h: usize, bd: usize,
+  cpu: CpuFeatureLevel,
 ) {
   let xdec = p.plane_cfg.xdec;
   let ydec = p.plane_cfg.ydec;
@@ -1262,6 +1259,7 @@ pub fn deblock_plane<T: Pixel>(
         bd,
         xdec,
         ydec,
+        cpu,
       );
     }
     if rows > 1 << ydec {
@@ -1275,6 +1273,7 @@ pub fn deblock_plane<T: Pixel>(
           bd,
           xdec,
           ydec,
+          cpu,
         );
       }
     }
@@ -1294,6 +1293,7 @@ pub fn deblock_plane<T: Pixel>(
         bd,
         xdec,
         ydec,
+        cpu,
       );
     }
     // run the rest of the row with both vertical and horizontal edge filtering.
@@ -1308,6 +1308,7 @@ pub fn deblock_plane<T: Pixel>(
         bd,
         xdec,
         ydec,
+        cpu,
       );
       filter_h_edge(
         deblock,
@@ -1321,6 +1322,7 @@ pub fn deblock_plane<T: Pixel>(
         bd,
         xdec,
         ydec,
+        cpu,
       );
     }
     // ..and the last two horizontal edges for the row
@@ -1337,6 +1339,7 @@ pub fn deblock_plane<T: Pixel>(
         bd,
         xdec,
         ydec,
+        cpu,
       );
     }
     if cols >= 1 << xdec {
@@ -1352,6 +1355,7 @@ pub fn deblock_plane<T: Pixel>(
         bd,
         xdec,
         ydec,
+        cpu,
       );
     }
   }
@@ -1368,6 +1372,7 @@ pub fn deblock_plane<T: Pixel>(
         bd,
         xdec,
         ydec,
+        cpu,
       );
     }
   }
@@ -1375,10 +1380,9 @@ pub fn deblock_plane<T: Pixel>(
 
 // sse count of all edges in a single plane, accumulates into vertical and horizontal counts
 fn sse_plane<T: Pixel>(
-  rec: &PlaneRegion<T>, src: &PlaneRegion<T>,
-  v_sse: &mut [i64; MAX_LOOP_FILTER + 2],
-  h_sse: &mut [i64; MAX_LOOP_FILTER + 2], pli: usize, blocks: &TileBlocks,
-  crop_w: usize, crop_h: usize, bd: usize,
+  rec: &PlaneRegion<T>, src: &PlaneRegion<T>, v_sse: &mut Tally,
+  h_sse: &mut Tally, pli: usize, blocks: &TileBlocks, crop_w: usize,
+  crop_h: usize, bd: usize, cpu: CpuFeatureLevel,
 ) {
   let xdec = rec.plane_cfg.xdec;
   let ydec = rec.plane_cfg.ydec;
@@ -1409,6 +1413,7 @@ fn sse_plane<T: Pixel>(
       bd,
       xdec,
       ydec,
+      cpu,
     );
   }
 
@@ -1427,6 +1432,7 @@ fn sse_plane<T: Pixel>(
       bd,
       xdec,
       ydec,
+      cpu,
     );
     for x in (1 << xdec..cols).step_by(1 << xdec) {
       sse_v_edge(
@@ -1439,6 +1445,7 @@ fn sse_plane<T: Pixel>(
         bd,
         xdec,
         ydec,
+        cpu,
       );
       sse_h_edge(
         blocks,
@@ -1450,6 +1457,7 @@ fn sse_plane<T: Pixel>(
         bd,
         xdec,
         ydec,
+        cpu,
       );
     }
   }
@@ -1460,14 +1468,15 @@ pub fn deblock_filter_frame<T: Pixel>(
   deblock: &DeblockState, tile: &mut TileMut<T>, blocks: &TileBlocks,
   crop_w: usize, crop_h: usize, bd: usize, planes: usize,
 ) {
+  let cpu = CpuFeatureLevel::default();
   tile.planes[..planes].par_iter_mut().enumerate().for_each(|(pli, plane)| {
-    deblock_plane(deblock, plane, pli, blocks, crop_w, crop_h, bd);
+    deblock_plane(deblock, plane, pli, blocks, crop_w, crop_h, bd, cpu);
   });
 }
 
 fn sse_optimize<T: Pixel>(
   rec: &Tile<T>, input: &Tile<T>, blocks: &TileBlocks, crop_w: usize,
-  crop_h: usize, bd: usize, monochrome: bool,
+  crop_h: usize, bd: usize, monochrome: bool, cpu: CpuFeatureLevel,
 ) -> [u8; 4] {
   // i64 allows us to accumulate a total of ~ 35 bits worth of pixels
   assert!(
@@ -1479,8 +1488,8 @@ fn sse_optimize<T: Pixel>(
   let planes = if monochrome { 1 } else { MAX_PLANES };
 
   for pli in 0..planes {
-    let mut v_tally: [i64; MAX_LOOP_FILTER + 2] = [0; MAX_LOOP_FILTER + 2];
-    let mut h_tally: [i64; MAX_LOOP_FILTER + 2] = [0; MAX_LOOP_FILTER + 2];
+    let mut v_tally: Tally = [0; MAX_LOOP_FILTER + 2];
+    let mut h_tally: Tally = [0; MAX_LOOP_FILTER + 2];
 
     sse_plane(
       &rec.planes[pli],
@@ -1492,6 +1501,7 @@ fn sse_optimize<T: Pixel>(
       crop_w,
       crop_h,
       bd,
+      cpu,
     );
 
     for i in 1..=MAX_LOOP_FILTER {
@@ -1559,6 +1569,7 @@ pub fn deblock_filter_optimize<T: Pixel, U: Pixel>(
       crop_h,
       fi.sequence.bit_depth,
       fi.sequence.chroma_sampling == Cs400,
+      fi.cpu_feature_level,
     )
   }
 }
