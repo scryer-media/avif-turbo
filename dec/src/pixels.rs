@@ -1,8 +1,8 @@
 use std::mem;
 use std::ops::Deref;
 
+use crate::bitdepth::BitDepth;
 use crate::disjoint_mut::{AsMutPtr, DisjointMut};
-use crate::include::common::bitdepth::BitDepth;
 use crate::strided::WithStride;
 
 pub trait Pixels {
@@ -60,20 +60,8 @@ pub trait Pixels {
     /// Absolute ptr to [`BitDepth::Pixel`]s starting at `pixel_offset`.
     ///
     /// There is no bounds checking and this ptr may wrap and go out of bounds.
-    fn wrapping_as_mut_ptr_at<BD: BitDepth>(&self, pixel_offset: usize) -> *mut BD::Pixel {
-        self.as_mut_ptr::<BD>().wrapping_add(pixel_offset)
-    }
-
-    /// Absolute ptr to [`BitDepth::Pixel`]s starting at `pixel_offset`.
-    ///
-    /// There is no bounds checking and this ptr may wrap and go out of bounds.
     fn wrapping_as_ptr_at<BD: BitDepth>(&self, pixel_offset: usize) -> *const BD::Pixel {
         self.as_ptr::<BD>().wrapping_add(pixel_offset)
-    }
-
-    /// Determine if they reference the same data.
-    fn ref_eq(&self, other: &Self) -> bool {
-        self.as_byte_mut_ptr() == other.as_byte_mut_ptr()
     }
 }
 

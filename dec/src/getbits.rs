@@ -1,9 +1,8 @@
 use std::ffi::{c_int, c_uint};
 use std::ops::Index;
 
-use crate::include::common::intops::{inv_recenter, ulog2};
+use crate::intops::ulog2;
 
-#[repr(C)]
 pub struct GetBits<'a> {
     state: u64,
     bits_left: c_int,
@@ -143,33 +142,6 @@ impl<'a> GetBits<'a> {
         (1 << n_bits) - 1 + self.get_bits(n_bits)
     }
 
-    fn get_bits_subexp_u(&mut self, r#ref: c_uint, n: c_uint) -> c_uint {
-        let mut v = 0 as c_uint;
-        let mut i = 0;
-        loop {
-            let b = if i != 0 { 3 + i - 1 } else { 3 };
-            if n < v + (3 * (1 << b)) {
-                v += self.get_uniform(n - v + 1);
-                break;
-            } else if !self.get_bit() {
-                v += self.get_bits(b);
-                break;
-            } else {
-                v += 1 << b;
-                i += 1;
-            }
-        }
-        if r#ref * 2 <= n {
-            inv_recenter(r#ref, v)
-        } else {
-            n - inv_recenter(n - r#ref, v)
-        }
-    }
-
-    pub fn get_bits_subexp(&mut self, r#ref: c_int, n: c_uint) -> c_int {
-        self.get_bits_subexp_u((r#ref + (1 << n)) as c_uint, 2 << n) as c_int - (1 << n)
-    }
-
     // Discard bits from the buffer until we're next byte-aligned.
     #[inline]
     pub fn bytealign(&mut self) {
@@ -185,11 +157,6 @@ impl<'a> GetBits<'a> {
         self.state = 0;
     }
 
-    #[inline]
-    pub const fn pos(&self) -> usize {
-        self.index * u8::BITS as usize - self.bits_left as usize
-    }
-
     pub const fn byte_pos(&self) -> usize {
         self.index
     }
@@ -200,10 +167,6 @@ impl<'a> GetBits<'a> {
 
     pub const fn pending_bits(&self) -> u64 {
         self.state
-    }
-
-    pub const fn has_pending_bits(&self) -> bool {
-        self.state != 0 || self.bits_left != 0
     }
 
     pub fn get_bytes(&mut self, n: usize) -> &[u8] {

@@ -3,21 +3,15 @@ use std::{cmp, slice};
 
 use strum::EnumCount;
 
+#[cfg(feature = "asm")]
+use crate::bitdepth::bd_fn;
+#[cfg(all(feature = "asm", any(target_arch = "x86", target_arch = "x86_64")))]
+use crate::bitdepth::bpc_fn;
+use crate::bitdepth::{AsPrimitive, BitDepth, DynCoef, DynPixel};
 use crate::cpu::CpuFlags;
 use crate::enum_map::DefaultValue;
 use crate::ffi_safe::FFISafe;
-#[cfg(all(
-    feature = "asm",
-    not(any(target_arch = "riscv64", target_arch = "riscv32"))
-))]
-use crate::include::common::bitdepth::bd_fn;
-#[cfg(all(feature = "asm", any(target_arch = "x86", target_arch = "x86_64")))]
-use crate::include::common::bitdepth::bpc_fn;
-use crate::include::common::bitdepth::{AsPrimitive, BitDepth, DynCoef, DynPixel};
-use crate::include::common::intops::iclip;
-use crate::include::dav1d::picture::{
-    FFISafeRav1dPictureDataComponentOffset, Rav1dPictureDataComponentOffset,
-};
+use crate::intops::iclip;
 #[cfg(not(all(feature = "asm", target_feature = "neon")))]
 use crate::itx_1d::rav1d_inv_wht4_1d_c;
 use crate::itx_1d::{
@@ -32,6 +26,7 @@ use crate::levels::{
     FLIPADST_ADST, FLIPADST_DCT, FLIPADST_FLIPADST, H_ADST, H_DCT, H_FLIPADST, IDTX,
     N_TX_TYPES_PLUS_LL, V_ADST, V_DCT, V_FLIPADST, WHT_WHT,
 };
+use crate::picture::{FFISafeRav1dPictureDataComponentOffset, Rav1dPictureDataComponentOffset};
 use crate::strided::Strided as _;
 use crate::wrap_fn_ptr::wrap_fn_ptr;
 
@@ -328,10 +323,7 @@ fn inv_txfm_add_wht_wht_4x4_rust<BD: BitDepth>(
     }
 }
 
-#[cfg(all(
-    feature = "asm",
-    not(any(target_arch = "riscv64", target_arch = "riscv32"))
-))]
+#[cfg(feature = "asm")]
 macro_rules! assign_itx_fn {
     ($c:ident, $BD:ty, $w:literal, $h:literal, $type:ident, $type_enum:ident, $ext:ident) => {{
         use paste::paste;
@@ -366,7 +358,7 @@ macro_rules! assign_itx1_bpc_fn {
     }};
 }
 
-#[cfg(all(feature = "asm", any(target_arch = "arm", target_arch = "aarch64")))]
+#[cfg(all(feature = "asm", target_arch = "aarch64"))]
 macro_rules! assign_itx1_fn {
     ($c:ident, $BD:ty, $w:literal, $h:literal, $ext:ident) => {{
         assign_itx_fn!($c, BD, $w, $h, dct_dct, DCT_DCT, $ext)
@@ -381,7 +373,7 @@ macro_rules! assign_itx2_bpc_fn {
     }};
 }
 
-#[cfg(all(feature = "asm", any(target_arch = "arm", target_arch = "aarch64")))]
+#[cfg(all(feature = "asm", target_arch = "aarch64"))]
 macro_rules! assign_itx2_fn {
     ($c:ident, $BD:ty, $w:literal, $h:literal, $ext:ident) => {{
         assign_itx1_fn!($c, BD, $w, $h, $ext);
@@ -406,7 +398,7 @@ macro_rules! assign_itx12_bpc_fn {
     }};
 }
 
-#[cfg(all(feature = "asm", any(target_arch = "arm", target_arch = "aarch64")))]
+#[cfg(all(feature = "asm", target_arch = "aarch64"))]
 macro_rules! assign_itx12_fn {
     ($c:ident, $BD:ty, $w:literal, $h:literal, $ext:ident) => {{
         assign_itx2_fn!($c, BD, $w, $h, $ext);
@@ -434,7 +426,7 @@ macro_rules! assign_itx16_bpc_fn {
     }};
 }
 
-#[cfg(all(feature = "asm", any(target_arch = "arm", target_arch = "aarch64")))]
+#[cfg(all(feature = "asm", target_arch = "aarch64"))]
 macro_rules! assign_itx16_fn {
     ($c:ident, $BD:ty, $w:literal, $h:literal, $ext:ident) => {{
         assign_itx12_fn!($c, BD, $w, $h, $ext);
@@ -700,7 +692,7 @@ impl Rav1dInvTxfmDSPContext {
         self
     }
 
-    #[cfg(all(feature = "asm", any(target_arch = "arm", target_arch = "aarch64")))]
+    #[cfg(all(feature = "asm", target_arch = "aarch64"))]
     #[inline(always)]
     const fn init_arm<BD: BitDepth>(mut self, flags: CpuFlags, bpc: u8) -> Self {
         if !flags.contains(CpuFlags::NEON) {
@@ -749,7 +741,7 @@ impl Rav1dInvTxfmDSPContext {
             {
                 return self.init_x86::<BD>(flags, bpc);
             }
-            #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+            #[cfg(target_arch = "aarch64")]
             {
                 return self.init_arm::<BD>(flags, bpc);
             }

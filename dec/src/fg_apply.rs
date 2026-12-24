@@ -3,11 +3,11 @@
 use std::cmp;
 
 use crate::align::ArrayDefault;
+use crate::bitdepth::{BitDepth, BPC};
 use crate::filmgrain::{Rav1dFilmGrainDSPContext, FG_BLOCK_SIZE};
-use crate::include::common::bitdepth::{BitDepth, BPC};
-use crate::include::dav1d::headers::{Rav1dMatrixCoefficients, Rav1dPixelLayout};
-use crate::include::dav1d::picture::Rav1dPicture;
+use crate::headers::{Rav1dMatrixCoefficients, Rav1dPixelLayout};
 use crate::internal::GrainBD;
+use crate::picture::Rav1dPicture;
 use crate::strided::Strided as _;
 
 fn generate_scaling<BD: BitDepth>(bd: BD, points: &[[u8; 2]]) -> BD::Scaling {
@@ -70,15 +70,15 @@ fn generate_scaling<BD: BitDepth>(bd: BD, points: &[[u8; 2]]) -> BD::Scaling {
     scaling_array
 }
 
-pub(crate) fn rav1d_prep_grain<BD: BitDepth>(
+fn prep_grain<BD: BitDepth>(
     dsp: &Rav1dFilmGrainDSPContext,
     out: &mut Rav1dPicture,
     r#in: &Rav1dPicture,
     grain: &mut GrainBD<BD>,
 ) {
     let GrainBD { grain_lut, scaling } = grain;
-    let frame_hdr = &***out.frame_hdr.as_ref().unwrap();
-    let data = &frame_hdr.film_grain.data;
+    let frame_hdr = &**out.frame_hdr.as_ref().unwrap();
+    let data = &frame_hdr.film_grain;
     let bitdepth_max = (1 << out.p.bpc) - 1;
     let bd = BD::from_c(bitdepth_max);
     let layout = || r#in.p.layout.try_into().unwrap();
@@ -119,7 +119,7 @@ pub(crate) fn rav1d_prep_grain<BD: BitDepth>(
     }
 }
 
-pub(crate) fn rav1d_apply_grain_row<BD: BitDepth>(
+fn apply_grain_row<BD: BitDepth>(
     dsp: &Rav1dFilmGrainDSPContext,
     out: &Rav1dPicture,
     r#in: &Rav1dPicture,
@@ -128,9 +128,9 @@ pub(crate) fn rav1d_apply_grain_row<BD: BitDepth>(
 ) {
     // Synthesize grain for the affected planes
     let GrainBD { grain_lut, scaling } = grain;
-    let seq_hdr = &***out.seq_hdr.as_ref().unwrap();
-    let frame_hdr = &***out.frame_hdr.as_ref().unwrap();
-    let data = &frame_hdr.film_grain.data;
+    let seq_hdr = &**out.seq_hdr.as_ref().unwrap();
+    let frame_hdr = &**out.frame_hdr.as_ref().unwrap();
+    let data = &frame_hdr.film_grain;
     let in_data = &r#in.data.as_ref().unwrap().data;
     let out_data = &out.data.as_ref().unwrap().data;
     let w = out.p.w as usize;
@@ -225,8 +225,8 @@ pub(crate) fn rav1d_apply_grain<BD: BitDepth>(
     let mut grain = Default::default();
     let rows = (out.p.h as usize + FG_BLOCK_SIZE - 1) / FG_BLOCK_SIZE;
 
-    rav1d_prep_grain::<BD>(dsp, out, r#in, &mut grain);
+    prep_grain::<BD>(dsp, out, r#in, &mut grain);
     for row in 0..rows {
-        rav1d_apply_grain_row::<BD>(dsp, out, r#in, &grain, row);
+        apply_grain_row::<BD>(dsp, out, r#in, &grain, row);
     }
 }

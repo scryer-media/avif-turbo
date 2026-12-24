@@ -4,27 +4,20 @@ use std::ffi::{c_int, c_uint};
 use std::{cmp, ptr};
 
 use bitflags::bitflags;
-use libc::ptrdiff_t;
 
 use crate::align::AlignedVec64;
+#[cfg(feature = "asm")]
+use crate::bitdepth::bd_fn;
+#[cfg(all(feature = "asm", any(target_arch = "x86", target_arch = "x86_64")))]
+use crate::bitdepth::bpc_fn;
+#[cfg(all(feature = "asm", any(target_arch = "x86", target_arch = "x86_64")))]
+use crate::bitdepth::BPC;
+use crate::bitdepth::{AsPrimitive, BitDepth, DynPixel, LeftPixelRow2px};
 use crate::cpu::CpuFlags;
 use crate::disjoint_mut::DisjointMut;
 use crate::ffi_safe::FFISafe;
-#[cfg(all(
-    feature = "asm",
-    not(any(target_arch = "riscv64", target_arch = "riscv32"))
-))]
-use crate::include::common::bitdepth::bd_fn;
-#[cfg(all(feature = "asm", any(target_arch = "x86", target_arch = "x86_64")))]
-use crate::include::common::bitdepth::bpc_fn;
-#[cfg(all(feature = "asm", any(target_arch = "x86", target_arch = "x86_64")))]
-use crate::include::common::bitdepth::BPC;
-use crate::include::common::bitdepth::{AsPrimitive, BitDepth, DynPixel, LeftPixelRow2px};
-use crate::include::common::intops::{apply_sign, iclip};
-use crate::include::dav1d::picture::{
-    FFISafeRav1dPictureDataComponentOffset, Rav1dPictureDataComponentOffset,
-};
-use crate::pic_or_buf::PicOrBuf;
+use crate::intops::{apply_sign, iclip};
+use crate::picture::{FFISafeRav1dPictureDataComponentOffset, Rav1dPictureDataComponentOffset};
 use crate::strided::Strided as _;
 use crate::tables::DAV1D_CDEF_DIRECTIONS;
 use crate::with_offset::WithOffset;
@@ -43,7 +36,7 @@ bitflags! {
 
 wrap_fn_ptr!(pub unsafe extern "C" fn cdef(
     dst_ptr: *mut DynPixel,
-    stride: ptrdiff_t,
+    stride: isize,
     left: *const [LeftPixelRow2px<DynPixel>; 8],
     top_ptr: *const DynPixel,
     bottom_ptr: *const DynPixel,
@@ -55,11 +48,11 @@ wrap_fn_ptr!(pub unsafe extern "C" fn cdef(
     bitdepth_max: c_int,
     _dst: FFISafeRav1dPictureDataComponentOffset,
     _top: WithOffset<*const FFISafe<DisjointMut<AlignedVec64<u8>>>>,
-    _bottom: WithOffset<*const FFISafe<PicOrBuf<'_, AlignedVec64<u8>>>>,
+    _bottom: FFISafeRav1dPictureDataComponentOffset,
 ) -> ());
 
 pub type CdefTop<'a> = WithOffset<&'a DisjointMut<AlignedVec64<u8>>>;
-pub type CdefBottom<'a> = WithOffset<PicOrBuf<'a, AlignedVec64<u8>>>;
+pub type CdefBottom<'a> = Rav1dPictureDataComponentOffset<'a>;
 
 impl cdef::Fn {
     /// CDEF operates entirely on pre-filter data.
@@ -91,7 +84,7 @@ impl cdef::Fn {
 
         let dst = dst.into_ffi_safe();
         let top = top.into_ffi_safe();
-        let bottom = bottom.as_ref().into_ffi_safe();
+        let bottom = bottom.into_ffi_safe();
 
         // SAFETY: Rust fallback is safe, asm is assumed to do the same.
         unsafe {
@@ -117,7 +110,7 @@ impl cdef::Fn {
 
 wrap_fn_ptr!(pub unsafe extern "C" fn cdef_dir(
     dst_ptr: *const DynPixel,
-    dst_stride: ptrdiff_t,
+    dst_stride: isize,
     variance: &mut c_uint,
     bitdepth_max: c_int,
     _dst: FFISafeRav1dPictureDataComponentOffset,
@@ -228,10 +221,7 @@ fn padding<BD: BitDepth>(
         let bottom = bottom + i as isize * stride;
         // This is a fallback `fn`, so perf is not as important here, so an extra branch
         // here should be okay.
-        let bottom = match bottom.data {
-            PicOrBuf::Pic(pic) => &*pic.slice::<BD, _>((bottom.offset.., ..x_end)),
-            PicOrBuf::Buf(buf) => &*buf.slice_as((bottom.offset.., ..x_end)),
-        };
+        let bottom = &*bottom.slice::<BD>(x_end);
         for x in x_start..x_end {
             tmp[x] = bottom[x].as_::<i16>();
         }
@@ -376,7 +366,7 @@ fn cdef_filter_block_rust<BD: BitDepth>(
 #[deny(unsafe_op_in_unsafe_fn)]
 unsafe extern "C" fn cdef_filter_block_c_erased<BD: BitDepth, const W: usize, const H: usize>(
     _dst_ptr: *mut DynPixel,
-    _stride: ptrdiff_t,
+    _stride: isize,
     left: *const [LeftPixelRow2px<DynPixel>; 8],
     _top_ptr: *const DynPixel,
     _bottom_ptr: *const DynPixel,
@@ -388,7 +378,7 @@ unsafe extern "C" fn cdef_filter_block_c_erased<BD: BitDepth, const W: usize, co
     bitdepth_max: c_int,
     dst: FFISafeRav1dPictureDataComponentOffset,
     top: WithOffset<*const FFISafe<DisjointMut<AlignedVec64<u8>>>>,
-    bottom: WithOffset<*const FFISafe<PicOrBuf<'_, AlignedVec64<u8>>>>,
+    bottom: FFISafeRav1dPictureDataComponentOffset,
 ) {
     // SAFETY: Was passed as `WithOffset::into_ffi_safe(_)` in `cdef::Fn::call`.
     let dst = unsafe { FFISafe::from_with_offset(dst) };
@@ -407,7 +397,7 @@ unsafe extern "C" fn cdef_filter_block_c_erased<BD: BitDepth, const W: usize, co
         dst,
         left,
         top,
-        bottom.map(|bot| *bot),
+        bottom,
         pri_strength,
         sec_strength,
         dir,
@@ -425,7 +415,7 @@ unsafe extern "C" fn cdef_filter_block_c_erased<BD: BitDepth, const W: usize, co
 #[deny(unsafe_op_in_unsafe_fn)]
 unsafe extern "C" fn cdef_find_dir_c_erased<BD: BitDepth>(
     _img_ptr: *const DynPixel,
-    _stride: ptrdiff_t,
+    _stride: isize,
     variance: &mut c_uint,
     bitdepth_max: c_int,
     img: FFISafeRav1dPictureDataComponentOffset,
@@ -513,7 +503,7 @@ fn cdef_find_dir_rust<BD: BitDepth>(
 }
 
 #[deny(unsafe_op_in_unsafe_fn)]
-#[cfg(all(feature = "asm", any(target_arch = "arm", target_arch = "aarch64")))]
+#[cfg(all(feature = "asm", target_arch = "aarch64"))]
 mod neon {
     use std::mem::MaybeUninit;
 
@@ -522,7 +512,7 @@ mod neon {
     wrap_fn_ptr!(unsafe extern "C" fn padding(
         tmp: *mut MaybeUninit<u16>,
         src: *const DynPixel,
-        src_stride: ptrdiff_t,
+        src_stride: isize,
         left: *const [LeftPixelRow2px<DynPixel>; 8],
         top: *const DynPixel,
         bottom: *const DynPixel,
@@ -535,7 +525,7 @@ mod neon {
             &self,
             tmp: &mut [MaybeUninit<u16>],
             src: *const BD::Pixel,
-            src_stride: ptrdiff_t,
+            src_stride: isize,
             left: *const [LeftPixelRow2px<BD::Pixel>; 8],
             top: *const BD::Pixel,
             bottom: *const BD::Pixel,
@@ -563,7 +553,7 @@ mod neon {
 
     wrap_fn_ptr!(unsafe extern "C" fn filter(
         dst: *mut DynPixel,
-        dst_stride: ptrdiff_t,
+        dst_stride: isize,
         tmp: *const MaybeUninit<u16>,
         pri_strength: c_int,
         sec_strength: c_int,
@@ -578,7 +568,7 @@ mod neon {
         fn call<BD: BitDepth>(
             &self,
             dst: *mut BD::Pixel,
-            dst_stride: ptrdiff_t,
+            dst_stride: isize,
             tmp: &[MaybeUninit<u16>],
             pri_strength: c_int,
             sec_strength: c_int,
@@ -628,7 +618,7 @@ mod neon {
         const TMP_LEN: usize,
     >(
         dst: *mut DynPixel,
-        stride: ptrdiff_t,
+        stride: isize,
         left: *const [LeftPixelRow2px<DynPixel>; 8],
         top: *const DynPixel,
         bottom: *const DynPixel,
@@ -640,7 +630,7 @@ mod neon {
         bitdepth_max: c_int,
         _dst: FFISafeRav1dPictureDataComponentOffset,
         _top: WithOffset<*const FFISafe<DisjointMut<AlignedVec64<u8>>>>,
-        _bottom: WithOffset<*const FFISafe<PicOrBuf<'_, AlignedVec64<u8>>>>,
+        _bottom: FFISafeRav1dPictureDataComponentOffset,
     ) {
         use crate::align::Align16;
 
@@ -740,7 +730,7 @@ impl Rav1dCdefDSPContext {
         self
     }
 
-    #[cfg(all(feature = "asm", any(target_arch = "arm", target_arch = "aarch64")))]
+    #[cfg(all(feature = "asm", target_arch = "aarch64"))]
     #[inline(always)]
     const fn init_arm<BD: BitDepth>(mut self, flags: CpuFlags) -> Self {
         use self::neon::cdef_filter_neon_erased;
@@ -765,7 +755,7 @@ impl Rav1dCdefDSPContext {
             {
                 return self.init_x86::<BD>(flags);
             }
-            #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+            #[cfg(target_arch = "aarch64")]
             {
                 return self.init_arm::<BD>(flags);
             }

@@ -1,45 +1,55 @@
-#![deny(unsafe_op_in_unsafe_fn)]
+#![forbid(unsafe_code)]
 
-use crate::c_arc::CArc;
-use crate::c_box::CRef;
-use crate::error::Rav1dResult;
-use crate::include::dav1d::common::Rav1dDataProps;
-use crate::include::dav1d::data::Rav1dData;
+use std::ops::{Deref, Range};
+use std::sync::Arc;
 
-impl From<CArc<[u8]>> for Rav1dData {
-    fn from(data: CArc<[u8]>) -> Self {
-        let size = data.len();
-        Self {
-            data: Some(data),
-            m: Rav1dDataProps {
-                size,
-                ..Default::default()
+/// A part of a buffer of AV1 data.
+///
+/// The buffer is shared, so taking a part of it, or cloning one, copies no
+/// data.
+#[derive(Clone)]
+pub(crate) struct Data {
+    // The box is kept as it is: an `Arc<[u8]>` would have to copy it.
+    buf: Arc<Box<[u8]>>,
+    range: Range<usize>,
+}
+
+impl Data {
+    /// The first `mid` bytes and the rest.
+    ///
+    /// # Panics
+    ///
+    /// If `mid` is more than the length.
+    pub fn split_at(self, mid: usize) -> (Self, Self) {
+        assert!(mid <= self.len());
+        let mid = self.range.start + mid;
+        let Self { buf, range } = self;
+        (
+            Self {
+                buf: Arc::clone(&buf),
+                range: range.start..mid,
             },
+            Self {
+                buf,
+                range: mid..range.end,
+            },
+        )
+    }
+}
+
+impl From<Box<[u8]>> for Data {
+    fn from(buf: Box<[u8]>) -> Self {
+        Self {
+            range: 0..buf.len(),
+            buf: Arc::new(buf),
         }
     }
 }
 
-impl Rav1dData {
-    pub fn create(size: usize) -> Rav1dResult<Self> {
-        let data = CArc::zeroed_slice(size)?;
-        Ok(data.into())
-    }
+impl Deref for Data {
+    type Target = [u8];
 
-    pub fn wrap(data: CRef<[u8]>) -> Rav1dResult<Self> {
-        Ok(CArc::wrap(data)?.into())
-    }
-
-    pub fn wrap_user_data(&mut self, user_data: CRef<u8>) -> Rav1dResult {
-        self.m.user_data = Some(CArc::wrap(user_data)?);
-        Ok(())
-    }
-}
-
-impl AsRef<[u8]> for Rav1dData {
-    fn as_ref(&self) -> &[u8] {
-        match &self.data {
-            Some(data) => data.as_ref(),
-            None => &[],
-        }
+    fn deref(&self) -> &[u8] {
+        &self.buf[self.range.clone()]
     }
 }

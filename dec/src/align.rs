@@ -118,7 +118,6 @@ macro_rules! def_align {
     };
 }
 
-def_align!(1, Align1);
 def_align!(2, Align2);
 def_align!(4, Align4);
 def_align!(8, Align8);
@@ -261,7 +260,6 @@ impl<T: Copy, C: AlignedByteChunk> Default for AlignedVec<T, C> {
 }
 
 pub type AlignedVec2<T> = AlignedVec<T, Align2<[u8; 2]>>;
-pub type AlignedVec32<T> = AlignedVec<T, Align32<[u8; 32]>>;
 pub type AlignedVec64<T> = AlignedVec<T, Align64<[u8; 64]>>;
 
 /// SAFETY: We never materialize a `&mut [T]` since we
@@ -305,9 +303,9 @@ fn align_vec_fails() {
 #[test]
 #[should_panic]
 fn under_aligned_storage_fails() {
-    let mut v = AlignedVec::<u128, Align1<[u8; 1]>>::new();
+    let mut v = AlignedVec::<u128, Align2<[u8; 2]>>::new();
 
-    // Would be UB: unaligned write of type u128 to pointer aligned to 1 (or 8 in most allocators,
-    // but statically we only ensure an alignment of 1).
+    // Would be UB: unaligned write of type u128 to pointer aligned to 2 (or 8 in most allocators,
+    // but statically we only ensure an alignment of 2).
     v.resize(1, 0u128);
 }

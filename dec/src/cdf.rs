@@ -1,54 +1,35 @@
 #![deny(unsafe_code)]
 
-use std::cmp;
-use std::ffi::c_uint;
-use std::sync::atomic::AtomicU32;
-use std::sync::Arc;
-
-use parking_lot::{RwLock, RwLockWriteGuard};
 use strum::EnumCount;
 
 use crate::align::{Align16, Align32, Align4, Align8};
-use crate::error::Rav1dResult;
-use crate::include::dav1d::headers::{Rav1dFilterMode, Rav1dFrameHeader};
 use crate::levels::{
-    BlockLevel, BlockPartition, BlockSize, MVJoint, SegmentId, TxfmSize, N_COMP_INTER_PRED_MODES,
-    N_INTRA_PRED_MODES, N_UV_INTRA_PRED_MODES,
+    BlockLevel, BlockPartition, BlockSize, SegmentId, N_INTRA_PRED_MODES, N_UV_INTRA_PRED_MODES,
 };
-use crate::tables::DAV1D_PARTITION_TYPE_COUNT;
 
 #[derive(Clone, Default)]
-#[repr(C)]
 pub struct CdfContext {
     pub coef: CdfCoefContext,
     pub m: CdfModeContext,
-    pub mi: CdfModeInterContext,
     pub mv: CdfMvContext,
     pub kfym: Align32<[[[u16; N_INTRA_PRED_MODES + 3]; 5]; 5]>,
 }
 
 #[derive(Clone, Default)]
-#[repr(C)]
 pub struct CdfMvContext {
     pub comp: [CdfMvComponent; 2],
     pub joint: Align8<[u16; 4]>,
 }
 
 #[derive(Clone, Default)]
-#[repr(C)]
 pub struct CdfMvComponent {
     pub classes: Align32<[u16; 16]>,
     pub sign: Align4<[u16; 2]>,
     pub class_0: Align4<[u16; 2]>,
-    pub class_0_fp: Align8<[[u16; 4]; 2]>,
-    pub class_0_hp: Align4<[u16; 2]>,
-    pub class_n_fp: Align8<[u16; 4]>,
-    pub class_n_hp: Align4<[u16; 2]>,
     pub class_n: Align4<[[u16; 2]; 10]>,
 }
 
 #[derive(Clone, Default)]
-#[repr(C)]
 pub struct CdfCoefContext {
     pub eob_bin_16: Align16<[[[u16; 8]; 2]; 2]>,
     pub eob_bin_32: Align16<[[[u16; 8]; 2]; 2]>,
@@ -67,7 +48,6 @@ pub struct CdfCoefContext {
 
 /// Buffers padded to [4]/[8]/[16] for SIMD where needed.
 #[derive(Clone, Default)]
-#[repr(C)]
 pub struct CdfModeContext {
     pub uv_mode: Align32<[[[u16; N_UV_INTRA_PRED_MODES + 2]; N_INTRA_PRED_MODES]; 2]>,
     pub partition: Align32<[[[u16; BlockPartition::COUNT + 6]; 4]; BlockLevel::COUNT]>,
@@ -97,74 +77,6 @@ pub struct CdfModeContext {
 
     /// key/intra
     pub intrabc: Align4<[u16; 2]>,
-}
-
-/// Buffers padded to [4]/[8]/[16] for SIMD where needed.
-#[derive(Clone, Default)]
-#[repr(C)]
-pub struct CdfModeInterContext {
-    // inter/switch
-    pub y_mode: Align32<[[u16; N_INTRA_PRED_MODES + 3]; 4]>,
-    pub wedge_idx: Align32<[[u16; 16]; 9]>,
-    pub comp_inter_mode: Align16<[[u16; N_COMP_INTER_PRED_MODES]; 8]>,
-    pub filter: Align8<[[[u16; Rav1dFilterMode::N_FILTERS]; 8]; 2]>,
-    pub interintra_mode: Align8<[[u16; 4]; 4]>,
-    pub motion_mode: Align8<[[u16; 3 + 1]; BlockSize::COUNT]>,
-    pub skip_mode: Align4<[[u16; 2]; 3]>,
-    pub newmv_mode: Align4<[[u16; 2]; 6]>,
-    pub globalmv_mode: Align4<[[u16; 2]; 2]>,
-    pub refmv_mode: Align4<[[u16; 2]; 6]>,
-    pub drl_bit: Align4<[[u16; 2]; 3]>,
-    pub intra: Align4<[[u16; 2]; 4]>,
-    pub comp: Align4<[[u16; 2]; 5]>,
-    pub comp_dir: Align4<[[u16; 2]; 5]>,
-    pub jnt_comp: Align4<[[u16; 2]; 6]>,
-    pub mask_comp: Align4<[[u16; 2]; 6]>,
-    pub wedge_comp: Align4<[[u16; 2]; 9]>,
-    pub r#ref: Align4<[[[u16; 2]; 3]; 6]>,
-    pub comp_fwd_ref: Align4<[[[u16; 2]; 3]; 3]>,
-    pub comp_bwd_ref: Align4<[[[u16; 2]; 3]; 2]>,
-    pub comp_uni_ref: Align4<[[[u16; 2]; 3]; 3]>,
-    pub seg_pred: Align4<[[u16; 2]; 3]>,
-    pub interintra: Align4<[[u16; 2]; 7]>,
-    pub interintra_wedge: Align4<[[u16; 2]; 7]>,
-    pub obmc: Align4<[[u16; 2]; BlockSize::COUNT]>,
-}
-
-#[derive(Clone)]
-pub enum CdfThreadContext {
-    QCat(c_uint),
-    Cdf(Arc<CdfThreadContextData>),
-}
-
-impl CdfThreadContext {
-    pub fn progress(&self) -> Option<&AtomicU32> {
-        match self {
-            Self::QCat(_) => None,
-            Self::Cdf(cdf) => cdf.progress.as_ref(),
-        }
-    }
-
-    pub fn cdf_write(&self) -> RwLockWriteGuard<'_, CdfContext> {
-        match self {
-            Self::QCat(_) => panic!("Expected a Cdf"),
-            Self::Cdf(cdf) => cdf.cdf.try_write().unwrap(),
-        }
-    }
-}
-
-impl Default for CdfThreadContext {
-    fn default() -> Self {
-        Self::QCat(0)
-    }
-}
-
-#[repr(C)]
-pub struct CdfThreadContextData {
-    /// This context should not be contended but needs interior mutability. It
-    /// should always be accessible with `.try_*` methods.
-    cdf: RwLock<CdfContext>,
-    pub progress: Option<AtomicU32>,
 }
 
 const fn cdf0d<const P: usize, const N: usize>(probs: [u16; P]) -> [u16; N] {
@@ -222,7 +134,6 @@ struct CdfDefaultMvContext {
 struct CdfDefaultContext {
     pub coef: [CdfCoefContext; 4],
     pub m: CdfModeContext,
-    pub mi: CdfModeInterContext,
     pub mv: CdfDefaultMvContext,
     pub kfym: Align32<[[[u16; N_INTRA_PRED_MODES + 3]; 5]; 5]>,
 }
@@ -4615,223 +4526,11 @@ static DEFAULT_CDF: CdfDefaultContext = CdfDefaultContext {
         pal_uv: Align4(cdf1d([[32461], [21488]])),
         intrabc: Align4(cdf0d([30531])),
     },
-    mi: CdfModeInterContext {
-        y_mode: Align32(cdf1d([
-            [
-                22801, 23489, 24293, 24756, 25601, 26123, 26606, 27418, 27945, 29228, 29685, 30349,
-            ],
-            [
-                18673, 19845, 22631, 23318, 23950, 24649, 25527, 27364, 28152, 29701, 29984, 30852,
-            ],
-            [
-                19770, 20979, 23396, 23939, 24241, 24654, 25136, 27073, 27830, 29360, 29730, 30659,
-            ],
-            [
-                20155, 21301, 22838, 23178, 23261, 23533, 23703, 24804, 25352, 26575, 27016, 28049,
-            ],
-        ])),
-        wedge_idx: Align32(cdf1d([
-            [
-                2438, 4440, 6599, 8663, 11005, 12874, 15751, 18094, 20359, 22362, 24127, 25702,
-                27752, 29450, 31171,
-            ],
-            [
-                806, 3266, 6005, 6738, 7218, 7367, 7771, 14588, 16323, 17367, 18452, 19422, 22839,
-                26127, 29629,
-            ],
-            [
-                2779, 3738, 4683, 7213, 7775, 8017, 8655, 14357, 17939, 21332, 24520, 27470, 29456,
-                30529, 31656,
-            ],
-            [
-                1684, 3625, 5675, 7108, 9302, 11274, 14429, 17144, 19163, 20961, 22884, 24471,
-                26719, 28714, 30877,
-            ],
-            [
-                1142, 3491, 6277, 7314, 8089, 8355, 9023, 13624, 15369, 16730, 18114, 19313, 22521,
-                26012, 29550,
-            ],
-            [
-                2742, 4195, 5727, 8035, 8980, 9336, 10146, 14124, 17270, 20533, 23434, 25972,
-                27944, 29570, 31416,
-            ],
-            [
-                1727, 3948, 6101, 7796, 9841, 12344, 15766, 18944, 20638, 22038, 23963, 25311,
-                26988, 28766, 31012,
-            ],
-            [
-                154, 987, 1925, 2051, 2088, 2111, 2151, 23033, 23703, 24284, 24985, 25684, 27259,
-                28883, 30911,
-            ],
-            [
-                1135, 1322, 1493, 2635, 2696, 2737, 2770, 21016, 22935, 25057, 27251, 29173, 30089,
-                30960, 31933,
-            ],
-        ])),
-        comp_inter_mode: Align16(cdf1d([
-            [7760, 13823, 15808, 17641, 19156, 20666, 26891],
-            [10730, 19452, 21145, 22749, 24039, 25131, 28724],
-            [10664, 20221, 21588, 22906, 24295, 25387, 28436],
-            [13298, 16984, 20471, 24182, 25067, 25736, 26422],
-            [18904, 23325, 25242, 27432, 27898, 28258, 30758],
-            [10725, 17454, 20124, 22820, 24195, 25168, 26046],
-            [17125, 24273, 25814, 27492, 28214, 28704, 30592],
-            [13046, 23214, 24505, 25942, 27435, 28442, 29330],
-        ])),
-        filter: Align8(cdf2d([
-            [
-                [31935, 32720],
-                [5568, 32719],
-                [422, 2938],
-                [28244, 32608],
-                [31206, 31953],
-                [4862, 32121],
-                [770, 1152],
-                [20889, 25637],
-            ],
-            [
-                [31910, 32724],
-                [4120, 32712],
-                [305, 2247],
-                [27403, 32636],
-                [31022, 32009],
-                [2963, 32093],
-                [601, 943],
-                [14969, 21398],
-            ],
-        ])),
-        motion_mode: Align8(cdf1d([
-            [32507, 32558],
-            [30878, 31335],
-            [28898, 30397],
-            [29516, 30701],
-            [21679, 26830],
-            [29742, 31203],
-            [20360, 28062],
-            [26260, 29116],
-            [11606, 24308],
-            [26431, 30774],
-            [28973, 31594],
-            [5123, 23606],
-            [19419, 26810],
-            [5391, 25528],
-            [0; 2],
-            [28799, 31390],
-            [4738, 24765],
-            [7651, 24760],
-            [0; 2],
-            [0; 2],
-            [0; 2],
-            [0; 2],
-        ])),
-        interintra_mode: Align8(cdf1d([
-            [8192, 16384, 24576],
-            [1875, 11082, 27332],
-            [2473, 9996, 26388],
-            [4238, 11537, 25926],
-        ])),
-        interintra: Align4(cdf1d([[16384], [26887], [27597], [30237], [0], [0], [0]])),
-        interintra_wedge: Align4(cdf1d([
-            [20036],
-            [24957],
-            [26704],
-            [27530],
-            [29564],
-            [29444],
-            [26872],
-        ])),
-        newmv_mode: Align4(cdf1d([[24035], [16630], [15339], [8386], [12222], [4676]])),
-        globalmv_mode: Align4(cdf1d([[2175], [1054]])),
-        refmv_mode: Align4(cdf1d([
-            [23974],
-            [24188],
-            [17848],
-            [28622],
-            [24312],
-            [19923],
-        ])),
-        drl_bit: Align4(cdf1d([[13104], [24560], [18945]])),
-        intra: Align4(cdf1d([[806], [16662], [20186], [26538]])),
-        comp: Align4(cdf1d([[26828], [24035], [12031], [10640], [2901]])),
-        comp_dir: Align4(cdf1d([[1198], [2070], [9166], [7499], [22475]])),
-        jnt_comp: Align4(cdf1d([[18244], [12865], [7053], [13259], [9334], [4644]])),
-        mask_comp: Align4(cdf1d([
-            [26607],
-            [22891],
-            [18840],
-            [24594],
-            [19934],
-            [22674],
-        ])),
-        wedge_comp: Align4(cdf1d([
-            [23431],
-            [13171],
-            [11470],
-            [9770],
-            [9100],
-            [8233],
-            [6172],
-            [11820],
-            [7701],
-        ])),
-        r#ref: Align4(cdf2d([
-            [[4897], [16973], [29744]],
-            [[1555], [16751], [30279]],
-            [[4236], [19647], [31194]],
-            [[8650], [24773], [31895]],
-            [[904], [11014], [26875]],
-            [[1444], [15087], [30304]],
-        ])),
-        comp_fwd_ref: Align4(cdf2d([
-            [[4946], [19891], [30731]],
-            [[9468], [22441], [31059]],
-            [[1503], [15160], [27544]],
-        ])),
-        comp_bwd_ref: Align4(cdf2d([
-            [[2235], [17182], [30606]],
-            [[1423], [15175], [30489]],
-        ])),
-        comp_uni_ref: Align4(cdf2d([
-            [[5284], [23152], [31774]],
-            [[3865], [14173], [25120]],
-            [[3128], [15270], [26710]],
-        ])),
-        skip_mode: Align4(cdf1d([[32621], [20708], [8127]])),
-        seg_pred: Align4(cdf1d([[16384], [16384], [16384]])),
-        obmc: Align4(cdf1d([
-            [32638],
-            [31560],
-            [31014],
-            [30128],
-            [22083],
-            [26879],
-            [22823],
-            [25817],
-            [15142],
-            [20901],
-            [24008],
-            [14423],
-            [17432],
-            [9301],
-            [0],
-            [23664],
-            [9371],
-            [10437],
-            [0],
-            [0],
-            [0],
-            [0],
-        ])),
-    },
     mv: CdfDefaultMvContext {
         comp: CdfMvComponent {
             classes: Align32(cdf0d([
                 28672, 30976, 31858, 32320, 32551, 32656, 32740, 32757, 32762, 32767,
             ])),
-            class_0_fp: Align8(cdf1d([[16384, 24576, 26624], [12288, 21248, 24128]])),
-            class_n_fp: Align8(cdf0d([8192, 17408, 21248])),
-            class_0_hp: Align4(cdf0d([20480])),
-            class_n_hp: Align4(cdf0d([16384])),
             class_0: Align4(cdf0d([27648])),
             class_n: Align4(cdf1d([
                 [17408],
@@ -4938,175 +4637,25 @@ static DEFAULT_CDF: CdfDefaultContext = CdfDefaultContext {
     ])),
 };
 
-pub(crate) fn rav1d_cdf_thread_update(
-    hdr: &Rav1dFrameHeader,
-    dst: &mut CdfContext,
-    src: &CdfContext,
-) {
-    macro_rules! update_cdf_1d {
-        ($n1d:expr, $($name:tt)+) => {
-            dst.$($name)+[$n1d] = 0
-        }
-    }
-
-    macro_rules! update_cdf_2d {
-        ($n1d:expr, $n2d:expr, $($name:tt)+) => {
-            for j in 0..$n1d {
-                update_cdf_1d!($n2d, $($name)+[j]);
-            }
-        }
-    }
-
-    macro_rules! update_cdf_3d {
-        ($n1d:expr, $n2d:expr, $n3d:expr, $($name:tt)+) => {
-            for k in 0..$n1d {
-                update_cdf_2d!($n2d, $n3d, $($name)+[k]);
-            }
-        }
-    }
-
-    macro_rules! update_cdf_4d {
-        ($n1d:expr, $n2d:expr, $n3d:expr, $n4d:expr, $($name:tt)+) => {
-            for l in 0..$n1d {
-                update_cdf_3d!($n2d, $n3d, $n4d, $($name)+[l]);
-            }
-        }
-    }
-
-    dst.coef = src.coef.clone();
-    dst.m = src.m.clone();
-
-    update_cdf_3d!(2, 2, 4, coef.eob_bin_16);
-    update_cdf_3d!(2, 2, 5, coef.eob_bin_32);
-    update_cdf_3d!(2, 2, 6, coef.eob_bin_64);
-    update_cdf_3d!(2, 2, 7, coef.eob_bin_128);
-    update_cdf_3d!(2, 2, 8, coef.eob_bin_256);
-    update_cdf_2d!(2, 9, coef.eob_bin_512);
-    update_cdf_2d!(2, 10, coef.eob_bin_1024);
-    update_cdf_4d!(TxfmSize::NUM_SQUARE, 2, 4, 2, coef.eob_base_tok);
-    update_cdf_4d!(TxfmSize::NUM_SQUARE, 2, 41 /*42*/, 3, coef.base_tok);
-    update_cdf_4d!(4, 2, 21, 3, coef.br_tok);
-    update_cdf_4d!(TxfmSize::NUM_SQUARE, 2, 11 /*22*/, 1, coef.eob_hi_bit);
-    update_cdf_3d!(TxfmSize::NUM_SQUARE, 13, 1, coef.skip);
-    update_cdf_3d!(2, 3, 1, coef.dc_sign);
-
-    for k in 0..2 {
-        update_cdf_2d!(
-            N_INTRA_PRED_MODES,
-            N_UV_INTRA_PRED_MODES - 1 - (k == 0) as usize,
-            m.uv_mode[k]
-        );
-    }
-    for k in 0..BlockLevel::COUNT {
-        update_cdf_2d!(4, DAV1D_PARTITION_TYPE_COUNT[k] as usize, m.partition[k]);
-    }
-    update_cdf_2d!(6, 15, m.cfl_alpha);
-    update_cdf_2d!(2, 15, m.txtp_inter1);
-    update_cdf_1d!(11, m.txtp_inter2.0);
-    update_cdf_3d!(2, N_INTRA_PRED_MODES, 6, m.txtp_intra1);
-    update_cdf_3d!(3, N_INTRA_PRED_MODES, 4, m.txtp_intra2);
-    update_cdf_1d!(7, m.cfl_sign.0);
-    update_cdf_2d!(8, 6, m.angle_delta);
-    update_cdf_1d!(4, m.filter_intra.0);
-    update_cdf_2d!(3, SegmentId::COUNT - 1, m.seg_id);
-    update_cdf_3d!(2, 7, 6, m.pal_sz);
-    for l in 0..2 {
-        for k in 0..7 {
-            update_cdf_2d!(5, k + 1, m.color_map[l][k]);
-        }
-    }
-    for k in 0..TxfmSize::NUM_SQUARE - 1 {
-        update_cdf_2d!(3, cmp::min(k + 1, 2), m.txsz[k]);
-    }
-    update_cdf_1d!(3, m.delta_q.0);
-    update_cdf_2d!(5, 3, m.delta_lf);
-    update_cdf_1d!(2, m.restore_switchable.0);
-    update_cdf_1d!(1, m.restore_wiener);
-    update_cdf_1d!(1, m.restore_sgrproj);
-    update_cdf_2d!(4, 1, m.txtp_inter3);
-    update_cdf_2d!(BlockSize::COUNT, 1, m.use_filter_intra);
-    update_cdf_3d!(7, 3, 1, m.txpart);
-    update_cdf_2d!(3, 1, m.skip);
-    update_cdf_3d!(7, 3, 1, m.pal_y);
-    update_cdf_2d!(2, 1, m.pal_uv);
-
-    if hdr.frame_type.is_key_or_intra() {
-        return;
-    }
-
-    dst.mi = src.mi.clone();
-    dst.mv = src.mv.clone();
-
-    update_cdf_2d!(4, N_INTRA_PRED_MODES - 1, mi.y_mode);
-    update_cdf_2d!(9, 15, mi.wedge_idx);
-    update_cdf_2d!(8, N_COMP_INTER_PRED_MODES - 1, mi.comp_inter_mode);
-    update_cdf_3d!(
-        2,
-        8,
-        Rav1dFilterMode::N_SWITCHABLE_FILTERS as usize - 1,
-        mi.filter
-    );
-    update_cdf_2d!(4, 3, mi.interintra_mode);
-    update_cdf_2d!(BlockSize::COUNT, 2, mi.motion_mode);
-    update_cdf_2d!(3, 1, mi.skip_mode);
-    update_cdf_2d!(6, 1, mi.newmv_mode);
-    update_cdf_2d!(2, 1, mi.globalmv_mode);
-    update_cdf_2d!(6, 1, mi.refmv_mode);
-    update_cdf_2d!(3, 1, mi.drl_bit);
-    update_cdf_2d!(4, 1, mi.intra);
-    update_cdf_2d!(5, 1, mi.comp);
-    update_cdf_2d!(5, 1, mi.comp_dir);
-    update_cdf_2d!(6, 1, mi.jnt_comp);
-    update_cdf_2d!(6, 1, mi.mask_comp);
-    update_cdf_2d!(9, 1, mi.wedge_comp);
-    update_cdf_3d!(6, 3, 1, mi.r#ref);
-    update_cdf_3d!(3, 3, 1, mi.comp_fwd_ref);
-    update_cdf_3d!(2, 3, 1, mi.comp_bwd_ref);
-    update_cdf_3d!(3, 3, 1, mi.comp_uni_ref);
-    update_cdf_2d!(3, 1, mi.seg_pred);
-    update_cdf_2d!(4, 1, mi.interintra);
-    update_cdf_2d!(7, 1, mi.interintra_wedge);
-    update_cdf_2d!(BlockSize::COUNT, 1, mi.obmc);
-
-    for k in 0..2 {
-        update_cdf_1d!(10, mv.comp[k].classes.0);
-        update_cdf_1d!(1, mv.comp[k].sign);
-        update_cdf_1d!(1, mv.comp[k].class_0);
-        update_cdf_2d!(2, 3, mv.comp[k].class_0_fp);
-        update_cdf_1d!(1, mv.comp[k].class_0_hp);
-        update_cdf_2d!(10, 1, mv.comp[k].class_n);
-        update_cdf_1d!(3, mv.comp[k].class_n_fp.0);
-        update_cdf_1d!(1, mv.comp[k].class_n_hp);
-    }
-    update_cdf_1d!(MVJoint::all().bits() as usize, mv.joint.0);
-}
-
-pub fn rav1d_cdf_thread_init_static(qidx: u8) -> CdfThreadContext {
-    CdfThreadContext::QCat((qidx > 20) as u32 + (qidx > 60) as u32 + (qidx > 120) as u32)
-}
-
-pub fn rav1d_cdf_thread_copy(src: &CdfThreadContext) -> CdfContext {
-    match src {
-        CdfThreadContext::Cdf(src) => src.cdf.try_read().unwrap().clone(),
-        &CdfThreadContext::QCat(i) => CdfContext {
-            // `i` is the sum of 3 `bool`s
-            coef: DEFAULT_CDF.coef[i as usize & 3].clone(),
+impl CdfContext {
+    /// The CDFs every intra frame starts from,
+    /// chosen by the base quantizer index of the frame.
+    pub fn new(qidx: u8) -> Self {
+        let coef = &DEFAULT_CDF.coef;
+        let coef = match qidx {
+            0..=20 => &coef[0],
+            21..=60 => &coef[1],
+            61..=120 => &coef[2],
+            121.. => &coef[3],
+        };
+        Self {
+            coef: coef.clone(),
             m: DEFAULT_CDF.m.clone(),
-            mi: DEFAULT_CDF.mi.clone(),
             mv: CdfMvContext {
                 comp: [DEFAULT_CDF.mv.comp.clone(), DEFAULT_CDF.mv.comp.clone()],
                 joint: DEFAULT_CDF.mv.joint.clone(),
             },
             kfym: DEFAULT_CDF.kfym.clone(),
-        },
+        }
     }
-}
-
-pub fn rav1d_cdf_thread_alloc(have_frame_mt: bool) -> Rav1dResult<CdfThreadContext> {
-    // TODO fallible allocation
-    // Previously pooled.
-    Ok(CdfThreadContext::Cdf(Arc::new(CdfThreadContextData {
-        cdf: Default::default(),
-        progress: have_frame_mt.then_some(AtomicU32::new(0)),
-    })))
 }

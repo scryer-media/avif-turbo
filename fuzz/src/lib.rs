@@ -14,10 +14,9 @@ pub fn decode(obus: &[u8]) -> Result<Option<Picture>, Rav1dError> {
     }
     let mut settings = Settings::new();
     settings.set_n_threads(1);
-    settings.set_max_frame_delay(1);
     settings.set_frame_size_limit(MAX_PIXELS);
     let mut decoder = Decoder::with_settings(&settings)?;
-    let mut sent = decoder.send_data(obus.into(), None, None, None);
+    let mut sent = decoder.send_data(obus.into());
     let mut idle = 0;
     loop {
         let pending = match sent {

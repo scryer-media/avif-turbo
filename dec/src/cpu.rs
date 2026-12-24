@@ -1,20 +1,13 @@
 use std::ffi::c_uint;
 use std::num::NonZero;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::OnceLock;
 use std::thread::available_parallelism;
 
 use bitflags::bitflags;
 
 use crate::const_fn::const_for;
 
-#[cfg(not(any(
-    target_arch = "x86",
-    target_arch = "x86_64",
-    target_arch = "arm",
-    target_arch = "aarch64",
-    target_arch = "riscv32",
-    target_arch = "riscv64",
-)))]
+#[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64",)))]
 bitflags! {
     #[derive(Clone, Copy)]
     pub struct CpuFlags: c_uint {}
@@ -39,23 +32,11 @@ bitflags! {
     }
 }
 
-#[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+#[cfg(target_arch = "aarch64")]
 bitflags! {
     #[derive(Clone, Copy)]
     pub struct CpuFlags: c_uint {
         const NEON = 1 << 0;
-        const DOTPROD = 1 << 1;
-        const I8MM = 1 << 2;
-        const SVE = 1 << 3;
-        const SVE2 = 1 << 4;
-    }
-}
-
-#[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
-bitflags! {
-    #[derive(Clone, Copy)]
-    pub struct CpuFlags: c_uint {
-        const V = 1 << 0;
     }
 }
 
@@ -89,16 +70,6 @@ impl CpuFlags {
             CpuFlags::AVX512ICL,
             #[cfg(target_feature = "neon")]
             CpuFlags::NEON,
-            #[cfg(target_feature = "i8mm")]
-            CpuFlags::I8MM,
-            #[cfg(target_feature = "dotprod")]
-            CpuFlags::DOTPROD,
-            #[cfg(target_feature = "sve")]
-            CpuFlags::SVE,
-            #[cfg(target_feature = "sve2")]
-            CpuFlags::SVE2,
-            #[cfg(target_feature = "v")]
-            CpuFlags::V,
         ];
 
         let mut combined_flags = Self::empty();
@@ -171,88 +142,22 @@ impl CpuFlags {
             }
         }
 
-        #[cfg(target_arch = "arm")]
-        {
-            if std::arch::is_arm_feature_detected!("neon") {
-                flags |= Self::NEON;
-            }
-            if std::arch::is_arm_feature_detected!("dotprod") {
-                flags |= Self::DOTPROD;
-            }
-            if std::arch::is_arm_feature_detected!("i8mm") {
-                flags |= Self::I8MM;
-            }
-        }
-
         #[cfg(target_arch = "aarch64")]
         {
             if std::arch::is_aarch64_feature_detected!("neon") {
                 flags |= Self::NEON;
             }
-            if std::arch::is_aarch64_feature_detected!("dotprod") {
-                flags |= Self::DOTPROD;
-            }
-            if std::arch::is_aarch64_feature_detected!("i8mm") {
-                flags |= Self::I8MM;
-            }
-            if std::arch::is_aarch64_feature_detected!("sve") {
-                flags |= Self::SVE;
-            }
-            if std::arch::is_aarch64_feature_detected!("sve2") {
-                flags |= Self::SVE2;
-            }
-        }
-
-        #[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
-        if std::arch::is_riscv_feature_detected!("v") {
-            flags |= Self::V;
         }
 
         flags
     }
 }
 
-/// This is atomic, which has interior mutability,
-/// instead of a `static mut`, since the latter is `unsafe` to access.
-///
-/// It seems to only be used in init functions,
-/// should it shouldn't be performance sensitive.
-///
-/// It is written once by [`dav1d_init_cpu`] in initialization code,
-/// and then subsequently read in [`dav1d_get_cpu_flags`] by other initialization code.
-static RAV1D_CPU_FLAGS: AtomicU32 = AtomicU32::new(0);
-
-/// This is atomic, which has interior mutability,
-/// instead of a `static mut`, since the latter is `unsafe` to access.
-///
-/// It is modifiable through the publicly exported [`dav1d_set_cpu_flags_mask`],
-/// so strict safety guarantees about how it's used can't be made.
-/// Other than that, it is also only used in init functions (that call [`dav1d_get_cpu_flags`]),
-/// so it shouldn't be performance sensitive.
-static RAV1D_CPU_FLAGS_MASK: AtomicU32 = AtomicU32::new(!0);
-
+/// What the code was compiled for and what the CPU was found to have.
 #[inline(always)]
 pub(crate) fn rav1d_get_cpu_flags() -> CpuFlags {
-    let flags =
-        RAV1D_CPU_FLAGS.load(Ordering::SeqCst) & RAV1D_CPU_FLAGS_MASK.load(Ordering::SeqCst);
-    // Note that `bitflags!` `struct`s are `#[repr(transparent)]`.
-    CpuFlags::from_bits_truncate(flags) | CpuFlags::compile_time_detect()
-}
-
-#[cold]
-pub(crate) fn rav1d_init_cpu() {
-    RAV1D_CPU_FLAGS.store(CpuFlags::run_time_detect().bits(), Ordering::SeqCst);
-}
-
-#[cold]
-pub fn rav1d_set_cpu_flags_mask(mask: c_uint) {
-    RAV1D_CPU_FLAGS_MASK.store(mask, Ordering::SeqCst);
-}
-
-#[no_mangle]
-#[cold]
-pub extern "C" fn dav1d_set_cpu_flags_mask(mask: c_uint) {
-    rav1d_set_cpu_flags_mask(mask)
+    static CPU_FLAGS: OnceLock<CpuFlags> = OnceLock::new();
+    *CPU_FLAGS.get_or_init(CpuFlags::run_time_detect) | CpuFlags::compile_time_detect()
 }
 
 #[cold]

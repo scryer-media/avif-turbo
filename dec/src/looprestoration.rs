@@ -5,29 +5,23 @@ use std::ops::Add;
 use std::{cmp, iter, mem, slice};
 
 use bitflags::bitflags;
-use libc::ptrdiff_t;
-use to_method::To;
 use zerocopy::{AsBytes, FromBytes, FromZeroes};
 
 use crate::align::AlignedVec64;
-use crate::cpu::CpuFlags;
-use crate::cursor::CursorMut;
-use crate::disjoint_mut::DisjointMut;
-use crate::ffi_safe::FFISafe;
 #[cfg(all(
     feature = "asm",
     any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")
 ))]
-use crate::include::common::bitdepth::bd_fn;
+use crate::bitdepth::bd_fn;
 #[cfg(all(feature = "asm", any(target_arch = "x86", target_arch = "x86_64")))]
-use crate::include::common::bitdepth::bpc_fn;
-use crate::include::common::bitdepth::{
-    AsPrimitive, BitDepth, DynPixel, LeftPixelRow, ToPrimitive, BPC,
-};
-use crate::include::common::intops::iclip;
-use crate::include::dav1d::picture::{
-    FFISafeRav1dPictureDataComponentOffset, Rav1dPictureDataComponentOffset,
-};
+use crate::bitdepth::bpc_fn;
+use crate::bitdepth::{AsPrimitive, BitDepth, DynPixel, LeftPixelRow, ToPrimitive, BPC};
+use crate::cpu::CpuFlags;
+use crate::cursor::CursorMut;
+use crate::disjoint_mut::DisjointMut;
+use crate::ffi_safe::FFISafe;
+use crate::intops::iclip;
+use crate::picture::{FFISafeRav1dPictureDataComponentOffset, Rav1dPictureDataComponentOffset};
 use crate::strided::Strided as _;
 use crate::tables::dav1d_sgr_x_by_x;
 use crate::wrap_fn_ptr::wrap_fn_ptr;
@@ -103,7 +97,7 @@ impl LooprestorationParams {
 
 wrap_fn_ptr!(pub unsafe extern "C" fn loop_restoration_filter(
     dst_ptr: *mut DynPixel,
-    dst_stride: ptrdiff_t,
+    dst_stride: isize,
     left: *const LeftPixelRow<DynPixel>,
     lpf_ptr: *const DynPixel,
     w: c_int,
@@ -348,7 +342,7 @@ fn reconstruct_lpf_offset<BD: BitDepth>(
 #[deny(unsafe_op_in_unsafe_fn)]
 unsafe extern "C" fn wiener_c_erased<BD: BitDepth>(
     _p_ptr: *mut DynPixel,
-    _stride: ptrdiff_t,
+    _stride: isize,
     left: *const LeftPixelRow<DynPixel>,
     lpf_ptr: *const DynPixel,
     w: c_int,
@@ -413,11 +407,11 @@ fn wiener_rust<BD: BitDepth>(
             let mut sum = 1 << bitdepth + 6;
 
             if BD::BPC == BPC::BPC8 {
-                sum += tmp[i + 3].to::<i32>() * 128;
+                sum += Into::<i32>::into(tmp[i + 3]) * 128;
             }
 
             for (&tmp, &filter) in iter::zip(&tmp[i..i + 7], &filter[0][..7]) {
-                sum += tmp.to::<i32>() * filter as c_int;
+                sum += Into::<i32>::into(tmp) * filter as c_int;
             }
 
             hor[i] = iclip(sum + rounding_off_h >> round_bits_h, 0, clip_limit - 1) as u16;
@@ -764,7 +758,7 @@ fn selfguided_filter<BD: BitDepth>(
 #[deny(unsafe_op_in_unsafe_fn)]
 unsafe extern "C" fn sgr_5x5_c_erased<BD: BitDepth>(
     _p_ptr: *mut DynPixel,
-    _stride: ptrdiff_t,
+    _stride: isize,
     left: *const LeftPixelRow<DynPixel>,
     lpf_ptr: *const DynPixel,
     w: c_int,
@@ -830,7 +824,7 @@ fn sgr_5x5_rust<BD: BitDepth>(
 #[deny(unsafe_op_in_unsafe_fn)]
 unsafe extern "C" fn sgr_3x3_c_erased<BD: BitDepth>(
     _p_ptr: *mut DynPixel,
-    _stride: ptrdiff_t,
+    _stride: isize,
     left: *const LeftPixelRow<DynPixel>,
     lpf_ptr: *const DynPixel,
     w: c_int,
@@ -891,7 +885,7 @@ fn sgr_3x3_rust<BD: BitDepth>(
 #[deny(unsafe_op_in_unsafe_fn)]
 unsafe extern "C" fn sgr_mix_c_erased<BD: BitDepth>(
     _p_ptr: *mut DynPixel,
-    _stride: ptrdiff_t,
+    _stride: isize,
     left: *const LeftPixelRow<DynPixel>,
     lpf_ptr: *const DynPixel,
     w: c_int,
@@ -946,622 +940,6 @@ fn sgr_mix_rust<BD: BitDepth>(
             let v = w0 * dst0[j * 384 + i].as_::<c_int>() + w1 * dst1[j * 384 + i].as_::<c_int>();
             p[i] = bd.iclip_pixel(p[i].as_::<c_int>() + (v + (1 << 10) >> 11));
         }
-    }
-}
-
-#[deny(unsafe_op_in_unsafe_fn)]
-#[cfg(all(feature = "asm", target_arch = "arm"))]
-mod neon {
-    use std::ptr;
-
-    use libc::intptr_t;
-
-    use super::*;
-    use crate::align::Align16;
-    use crate::include::common::bitdepth::bd_fn;
-
-    wrap_fn_ptr!(unsafe extern "C" fn wiener_filter_h(
-        dst: *mut i16,
-        left: *const LeftPixelRow<DynPixel>,
-        src: *const DynPixel,
-        stride: ptrdiff_t,
-        fh: &[i16; 8],
-        w: intptr_t,
-        h: c_int,
-        edges: LrEdgeFlags,
-        bitdepth_max: c_int,
-    ) -> ());
-
-    impl wiener_filter_h::Fn {
-        fn call<BD: BitDepth>(
-            &self,
-            dst: &mut [i16],
-            left: *const LeftPixelRow<BD::Pixel>,
-            src: *const BD::Pixel,
-            stride: ptrdiff_t,
-            fh: &[i16; 8],
-            w: c_int,
-            h: c_int,
-            edges: LrEdgeFlags,
-            bd: BD,
-        ) {
-            let dst = dst.as_mut_ptr();
-            let left = left.cast();
-            let src = src.cast();
-            let w = w as intptr_t;
-            let bd = bd.into_c();
-            // SAFETY: asm should be safe.
-            unsafe { self.get()(dst, left, src, stride, fh, w, h, edges, bd) }
-        }
-    }
-
-    wrap_fn_ptr!(unsafe extern "C" fn wiener_filter_v(
-        dst: *mut DynPixel,
-        stride: ptrdiff_t,
-        mid: *const i16,
-        w: c_int,
-        h: c_int,
-        fv: &[i16; 8],
-        edges: LrEdgeFlags,
-        mid_stride: ptrdiff_t,
-        bitdepth_max: c_int,
-    ) -> ());
-
-    impl wiener_filter_v::Fn {
-        fn call<BD: BitDepth>(
-            &self,
-            dst: *mut BD::Pixel,
-            stride: ptrdiff_t,
-            mid: &mut [i16],
-            w: c_int,
-            h: c_int,
-            fv: &[i16; 8],
-            edges: LrEdgeFlags,
-            mid_stride: usize,
-            bd: BD,
-        ) {
-            let dst = dst.cast();
-            let mid = mid.as_mut_ptr();
-            let mid_stride = (mid_stride * mem::size_of::<i16>()) as ptrdiff_t;
-            let bd = bd.into_c();
-            // SAFETY: asm should be safe.
-            unsafe { self.get()(dst, stride, mid, w, h, fv, edges, mid_stride, bd) }
-        }
-    }
-
-    /// # Safety
-    ///
-    /// Must be called by [`loop_restoration_filter::Fn::call`].
-    #[deny(unsafe_op_in_unsafe_fn)]
-    pub unsafe extern "C" fn wiener_filter_neon_erased<BD: BitDepth>(
-        p: *mut DynPixel,
-        stride: ptrdiff_t,
-        left: *const LeftPixelRow<DynPixel>,
-        lpf: *const DynPixel,
-        w: c_int,
-        h: c_int,
-        params: &LooprestorationParams,
-        edges: LrEdgeFlags,
-        bitdepth_max: c_int,
-        _p: FFISafeRav1dPictureDataComponentOffset,
-        _lpf: *const FFISafe<DisjointMut<AlignedVec64<u8>>>,
-    ) {
-        let p = p.cast();
-        let left = left.cast();
-        let lpf = lpf.cast();
-        let bd = BD::from_c(bitdepth_max);
-        wiener_filter_neon(p, stride, left, lpf, w, h, params, edges, bd)
-    }
-
-    fn wiener_filter_neon<BD: BitDepth>(
-        dst: *mut BD::Pixel,
-        stride: ptrdiff_t,
-        left: *const LeftPixelRow<BD::Pixel>,
-        lpf: *const BD::Pixel,
-        w: c_int,
-        h: c_int,
-        params: &LooprestorationParams,
-        edges: LrEdgeFlags,
-        bd: BD,
-    ) {
-        let filter = &params.filter;
-        let mut mid = Align16([0; 68 * 384]);
-        let mid_stride = w as usize + 7 & !7;
-        bd_fn!(wiener_filter_h::decl_fn, BD, wiener_filter_h, neon).call(
-            &mut mid.0[2 * mid_stride..],
-            left,
-            dst,
-            stride,
-            &filter[0],
-            w,
-            h,
-            edges,
-            bd,
-        );
-        if edges.contains(LrEdgeFlags::TOP) {
-            bd_fn!(wiener_filter_h::decl_fn, BD, wiener_filter_h, neon).call(
-                &mut mid.0[..],
-                ptr::null(),
-                lpf,
-                stride,
-                &filter[0],
-                w,
-                2,
-                edges,
-                bd,
-            );
-        }
-        if edges.contains(LrEdgeFlags::BOTTOM) {
-            bd_fn!(wiener_filter_h::decl_fn, BD, wiener_filter_h, neon).call(
-                &mut mid.0[(2 + h as usize) * mid_stride..],
-                ptr::null(),
-                // `lpf` may be negatively out of bounds.
-                lpf.wrapping_offset(6 * BD::pxstride(stride)),
-                stride,
-                &filter[0],
-                w,
-                2,
-                edges,
-                bd,
-            );
-        }
-        bd_fn!(wiener_filter_v::decl_fn, BD, wiener_filter_v, neon).call(
-            dst,
-            stride,
-            &mut mid.0[2 * mid_stride..],
-            w,
-            h,
-            &filter[1],
-            edges,
-            mid_stride,
-            bd,
-        );
-    }
-
-    wrap_fn_ptr!(unsafe extern "C" fn sgr_box3_h(
-        sumsq: *mut i32,
-        sum: *mut i16,
-        left: *const LeftPixelRow<DynPixel>,
-        src: *const DynPixel,
-        stride: ptrdiff_t,
-        w: c_int,
-        h: c_int,
-        edges: LrEdgeFlags,
-    ) -> ());
-
-    impl sgr_box3_h::Fn {
-        fn call<BD: BitDepth>(
-            &self,
-            sumsq: &mut [i32],
-            sum: &mut [i16],
-            left: Option<&[LeftPixelRow<BD::Pixel>]>,
-            src: *const BD::Pixel,
-            stride: ptrdiff_t,
-            w: c_int,
-            h: c_int,
-            edges: LrEdgeFlags,
-        ) {
-            let sumsq = sumsq.as_mut_ptr();
-            let sum = sum.as_mut_ptr();
-            let left = left
-                .map(|left| left.as_ptr().cast())
-                .unwrap_or_else(ptr::null);
-            let src = src.cast();
-            // SAFETY: asm should be safe.
-            unsafe { self.get()(sumsq, sum, left, src, stride, w, h, edges) }
-        }
-
-        const fn neon<BD: BitDepth>() -> Self {
-            bd_fn!(sgr_box3_h::decl_fn, BD, sgr_box3_h, neon)
-        }
-    }
-
-    wrap_fn_ptr!(unsafe extern "C" fn sgr_box_v(
-        sumsq: *mut i32,
-        sum: *mut i16,
-        w: c_int,
-        h: c_int,
-        edges: LrEdgeFlags,
-    ) -> ());
-
-    impl sgr_box_v::Fn {
-        fn call(&self, sumsq: &mut [i32], sum: &mut [i16], w: c_int, h: c_int, edges: LrEdgeFlags) {
-            let sumsq = sumsq.as_mut_ptr();
-            let sum = sum.as_mut_ptr();
-            // SAFETY: asm should be safe.
-            unsafe { self.get()(sumsq, sum, w, h, edges) }
-        }
-
-        const fn neon3() -> Self {
-            sgr_box_v::decl_fn!(fn dav1d_sgr_box3_v_neon)
-        }
-
-        const fn neon5() -> Self {
-            sgr_box_v::decl_fn!(fn dav1d_sgr_box5_v_neon)
-        }
-    }
-
-    wrap_fn_ptr!(unsafe extern "C" fn sgr_calc_ab(
-        a: *mut i32,
-        b: *mut i16,
-        w: c_int,
-        h: c_int,
-        strength: c_int,
-        bitdepth_max: c_int,
-    ) -> ());
-
-    impl sgr_calc_ab::Fn {
-        fn call<BD: BitDepth>(
-            &self,
-            a: &mut [i32],
-            b: &mut [i16],
-            w: c_int,
-            h: c_int,
-            strength: u32,
-            bd: BD,
-        ) {
-            let a = a.as_mut_ptr();
-            let b = b.as_mut_ptr();
-            let strength = strength as c_int;
-            let bd = bd.into_c();
-            // SAFETY: asm should be safe.
-            unsafe { self.get()(a, b, w, h, strength, bd) }
-        }
-
-        const fn neon1() -> Self {
-            sgr_calc_ab::decl_fn!(fn dav1d_sgr_calc_ab1_neon)
-        }
-
-        const fn neon2() -> Self {
-            sgr_calc_ab::decl_fn!(fn dav1d_sgr_calc_ab2_neon)
-        }
-    }
-
-    wrap_fn_ptr!(unsafe extern "C" fn sgr_finish_filter(
-        tmp: &mut Align16<[i16; 64 * 384]>,
-        src: *const DynPixel,
-        stride: ptrdiff_t,
-        a: *const i32,
-        b: *const i16,
-        w: c_int,
-        h: c_int,
-    ) -> ());
-
-    impl sgr_finish_filter::Fn {
-        fn call<BD: BitDepth>(
-            &self,
-            tmp: &mut Align16<[i16; 64 * 384]>,
-            src: Rav1dPictureDataComponentOffset,
-            a: &[i32],
-            b: &[i16],
-            w: c_int,
-            h: c_int,
-        ) {
-            let src_ptr = src.as_ptr::<BD>().cast();
-            let stride = src.stride();
-            let a = a.as_ptr();
-            let b = b.as_ptr();
-            // SAFETY: asm should be safe.
-            unsafe { self.get()(tmp, src_ptr, stride, a, b, w, h) }
-        }
-
-        const fn neon1<BD: BitDepth>() -> Self {
-            bd_fn!(sgr_finish_filter::decl_fn, BD, sgr_finish_filter1, neon)
-        }
-
-        const fn neon2<BD: BitDepth>() -> Self {
-            bd_fn!(sgr_finish_filter::decl_fn, BD, sgr_finish_filter2, neon)
-        }
-    }
-
-    /// Filter with a 3x3 box (radius=1).
-    fn rav1d_sgr_filter1_neon<BD: BitDepth>(
-        tmp: &mut Align16<[i16; 64 * 384]>,
-        src: Rav1dPictureDataComponentOffset,
-        left: &[LeftPixelRow<BD::Pixel>],
-        lpf: *const BD::Pixel,
-        w: c_int,
-        h: c_int,
-        strength: u32,
-        edges: LrEdgeFlags,
-        bd: BD,
-    ) {
-        const STRIDE: usize = 384 + 16;
-
-        let mut sumsq_mem = Align16([0; STRIDE * 68 + 8]);
-        let sumsq = &mut sumsq_mem.0[8..];
-        let mut sum_mem = Align16([0; STRIDE * 68 + 16]);
-        let sum = &mut sum_mem.0[16..];
-        sgr_box3_h::Fn::neon::<BD>().call::<BD>(
-            &mut sumsq[2 * STRIDE..],
-            &mut sum[2 * STRIDE..],
-            Some(left),
-            src.as_ptr::<BD>(),
-            src.stride(),
-            w,
-            h,
-            edges,
-        );
-        if edges.contains(LrEdgeFlags::TOP) {
-            sgr_box3_h::Fn::neon::<BD>().call::<BD>(
-                sumsq,
-                sum,
-                None,
-                lpf,
-                src.stride(),
-                w,
-                2,
-                edges,
-            );
-        }
-        if edges.contains(LrEdgeFlags::BOTTOM) {
-            let h = h as usize;
-            sgr_box3_h::Fn::neon::<BD>().call::<BD>(
-                &mut sumsq[(h + 2) * STRIDE..],
-                &mut sum[(h + 2) * STRIDE..],
-                None,
-                // `lpf` may be negatively out of bounds.
-                lpf.wrapping_offset(6 * src.pixel_stride::<BD>()),
-                src.stride(),
-                w,
-                2,
-                edges,
-            );
-        }
-        sgr_box_v::Fn::neon3().call(
-            &mut sumsq[2 * STRIDE..],
-            &mut sum[2 * STRIDE..],
-            w,
-            h,
-            edges,
-        );
-        let a = &mut sumsq[2 * STRIDE..];
-        let b = &mut sum[2 * STRIDE..];
-        sgr_calc_ab::Fn::neon1().call(a, b, w, h, strength, bd);
-        sgr_finish_filter::Fn::neon1::<BD>().call::<BD>(tmp, src, a, b, w, h);
-    }
-
-    wrap_fn_ptr!(unsafe extern "C" fn sgr_box5_h(
-        sumsq: *mut i32,
-        sum: *mut i16,
-        left: *const LeftPixelRow<DynPixel>,
-        src: *const DynPixel,
-        stride: ptrdiff_t,
-        w: c_int,
-        h: c_int,
-        edges: LrEdgeFlags,
-    ) -> ());
-
-    impl sgr_box5_h::Fn {
-        fn call<BD: BitDepth>(
-            &self,
-            sumsq: &mut [i32],
-            sum: &mut [i16],
-            left: Option<&[LeftPixelRow<BD::Pixel>]>,
-            src: *const BD::Pixel,
-            stride: ptrdiff_t,
-            w: c_int,
-            h: c_int,
-            edges: LrEdgeFlags,
-        ) {
-            let sumsq = sumsq.as_mut_ptr();
-            let sum = sum.as_mut_ptr();
-            let left = left
-                .map(|left| left.as_ptr().cast())
-                .unwrap_or_else(ptr::null);
-            let src = src.cast();
-            // SAFETY: asm should be safe.
-            unsafe { self.get()(sumsq, sum, left, src, stride, w, h, edges) }
-        }
-
-        const fn neon<BD: BitDepth>() -> Self {
-            bd_fn!(sgr_box5_h::decl_fn, BD, sgr_box5_h, neon)
-        }
-    }
-
-    /// Filter with a 5x5 box (radius=2).
-    fn rav1d_sgr_filter2_neon<BD: BitDepth>(
-        tmp: &mut Align16<[i16; 64 * 384]>,
-        src: Rav1dPictureDataComponentOffset,
-        left: &[LeftPixelRow<BD::Pixel>],
-        lpf: *const BD::Pixel,
-        w: c_int,
-        h: c_int,
-        strength: u32,
-        edges: LrEdgeFlags,
-        bd: BD,
-    ) {
-        const STRIDE: usize = 384 + 16;
-
-        let mut sumsq_mem = Align16([0; STRIDE * 68 + 8]);
-        let sumsq = &mut sumsq_mem.0[8..];
-        let mut sum_mem = Align16([0; STRIDE * 68 + 16]);
-        let sum = &mut sum_mem.0[16..];
-        sgr_box5_h::Fn::neon::<BD>().call::<BD>(
-            &mut sumsq[2 * STRIDE..],
-            &mut sum[2 * STRIDE..],
-            Some(left),
-            src.as_ptr::<BD>(),
-            src.stride(),
-            w,
-            h,
-            edges,
-        );
-        if edges.contains(LrEdgeFlags::TOP) {
-            sgr_box5_h::Fn::neon::<BD>().call::<BD>(
-                sumsq,
-                sum,
-                None,
-                lpf,
-                src.stride(),
-                w,
-                2,
-                edges,
-            );
-        }
-        if edges.contains(LrEdgeFlags::BOTTOM) {
-            let h = h as usize;
-            sgr_box5_h::Fn::neon::<BD>().call::<BD>(
-                &mut sumsq[(h + 2) * STRIDE..],
-                &mut sum[(h + 2) * STRIDE..],
-                None,
-                // `lpf` may be negatively out of bounds.
-                lpf.wrapping_offset(6 * src.pixel_stride::<BD>()),
-                src.stride(),
-                w,
-                2,
-                edges,
-            );
-        }
-        sgr_box_v::Fn::neon5().call(
-            &mut sumsq[2 * STRIDE..],
-            &mut sum[2 * STRIDE..],
-            w,
-            h,
-            edges,
-        );
-        let a = &mut sumsq[2 * STRIDE..];
-        let b = &mut sum[2 * STRIDE..];
-        sgr_calc_ab::Fn::neon2().call(a, b, w, h, strength, bd);
-        sgr_finish_filter::Fn::neon2::<BD>().call::<BD>(tmp, src, a, b, w, h);
-    }
-
-    wrap_fn_ptr!(unsafe extern "C" fn sgr_weighted1(
-        dst: *mut DynPixel,
-        dst_stride: ptrdiff_t,
-        src: *const DynPixel,
-        src_stride: ptrdiff_t,
-        t1: &mut Align16<[i16; 64 * 384]>,
-        w: c_int,
-        h: c_int,
-        wt: c_int,
-        bitdepth_max: c_int,
-    ) -> ());
-
-    impl sgr_weighted1::Fn {
-        fn call<BD: BitDepth>(
-            &self,
-            dst: Rav1dPictureDataComponentOffset,
-            src: Rav1dPictureDataComponentOffset,
-            t1: &mut Align16<[i16; 64 * 384]>,
-            w: c_int,
-            h: c_int,
-            wt: i16,
-            bd: BD,
-        ) {
-            let dst_ptr = dst.as_mut_ptr::<BD>().cast();
-            let dst_stride = dst.stride();
-            let src_ptr = src.as_ptr::<BD>().cast();
-            let src_stride = src.stride();
-            let wt = wt.into();
-            let bd = bd.into_c();
-            // SAFETY: asm should be safe.
-            unsafe { self.get()(dst_ptr, dst_stride, src_ptr, src_stride, t1, w, h, wt, bd) }
-        }
-
-        const fn neon<BD: BitDepth>() -> Self {
-            bd_fn!(sgr_weighted1::decl_fn, BD, sgr_weighted1, neon)
-        }
-    }
-
-    wrap_fn_ptr!(unsafe extern "C" fn sgr_weighted2(
-        dst: *mut DynPixel,
-        dst_stride: ptrdiff_t,
-        src: *const DynPixel,
-        src_stride: ptrdiff_t,
-        t1: &mut Align16<[i16; 64 * 384]>,
-        t2: &mut Align16<[i16; 64 * 384]>,
-        w: c_int,
-        h: c_int,
-        wt: &[i16; 2],
-        bitdepth_max: c_int,
-    ) -> ());
-
-    impl sgr_weighted2::Fn {
-        fn call<BD: BitDepth>(
-            &self,
-            dst: Rav1dPictureDataComponentOffset,
-            src: Rav1dPictureDataComponentOffset,
-            t1: &mut Align16<[i16; 64 * 384]>,
-            t2: &mut Align16<[i16; 64 * 384]>,
-            w: c_int,
-            h: c_int,
-            wt: &[i16; 2],
-            bd: BD,
-        ) {
-            let dst_ptr = dst.as_mut_ptr::<BD>().cast();
-            let dst_stride = dst.stride();
-            let src_ptr = src.as_ptr::<BD>().cast();
-            let src_stride = src.stride();
-            let bd = bd.into_c();
-            // SAFETY: asm should be safe.
-            unsafe {
-                self.get()(
-                    dst_ptr, dst_stride, src_ptr, src_stride, t1, t2, w, h, wt, bd,
-                )
-            }
-        }
-
-        const fn neon<BD: BitDepth>() -> Self {
-            bd_fn!(sgr_weighted2::decl_fn, BD, sgr_weighted2, neon)
-        }
-    }
-
-    pub fn sgr_filter_5x5_neon<BD: BitDepth>(
-        dst: Rav1dPictureDataComponentOffset,
-        left: &[LeftPixelRow<BD::Pixel>],
-        lpf: *const BD::Pixel,
-        w: usize,
-        h: usize,
-        params: &LooprestorationParams,
-        edges: LrEdgeFlags,
-        bd: BD,
-    ) {
-        let w = w as c_int;
-        let h = h as c_int;
-        let mut tmp = Align16([0; 64 * 384]);
-        let sgr = params.sgr();
-        rav1d_sgr_filter2_neon(&mut tmp, dst, left, lpf, w, h, sgr.s0, edges, bd);
-        sgr_weighted1::Fn::neon::<BD>().call(dst, dst, &mut tmp, w, h, sgr.w0, bd);
-    }
-
-    pub fn sgr_filter_3x3_neon<BD: BitDepth>(
-        dst: Rav1dPictureDataComponentOffset,
-        left: &[LeftPixelRow<BD::Pixel>],
-        lpf: *const BD::Pixel,
-        w: usize,
-        h: usize,
-        params: &LooprestorationParams,
-        edges: LrEdgeFlags,
-        bd: BD,
-    ) {
-        let w = w as c_int;
-        let h = h as c_int;
-        let mut tmp = Align16([0; 64 * 384]);
-        let sgr = params.sgr();
-        rav1d_sgr_filter1_neon(&mut tmp, dst, left, lpf, w, h, sgr.s1, edges, bd);
-        sgr_weighted1::Fn::neon::<BD>().call(dst, dst, &mut tmp, w, h, sgr.w1, bd);
-    }
-
-    pub fn sgr_filter_mix_neon<BD: BitDepth>(
-        dst: Rav1dPictureDataComponentOffset,
-        left: &[LeftPixelRow<BD::Pixel>],
-        lpf: *const BD::Pixel,
-        w: usize,
-        h: usize,
-        params: &LooprestorationParams,
-        edges: LrEdgeFlags,
-        bd: BD,
-    ) {
-        let w = w as c_int;
-        let h = h as c_int;
-        let mut tmp1 = Align16([0; 64 * 384]);
-        let mut tmp2 = Align16([0; 64 * 384]);
-        let sgr = params.sgr();
-        rav1d_sgr_filter2_neon(&mut tmp1, dst, left, lpf, w, h, sgr.s0, edges, bd);
-        rav1d_sgr_filter1_neon(&mut tmp2, dst, left, lpf, w, h, sgr.s1, edges, bd);
-        let wt = [sgr.w0, sgr.w1];
-        sgr_weighted2::Fn::neon::<BD>().call(dst, dst, &mut tmp1, &mut tmp2, w, h, &wt, bd);
     }
 }
 
@@ -1762,7 +1140,7 @@ mod neon {
 
     wrap_fn_ptr!(unsafe extern "C" fn sgr_finish_weighted2(
         dst: *mut DynPixel,
-        stride: ptrdiff_t,
+        stride: isize,
         a_ptrs: *mut *mut i32,
         b_ptrs: *mut *mut i16,
         w: c_int,
@@ -1804,7 +1182,7 @@ mod neon {
     wrap_fn_ptr!(unsafe extern "C" fn sgr_finish_filter_2rows(
         tmp: *mut i16,
         src: *const DynPixel,
-        src_stride: ptrdiff_t,
+        src_stride: isize,
         a_ptrs: *mut *mut i32,
         b_ptrs: *mut *mut i16,
         w: c_int,
@@ -1900,7 +1278,7 @@ mod neon {
 
     wrap_fn_ptr!(unsafe extern "C" fn sgr_weighted2(
         dst: *mut DynPixel,
-        dst_stride: ptrdiff_t,
+        dst_stride: isize,
         t1: *const i16,
         t2: *const i16,
         w: c_int,
@@ -3302,7 +2680,7 @@ mod neon {
 }
 
 #[deny(unsafe_op_in_unsafe_fn)]
-#[cfg(all(feature = "asm", any(target_arch = "arm", target_arch = "aarch64")))]
+#[cfg(all(feature = "asm", target_arch = "aarch64"))]
 mod neon_erased {
     use super::*;
 
@@ -3312,7 +2690,7 @@ mod neon_erased {
     #[deny(unsafe_op_in_unsafe_fn)]
     pub unsafe extern "C" fn sgr_filter_5x5_neon_erased<BD: BitDepth>(
         _p_ptr: *mut DynPixel,
-        _stride: ptrdiff_t,
+        _stride: isize,
         left: *const LeftPixelRow<DynPixel>,
         lpf: *const DynPixel,
         w: c_int,
@@ -3341,7 +2719,7 @@ mod neon_erased {
     #[deny(unsafe_op_in_unsafe_fn)]
     pub unsafe extern "C" fn sgr_filter_3x3_neon_erased<BD: BitDepth>(
         _p_ptr: *mut DynPixel,
-        _stride: ptrdiff_t,
+        _stride: isize,
         left: *const LeftPixelRow<DynPixel>,
         lpf: *const DynPixel,
         w: c_int,
@@ -3370,7 +2748,7 @@ mod neon_erased {
     #[deny(unsafe_op_in_unsafe_fn)]
     pub unsafe extern "C" fn sgr_filter_mix_neon_erased<BD: BitDepth>(
         _p_ptr: *mut DynPixel,
-        _stride: ptrdiff_t,
+        _stride: isize,
         left: *const LeftPixelRow<DynPixel>,
         lpf: *const DynPixel,
         w: c_int,
@@ -3489,26 +2867,15 @@ impl Rav1dLoopRestorationDSPContext {
         self
     }
 
-    #[cfg(all(feature = "asm", any(target_arch = "arm", target_arch = "aarch64")))]
+    #[cfg(all(feature = "asm", target_arch = "aarch64"))]
     #[inline(always)]
     const fn init_arm<BD: BitDepth>(mut self, flags: CpuFlags, bpc: u8) -> Self {
         if !flags.contains(CpuFlags::NEON) {
             return self;
         }
 
-        #[cfg(target_arch = "aarch64")]
-        {
-            self.wiener[0] = bd_fn!(loop_restoration_filter::decl_fn, BD, wiener_filter7, neon);
-            self.wiener[1] = bd_fn!(loop_restoration_filter::decl_fn, BD, wiener_filter5, neon);
-        }
-
-        #[cfg(target_arch = "arm")]
-        {
-            use neon::*;
-
-            self.wiener[0] = loop_restoration_filter::Fn::new(wiener_filter_neon_erased::<BD>);
-            self.wiener[1] = loop_restoration_filter::Fn::new(wiener_filter_neon_erased::<BD>);
-        }
+        self.wiener[0] = bd_fn!(loop_restoration_filter::decl_fn, BD, wiener_filter7, neon);
+        self.wiener[1] = bd_fn!(loop_restoration_filter::decl_fn, BD, wiener_filter5, neon);
 
         if matches!(BD::BPC, BPC::BPC8) || bpc == 10 {
             use neon_erased::*;
@@ -3529,7 +2896,7 @@ impl Rav1dLoopRestorationDSPContext {
             {
                 return self.init_x86::<BD>(flags, bpc);
             }
-            #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+            #[cfg(target_arch = "aarch64")]
             {
                 return self.init_arm::<BD>(flags, bpc);
             }

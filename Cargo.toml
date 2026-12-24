@@ -19,7 +19,7 @@ include = ["/src", "LICENSE", "LICENSE-BSD-3-Clause", "PATENTS", "README.md", "C
 # tool crates inside them keep workspaces and toolchains of their own.
 [workspace]
 members = ["enc", "dec", "tools/aom-oracle", "tools/avif-bench", "tools/dav1d-oracle", "xtask"]
-exclude = ["dec/tools", "fuzz"]
+exclude = ["fuzz"]
 resolver = "3"
 
 [dependencies]

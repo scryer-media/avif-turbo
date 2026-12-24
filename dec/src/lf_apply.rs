@@ -4,12 +4,12 @@ use std::ffi::{c_int, c_uint};
 use std::{array, cmp};
 
 use crate::align::{AlignedVec2, AlignedVec64};
+use crate::bitdepth::BitDepth;
 use crate::disjoint_mut::DisjointMut;
-use crate::include::common::bitdepth::BitDepth;
-use crate::include::dav1d::headers::{Rav1dFrameHeader, Rav1dPixelLayout};
-use crate::include::dav1d::picture::Rav1dPictureDataComponentOffset;
-use crate::internal::{Rav1dBitDepthDSPContext, Rav1dContext, Rav1dFrameData};
+use crate::headers::{Rav1dFrameHeader, Rav1dPixelLayout};
+use crate::internal::{Rav1dBitDepthDSPContext, Rav1dFrameData};
 use crate::lr_apply::LrRestorePlanes;
+use crate::picture::Rav1dPictureDataComponentOffset;
 use crate::relaxed_atomic::RelaxedAtomic;
 use crate::strided::{Strided as _, WithStride};
 use crate::with_offset::WithOffset;
@@ -20,7 +20,6 @@ use crate::with_offset::WithOffset;
 /// The final 4 rows are used to swap the bottom of
 /// the last stripe with the top of the next super block row.
 fn backup_lpf<BD: BitDepth>(
-    c: &Rav1dContext,
     mut dst: WithOffset<WithStride<&DisjointMut<AlignedVec64<u8>>>>,
     mut src: Rav1dPictureDataComponentOffset,
     ss_ver: c_int,
@@ -30,7 +29,6 @@ fn backup_lpf<BD: BitDepth>(
     src_w: c_int,
     h: c_int,
     ss_hor: c_int,
-    lr_backup: c_int,
     frame_hdr: &Rav1dFrameHeader,
     dsp: &Rav1dBitDepthDSPContext,
     resize_step: [c_int; 2],
@@ -39,44 +37,41 @@ fn backup_lpf<BD: BitDepth>(
 ) {
     let src_w = src_w as usize;
 
-    let cdef_backup = (lr_backup == 0) as c_int;
     let dst_w = if frame_hdr.size.super_res.enabled {
         (frame_hdr.size.width[1] + ss_hor) as usize >> ss_hor
     } else {
         src_w
     };
     // The first stripe of the frame is shorter by 8 luma pixel rows.
-    let mut stripe_h = (64 << (cdef_backup & sb128 as c_int)) - 8 * (row == 0) as c_int >> ss_ver;
+    let mut stripe_h = 64 - 8 * (row == 0) as c_int >> ss_ver;
     src += (stripe_h - 2) as isize * src.pixel_stride::<BD>();
-    if c.tc.len() == 1 {
-        if row != 0 {
-            let top = 4 << sb128;
-            let px_abs_stride = dst.pixel_stride::<BD>().unsigned_abs();
-            let top_size = top * px_abs_stride;
-            // Copy the top part of the stored loop filtered pixels from the
-            // previous sb row needed above the first stripe of this sb row.
-            let (dst_idx, src_idx) = if dst.stride() < 0 {
-                (
-                    dst.offset - 3 * px_abs_stride,
-                    dst.offset - top_size - 3 * px_abs_stride,
-                )
-            } else {
-                (dst.offset, dst.offset + top_size)
-            };
+    if row != 0 {
+        let top = 4 << sb128;
+        let px_abs_stride = dst.pixel_stride::<BD>().unsigned_abs();
+        let top_size = top * px_abs_stride;
+        // Copy the top part of the stored loop filtered pixels from the
+        // previous sb row needed above the first stripe of this sb row.
+        let (dst_idx, src_idx) = if dst.stride() < 0 {
+            (
+                dst.offset - 3 * px_abs_stride,
+                dst.offset - top_size - 3 * px_abs_stride,
+            )
+        } else {
+            (dst.offset, dst.offset + top_size)
+        };
 
-            for i in 0..4 {
-                BD::pixel_copy(
-                    &mut dst
-                        .data
-                        .mut_slice_as((dst_idx + i * px_abs_stride.., ..dst_w)),
-                    &dst.data.slice_as((src_idx + i * px_abs_stride.., ..dst_w)),
-                    dst_w,
-                );
-            }
+        for i in 0..4 {
+            BD::pixel_copy(
+                &mut dst
+                    .data
+                    .mut_slice_as((dst_idx + i * px_abs_stride.., ..dst_w)),
+                &dst.data.slice_as((src_idx + i * px_abs_stride.., ..dst_w)),
+                dst_w,
+            );
         }
-        dst += 4 * dst.pixel_stride::<BD>();
     }
-    if lr_backup != 0 && frame_hdr.size.width[0] != frame_hdr.size.width[1] {
+    dst += 4 * dst.pixel_stride::<BD>();
+    if frame_hdr.size.width[0] != frame_hdr.size.width[1] {
         while row + stripe_h <= row_h {
             let n_lines = 4 - (row + stripe_h + 1 == h) as c_int;
             dsp.mc.resize.call::<BD>(
@@ -143,24 +138,20 @@ fn backup_lpf<BD: BitDepth>(
 }
 
 pub(crate) fn rav1d_copy_lpf<BD: BitDepth>(
-    c: &Rav1dContext,
     f: &Rav1dFrameData,
     src: [Rav1dPictureDataComponentOffset; 3],
     sby: c_int,
 ) {
     let bd = BD::from_c(f.bitdepth_max);
 
-    let have_tt = (c.tc.len() > 1) as c_int;
-    let frame_hdr = &***f.frame_hdr.as_ref().unwrap();
+    let frame_hdr = &**f.frame_hdr.as_ref().unwrap();
     let resize = (frame_hdr.size.width[0] != frame_hdr.size.width[1]) as c_int;
     let offset_y = 8 * (sby != 0) as c_int;
-    let seq_hdr = &***f.seq_hdr.as_ref().unwrap();
-    let tt_off = have_tt * sby * (4 << seq_hdr.sb128);
-    let sr_cur_data = &f.sr_cur.p.data.as_ref().unwrap().data;
+    let seq_hdr = &**f.seq_hdr.as_ref().unwrap();
+    let sr_cur_data = &f.sr_cur.data.as_ref().unwrap().data;
     let dst = array::from_fn::<_, 3, _>(|i| {
         let data = &sr_cur_data[i];
-        let offset =
-            f.lf.lr_lpf_line[i].wrapping_add_signed(tt_off as isize * data.pixel_stride::<BD>());
+        let offset = f.lf.lr_lpf_line[i];
         Rav1dPictureDataComponentOffset { data, offset }
     });
 
@@ -174,7 +165,6 @@ pub(crate) fn rav1d_copy_lpf<BD: BitDepth>(
         let y_stripe = (sby << 6 + seq_hdr.sb128) - offset_y;
         if restore_planes.contains(LrRestorePlanes::Y) || resize == 0 {
             backup_lpf::<BD>(
-                c,
                 WithOffset {
                     data: WithStride {
                         buf: &f.lf.lr_line_buf,
@@ -190,37 +180,6 @@ pub(crate) fn rav1d_copy_lpf<BD: BitDepth>(
                 w,
                 h,
                 0,
-                1,
-                frame_hdr,
-                f.dsp,
-                f.resize_step,
-                f.resize_start,
-                bd,
-            );
-        }
-        if have_tt != 0 && resize != 0 {
-            let cdef_off_y = (sby * 4) as isize * src[0].pixel_stride::<BD>();
-            let cdef_plane_y_sz = 4 * f.sbh as isize * src[0].pixel_stride::<BD>();
-            let y_span = cdef_plane_y_sz - src[0].pixel_stride::<BD>();
-            let cdef_line_start = (f.lf.cdef_lpf_line[0] as isize + cmp::min(y_span, 0)) as usize;
-            backup_lpf::<BD>(
-                c,
-                WithOffset {
-                    data: WithStride {
-                        buf: &f.lf.cdef_line_buf,
-                        stride: src[0].stride(),
-                    },
-                    offset: cdef_line_start + (cdef_off_y - cmp::min(y_span, 0)) as usize,
-                },
-                src[0] - (offset_y as isize * src[0].pixel_stride::<BD>()),
-                0,
-                seq_hdr.sb128,
-                y_stripe,
-                row_h,
-                w,
-                h,
-                0,
-                0,
                 frame_hdr,
                 f.dsp,
                 f.resize_step,
@@ -232,18 +191,16 @@ pub(crate) fn rav1d_copy_lpf<BD: BitDepth>(
     if (seq_hdr.cdef != 0 || restore_planes.intersects(LrRestorePlanes::UV))
         && f.cur.p.layout != Rav1dPixelLayout::I400
     {
-        let ss_ver = (f.sr_cur.p.p.layout == Rav1dPixelLayout::I420) as c_int;
-        let ss_hor = (f.sr_cur.p.p.layout != Rav1dPixelLayout::I444) as c_int;
+        let ss_ver = (f.sr_cur.p.layout == Rav1dPixelLayout::I420) as c_int;
+        let ss_hor = (f.sr_cur.p.layout != Rav1dPixelLayout::I444) as c_int;
         let h_0 = f.cur.p.h + ss_ver >> ss_ver;
         let w_0 = f.bw << 2 - ss_hor;
         let row_h_0 = cmp::min((sby + 1) << 6 - ss_ver + seq_hdr.sb128 as c_int, h_0 - 1);
         let offset_uv = offset_y >> ss_ver;
         let y_stripe_0 = (sby << 6 - ss_ver + seq_hdr.sb128 as c_int) - offset_uv;
-        let cdef_off_uv = sby as isize * 4 * src[1].pixel_stride::<BD>();
         if seq_hdr.cdef != 0 || restore_planes.contains(LrRestorePlanes::U) {
             if restore_planes.contains(LrRestorePlanes::U) || resize == 0 {
                 backup_lpf::<BD>(
-                    c,
                     WithOffset {
                         data: WithStride {
                             buf: &f.lf.lr_line_buf,
@@ -259,37 +216,6 @@ pub(crate) fn rav1d_copy_lpf<BD: BitDepth>(
                     w_0,
                     h_0,
                     ss_hor,
-                    1,
-                    frame_hdr,
-                    f.dsp,
-                    f.resize_step,
-                    f.resize_start,
-                    bd,
-                );
-            }
-            if have_tt != 0 && resize != 0 {
-                let cdef_plane_uv_sz = 4 * f.sbh as isize * src[1].pixel_stride::<BD>();
-                let uv_span = cdef_plane_uv_sz - src[1].pixel_stride::<BD>();
-                let cdef_line_start =
-                    (f.lf.cdef_lpf_line[1] as isize + cmp::min(uv_span, 0)) as usize;
-                backup_lpf::<BD>(
-                    c,
-                    WithOffset {
-                        data: WithStride {
-                            buf: &f.lf.cdef_line_buf,
-                            stride: src[1].stride(),
-                        },
-                        offset: cdef_line_start + (cdef_off_uv - cmp::min(uv_span, 0)) as usize,
-                    },
-                    src[1] - (offset_uv as isize * src[1].pixel_stride::<BD>()),
-                    ss_ver,
-                    seq_hdr.sb128,
-                    y_stripe_0,
-                    row_h_0,
-                    w_0,
-                    h_0,
-                    ss_hor,
-                    0,
                     frame_hdr,
                     f.dsp,
                     f.resize_step,
@@ -301,7 +227,6 @@ pub(crate) fn rav1d_copy_lpf<BD: BitDepth>(
         if seq_hdr.cdef != 0 || restore_planes.contains(LrRestorePlanes::V) {
             if restore_planes.contains(LrRestorePlanes::V) || resize == 0 {
                 backup_lpf::<BD>(
-                    c,
                     WithOffset {
                         data: WithStride {
                             buf: &f.lf.lr_line_buf,
@@ -317,37 +242,6 @@ pub(crate) fn rav1d_copy_lpf<BD: BitDepth>(
                     w_0,
                     h_0,
                     ss_hor,
-                    1,
-                    frame_hdr,
-                    f.dsp,
-                    f.resize_step,
-                    f.resize_start,
-                    bd,
-                );
-            }
-            if have_tt != 0 && resize != 0 {
-                let cdef_plane_uv_sz = 4 * f.sbh as isize * src[2].pixel_stride::<BD>();
-                let uv_span = cdef_plane_uv_sz - src[2].pixel_stride::<BD>();
-                let cdef_line_start =
-                    (f.lf.cdef_lpf_line[2] as isize + cmp::min(uv_span, 0)) as usize;
-                backup_lpf::<BD>(
-                    c,
-                    WithOffset {
-                        data: WithStride {
-                            buf: &f.lf.cdef_line_buf,
-                            stride: src[2].stride(),
-                        },
-                        offset: cdef_line_start + (cdef_off_uv - cmp::min(uv_span, 0)) as usize,
-                    },
-                    src[2] - (offset_uv as isize * src[2].pixel_stride::<BD>()),
-                    ss_ver,
-                    seq_hdr.sb128,
-                    y_stripe_0,
-                    row_h_0,
-                    w_0,
-                    h_0,
-                    ss_hor,
-                    0,
                     frame_hdr,
                     f.dsp,
                     f.resize_step,
@@ -518,7 +412,7 @@ pub(crate) fn rav1d_loopfilter_sbrow_cols<BD: BitDepth>(
 ) {
     let lflvl = &f.lf.mask[lflvl_offset..];
     let mut have_left; // Don't filter outside the frame
-    let seq_hdr = &***f.seq_hdr.as_ref().unwrap();
+    let seq_hdr = &**f.seq_hdr.as_ref().unwrap();
     let is_sb64 = (seq_hdr.sb128 == 0) as c_int;
     let starty4 = ((sby & is_sb64) as u32) << 4;
     let sbsz = 32 >> is_sb64;
@@ -534,7 +428,7 @@ pub(crate) fn rav1d_loopfilter_sbrow_cols<BD: BitDepth>(
     let uv_endy4 = (endy4 + ss_ver as u32) >> ss_ver;
     let mut lpf_y_idx = (sby << sbl2) as usize;
     let mut lpf_uv_idx = (sby << sbl2 - ss_ver) as usize;
-    let frame_hdr = &***f.frame_hdr.as_ref().unwrap();
+    let frame_hdr = &**f.frame_hdr.as_ref().unwrap();
 
     // fix lpf strength at tile col boundaries
     let mut tile_col = 1;
@@ -670,7 +564,7 @@ pub(crate) fn rav1d_loopfilter_sbrow_rows<BD: BitDepth>(
 
     // Don't filter outside the frame
     let have_top = sby > 0;
-    let seq_hdr = &***f.seq_hdr.as_ref().unwrap();
+    let seq_hdr = &**f.seq_hdr.as_ref().unwrap();
     let is_sb64 = (seq_hdr.sb128 == 0) as c_int;
     let starty4 = (sby & is_sb64) << 4;
     let sbsz = 32 >> is_sb64;
@@ -697,7 +591,7 @@ pub(crate) fn rav1d_loopfilter_sbrow_rows<BD: BitDepth>(
         );
     }
 
-    let frame_hdr = &***f.frame_hdr.as_ref().unwrap();
+    let frame_hdr = &**f.frame_hdr.as_ref().unwrap();
     if frame_hdr.loopfilter.level_u == 0 && frame_hdr.loopfilter.level_v == 0 {
         return;
     }

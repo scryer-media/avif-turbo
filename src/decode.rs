@@ -322,7 +322,6 @@ impl Layer {
 fn decode_av1(image: CodedImage<'_>) -> Result<Planar, DecodeError> {
     let mut settings = Settings::new();
     settings.set_n_threads(1);
-    settings.set_max_frame_delay(1);
     // The picture must be the size the container declares, so nothing larger
     // is worth decoding. The limit on that size was checked before this.
     let pixels = u64::from(image.width) * u64::from(image.height);
@@ -332,7 +331,7 @@ fn decode_av1(image: CodedImage<'_>) -> Result<Planar, DecodeError> {
         _ => Av1Error::Decoder.into(),
     })?;
     let data = image.data.copied()?.into_boxed_slice();
-    let mut pending = match decoder.send_data(data, None, None, None) {
+    let mut pending = match decoder.send_data(data) {
         Ok(()) => false,
         Err(Rav1dError::TryAgain) => true,
         Err(error) => return Err(av1_failed(error)),
@@ -362,7 +361,8 @@ fn decode_av1(image: CodedImage<'_>) -> Result<Planar, DecodeError> {
 fn av1_failed(error: Rav1dError) -> DecodeError {
     match error {
         Rav1dError::OutOfMemory => DecodeError::OutOfMemory,
-        Rav1dError::UnsupportedBitstream => Unsupported::Av1.into(),
+        // A frame that predicts from another is not a still picture.
+        Rav1dError::UnsupportedBitstream | Rav1dError::NeedsReference => Unsupported::Av1.into(),
         Rav1dError::OutOfRange => Malformed::ImageSize.into(),
         _ => Av1Error::Bitstream.into(),
     }

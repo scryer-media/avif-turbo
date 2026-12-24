@@ -17,6 +17,12 @@ changes that lower its memory use on still pictures), under `enc/`, and
   removed, with the assembly only they used. `still_picture` defaults to
   true and a configuration that turns it off, or asks for a bitrate, is
   refused. The bytes it writes for a still are unchanged.
+- The decoder in `dec/` decodes intra frames only. A frame that predicts
+  from another frame is refused with `Rav1dError::NeedsReference`. Inter
+  prediction, frame threading, the C interface, the C sources, the
+  command-line tools and the 32-bit Arm, RISC-V, LoongArch and PowerPC code
+  are removed, with the assembly only they used. Tiles still decode in
+  parallel. The samples it returns for an intra frame are unchanged.
 - The licence is `BSD-2-Clause AND BSD-3-Clause`. The still-picture encoder
   settings come from the ravif crate, whose `LICENSE-BSD-3-Clause` ships
   beside the BSD 2-Clause text.
