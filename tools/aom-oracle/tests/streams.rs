@@ -919,6 +919,47 @@ const CASES: &[Case] = &[
         ..SCENE
     },
     Case {
+        name: "restoration-5x5-400-8",
+        layout: Layout::I400,
+        size: (331, 269),
+        cq_level: 44,
+        cpu_used: 0,
+        tools: RESTORATION,
+        shows: &[HAS_5X5],
+        ..SCENE
+    },
+    Case {
+        name: "restoration-5x5-422-8",
+        layout: Layout::I422,
+        size: (331, 269),
+        cq_level: 44,
+        cpu_used: 0,
+        tools: RESTORATION,
+        shows: &[HAS_5X5],
+        ..SCENE
+    },
+    Case {
+        name: "restoration-5x5-444-8",
+        layout: Layout::I444,
+        size: (331, 269),
+        cq_level: 44,
+        cpu_used: 0,
+        tools: RESTORATION,
+        shows: &[HAS_5X5],
+        ..SCENE
+    },
+    Case {
+        name: "restoration-3x3-422-12",
+        layout: Layout::I422,
+        bit_depth: 12,
+        size: (267, 203),
+        cq_level: 37,
+        cpu_used: 0,
+        tools: SMALL_UNITS,
+        shows: &[HAS_3X3, HAS_5X5],
+        ..SCENE
+    },
+    Case {
         name: "cdef-420-8",
         tools: CDEF,
         shows: &[HAS_CDEF],

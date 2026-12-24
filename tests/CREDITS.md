@@ -90,6 +90,10 @@ what the stream is for is not written.
 | `restoration-64-400-12.obu` | Scene, 267x203 | I400 | 12 | `cpu-used=0 cq-level=16 enable-intrabc=0 enable-cdef=0 enable-restoration=1 sb-size=64` | restoration unit size: 64, Wiener units: 2, self-guided units with the 5x5 box: 1, self-guided units with both boxes: 4 |
 | `restoration-64-420-12.obu` | Scene, 331x269 | I420 | 12 | `cpu-used=0 cq-level=10 enable-intrabc=0 enable-cdef=0 enable-restoration=1 sb-size=64` | restoration unit size: 64, Wiener units: 10, self-guided units with the 3x3 box: 1, self-guided units with both boxes: 1 |
 | `restoration-64-422-12.obu` | Scene, 267x203 | I422 | 12 | `cpu-used=0 cq-level=28 enable-intrabc=0 enable-cdef=0 enable-restoration=1 sb-size=64` | restoration unit size: 64, Wiener units: 1, self-guided units with the 5x5 box: 4, self-guided units with both boxes: 6 |
+| `restoration-5x5-400-8.obu` | Scene, 331x269 | I400 | 8 | `cpu-used=0 cq-level=44 enable-intrabc=0 enable-cdef=0 enable-restoration=1` | self-guided units with the 5x5 box: 1 |
+| `restoration-5x5-422-8.obu` | Scene, 331x269 | I422 | 8 | `cpu-used=0 cq-level=44 enable-intrabc=0 enable-cdef=0 enable-restoration=1` | self-guided units with the 5x5 box: 1 |
+| `restoration-5x5-444-8.obu` | Scene, 331x269 | I444 | 8 | `cpu-used=0 cq-level=44 enable-intrabc=0 enable-cdef=0 enable-restoration=1` | self-guided units with the 5x5 box: 2 |
+| `restoration-3x3-422-12.obu` | Scene, 267x203 | I422 | 12 | `cpu-used=0 cq-level=37 enable-intrabc=0 enable-cdef=0 enable-restoration=1 sb-size=64` | self-guided units with the 3x3 box: 1, self-guided units with the 5x5 box: 4 |
 | `cdef-420-8.obu` | Scene, 203x141 | I420 | 8 | `cpu-used=2 cq-level=30 enable-intrabc=0 enable-cdef=1 enable-restoration=0` | CDEF strengths above 0: 2 |
 | `cdef-422-10.obu` | Scene, 203x141 | I422 | 10 | `cpu-used=2 cq-level=30 enable-intrabc=0 enable-cdef=1 enable-restoration=0` | CDEF strengths above 0: 2 |
 | `cdef-422-8.obu` | Scene, 203x141 | I422 | 8 | `cpu-used=2 cq-level=30 enable-intrabc=0 enable-cdef=1 enable-restoration=0` | CDEF strengths above 0: 6 |
