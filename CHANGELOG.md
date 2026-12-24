@@ -11,10 +11,18 @@ changes that lower its memory use on still pictures), under `enc/`, and
 - Both are members of one Cargo workspace. Their own workspace and profile
   sections, lock files, continuous integration files and toolchain pins are
   removed; the repository root has one of each.
+- The licence is `BSD-2-Clause AND BSD-3-Clause`. The still-picture encoder
+  settings come from the ravif crate, whose `LICENSE-BSD-3-Clause` ships
+  beside the BSD 2-Clause text.
 - The minimum Rust version of the `dav1fe` crate is 1.97.1 and its edition is
   2024.
 
 ## 0.1.0 (unreleased)
 
-The first version of the fork. The encoder and the decoder build as imported.
-The `dav1fe` crate has no public API yet.
+The first version of the fork.
+
+- `encode_rgba8` writes an AVIF still from RGBA8 pixels, with an alpha item
+  when the picture is translucent and an optional Exif item.
+- `decode` reads an AVIF still, including grids, crop, rotation and mirror,
+  ICC profiles, Exif and XMP, and writes RGBA8 with straight or premultiplied
+  alpha.

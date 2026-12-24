@@ -18,6 +18,13 @@ authors**, BSD 2-Clause. The commit history under `dec/` up to `570ea3be` is
 theirs and names each author. The assembly in both `enc/` and `dec/` is
 dav1d's.
 
+## ravif
+
+<https://github.com/kornelski/cavif-rs>, by **Kornel**, BSD 3-Clause. The
+still-picture encoder settings and the clean-up of colour under transparent
+pixels come from its `ravif` crate, version 0.13.0, and are marked in the
+header of each file that holds them.
+
 ## This fork
 
 - NZB Man (maintainer)

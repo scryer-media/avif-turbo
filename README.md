@@ -8,10 +8,10 @@ It needs Rust 1.97.1 or newer, NASM on x86-64, and clang on ARM64.
 
 ## Status
 
-Not usable yet. The repository holds the encoder and the decoder as they were
-imported, building in one workspace. The `dav1fe` crate has no public API
-until the AVIF container lands; the [changelog](CHANGELOG.md) records what
-has.
+Not released yet. The `dav1fe` crate encodes RGBA8 to AVIF and decodes AVIF
+stills, on top of the encoder and the decoder as they were imported; cutting
+those two down is under way. The [changelog](CHANGELOG.md) records what has
+landed.
 
 ## Why a fork?
 
@@ -36,7 +36,17 @@ primary still, and layered or progressive AVIF.
 
 ## Licence
 
-[BSD 2-Clause](LICENSE), as rav1e, rav1d and dav1d are. The Alliance for Open
-Media's patent licence for AV1 is in [PATENTS](PATENTS).
+`BSD-2-Clause AND BSD-3-Clause`.
+
+- Nearly all of the code is under the [BSD 2-Clause licence](LICENSE), as
+  rav1e, rav1d and dav1d are.
+- The still-picture encoder settings and the clean-up of colour under
+  transparent pixels come from [ravif](https://github.com/kornelski/cavif-rs)
+  by Kornel, under the [BSD 3-Clause licence](LICENSE-BSD-3-Clause). Each
+  file that holds such code says so in its header.
+
+To use the crate you comply with both: keep the copyright notices, and do not
+use the authors' names to endorse a product. None of it is copyleft. The
+Alliance for Open Media's patent licence for AV1 is in [PATENTS](PATENTS).
 
 [CONTRIBUTORS.md](CONTRIBUTORS.md) names the people whose work this is.

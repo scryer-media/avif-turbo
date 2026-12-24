@@ -64,19 +64,29 @@ still pictures: file size, speed and peak memory.
 
 ## Licence and provenance
 
-The crate is BSD-2-Clause, as both sources are, with the Alliance for Open
-Media patent licence in `PATENTS`.
+The crate is `BSD-2-Clause AND BSD-3-Clause`, with the Alliance for Open Media
+patent licence in `PATENTS`. The code from rav1e, rav1d and dav1d, and the
+code written here, is BSD-2-Clause. The still-picture encoder settings and
+the clean-up of colour under transparent pixels come from the
+[ravif](https://github.com/kornelski/cavif-rs) crate, version 0.13.0, and are
+BSD-3-Clause, Kornel's; `LICENSE-BSD-3-Clause` is that crate's own licence
+file.
 
 - **Named sources only.** Code comes from rav1e or rav1d at the commits
   above, from a later commit of either that the change names, from dav1d,
-  libaom or libavif at a named commit, or is written here. All of those are
-  BSD 2-Clause. The AV1 and AVIF specifications, ISO/IEC 14496-12 and
+  libaom or libavif at a named commit, from ravif 0.13.0, or is written here.
+  All but ravif are BSD 2-Clause. The AV1 and AVIF specifications, ISO/IEC 14496-12 and
   ISO/IEC 23008-12 may be read freely.
 - **Never from a copyleft, weak-copyleft or commercial implementation.** No
   code, table or structure is taken from an MPL, LGPL, GPL, AGPL or
   commercially licensed AVIF, HEIF or AV1 implementation, and none is opened
   as a reference while writing code here. `avif-parse` and `mp4parse` are
   MPL. A change that cannot show where its code came from is not merged.
+- **ravif-derived code stays in its own files.** Each starts with a header
+  naming ravif and its version, Kornel's copyright line and
+  `SPDX-License-Identifier: BSD-3-Clause`, and lists what was changed here.
+  Code written here does not go into those files, and theirs does not leave
+  them. `LICENSE-BSD-3-Clause` is ravif's own file; do not edit it.
 - **Ported code says so.** A file holding code ported from dav1d, libaom or
   libavif names the files it came from and the commit, keeps the copyright
   line, and lists what was changed here.

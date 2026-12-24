@@ -2,7 +2,7 @@
 name = "dav1fe"
 version = "0.1.0"
 edition = "2024"
-license = "BSD-2-Clause"
+license = "BSD-2-Clause AND BSD-3-Clause"
 rust-version = "1.97.1"
 
 description = "AVIF still pictures in Rust, encode and decode; a fork of rav1e and rav1d cut down to what a still picture needs"
@@ -12,7 +12,7 @@ readme = "README.md"
 keywords = ["avif", "av1", "image", "encoder", "decoder"]
 categories = ["multimedia::images", "multimedia::encoding", "encoding"]
 
-include = ["/src", "LICENSE", "PATENTS", "README.md", "CHANGELOG.md", "CONTRIBUTORS.md"]
+include = ["/src", "LICENSE", "LICENSE-BSD-3-Clause", "PATENTS", "README.md", "CHANGELOG.md", "CONTRIBUTORS.md"]
 
 # `enc` is rav1e and `dec` is rav1d, each imported with its history. They are
 # workspace members until their code is folded into this crate; the fuzz and
