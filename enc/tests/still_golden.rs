@@ -344,6 +344,19 @@ fn optional_tool_bytes() {
     },
     (12704, 0x7cf3_2fd3_204c_ec3c),
   );
+  case(
+    "coefficient rate tables",
+    &|c| c.speed_settings.transform.coeff_rate_tables = true,
+    (12847, 0x39ac_0af4_d53b_4a36),
+  );
+  case(
+    "coefficient rate tables, preset 6",
+    &|c| {
+      c.speed_settings = SpeedSettings::from_preset(6);
+      c.speed_settings.transform.coeff_rate_tables = true;
+    },
+    (13539, 0xd15d_25f0_61d9_4f48),
+  );
   case("quantizer 0", &|c| c.quantizer = 0, (33975, 0x9117_f0fa_0d2f_05c3));
   case("quantizer 255", &|c| c.quantizer = 255, (561, 0x96b4_b2a1_6b56_12c4));
   case(

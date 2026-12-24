@@ -47,6 +47,8 @@ pub trait Writer {
     &mut self, s: u32, cdf: CDFOffset<CDF_LEN>, log: &mut CDFContextLog,
     fc: &mut CDFContext,
   );
+  /// Whether this writer only counts bits and is never replayed or coded.
+  fn counts_only(&self) -> bool;
   /// Write a bool using passed in probability
   fn bool(&mut self, val: bool, f: u16);
   /// Write a single bit with flat probability
@@ -103,6 +105,11 @@ pub trait Writer {
 /// private, but Rust is deprecating 'private trait in a public
 /// interface' support.
 pub trait StorageBackend {
+  /// Whether the backend keeps no tokens and produces no bitstream.
+  #[inline]
+  fn is_counter(&self) -> bool {
+    false
+  }
   /// Store partially-computed range code into given storage backend
   fn store(&mut self, fl: u16, fh: u16, nms: u16);
   /// Return bit-length of encoded stream to date
@@ -189,6 +196,10 @@ impl WriterEncoder {
 /// The Counter stores nothing we write to it, it merely counts the
 /// bit usage like in an Encoder for cost analysis.
 impl StorageBackend for WriterBase<WriterCounter> {
+  #[inline]
+  fn is_counter(&self) -> bool {
+    true
+  }
   #[inline]
   fn store(&mut self, fl: u16, fh: u16, nms: u16) {
     let (_l, r) = self.lr_compute(fl, fh, nms);
@@ -455,6 +466,10 @@ where
     self.bool(bit == 1, 16384);
   }
   // fake add bits
+  #[inline]
+  fn counts_only(&self) -> bool {
+    self.is_counter()
+  }
   fn add_bits_frac(&mut self, bits_frac: u32) {
     self.fake_bits_frac += bits_frac
   }

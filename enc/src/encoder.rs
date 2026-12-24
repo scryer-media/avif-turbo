@@ -720,23 +720,50 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
       (((fi.h_in_b - frame_bo.0.y) << MI_SIZE_LOG2) >> ydec)
         .min(tx_size.height());
 
-    cw.write_coeffs_lv_map(
-      w,
-      p,
-      tx_bo,
-      qcoeffs,
-      eob,
-      mode,
-      tx_size,
-      tx_type,
-      plane_bsize,
-      xdec,
-      ydec,
-      fi.use_reduced_tx_set,
-      frame_clipped_txw,
-      frame_clipped_txh,
-      fi.cpu_feature_level,
-    )
+    // libaom: av1_cost_coeffs_txb. A block that is only being weighed can be
+    // priced from the superblock's tables; the coded syntax is the same.
+    let counted = if fi.config.speed_settings.transform.coeff_rate_tables
+      && w.counts_only()
+    {
+      cw.count_coeffs_lv_map(
+        w,
+        p,
+        tx_bo,
+        qcoeffs,
+        eob,
+        mode,
+        tx_size,
+        tx_type,
+        plane_bsize,
+        xdec,
+        ydec,
+        fi.use_reduced_tx_set,
+        frame_clipped_txw,
+        frame_clipped_txh,
+        fi.cpu_feature_level,
+      )
+    } else {
+      None
+    };
+    counted.unwrap_or_else(|| {
+      cw.write_coeffs_lv_map(
+        w,
+        p,
+        tx_bo,
+        qcoeffs,
+        eob,
+        mode,
+        tx_size,
+        tx_type,
+        plane_bsize,
+        xdec,
+        ydec,
+        fi.use_reduced_tx_set,
+        frame_clipped_txw,
+        frame_clipped_txh,
+        fi.cpu_feature_level,
+      )
+    })
   } else {
     true
   };
@@ -1910,6 +1937,9 @@ fn encode_tile<'a, T: Pixel, W: Writer + StorageBackend>(
 
     for sbx in 0..ts.sb_width {
       cw.fc_log.clear();
+      if fi.config.speed_settings.transform.coeff_rate_tables {
+        cw.refresh_coeff_costs();
+      }
 
       let tile_sbo = TileSuperBlockOffset(SuperBlockOffset { x: sbx, y: sby });
       let mut sbs_qe = SBSQueueEntry {

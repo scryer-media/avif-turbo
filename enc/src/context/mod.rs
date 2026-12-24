@@ -45,6 +45,9 @@ pub use partition_unit::*;
 mod superblock_unit;
 pub use superblock_unit::*;
 
+mod coeff_rate;
+pub(crate) use coeff_rate::CoeffCosts;
+
 mod transform_unit;
 pub use transform_unit::TxClass::*;
 pub use transform_unit::*;
@@ -62,6 +65,12 @@ pub const fn av1_get_coded_tx_size(tx_size: TxSize) -> TxSize {
     TX_64X16 => TX_32X16,
     _ => tx_size,
   }
+}
+
+/// The table of end of block positions a transform size uses. Transforms with
+/// a 64-point side code only their first 32 rows or columns.
+const fn eob_multi_size(tx_size: TxSize) -> usize {
+  av1_get_coded_tx_size(tx_size).area_log2() - 4
 }
 
 pub fn log_in_base_2(n: u32) -> u8 {

@@ -349,11 +349,19 @@ pub struct ContextWriter<'a> {
   pub bc: BlockContext<'a>,
   pub fc: &'a mut CDFContext,
   pub fc_log: CDFContextLog,
+  /// Coefficient rate tables, refreshed from `fc` once per superblock when
+  /// `coeff_rate_tables` is set.
+  pub(crate) coeff_costs: Option<Box<CoeffCosts>>,
 }
 
 impl<'a> ContextWriter<'a> {
   pub fn new(fc: &'a mut CDFContext, bc: BlockContext<'a>) -> Self {
-    ContextWriter { bc, fc, fc_log: CDFContextLog::default() }
+    ContextWriter {
+      bc,
+      fc,
+      fc_log: CDFContextLog::default(),
+      coeff_costs: None,
+    }
   }
 
   pub const fn cdf_element_prob(cdf: &[u16], element: usize) -> u16 {

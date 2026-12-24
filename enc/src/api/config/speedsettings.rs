@@ -74,6 +74,7 @@ impl Default for SpeedSettings {
         // although it will be ignored when Tune == Psychovisual.
         tx_domain_distortion: true,
         tx_domain_rate: false,
+        coeff_rate_tables: false,
         rdo_tx_decision: true,
       },
       prediction: PredictionSpeedSettings {
@@ -162,6 +163,13 @@ pub struct TransformSpeedSettings {
   ///
   /// Enabled is faster.
   pub tx_domain_rate: bool,
+
+  /// Enables pricing the coefficients of a candidate from cost tables that
+  /// are filled once per superblock, instead of coding every symbol. No preset
+  /// turns it on.
+  ///
+  /// Enabled is faster.
+  pub coeff_rate_tables: bool,
 
   /// Enables searching transform size and type with RDO.
   ///

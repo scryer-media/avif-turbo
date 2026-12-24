@@ -671,10 +671,9 @@ impl ContextWriter<'_> {
     plane_type: usize, w: &mut W,
   ) {
     let (eob_pt, eob_extra) = Self::get_eob_pos_token(eob);
-    let eob_multi_size: usize = tx_size.area_log2() - 4;
     let eob_multi_ctx: usize = usize::from(tx_class != TX_CLASS_2D);
 
-    match eob_multi_size {
+    match eob_multi_size(tx_size) {
       0 => {
         let cdf = &self.fc.eob_flag_cdf16[plane_type][eob_multi_ctx];
         symbol_with_update!(self, w, eob_pt - 1, cdf);
