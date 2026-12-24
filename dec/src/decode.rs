@@ -2431,11 +2431,9 @@ fn get_upscale_x0(in_w: c_int, out_w: c_int, step: c_int) -> c_int {
 }
 
 /// Whether the rows of a frame can be given away as they are finished.
-fn can_give_rows(c: &Rav1dContext, frame_hdr: &Rav1dFrameHeader) -> bool {
+fn can_give_rows(frame_hdr: &Rav1dFrameHeader) -> bool {
     // Blocks are copied from anywhere above, so the planes hold the whole frame.
-    !frame_hdr.allow_intrabc
-        && frame_hdr.size.width[0] == frame_hdr.size.width[1]
-        && !(c.apply_grain && frame_hdr.film_grain.has_grain())
+    !frame_hdr.allow_intrabc && frame_hdr.size.width[0] == frame_hdr.size.width[1]
 }
 
 /// Decodes the frame whose header and tiles are in `state` to [`Rav1dState::out`].
@@ -2470,7 +2468,7 @@ pub fn rav1d_submit_frame(
     f.n_threads = n_frame_threads(c, &frame_hdr.tiling, f.sbh);
 
     // allocate frame
-    f.gives_rows = sink.is_some() && can_give_rows(c, &frame_hdr);
+    f.gives_rows = sink.is_some() && can_give_rows(&frame_hdr);
     f.windowed = f.gives_rows && f.n_threads == 1;
     f.ring = (f.gives_rows && f.n_threads > 1)
         .then(|| ring_len(&frame_hdr.tiling))

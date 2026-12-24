@@ -187,10 +187,14 @@ impl Rav1dPictureDataComponent {
         }
     }
 
-    pub fn copy_from(&self, src: &Self) {
-        let dst = &mut *self.0.index_mut(..);
-        let src = &*src.0.index(..);
-        dst.clone_from_slice(src);
+    /// Copies `n` rows of `src` that start at row `from` to row `to`.
+    /// Both have the same stride.
+    pub fn copy_rows(&self, to: usize, src: &Self, from: usize, n: usize) {
+        assert_eq!(self.stride(), src.stride());
+        let stride = self.stride().unsigned_abs();
+        let dst = &mut *self.0.index_mut(to * stride..(to + n) * stride);
+        let src = &*src.0.index(from * stride..(from + n) * stride);
+        dst.copy_from_slice(src);
     }
 
     /// For borrows that give no access.
@@ -409,16 +413,41 @@ impl Rav1dPicture {
 
     /// A picture like this one but `w` pixels wide, with samples of its own.
     pub fn new_like(&self, w: c_int) -> Rav1dResult<Self> {
+        self.with_samples(w, None)
+    }
+
+    /// A picture like this one, with samples of its own for only `held_rows` rows of luma,
+    /// an even number.
+    pub fn new_like_with_rows(&self, held_rows: usize) -> Rav1dResult<Self> {
+        self.with_samples(self.p.w, Some(held_rows))
+    }
+
+    fn with_samples(&self, w: c_int, held_rows: Option<usize>) -> Rav1dResult<Self> {
         Self::new(
             w,
             self.p.h,
-            None,
+            held_rows,
             self.p.bpc,
             self.seq_hdr.clone().unwrap(),
             self.frame_hdr.clone(),
             self.content_light.clone(),
             self.mastering_display.clone(),
         )
+    }
+
+    /// Copies `n` rows of luma of `src`, which is as wide and of the same layout, that start
+    /// at row `from` to row `to`, and the rows of chroma that go with them. `to` and `from`
+    /// are even, and so is `n` unless these are the last rows of the picture.
+    pub fn copy_rows(&self, to: usize, src: &Self, from: usize, n: usize) {
+        let layout = self.p.layout;
+        let [dst, src] = [self, src].map(|picture| &picture.data.as_ref().unwrap().data);
+        dst[0].copy_rows(to, &src[0], from, n);
+        if layout != Rav1dPixelLayout::I400 {
+            let ss_ver = (layout == Rav1dPixelLayout::I420) as usize;
+            for i in 1..3 {
+                dst[i].copy_rows(to >> ss_ver, &src[i], from >> ss_ver, n + ss_ver >> ss_ver);
+            }
+        }
     }
 
     /// Moves `n` rows of luma that start at row `from` to the top of the plane,

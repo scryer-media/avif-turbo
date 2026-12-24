@@ -129,6 +129,7 @@ use crate::bitdepth::BitDepth8;
 use crate::cpu::rav1d_num_logical_processors;
 use crate::data::Data;
 pub use crate::error::{Rav1dError, Rav1dResult};
+use crate::fg_apply::GrainRows;
 use crate::headers::Rav1dFilmGrainData;
 use crate::internal::{Rav1dBitDepthDSPContext, Rav1dContext, Rav1dDSPContext, Rav1dState};
 use crate::intops::clip;
@@ -260,29 +261,74 @@ pub(crate) fn rav1d_decode_rows(
         in_0: Some(data),
         ..Default::default()
     };
-    gen_picture(c, &mut state, Some(sink))?;
-    let out = state.out.take().ok_or(Rav1dError::TryAgain)?;
-    if state.rows_given {
-        return Ok(());
-    }
-    let out = output_image(c, out)?;
-    if !sink(&Rows::new(&out, 0..out.p.h, 0)) {
-        return Err(Rav1dError::Stopped);
-    }
-    Ok(())
+    let mut grain = None;
+    let mut failed = None;
+    let mut sink = |rows: &Rows<'_>| {
+        if !c.apply_grain || !rows.picture.has_grain() {
+            return sink(rows);
+        }
+        give_with_grain(&mut grain, rows, sink).unwrap_or_else(|err| {
+            failed = Some(err);
+            false
+        })
+    };
+    let result = gen_picture(c, &mut state, Some(&mut sink)).and_then(|()| {
+        let out = state.out.take().ok_or(Rav1dError::TryAgain)?;
+        if !state.rows_given && !sink(&Rows::new(&out, 0..out.p.h, 0)) {
+            return Err(Rav1dError::Stopped);
+        }
+        Ok(())
+    });
+    failed.map_or(result, Err)
+}
+
+enum Grain {
+    #[cfg(feature = "bitdepth_8")]
+    Bpc8(GrainRows<BitDepth8>),
+    #[cfg(feature = "bitdepth_16")]
+    Bpc16(GrainRows<BitDepth16>),
+}
+
+/// Gives `rows` to `sink` with their film grain, for which `grain` is kept from one call to
+/// the next. Returns whether to go on.
+fn give_with_grain(
+    grain: &mut Option<Box<Grain>>,
+    rows: &Rows<'_>,
+    sink: &mut RowSink<'_>,
+) -> Rav1dResult<bool> {
+    let picture = rows.picture;
+    let bpc = picture.p.bpc;
+    let dsp = Rav1dBitDepthDSPContext::get(bpc).ok_or(Rav1dError::UnsupportedBitstream)?;
+    let fg = &dsp.fg;
+    let grain = match grain {
+        Some(grain) => grain,
+        None => grain.insert(Box::new(match bpc {
+            #[cfg(feature = "bitdepth_8")]
+            8 => Grain::Bpc8(GrainRows::new(fg, picture)?),
+            #[cfg(feature = "bitdepth_16")]
+            10 | 12 => Grain::Bpc16(GrainRows::new(fg, picture)?),
+            _ => return Err(Rav1dError::UnsupportedBitstream),
+        })),
+    };
+    Ok(match &mut **grain {
+        #[cfg(feature = "bitdepth_8")]
+        Grain::Bpc8(grain) => grain.give(fg, rows, sink),
+        #[cfg(feature = "bitdepth_16")]
+        Grain::Bpc16(grain) => grain.give(fg, rows, sink),
+    })
 }
 
 /// Returns a copy of `in_0` with the film grain its header asks for.
 fn rav1d_apply_grain(in_0: &Rav1dPicture) -> Rav1dResult<Rav1dPicture> {
-    let mut out = in_0.new_like(in_0.p.w)?;
+    let out = in_0.new_like(in_0.p.w)?;
     let bpc = out.p.bpc;
     let dsp = Rav1dBitDepthDSPContext::get(bpc).ok_or(Rav1dError::UnsupportedBitstream)?;
     let fg = &dsp.fg;
     match bpc {
         #[cfg(feature = "bitdepth_8")]
-        8 => fg_apply::rav1d_apply_grain::<BitDepth8>(fg, &mut out, in_0),
+        8 => fg_apply::rav1d_apply_grain::<BitDepth8>(fg, &out, in_0),
         #[cfg(feature = "bitdepth_16")]
-        10 | 12 => fg_apply::rav1d_apply_grain::<BitDepth16>(fg, &mut out, in_0),
+        10 | 12 => fg_apply::rav1d_apply_grain::<BitDepth16>(fg, &out, in_0),
         _ => {}
     }
     Ok(out)

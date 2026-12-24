@@ -201,8 +201,9 @@ pub(crate) type RowSink<'a> = dyn FnMut(&Rows<'_>) -> bool + 'a;
 /// On one thread the decoder keeps no more rows than it needs, so this takes
 /// much less memory than [`decode_picture`]. On several it keeps the rows of
 /// one or two rows of tiles, or the whole picture if that is no larger.
-/// Only a picture with intra block copy, super-resolution or film grain
-/// is held whole on any number of threads and given to `sink` in one call.
+/// Only a picture with intra block copy or super-resolution
+/// is held whole on any number of threads.
+/// Film grain is applied to the rows on their way to `sink`.
 /// `sink` is called on the calling thread.
 ///
 /// When `sink` returns `false` it is not called again,
@@ -219,11 +220,11 @@ pub fn decode_rows(
 
 /// Some rows of a picture that is being decoded.
 pub struct Rows<'a> {
-    picture: &'a Rav1dPicture,
+    pub(crate) picture: &'a Rav1dPicture,
     /// The rows of luma.
-    rows: Range<c_int>,
+    pub(crate) rows: Range<c_int>,
     /// The row that is first in the luma plane.
-    top: c_int,
+    pub(crate) top: c_int,
 }
 
 impl<'a> Rows<'a> {

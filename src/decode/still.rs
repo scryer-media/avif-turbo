@@ -234,8 +234,8 @@ impl Still<'_> {
     ///
     /// How many rows come at a time is up to the decoder and may change from
     /// one call to the next. It is mostly one superblock row, 64 or 128 rows
-    /// of luma. A picture coded with intra block copy, super-resolution or film
-    /// grain is decoded in full first, and its rows then come in one call. Of a grid
+    /// of luma. A picture coded with intra block copy or super-resolution is
+    /// decoded in full first, and its rows then come at once. Of a grid
     /// with tiles side by side, one row of tiles is held at a time. `take`
     /// need not tell these apart.
     ///
