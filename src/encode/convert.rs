@@ -163,6 +163,10 @@ pub(super) mod x86 {
         let (half, middle) = (set(HALF), set(128.));
         for at in (0..whole).step_by(16) {
             let mut out = [[_mm256_setzero_si256(); 2]; 3];
+            #[expect(
+                clippy::needless_range_loop,
+                reason = "`part` also places the load, and is the inner index of `out`"
+            )]
             for part in 0..2 {
                 // SAFETY: Each load is of four of the pixels from `at` on, of
                 // which `pixels` has as many as are converted.
@@ -234,6 +238,10 @@ pub(super) mod x86 {
         let (half, middle) = (_mm_set1_ps(HALF), _mm_set1_ps(128.));
         for at in (0..whole).step_by(8) {
             let mut out = [[_mm_setzero_si128(); 2]; 3];
+            #[expect(
+                clippy::needless_range_loop,
+                reason = "`part` also places the load, and is the inner index of `out`"
+            )]
             for part in 0..2 {
                 // SAFETY: Each load is of four of the pixels from `at` on, of
                 // which `pixels` has as many as are converted.
