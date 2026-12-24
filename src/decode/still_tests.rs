@@ -347,6 +347,23 @@ fn rows_of_a_grid_join_like_its_planes() {
     }
 }
 
+/// A last superblock row that is whole has no rows below it that were kept.
+#[test]
+fn whole_superblock_rows_are_the_same_on_threads() {
+    for layout in [ChromaSampling::Cs420, ChromaSampling::Cs444] {
+        for (depth, height) in [(8, 128), (8, 192), (10, 250), (10, 300), (10, 320)] {
+            let av1 = coded(200, height, depth, layout);
+            let file = TestFile::single(Item::av1(1, &av1, 200, height as u32)).build();
+            let expected = planes_joined(&decode(&file, u64::MAX).unwrap());
+            for threads in [1, 2, 4] {
+                let case = format!("{layout:?}, {depth} bits, {height} rows, {threads} threads");
+                let still = read(&file, u64::MAX).unwrap().with_threads(threads);
+                assert!(rows_joined(&still, &case) == expected, "{case}");
+            }
+        }
+    }
+}
+
 /// The caller's reason comes back, and it is not asked again.
 #[test]
 fn the_caller_can_stop_at_any_rows() {

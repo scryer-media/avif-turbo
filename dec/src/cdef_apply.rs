@@ -193,8 +193,10 @@ pub(crate) fn rav1d_cdef_brow<'a, BD: BitDepth>(
             edges.remove(CdefEdgeFlags::HAVE_BOTTOM);
         }
 
-        // Another thread may be filtering the rows below these.
+        // Another thread may be filtering the rows below these. The last superblock row has
+        // none below it, and filters its own rows to the end.
         let bottom_rows = (f.lf.cdef_sbrows > 1
+            && sby + 1 < f.sbh
             && by + 2 == sby * f.sb_step + f.sb_step - 2
             && edges.contains(CdefEdgeFlags::HAVE_BOTTOM))
         .then(|| f.cdef_lines::<BD>(sby, 2));
