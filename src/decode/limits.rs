@@ -88,7 +88,7 @@ impl DecodeLimits {
     /// ```
     /// use dav1fe::{AlphaOutput, DecodeError, DecodeLimits, EncodeOptions, encode_rgba8, read};
     ///
-    /// let pixels = [90; 1024 * 1024 * 4];
+    /// let pixels = vec![90; 1024 * 1024 * 4];
     /// let file = encode_rgba8(&pixels, 1024, 1024, &EncodeOptions::new(9, 80))?;
     /// let still = read(&file, DecodeLimits::default().with_max_memory(3 << 20))?;
     ///

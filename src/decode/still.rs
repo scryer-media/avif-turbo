@@ -161,7 +161,7 @@ impl Still<'_> {
     /// ```
     /// use dav1fe::{DecodeLimits, DecodeOutput, EncodeOptions, encode_rgba8, read};
     ///
-    /// let pixels = [90; 640 * 480 * 4];
+    /// let pixels = vec![90; 640 * 480 * 4];
     /// let file = encode_rgba8(&pixels, 640, 480, &EncodeOptions::new(9, 80))?;
     /// let still = read(&file, DecodeLimits::default())?;
     /// let rows = still.memory_estimate(DecodeOutput::WriteRgba8)?;
