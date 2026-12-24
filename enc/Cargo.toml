@@ -68,6 +68,7 @@ level = "warn"
 check-cfg = [
   'cfg(nasm_x86_64)',
   'cfg(asm_neon)',
+  'cfg(wasm_simd128)',
 ]
 
 [lib]

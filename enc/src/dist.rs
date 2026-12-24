@@ -12,6 +12,8 @@ cfg_if::cfg_if! {
     pub use crate::asm::x86::dist::*;
   } else if #[cfg(asm_neon)] {
     pub use crate::asm::aarch64::dist::*;
+  } else if #[cfg(wasm_simd128)] {
+    pub use crate::asm::wasm32::dist::*;
   } else {
     pub use self::rust::*;
   }

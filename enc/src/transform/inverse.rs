@@ -12,6 +12,8 @@ cfg_if::cfg_if! {
     pub use crate::asm::x86::transform::inverse::*;
   } else if #[cfg(asm_neon)] {
     pub use crate::asm::aarch64::transform::inverse::*;
+  } else if #[cfg(wasm_simd128)] {
+    pub use crate::asm::wasm32::transform::inverse::*;
   } else {
     pub use self::rust::*;
   }
@@ -22,17 +24,78 @@ use crate::util::*;
 
 // TODO: move 1d txfm code to rust module.
 
-use super::clamp_value;
 use super::consts::*;
 use super::get_1d_tx_types;
-use super::half_btf;
 use super::TxSize;
 use super::TxType;
+use std::ops::{Add, Neg, Shr, Sub};
+
+/// What the one-dimensional transforms compute on: one value, or a vector of
+/// values from as many transforms.
+pub trait Lane:
+  Copy
+  + Add<Output = Self>
+  + Sub<Output = Self>
+  + Neg<Output = Self>
+  + Shr<u32, Output = Self>
+{
+  const ZERO: Self;
+
+  fn times(self, by: i32) -> Self;
+
+  /// `super::half_btf`
+  fn half_btf(w0: i32, in0: Self, w1: i32, in1: Self, bit: usize) -> Self;
+
+  /// `super::clamp_value`
+  fn clamp_value(self, bit: usize) -> Self;
+
+  /// `crate::util::round_shift`
+  fn round_shift(self, bit: usize) -> Self;
+}
+
+impl Lane for i32 {
+  const ZERO: i32 = 0;
+
+  #[inline(always)]
+  fn times(self, by: i32) -> i32 {
+    by * self
+  }
+
+  #[inline(always)]
+  fn half_btf(w0: i32, in0: i32, w1: i32, in1: i32, bit: usize) -> i32 {
+    super::half_btf(w0, in0, w1, in1, bit)
+  }
+
+  #[inline(always)]
+  fn clamp_value(self, bit: usize) -> i32 {
+    super::clamp_value(self, bit)
+  }
+
+  #[inline(always)]
+  fn round_shift(self, bit: usize) -> i32 {
+    crate::util::round_shift(self, bit)
+  }
+}
+
+#[inline(always)]
+fn half_btf<L: Lane>(w0: i32, in0: L, w1: i32, in1: L, bit: usize) -> L {
+  L::half_btf(w0, in0, w1, in1, bit)
+}
+
+#[inline(always)]
+fn clamp_value<L: Lane>(value: L, bit: usize) -> L {
+  value.clamp_value(bit)
+}
+
+#[inline(always)]
+fn round_shift<L: Lane>(value: L, bit: usize) -> L {
+  value.round_shift(bit)
+}
 
 /// # Panics
 ///
 /// - If `input` or `output` have fewer than 4 items.
-pub fn av1_iwht4(input: &[i32], output: &mut [i32], _range: usize) {
+pub fn av1_iwht4<L: Lane>(input: &[L], output: &mut [L], _range: usize) {
   assert!(input.len() >= 4);
   assert!(output.len() >= 4);
 
@@ -68,7 +131,7 @@ const INV_COS_BIT: usize = 12;
 /// # Panics
 ///
 /// - If `input` or `output` have fewer than 4 items.
-pub fn av1_idct4(input: &[i32], output: &mut [i32], range: usize) {
+pub fn av1_idct4<L: Lane>(input: &[L], output: &mut [L], range: usize) {
   assert!(input.len() >= 4);
   assert!(output.len() >= 4);
 
@@ -90,7 +153,7 @@ pub fn av1_idct4(input: &[i32], output: &mut [i32], range: usize) {
   output[3] = clamp_value(stg2[0] - stg2[3], range);
 }
 
-pub fn av1_iflipadst4(input: &[i32], output: &mut [i32], range: usize) {
+pub fn av1_iflipadst4<L: Lane>(input: &[L], output: &mut [L], range: usize) {
   av1_iadst4(input, output, range);
   output[..4].reverse();
 }
@@ -99,7 +162,7 @@ pub fn av1_iflipadst4(input: &[i32], output: &mut [i32], range: usize) {
 ///
 /// - If `input` or `output` have fewer than 4 items.
 #[inline(always)]
-pub fn av1_iadst4(input: &[i32], output: &mut [i32], _range: usize) {
+pub fn av1_iadst4<L: Lane>(input: &[L], output: &mut [L], _range: usize) {
   assert!(input.len() >= 4);
   assert!(output.len() >= 4);
 
@@ -111,13 +174,13 @@ pub fn av1_iadst4(input: &[i32], output: &mut [i32], _range: usize) {
   let x3 = input[3];
 
   // stage 1
-  let s0 = SINPI_INV[1] * x0;
-  let s1 = SINPI_INV[2] * x0;
-  let s2 = SINPI_INV[3] * x1;
-  let s3 = SINPI_INV[4] * x2;
-  let s4 = SINPI_INV[1] * x2;
-  let s5 = SINPI_INV[2] * x3;
-  let s6 = SINPI_INV[4] * x3;
+  let s0 = x0.times(SINPI_INV[1]);
+  let s1 = x0.times(SINPI_INV[2]);
+  let s2 = x1.times(SINPI_INV[3]);
+  let s3 = x2.times(SINPI_INV[4]);
+  let s4 = x2.times(SINPI_INV[1]);
+  let s5 = x3.times(SINPI_INV[2]);
+  let s6 = x3.times(SINPI_INV[4]);
 
   // stage 2
   let s7 = (x0 - x2) + x3;
@@ -126,7 +189,7 @@ pub fn av1_iadst4(input: &[i32], output: &mut [i32], _range: usize) {
   let s0 = s0 + s3;
   let s1 = s1 - s4;
   let s3 = s2;
-  let s2 = SINPI_INV[3] * s7;
+  let s2 = s7.times(SINPI_INV[3]);
 
   // stage 4
   let s0 = s0 + s5;
@@ -147,23 +210,23 @@ pub fn av1_iadst4(input: &[i32], output: &mut [i32], _range: usize) {
   output[3] = round_shift(x3, bit);
 }
 
-pub fn av1_iidentity4(input: &[i32], output: &mut [i32], _range: usize) {
+pub fn av1_iidentity4<L: Lane>(input: &[L], output: &mut [L], _range: usize) {
   output[..4]
     .iter_mut()
     .zip(input[..4].iter())
-    .for_each(|(outp, inp)| *outp = round_shift(SQRT2 * *inp, 12));
+    .for_each(|(outp, inp)| *outp = round_shift(inp.times(SQRT2), 12));
 }
 
 /// # Panics
 ///
 /// - If `input` or `output` have fewer than 8 items.
-pub fn av1_idct8(input: &[i32], output: &mut [i32], range: usize) {
+pub fn av1_idct8<L: Lane>(input: &[L], output: &mut [L], range: usize) {
   assert!(input.len() >= 8);
   assert!(output.len() >= 8);
 
   // call idct4
   let temp_in = [input[0], input[2], input[4], input[6]];
-  let mut temp_out: [i32; 4] = [0; 4];
+  let mut temp_out: [L; 4] = [L::ZERO; 4];
   av1_idct4(&temp_in, &mut temp_out, range);
 
   // stage 0
@@ -206,7 +269,7 @@ pub fn av1_idct8(input: &[i32], output: &mut [i32], range: usize) {
   output[7] = clamp_value(temp_out[0] - stg4[3], range);
 }
 
-pub fn av1_iflipadst8(input: &[i32], output: &mut [i32], range: usize) {
+pub fn av1_iflipadst8<L: Lane>(input: &[L], output: &mut [L], range: usize) {
   av1_iadst8(input, output, range);
   output[..8].reverse();
 }
@@ -215,7 +278,7 @@ pub fn av1_iflipadst8(input: &[i32], output: &mut [i32], range: usize) {
 ///
 /// - If `input` or `output` have fewer than 8 items.
 #[inline(always)]
-pub fn av1_iadst8(input: &[i32], output: &mut [i32], range: usize) {
+pub fn av1_iadst8<L: Lane>(input: &[L], output: &mut [L], range: usize) {
   assert!(input.len() >= 8);
   assert!(output.len() >= 8);
 
@@ -296,14 +359,14 @@ pub fn av1_iadst8(input: &[i32], output: &mut [i32], range: usize) {
   output[7] = -stg6[1];
 }
 
-pub fn av1_iidentity8(input: &[i32], output: &mut [i32], _range: usize) {
+pub fn av1_iidentity8<L: Lane>(input: &[L], output: &mut [L], _range: usize) {
   output[..8]
     .iter_mut()
     .zip(input[..8].iter())
-    .for_each(|(outp, inp)| *outp = 2 * *inp);
+    .for_each(|(outp, inp)| *outp = inp.times(2));
 }
 
-fn av1_idct16(input: &[i32], output: &mut [i32], range: usize) {
+fn av1_idct16<L: Lane>(input: &[L], output: &mut [L], range: usize) {
   assert!(input.len() >= 16);
   assert!(output.len() >= 16);
 
@@ -312,7 +375,7 @@ fn av1_idct16(input: &[i32], output: &mut [i32], range: usize) {
     input[0], input[2], input[4], input[6], input[8], input[10], input[12],
     input[14],
   ];
-  let mut temp_out: [i32; 8] = [0; 8];
+  let mut temp_out: [L; 8] = [L::ZERO; 8];
   av1_idct8(&temp_in, &mut temp_out, range);
 
   // stage 1
@@ -400,13 +463,13 @@ fn av1_idct16(input: &[i32], output: &mut [i32], range: usize) {
   output[15] = clamp_value(temp_out[0] - stg6[7], range);
 }
 
-pub fn av1_iflipadst16(input: &[i32], output: &mut [i32], range: usize) {
+pub fn av1_iflipadst16<L: Lane>(input: &[L], output: &mut [L], range: usize) {
   av1_iadst16(input, output, range);
   output[..16].reverse();
 }
 
 #[inline(always)]
-fn av1_iadst16(input: &[i32], output: &mut [i32], range: usize) {
+fn av1_iadst16<L: Lane>(input: &[L], output: &mut [L], range: usize) {
   assert!(input.len() >= 16);
   assert!(output.len() >= 16);
 
@@ -576,14 +639,14 @@ fn av1_iadst16(input: &[i32], output: &mut [i32], range: usize) {
   output[15] = -stg8[1];
 }
 
-fn av1_iidentity16(input: &[i32], output: &mut [i32], _range: usize) {
+fn av1_iidentity16<L: Lane>(input: &[L], output: &mut [L], _range: usize) {
   output[..16]
     .iter_mut()
     .zip(input[..16].iter())
-    .for_each(|(outp, inp)| *outp = round_shift(SQRT2 * 2 * *inp, 12));
+    .for_each(|(outp, inp)| *outp = round_shift(inp.times(SQRT2 * 2), 12));
 }
 
-fn av1_idct32(input: &[i32], output: &mut [i32], range: usize) {
+fn av1_idct32<L: Lane>(input: &[L], output: &mut [L], range: usize) {
   assert!(input.len() >= 32);
   assert!(output.len() >= 32);
 
@@ -883,14 +946,14 @@ fn av1_idct32(input: &[i32], output: &mut [i32], range: usize) {
   output[31] = clamp_value(stg8[0] - stg8[31], range);
 }
 
-fn av1_iidentity32(input: &[i32], output: &mut [i32], _range: usize) {
+fn av1_iidentity32<L: Lane>(input: &[L], output: &mut [L], _range: usize) {
   output[..32]
     .iter_mut()
     .zip(input[..32].iter())
-    .for_each(|(outp, inp)| *outp = 4 * *inp);
+    .for_each(|(outp, inp)| *outp = inp.times(4));
 }
 
-fn av1_idct64(input: &[i32], output: &mut [i32], range: usize) {
+fn av1_idct64<L: Lane>(input: &[L], output: &mut [L], range: usize) {
   assert!(input.len() >= 64);
   assert!(output.len() >= 64);
 
@@ -1588,39 +1651,42 @@ fn av1_idct64(input: &[i32], output: &mut [i32], range: usize) {
   output[63] = clamp_value(stg10[0] - stg10[63], range);
 }
 
-type InvTxfmFn = fn(input: &[i32], output: &mut [i32], range: usize);
+pub(crate) type InvTxfmFn<L> = fn(input: &[L], output: &mut [L], range: usize);
 
-static INV_TXFM_FNS: [[InvTxfmFn; 5]; 5] = [
-  [av1_idct4, av1_idct8, av1_idct16, av1_idct32, av1_idct64],
+/// The transforms by type and by the logarithm of the length, less two.
+pub(crate) const fn inv_txfm_fns<L: Lane>() -> [[InvTxfmFn<L>; 5]; 5] {
   [
-    av1_iadst4,
-    av1_iadst8,
-    av1_iadst16,
-    |_, _, _| unimplemented!(),
-    |_, _, _| unimplemented!(),
-  ],
-  [
-    av1_iflipadst4,
-    av1_iflipadst8,
-    av1_iflipadst16,
-    |_, _, _| unimplemented!(),
-    |_, _, _| unimplemented!(),
-  ],
-  [
-    av1_iidentity4,
-    av1_iidentity8,
-    av1_iidentity16,
-    av1_iidentity32,
-    |_, _, _| unimplemented!(),
-  ],
-  [
-    av1_iwht4,
-    |_, _, _| unimplemented!(),
-    |_, _, _| unimplemented!(),
-    |_, _, _| unimplemented!(),
-    |_, _, _| unimplemented!(),
-  ],
-];
+    [av1_idct4, av1_idct8, av1_idct16, av1_idct32, av1_idct64],
+    [
+      av1_iadst4,
+      av1_iadst8,
+      av1_iadst16,
+      |_, _, _| unimplemented!(),
+      |_, _, _| unimplemented!(),
+    ],
+    [
+      av1_iflipadst4,
+      av1_iflipadst8,
+      av1_iflipadst16,
+      |_, _, _| unimplemented!(),
+      |_, _, _| unimplemented!(),
+    ],
+    [
+      av1_iidentity4,
+      av1_iidentity8,
+      av1_iidentity16,
+      av1_iidentity32,
+      |_, _, _| unimplemented!(),
+    ],
+    [
+      av1_iwht4,
+      |_, _, _| unimplemented!(),
+      |_, _, _| unimplemented!(),
+      |_, _, _| unimplemented!(),
+      |_, _, _| unimplemented!(),
+    ],
+  ]
+}
 
 pub(crate) mod rust {
   use super::*;
@@ -1628,6 +1694,8 @@ pub(crate) mod rust {
 
   use simd_helpers::cold_for_target_arch;
   use std::cmp;
+
+  static TXFM_FNS: [[InvTxfmFn<i32>; 5]; 5] = inv_txfm_fns();
 
   #[cold_for_target_arch("x86_64", "aarch64")]
   pub fn inverse_transform_add<T: Pixel>(
@@ -1649,8 +1717,7 @@ pub(crate) mod rust {
 
     // perform inv txfm on every row
     let range = bd + 8;
-    let txfm_fn =
-      INV_TXFM_FNS[tx_types_1d.1 as usize][tx_size.width_log2() - 2];
+    let txfm_fn = TXFM_FNS[tx_types_1d.1 as usize][tx_size.width_log2() - 2];
     // 64 point transforms only signal 32 coeffs. We only take chunks of 32
     //   and skip over the last 32 transforms here.
     for (r, buffer_slice) in (0..height.min(32)).zip(buffer.chunks_mut(width))
@@ -1678,8 +1745,7 @@ pub(crate) mod rust {
 
     // perform inv txfm on every col
     let range = cmp::max(bd + 6, 16);
-    let txfm_fn =
-      INV_TXFM_FNS[tx_types_1d.0 as usize][tx_size.height_log2() - 2];
+    let txfm_fn = TXFM_FNS[tx_types_1d.0 as usize][tx_size.height_log2() - 2];
     for c in 0..width {
       let mut temp_in: [i32; 64] = [0; 64];
       let mut temp_out: [i32; 64] = [0; 64];
@@ -1707,6 +1773,6 @@ pub(crate) mod rust {
   /* From AV1 Spec.
   https://aomediacodec.github.io/av1-spec/#2d-inverse-transform-process
   */
-  const INV_INTERMEDIATE_SHIFTS: [usize; TxSize::TX_SIZES_ALL] =
+  pub(crate) const INV_INTERMEDIATE_SHIFTS: [usize; TxSize::TX_SIZES_ALL] =
     [0, 1, 2, 2, 2, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2];
 }

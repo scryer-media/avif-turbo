@@ -108,9 +108,11 @@ changes that lower its memory use on still pictures), under `enc/`, and
   8x8 block takes two bytes.
 - `EncoderConfig::serial` codes the tiles of a picture on the calling thread
   without Rayon, and `StreamedEncoder::encode` takes the pool to code them on.
-- The decoder has `simd128` kernels for WebAssembly, chosen when a module is
-  built, for CDEF, the loop filter and loop restoration. The samples it returns
-  are unchanged.
+- The encoder and the decoder build for WebAssembly and have `simd128`
+  kernels there, chosen when a module is built. In the encoder: SATD, the
+  forward and inverse transforms, 8-bit intra prediction, the quantizers
+  and the dequantizer with matrices. In the decoder: CDEF, the loop filter and loop restoration.
+  They write the same bytes and samples as the portable code.
 - The encoder uses Rayon itself in place of `maybe-rayon`, and its `threading`
   feature is gone. Where a pool cannot be started it codes on the calling
   thread.

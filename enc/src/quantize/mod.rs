@@ -19,6 +19,8 @@ cfg_if::cfg_if! {
     pub use crate::asm::x86::quantize::*;
   } else if #[cfg(asm_neon)] {
     pub use crate::asm::aarch64::quantize::*;
+  } else if #[cfg(wasm_simd128)] {
+    pub use crate::asm::wasm32::quantize::*;
   } else {
     pub use self::rust::*;
   }
@@ -572,7 +574,7 @@ mod test {
   }
 }
 
-#[cfg(all(test, any(asm_neon, nasm_x86_64)))]
+#[cfg(all(test, any(asm_neon, nasm_x86_64, wasm_simd128)))]
 mod kernel_test {
   use super::*;
   use rand::{Rng, SeedableRng};
@@ -1116,7 +1118,7 @@ impl QuantizationContext {
         .align_power_of_two_and_shift(self.log_tx_scale),
     );
 
-    #[cfg(any(asm_neon, nasm_x86_64))]
+    #[cfg(any(asm_neon, nasm_x86_64, wasm_simd128))]
     if cpu >= QUANTIZE_AC_LEVEL {
       let ac = crate::asm::shared::quantize::AcQuant {
         quant: self.ac_quant.get().into(),
@@ -1128,7 +1130,7 @@ impl QuantizationContext {
       };
       return quantize_ac(&ac, coeffs, qcoeffs, scan, iscan, cpu);
     }
-    #[cfg(not(any(asm_neon, nasm_x86_64)))]
+    #[cfg(not(any(asm_neon, nasm_x86_64, wasm_simd128)))]
     let _ = cpu;
 
     let eob = {
@@ -1210,7 +1212,7 @@ impl QuantizationContext {
     let (coeffs, qcoeffs) = (&coeffs[..n], &mut qcoeffs[..n]);
     let (magnitudes, matrix) = (&mut magnitudes[..n], &matrix[..n]);
 
-    #[cfg(any(asm_neon, nasm_x86_64))]
+    #[cfg(any(asm_neon, nasm_x86_64, wasm_simd128))]
     let last = if cpu >= QUANTIZE_AC_LEVEL {
       let ac = crate::asm::shared::quantize::MatrixQuant {
         quant: self.ac_quant.get().into(),
@@ -1221,7 +1223,7 @@ impl QuantizationContext {
     } else {
       self.round_ac_scalar(coeffs, qcoeffs, magnitudes, iscan, matrix)
     };
-    #[cfg(not(any(asm_neon, nasm_x86_64)))]
+    #[cfg(not(any(asm_neon, nasm_x86_64, wasm_simd128)))]
     let last = {
       let _ = cpu;
       self.round_ac_scalar(coeffs, qcoeffs, magnitudes, iscan, matrix)
@@ -1279,7 +1281,7 @@ impl QuantizationContext {
       dc,
     ));
 
-    #[cfg(any(asm_neon, nasm_x86_64))]
+    #[cfg(any(asm_neon, nasm_x86_64, wasm_simd128))]
     if cpu >= QUANTIZE_AC_LEVEL {
       let ac = crate::asm::shared::quantize::MatrixQuant {
         quant: self.ac_quant.get().into(),
@@ -1293,7 +1295,7 @@ impl QuantizationContext {
         return eob;
       }
     }
-    #[cfg(not(any(asm_neon, nasm_x86_64)))]
+    #[cfg(not(any(asm_neon, nasm_x86_64, wasm_simd128)))]
     let _ = cpu;
 
     // Each position has its own threshold for extending the coded block.

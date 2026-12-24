@@ -16,6 +16,9 @@ cfg_if::cfg_if! {
     #[macro_use]
     mod aarch64;
     pub use aarch64::*;
+  } else if #[cfg(wasm_simd128)] {
+    mod wasm32;
+    pub use wasm32::*;
   } else {
     mod rust;
     pub use rust::*;
