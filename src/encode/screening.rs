@@ -91,7 +91,7 @@ pub(super) fn screening(speed: u8, pixels: usize, format: Format) -> Option<Scre
 /// each plane, and with the DC of chroma as fine as that of luma. An alpha
 /// plane is not looked at, so it keeps an even step.
 pub(super) fn weighted_quantizer(speed: u8, role: StillRole) -> bool {
-    speed >= 2 && matches!(role, StillRole::ColorPicture)
+    speed >= 1 && matches!(role, StillRole::ColorPicture)
 }
 
 /// How much finer the quantizer of a weighted still is, by the quantizer its
@@ -133,8 +133,8 @@ const FINER_FASTEST: [Finer; 10] = [
 
 type Finer = (f32, [f32; 3]);
 
-/// What each speed from 2 on adds to that: at quality 50, at 75, and from 80
-/// on.
+/// What each speed from 2 on adds to that, and 1 as 2: at quality 50, at 75,
+/// and from 80 on.
 const FINER_AT: [[f32; 3]; 9] = [
     [-0.7, -0.7, 0.5],
     [-0.7, -0.7, 0.5],
@@ -177,7 +177,7 @@ pub(super) fn quantizer_fit(speed: u8, role: StillRole) -> Option<QuantizerFit> 
         return None;
     }
     Some(match speed {
-        2 => |quantizer, texture| fitted_quantizer(quantizer, texture, 2),
+        1 | 2 => |quantizer, texture| fitted_quantizer(quantizer, texture, 2),
         3 => |quantizer, texture| fitted_quantizer(quantizer, texture, 3),
         4 => |quantizer, texture| fitted_quantizer(quantizer, texture, 4),
         5 => |quantizer, texture| fitted_quantizer(quantizer, texture, 5),
@@ -205,7 +205,7 @@ mod tests {
 
     #[test]
     fn a_fitted_quantizer_keeps_the_order_of_qualities() {
-        for speed in 2..=10 {
+        for speed in 1..=10 {
             for (rough, smooth) in [(0., 0.), (1., 0.), (0., 1.), (0.5, 0.5)] {
                 let texture = Texture { rough, smooth };
                 let fitted = (0..=255).map(|q| fitted_quantizer(q, texture, speed));

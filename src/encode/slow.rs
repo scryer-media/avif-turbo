@@ -1,7 +1,7 @@
 //! The speeds that take more time than speed 4 for smaller files.
 //!
 //! Speed 3 screens as speed 4 does and then tries more. Speed 2 weighs every
-//! candidate in full.
+//! candidate in full, and speed 1 is the same.
 
 use rav1e::prelude::{ChromaSampling, ScreeningSettings};
 
@@ -37,10 +37,10 @@ pub(super) fn screening(speed: u8, pixels: usize, format: Format) -> Option<Scre
 
 /// How much rate counts against distortion, over what the quantizer asks for.
 ///
-/// Speed 2 finds so many ways to spend a bit that a colour picture is smaller
-/// at the same score when each has to earn more.
+/// This search finds so many ways to spend a bit that a colour picture is
+/// smaller at the same score when each has to earn more.
 pub(super) fn rate_weight(speed: u8, format: Format) -> f32 {
-    if speed == 2 && matches!(format.role, StillRole::ColorPicture) {
+    if speed <= 2 && matches!(format.role, StillRole::ColorPicture) {
         1.35
     } else {
         1.

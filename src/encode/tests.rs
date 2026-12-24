@@ -539,16 +539,15 @@ fn sequence_headers_describe_the_picture() {
 }
 
 /// Each speed's filter choices show in the sequence header: above quality
-/// 55, CDEF runs at every speed and loop restoration at speed 1; at 55 or
-/// below neither runs. A side under 32 pixels turns both off.
+/// 55, CDEF runs at every speed, and at 55 or below it does not. Loop
+/// restoration never runs. A side under 32 pixels turns both off.
 #[test]
 fn speed_and_quality_choose_the_loop_filters() {
     let (w, h) = (64, 48);
     let rgba = test_card(w, h, 2);
     let cases = [
         // (speed, quality, CDEF, loop restoration)
-        (1, 85, true, true),
-        (2, 85, true, false),
+        (1, 85, true, false),
         (4, 85, true, false),
         (9, 85, true, false),
         (10, 85, true, false),
@@ -702,6 +701,18 @@ fn settings_fields(s: &SpeedSettings) -> Vec<(&'static str, String)> {
     ]
 }
 
+#[test]
+fn speed_1_is_speed_2() {
+    for quality in [40_u8, 70, 85] {
+        let settings = |speed| {
+            let (settings, min_tile) =
+                speed_settings(speed, quality_to_quantizer(f32::from(quality)));
+            (settings_fields(&settings), min_tile)
+        };
+        assert_eq!(settings(1), settings(2), "quality {quality}");
+    }
+}
+
 /// The still-picture settings of four speeds, field by field, and the smallest tile side each allows. Any change to a
 /// per-speed setting changes the output, so it must change this table too.
 #[test]
@@ -716,7 +727,7 @@ fn speeds_use_these_settings() {
                 "true",
                 "false",
                 "false",
-                "Reduced",
+                "Full",
                 "Simple",
                 "BLOCK_8X8",
                 "PartitionRange { min: BLOCK_8X8, max: BLOCK_32X32 }",
