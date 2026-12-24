@@ -703,8 +703,16 @@ fn decide_with<T: Pixel>(
     .take(screening.luma_modes.clamp(1, MAX_LUMA_TRIES))
     .filter(|c| c.cost <= ranked[0].cost * screening.luma_window)
     .map(|c| (*c, TxType::DCT_DCT));
-  let mut tries: ArrayVec<_, { MAX_LUMA_TRIES + MORE_TRANSFORMS }> =
+  let mut tries: ArrayVec<_, { MAX_LUMA_TRIES + 1 + MORE_TRANSFORMS }> =
     tries.collect();
+  // DC prediction takes one coefficient from the source, and a source that
+  // was a JPEG has few in the 8x8 blocks of its own grid. The rank, from
+  // another transform, does not see that.
+  let is_dc = |c: &Candidate| c.mode == PredictionMode::DC_PRED;
+  if !tries.iter().any(|(c, _)| is_dc(c)) {
+    let dc = ranked.iter().find(|c| is_dc(c));
+    tries.extend(dc.map(|c| (*c, TxType::DCT_DCT)));
+  }
   let mut i = 0;
   while i < tries.len() {
     let (c, tx_type) = tries[i];

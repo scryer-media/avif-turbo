@@ -77,6 +77,7 @@ pub(super) fn screening(speed: u8, pixels: usize, format: Format) -> Option<Scre
         s.every_transform = true;
         s.min_coefficients = 0.;
         s.split_8x8 = Some(0);
+        s.few_4x4_modes = false;
         s.contrast = 1.;
         s.excess_weight = 16.;
     } else if matches!(

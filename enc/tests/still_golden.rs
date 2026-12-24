@@ -430,7 +430,7 @@ fn optional_tool_bytes() {
       PartitionRange::new(BlockSize::BLOCK_8X8, BlockSize::BLOCK_32X32);
     c.speed_settings.screening = Some(ScreeningSettings::default());
   };
-  case("screened search", &|c| screened(c), (13542, 0x58a9_871f_6ca6_cb04));
+  case("screened search", &|c| screened(c), (13513, 0xba28_bf4f_2230_a6eb));
   case(
     "screened search, every setting, matrices and palette",
     &|c| {
@@ -449,7 +449,7 @@ fn optional_tool_bytes() {
         ..Default::default()
       });
     },
-    (10613, 0x5fbe_52c4_6dcc_27e7),
+    (10575, 0xe332_9475_ed14_1584),
   );
   case(
     "screened search, 4:2:0 10-bit",
@@ -458,7 +458,7 @@ fn optional_tool_bytes() {
       c.chroma_sampling = Cs420;
       c.bit_depth = 10;
     },
-    (8043, 0xb2f1_6d1d_75b3_12de),
+    (7999, 0x84d3_7340_0b63_2c53),
   );
   case("palette", &|c| c.palette = true, (12457, 0x29f6_f83b_446f_f53e));
   case("quantizer 0", &|c| c.quantizer = 0, (33108, 0x6147_bb40_4680_fcd4));
