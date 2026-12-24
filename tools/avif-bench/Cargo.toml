@@ -1,0 +1,25 @@
+[package]
+name = "avif-bench"
+description = "Measures what encoding and decoding AVIF stills costs, beside a reference implementation"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.97.1"
+license = "BSD-2-Clause"
+publish = false
+
+[dependencies]
+dav1d-oracle = { path = "../dav1d-oracle" }
+# The two codecs, until the `dav1fe` crate has its API; see src/codec/dav1fe.rs.
+rav1d = { path = "../../dec" }
+rav1e = { path = "../../enc", default-features = false, features = ["asm", "threading"] }
+
+# Readers of the source images.
+png = "0.17.16"
+zune-jpeg = "0.5.15"
+
+# The measurements a child process hands back, and the --json file.
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
