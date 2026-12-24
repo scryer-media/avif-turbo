@@ -130,6 +130,7 @@ use crate::cpu::rav1d_num_logical_processors;
 use crate::data::Data;
 pub use crate::error::{Rav1dError, Rav1dResult};
 use crate::fg_apply::GrainRows;
+use crate::filmgrain::Rav1dFilmGrainDSPContext;
 use crate::headers::Rav1dFilmGrainData;
 use crate::internal::{Rav1dBitDepthDSPContext, Rav1dContext, Rav1dDSPContext, Rav1dState};
 use crate::intops::clip;
@@ -289,6 +290,20 @@ enum Grain {
     Bpc16(GrainRows<BitDepth16>),
 }
 
+impl Grain {
+    /// Not inlined, for the grain is made on the stack, and few pictures have any.
+    #[inline(never)]
+    fn new(fg: &Rav1dFilmGrainDSPContext, picture: &Rav1dPicture) -> Rav1dResult<Box<Self>> {
+        Ok(Box::new(match picture.p.bpc {
+            #[cfg(feature = "bitdepth_8")]
+            8 => Self::Bpc8(GrainRows::new(fg, picture)?),
+            #[cfg(feature = "bitdepth_16")]
+            10 | 12 => Self::Bpc16(GrainRows::new(fg, picture)?),
+            _ => return Err(Rav1dError::UnsupportedBitstream),
+        }))
+    }
+}
+
 /// Gives `rows` to `sink` with their film grain, for which `grain` is kept from one call to
 /// the next. Returns whether to go on.
 fn give_with_grain(
@@ -297,18 +312,11 @@ fn give_with_grain(
     sink: &mut RowSink<'_>,
 ) -> Rav1dResult<bool> {
     let picture = rows.picture;
-    let bpc = picture.p.bpc;
-    let dsp = Rav1dBitDepthDSPContext::get(bpc).ok_or(Rav1dError::UnsupportedBitstream)?;
-    let fg = &dsp.fg;
+    let dsp = Rav1dBitDepthDSPContext::get(picture.p.bpc);
+    let fg = &dsp.ok_or(Rav1dError::UnsupportedBitstream)?.fg;
     let grain = match grain {
         Some(grain) => grain,
-        None => grain.insert(Box::new(match bpc {
-            #[cfg(feature = "bitdepth_8")]
-            8 => Grain::Bpc8(GrainRows::new(fg, picture)?),
-            #[cfg(feature = "bitdepth_16")]
-            10 | 12 => Grain::Bpc16(GrainRows::new(fg, picture)?),
-            _ => return Err(Rav1dError::UnsupportedBitstream),
-        })),
+        None => grain.insert(Grain::new(fg, picture)?),
     };
     Ok(match &mut **grain {
         #[cfg(feature = "bitdepth_8")]
