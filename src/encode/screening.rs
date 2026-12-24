@@ -1,7 +1,7 @@
 //! What the screened search tries at each speed, which stills have their
-//! quantizer weighted, and how fine that quantizer is.
+//! quantizer weighted, and how that quantizer is fitted to the picture.
 
-use rav1e::prelude::{ChromaSampling, ScreeningSettings};
+use rav1e::prelude::{ChromaSampling, QuantizerFit, ScreeningSettings, Texture};
 
 use super::still::{Format, StillRole};
 
@@ -95,64 +95,131 @@ pub(super) fn weighted_quantizer(speed: u8, role: StillRole) -> bool {
 }
 
 /// How much finer the quantizer of a weighted still is, by the quantizer its
-/// quality number stands for.
+/// quality number stands for: in any picture, and what is added in one that
+/// is [`rough`](Texture::rough) all over and in one that is
+/// [`smooth`](Texture::smooth) all over.
 ///
-/// Weighting takes from what the eye sees least, but at one quantizer it
-/// takes something. These steps give it back: a quality number means the
-/// same mean SSIMULACRA2 score as without the weighting and the screened
-/// search. The bend is at quality 80, below which that search kept to blocks
-/// of 16x16.
-const FINER: [(f32, f32); 9] = [
-    (0., 0.),
-    (33., 2.5),
-    (66., 5.),
-    (99., 3.4),
-    (121., 4.4),
-    (134., 5.4),
-    (147., 3.4),
-    (160., 3.),
-    (255., 0.),
+/// With one quantizer for all of them, the search and the weighting move a
+/// picture's score by up to ten points either way, down where there is grain
+/// and up where there are slopes. These steps take that back: a quality number
+/// means the same mean SSIMULACRA2 score, for each kind of picture, as without
+/// the two.
+const FINER: [Finer; 10] = [
+    (0., [0., 0., 0.]),
+    (33., [1.8, 1., 0.]),
+    (66., [6.4, -0.6, -6.9]),
+    (99., [4.8, 0., -5.5]),
+    (121., [4.8, 1.3, -5.3]),
+    (128., [5.6, 3.3, -4.8]),
+    (134., [6.2, 5.4, -4.9]),
+    (147., [3.5, 9., -3.4]),
+    (159., [1.8, 10.2, -1.]),
+    (255., [0., 0., 0.]),
 ];
 
-/// What speed 4, which drops coefficients in pictures of any size, adds.
-const FINER_AT_4: f32 = 0.8;
+/// The same at speed 10, where rough pictures lose more.
+const FINER_FASTEST: [Finer; 10] = [
+    (0., [0., 0., 0.]),
+    (33., [1.8, 1., 0.]),
+    (66., [6.4, -0.6, -6.9]),
+    (99., [4.6, 5.5, -3.]),
+    (121., [5., 6.5, -3.3]),
+    (128., [5.5, 7.5, -3.4]),
+    (134., [6., 7.5, -2.8]),
+    (147., [2.2, 10.5, 0.]),
+    (159., [2.5, 9.6, 0.]),
+    (255., [0., 0., 0.]),
+];
 
-/// The same for a mask, whose blocks are screened but whose steps are even.
+type Finer = (f32, [f32; 3]);
+
+/// What each speed from 4 on adds to that: at quality 50, at 75, and from 80
+/// on.
+const FINER_AT: [[f32; 3]; 7] = [
+    [-0.7, -0.7, 0.5],
+    [-1., -1., -1.5],
+    [0., 0., 0.],
+    [0., 0., 0.],
+    [-0.2, -0.2, 0.],
+    [-0.6, -1.5, -0.7],
+    [0., 0., 0.],
+];
+
+/// How much finer the quantizer of a mask is, whose blocks are screened but
+/// whose steps are even.
 const FINER_MASK: f32 = 10.;
 
-/// The quantizer of a still whose quality number stands for `quantizer`.
-pub(super) fn fitted_quantizer(quantizer: u8, speed: u8, role: StillRole) -> u8 {
+/// The quantizer of a weighted still of this texture whose quality number
+/// stands for `quantizer`.
+fn fitted_quantizer(quantizer: u8, texture: Texture, speed: u8) -> u8 {
     let q = f32::from(quantizer);
-    let finer = if weighted_quantizer(speed, role) {
-        FINER.windows(2).find(|w| q <= w[1].0).map_or(0., |w| {
-            let ((from, a), (to, b)) = (w[0], w[1]);
-            a + (b - a) * (q - from) / (to - from)
-        }) + if speed == 4 {
-            FINER_AT_4.min(q / 2.)
-        } else {
-            0.
-        }
-    } else if (4..=7).contains(&speed) {
-        FINER_MASK.min(q / 2.)
-    } else {
-        0.
+    let finer = if speed < 10 { &FINER } else { &FINER_FASTEST };
+    let Some(between) = finer.windows(2).find(|w| q <= w[1].0) else {
+        return quantizer;
     };
-    (q - finer).round() as u8
+    let ((from, a), (to, b)) = (between[0], between[1]);
+    let at = |i: usize| a[i] + (b[i] - a[i]) * (q - from) / (to - from);
+    let [low, middle, high] = FINER_AT[usize::from(speed.clamp(4, 10) - 4)];
+    let more = high
+        + (middle - high) * ((q - 121.) / 7.).clamp(0., 1.)
+        + (low - middle) * ((q - 128.) / 31.).clamp(0., 1.);
+    let finer =
+        at(0) + at(1) * texture.rough + at(2) * texture.smooth + more.clamp(-q / 10., q / 10.);
+    // Zero would be lossless.
+    (q - finer).round().clamp(q.min(1.), 255.) as u8
+}
+
+/// How the quantizer of a still is fitted to its picture, where it is.
+pub(super) fn quantizer_fit(speed: u8, role: StillRole) -> Option<QuantizerFit> {
+    if !weighted_quantizer(speed, role) {
+        return None;
+    }
+    Some(match speed {
+        4 => |quantizer, texture| fitted_quantizer(quantizer, texture, 4),
+        5 => |quantizer, texture| fitted_quantizer(quantizer, texture, 5),
+        6 => |quantizer, texture| fitted_quantizer(quantizer, texture, 6),
+        7 => |quantizer, texture| fitted_quantizer(quantizer, texture, 7),
+        8 => |quantizer, texture| fitted_quantizer(quantizer, texture, 8),
+        9 => |quantizer, texture| fitted_quantizer(quantizer, texture, 9),
+        _ => |quantizer, texture| fitted_quantizer(quantizer, texture, 10),
+    })
+}
+
+/// The quantizer to encode with, before it is fitted to the picture.
+pub(super) fn base_quantizer(quantizer: u8, speed: u8, role: StillRole) -> u8 {
+    if (4..=7).contains(&speed) && matches!(role, StillRole::AlphaPlane) {
+        let q = f32::from(quantizer);
+        return (q - FINER_MASK.min(q / 2.)).round() as u8;
+    }
+    quantizer
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{StillRole, fitted_quantizer};
+    use super::{StillRole, base_quantizer, fitted_quantizer};
+    use rav1e::prelude::Texture;
 
     #[test]
-    fn a_finer_quantizer_keeps_the_order_of_qualities() {
-        for role in [StillRole::ColorPicture, StillRole::AlphaPlane] {
-            for speed in 1..=10 {
-                let fitted = (0..=255).map(|q| fitted_quantizer(q, speed, role));
-                assert!(fitted.clone().is_sorted(), "speed {speed}");
-                assert!(fitted.zip(0..=255).all(|(f, q)| f <= q && q - f <= 10));
-                assert_eq!(fitted_quantizer(0, speed, role), 0);
+    fn a_fitted_quantizer_keeps_the_order_of_qualities() {
+        for speed in 4..=10 {
+            for (rough, smooth) in [(0., 0.), (1., 0.), (0., 1.), (0.5, 0.5)] {
+                let texture = Texture { rough, smooth };
+                let fitted = (0..=255).map(|q| fitted_quantizer(q, texture, speed));
+                assert!(fitted.clone().is_sorted(), "speed {speed}, {texture:?}");
+                assert!(fitted.zip(0..=255u8).all(|(f, q)| f.abs_diff(q) <= 16));
+                assert_eq!(fitted_quantizer(0, texture, speed), 0);
+                assert_ne!(fitted_quantizer(1, texture, speed), 0);
             }
+        }
+    }
+
+    #[test]
+    fn a_mask_has_a_finer_quantizer() {
+        for speed in 1..=10 {
+            let fitted = (0..=255).map(|q| base_quantizer(q, speed, StillRole::AlphaPlane));
+            assert!(fitted.clone().is_sorted(), "speed {speed}");
+            assert!(fitted.zip(0..=255).all(|(f, q)| f <= q && q - f <= 10));
+            assert_eq!(base_quantizer(0, speed, StillRole::AlphaPlane), 0);
         }
     }
 }

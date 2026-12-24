@@ -430,6 +430,15 @@ fn optional_tool_bytes() {
       PartitionRange::new(BlockSize::BLOCK_8X8, BlockSize::BLOCK_32X32);
     c.speed_settings.screening = Some(ScreeningSettings::default());
   };
+  case(
+    "a quantizer fitted to the picture",
+    &|c| {
+      c.fit_quantizer = Some(|quantizer, texture| {
+        quantizer - (40. * texture.rough + 20. * texture.smooth) as u8
+      });
+    },
+    (14823, 0xa278_b27b_72fd_faca),
+  );
   case("screened search", &|c| screened(c), (13513, 0xba28_bf4f_2230_a6eb));
   case(
     "screened search, every setting, matrices and palette",

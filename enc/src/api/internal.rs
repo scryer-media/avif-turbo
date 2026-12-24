@@ -21,8 +21,12 @@ use std::sync::Arc;
 pub(crate) fn choose_quantizers<T: Pixel>(fi: &mut FrameInvariants<T>) {
   let log_isqrt_mean_scale = fi.coded_frame_data.compute_distortion_scale();
   let config = &fi.config;
+  let mut quantizer = config.quantizer as u8;
+  if let Some(fit) = config.fit_quantizer {
+    quantizer = fit(quantizer, fi.coded_frame_data.texture.shares());
+  }
   let qps = QuantizerParameters::new(
-    config.quantizer as u8,
+    quantizer,
     config.bit_depth,
     config.chroma_sampling,
     log_isqrt_mean_scale,
@@ -129,6 +133,7 @@ impl<T: Pixel> ContextInner<T> {
         &fs.input.as_tile().planes[0],
         self.seq.bit_depth,
         &mut coded_data.activity_scales,
+        self.config.fit_quantizer.map(|_| &mut coded_data.texture),
       );
     }
     choose_quantizers(&mut fi);

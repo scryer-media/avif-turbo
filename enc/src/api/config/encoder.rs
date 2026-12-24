@@ -9,12 +9,17 @@
 
 use itertools::*;
 
+use crate::activity::Texture;
 use crate::api::color::*;
 use crate::api::config::GrainTableSegment;
 use crate::api::{Rational, SpeedSettings};
 use crate::encoder::Tune;
 
 use std::fmt;
+
+/// Gives the quantizer of a picture from the one asked for and what the
+/// picture is made of.
+pub type QuantizerFit = fn(u8, Texture) -> u8;
 
 /// Encoder settings which impact the produced bitstream.
 #[derive(Clone, Debug)]
@@ -54,6 +59,9 @@ pub struct EncoderConfig {
   // encoder configuration
   /// The base quantizer to use.
   pub quantizer: usize,
+  /// Adjusts the quantizer to the picture, where `tune` is
+  /// [`Tune::Psychovisual`]. Off by default.
+  pub fit_quantizer: Option<QuantizerFit>,
   /// Search frame-level CDEF strengths and damping on the deblocked picture.
   pub cdef_search: bool,
   /// Whether the packet returns the decoded picture.
@@ -136,6 +144,7 @@ impl EncoderConfig {
       level_idx: None,
 
       quantizer: 100,
+      fit_quantizer: None,
       cdef_search: false,
       reconstruction: true,
       quant_matrices: false,

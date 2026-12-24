@@ -76,6 +76,7 @@ impl<T: Pixel> StreamedEncoder<T> {
       self.fi.sequence.bit_depth,
       &mut data.activity_scales
         [rows.start / 8 * width..rows.end.div_ceil(8) * width],
+      self.fi.config.fit_quantizer.map(|_| &mut data.texture),
     );
   }
 

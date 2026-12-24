@@ -39,10 +39,11 @@ impl From<ActivityScale> for DistortionScale {
   }
 }
 
-/// Fills in the activity scale of every 8x8 block of the luma plane.
+/// Fills in the activity scale of every 8x8 block of the luma plane, and
+/// adds the blocks to `texture`.
 pub fn fill_activity_scales<T: Pixel>(
   luma: &PlaneRegion<'_, T>, bit_depth: usize,
-  activity_scales: &mut [ActivityScale],
+  activity_scales: &mut [ActivityScale], mut texture: Option<&mut TextureSum>,
 ) {
   // The plane is padded to a whole number of blocks.
   let w_in_imp_b = luma.rect().width >> 3;
@@ -55,9 +56,82 @@ pub fn fill_activity_scales<T: Pixel>(
         width: 8,
         height: 8,
       });
-      *scale = ActivityScale::new(variance_8x8(&block), bit_depth);
+      let variance = variance_8x8(&block);
+      *scale = ActivityScale::new(variance, bit_depth);
+      if let Some(sum) = &mut texture {
+        sum.add(variance, diagonal_detail(&block), bit_depth);
+      }
     }
   }
+}
+
+/// What the luma of a picture is made of, as shares of its 8x8 blocks.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Texture {
+  /// Blocks of strong texture without an edge, as film grain gives. A block
+  /// of weaker texture counts in part.
+  pub rough: f32,
+  /// Blocks that vary a little, and slowly.
+  pub smooth: f32,
+}
+
+/// The blocks that make a [`Texture`], in whole numbers, so that the order
+/// they come in changes nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TextureSum {
+  blocks: u32,
+  /// In 512ths of a block.
+  rough: u64,
+  smooth: u32,
+}
+
+impl TextureSum {
+  /// Adds a block by its `variance_8x8` and its `diagonal_detail`.
+  fn add(&mut self, variance: u32, detail: u32, bit_depth: usize) {
+    self.blocks += 1;
+    let shift = 2 * (bit_depth - 8);
+    // In 64ths of a squared 8-bit step. One step is added to both, so that a
+    // flat block has a ratio.
+    let variance = u64::from(variance >> shift) + 64;
+    let detail = u64::from(detail >> shift) + 64;
+    let steps = |n: u64| n * 64;
+    if (steps(2)..steps(64)).contains(&variance) && detail < steps(16) {
+      self.smooth += 1;
+    }
+    // An edge has over 11 times the variance of its finest detail.
+    if detail > steps(16) && variance < detail * 11 {
+      // The logarithm to base 2, in 256ths, above that of 16.
+      let whole = detail.ilog2();
+      let part = (detail << 8 >> whole) - 256;
+      let above = (u64::from(whole) - 10) * 256 + part;
+      self.rough += above.min(512);
+    }
+  }
+
+  /// The shares of the blocks added so far.
+  pub fn shares(&self) -> Texture {
+    let blocks = self.blocks.max(1) as f32;
+    Texture {
+      rough: self.rough as f32 / 512. / blocks,
+      smooth: self.smooth as f32 / blocks,
+    }
+  }
+}
+
+/// The energy of the finest diagonal detail of an 8x8 block. For noise it is
+/// 64 times the variance, as `variance_8x8` is.
+fn diagonal_detail<T: Pixel>(src: &PlaneRegion<'_, T>) -> u32 {
+  let mut sum = 0;
+  for y in (0..8).step_by(2) {
+    let (above, below) = (&src[y][..8], &src[y + 1][..8]);
+    let (above, below) = (above.as_chunks::<2>().0, below.as_chunks::<2>().0);
+    for (a, b) in above.iter().zip(below) {
+      let at = |p: T| i32::cast_from(p);
+      let detail = at(a[0]) - at(a[1]) - at(b[0]) + at(b[1]);
+      sum += (detail * detail) as u32;
+    }
+  }
+  sum
 }
 
 // Adapted from the source variance calculation in `cdef_dist_wxh_8x8`.
@@ -280,5 +354,57 @@ mod ssim_boost_tests {
       "SSIM boost error too high. Measured max relative error: {}.",
       max_relative_error
     );
+  }
+}
+
+#[cfg(test)]
+mod texture_tests {
+  use super::*;
+  use crate::frame::{AsRegion, Plane};
+
+  /// A plane of `size` by `size` samples.
+  fn plane<T: Pixel>(
+    size: usize, f: impl Fn(usize, usize) -> u16,
+  ) -> Plane<T> {
+    let mut plane = Plane::new(size, size, 0, 0, 0, 0);
+    let stride = plane.cfg.stride;
+    for (y, row) in plane.data_origin_mut().chunks_mut(stride).enumerate() {
+      for (x, p) in row[..size].iter_mut().enumerate() {
+        *p = T::cast_from(f(x, y));
+      }
+    }
+    plane
+  }
+
+  fn measure<T: Pixel>(plane: &Plane<T>, bit_depth: usize) -> TextureSum {
+    let mut sum = TextureSum::default();
+    let blocks = plane.cfg.width * plane.cfg.height / 64;
+    let mut scales = vec![ActivityScale::default(); blocks];
+    let region = plane.as_region();
+    fill_activity_scales(&region, bit_depth, &mut scales, Some(&mut sum));
+    sum
+  }
+
+  /// Noise without a pattern, from 0 to 255.
+  fn noise(x: usize, y: usize) -> u16 {
+    let n = (x * 7919 + y * 104_729 + 1) as u32;
+    (n.wrapping_mul(2_654_435_761) >> 13 & 255) as u16
+  }
+
+  #[test]
+  fn texture_tells_grain_from_slopes_and_edges() {
+    let grain = |x, y| 64 + noise(x, y) / 4;
+    let cases = [
+      (measure(&plane::<u8>(64, |_, _| 90), 8), 0., 0.),
+      (measure(&plane::<u8>(64, |x, _| 60 + x as u16), 8), 0., 1.),
+      (measure(&plane::<u8>(64, |x, _| 200 * (x / 4 % 2) as u16), 8), 0., 0.),
+      (measure(&plane::<u8>(64, grain), 8), 1., 0.),
+      (measure(&plane::<u16>(64, |x, y| grain(x, y) * 4), 10), 1., 0.),
+    ];
+    for (i, (sum, rough, smooth)) in cases.into_iter().enumerate() {
+      let texture = sum.shares();
+      assert!((texture.rough - rough).abs() < 0.02, "{i}: {texture:?}");
+      assert!((texture.smooth - smooth).abs() < 0.02, "{i}: {texture:?}");
+    }
   }
 }

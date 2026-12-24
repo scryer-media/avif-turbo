@@ -19,7 +19,7 @@ use arrayvec::*;
 use bitstream_io::{BigEndian, BitWrite, BitWriter};
 use rayon::iter::*;
 
-use crate::activity::ActivityScale;
+use crate::activity::{ActivityScale, TextureSum};
 use crate::api::*;
 use crate::cdef::*;
 use crate::context::*;
@@ -324,6 +324,8 @@ pub struct CodedFrameData {
   pub distortion_scale: DistortionScale,
   /// Pre-computed `activity_scale`.
   pub activity_scales: Box<[ActivityScale]>,
+  /// What the blocks are made of, where the quantizer depends on it.
+  pub texture: TextureSum,
 }
 
 impl CodedFrameData {
@@ -339,6 +341,7 @@ impl CodedFrameData {
       distortion_scale: DistortionScale::default(),
       activity_scales: vec![ActivityScale::default(); w_in_imp_b * h_in_imp_b]
         .into_boxed_slice(),
+      texture: TextureSum::default(),
     }
   }
 

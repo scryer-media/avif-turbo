@@ -5,7 +5,7 @@ use rav1e::prelude::*;
 
 use super::{
     planar::Sample,
-    screening::{fitted_quantizer, weighted_quantizer},
+    screening::{base_quantizer, quantizer_fit, weighted_quantizer},
     small::for_size,
     still::{Format, StillRole, encoder, finish_av1, prepare_av1},
     tuning::{quality_to_quantizer, speed_settings},
@@ -75,7 +75,8 @@ fn check<T: Sample>(size: (usize, usize), tiles: usize, speed: u8, quality: u8, 
             color_primaries: format.primaries,
             matrix_coefficients: format.matrix,
         }),
-        quantizer: fitted_quantizer(quantizer, speed, format.role).into(),
+        quantizer: base_quantizer(quantizer, speed, format.role).into(),
+        fit_quantizer: quantizer_fit(speed, format.role),
         tune: Tune::Psychovisual,
         tiles,
         speed_settings: for_size(

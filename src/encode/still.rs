@@ -31,7 +31,7 @@ use rav1e::prelude::*;
 
 use super::{
     color::color_row,
-    screening::{fitted_quantizer, weighted_quantizer},
+    screening::{base_quantizer, quantizer_fit, weighted_quantizer},
     small::for_size,
     tuning::{quality_to_quantizer, speed_settings},
 };
@@ -123,7 +123,8 @@ pub(super) fn encoder<T: Pixel>(
                 matrix_coefficients: format.matrix,
             },
         ),
-        quantizer: fitted_quantizer(quantizer, speed, format.role).into(),
+        quantizer: base_quantizer(quantizer, speed, format.role).into(),
+        fit_quantizer: quantizer_fit(speed, format.role),
         tune: Tune::Psychovisual,
         tiles,
         speed_settings: for_size(speed_settings, speed, width, height, format),
