@@ -1578,7 +1578,8 @@ fn encode_partition_bottomup<T: Pixel, W: Writer>(
       0.0
     };
 
-    let mode_decision = rdo_mode_decision(fi, ts, cw, bsize, tile_bo);
+    let mode_decision =
+      rdo_mode_decision(fi, ts, cw, bsize, tile_bo, f64::MAX);
 
     rd_cost = mode_decision.rd_cost + cost;
 
@@ -1824,7 +1825,8 @@ fn encode_partition_topdown<T: Pixel, W: Writer>(
       bsize,
       tile_bo,
       &rdo_output,
-      &[PartitionType::PARTITION_SPLIT, PartitionType::PARTITION_NONE],
+      // The whole block first: its cost bounds the search of a split.
+      &[PartitionType::PARTITION_NONE, PartitionType::PARTITION_SPLIT],
       rdo_type,
     );
     rdo_output.part_type
@@ -1845,15 +1847,16 @@ fn encode_partition_topdown<T: Pixel, W: Writer>(
   match partition {
     PartitionType::PARTITION_NONE => {
       let rdo_decision;
-      let part_decision =
-        if let Some(part_mode) = rdo_output.part_modes.first() {
-          // The optimal prediction mode is known from a previous iteration
-          part_mode
-        } else {
-          // Make a prediction mode decision for blocks encoded with no rdo_partition_decision call (e.g. edges)
-          rdo_decision = rdo_mode_decision(fi, ts, cw, bsize, tile_bo);
-          &rdo_decision
-        };
+      let part_decision = if let Some(part_mode) =
+        rdo_output.part_modes.first()
+      {
+        // The optimal prediction mode is known from a previous iteration
+        part_mode
+      } else {
+        // Make a prediction mode decision for blocks encoded with no rdo_partition_decision call (e.g. edges)
+        rdo_decision = rdo_mode_decision(fi, ts, cw, bsize, tile_bo, f64::MAX);
+        &rdo_decision
+      };
 
       let mode_luma = part_decision.pred_mode_luma;
       let mode_chroma = part_decision.pred_mode_chroma;

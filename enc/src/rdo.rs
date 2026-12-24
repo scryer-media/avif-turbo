@@ -1094,13 +1094,18 @@ fn luma_chroma_mode_rdo<T: Pixel>(
 
 /// RDO-based mode decision
 ///
+/// `budget` is what the block may cost. When no mode costs less, the cost
+/// returned is not below the budget, and nothing else of the answer counts.
+///
 /// # Panics
 ///
 /// - If the best RD found is negative.
 ///   This should never happen and indicates a development error.
+// libaom: av1_rd_pick_intra_mode_sb, best_rd
 pub fn rdo_mode_decision<T: Pixel>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
   cw: &mut ContextWriter, bsize: BlockSize, tile_bo: TileBlockOffset,
+  budget: f64,
 ) -> PartitionParameters {
   let PlaneConfig { xdec, ydec, .. } = ts.input.planes[1].cfg;
   let cw_checkpoint = cw.checkpoint(&tile_bo, fi.sequence.chroma_sampling);
@@ -1126,6 +1131,7 @@ pub fn rdo_mode_decision<T: Pixel>(
     &cw_checkpoint,
     rdo_type,
     is_chroma_block,
+    budget,
     &mut memo,
   );
 
@@ -1146,6 +1152,10 @@ pub fn rdo_mode_decision<T: Pixel>(
       &mut best,
       &mut memo,
     );
+  }
+
+  if best.rd_cost >= budget {
+    return best;
   }
 
   cw.bc.set_palette(tile_bo, bsize, &best.palette);
@@ -1363,9 +1373,10 @@ fn intra_frame_rdo_mode_decision<T: Pixel>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
   cw: &mut ContextWriter, bsize: BlockSize, tile_bo: TileBlockOffset,
   cw_checkpoint: &ContextWriterCheckpoint, rdo_type: RDOType,
-  is_chroma_block: bool, memo: &mut BlockMemo,
+  is_chroma_block: bool, budget: f64, memo: &mut BlockMemo,
 ) -> PartitionParameters {
-  let mut best = PartitionParameters::default();
+  let mut best =
+    PartitionParameters { rd_cost: budget, ..PartitionParameters::default() };
   let mut modes = ArrayVec::<_, INTRA_MODES>::new();
 
   // Reduce number of prediction modes at higher speed levels
@@ -1483,7 +1494,8 @@ fn intra_frame_rdo_mode_decision<T: Pixel>(
     );
   });
 
-  if fi.config.speed_settings.prediction.fine_directional_intra
+  if best.rd_cost < budget
+    && fi.config.speed_settings.prediction.fine_directional_intra
     && bsize >= BlockSize::BLOCK_8X8
   {
     // Find the best angle delta for the current best prediction mode
@@ -1783,16 +1795,31 @@ pub fn get_sub_partitions(
 fn rdo_partition_none<T: Pixel>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
   cw: &mut ContextWriter, bsize: BlockSize, tile_bo: TileBlockOffset,
-  child_modes: &mut ArrayVec<PartitionParameters, 4>,
-) -> f64 {
+  best_rd: f64, child_modes: &mut ArrayVec<PartitionParameters, 4>,
+) -> Option<f64> {
   debug_assert!(tile_bo.0.x < ts.mi_width && tile_bo.0.y < ts.mi_height);
 
-  let mode = rdo_mode_decision(fi, ts, cw, bsize, tile_bo);
+  let budget = split_budget(fi, best_rd);
+  let mode = rdo_mode_decision(fi, ts, cw, bsize, tile_bo, budget);
   let cost = mode.rd_cost;
+  if cost >= budget {
+    return None;
+  }
 
   child_modes.push(mode);
 
-  cost
+  Some(cost)
+}
+
+/// What a block may cost when `remaining` is left of the best cost of what
+/// contains it: all there is, unless the settings bound the search.
+// libaom: rd_pick_partition, best_remain_rdcost
+fn split_budget<T: Pixel>(fi: &FrameInvariants<T>, remaining: f64) -> f64 {
+  if fi.config.speed_settings.partition.bound_split_search {
+    remaining
+  } else {
+    f64::MAX
+  }
 }
 
 // VERTICAL, HORIZONTAL or simple SPLIT
@@ -1838,11 +1865,13 @@ fn rdo_partition_simple<T: Pixel, W: Writer>(
     let has_rows = offset.0.y + hbs < ts.mi_height;
 
     if has_cols && has_rows {
-      let mode_decision = rdo_mode_decision(fi, ts, cw, subsize, offset);
+      let budget = split_budget(fi, best_rd - cost - rd_cost_sum);
+      let mode_decision =
+        rdo_mode_decision(fi, ts, cw, subsize, offset, budget);
 
       rd_cost_sum += mode_decision.rd_cost;
 
-      if rd_cost_sum > best_rd {
+      if mode_decision.rd_cost >= budget || rd_cost_sum > best_rd {
         return None;
       }
       if subsize >= BlockSize::BLOCK_8X8 && subsize.is_sqr() {
@@ -1901,9 +1930,15 @@ pub fn rdo_partition_decision<T: Pixel, W: Writer>(
     let mut child_modes = ArrayVec::<_, 4>::new();
 
     let cost = match partition {
-      PARTITION_NONE if bsize <= BlockSize::BLOCK_64X64 => {
-        Some(rdo_partition_none(fi, ts, cw, bsize, tile_bo, &mut child_modes))
-      }
+      PARTITION_NONE if bsize <= BlockSize::BLOCK_64X64 => rdo_partition_none(
+        fi,
+        ts,
+        cw,
+        bsize,
+        tile_bo,
+        best_rd,
+        &mut child_modes,
+      ),
       PARTITION_SPLIT | PARTITION_HORZ | PARTITION_VERT => {
         rdo_partition_simple(
           fi,
