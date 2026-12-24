@@ -765,9 +765,8 @@ impl ContextWriter<'_> {
       return false;
     }
 
-    let mut levels_buf = [0u8; TX_PAD_2D];
-    let levels: &mut [u8] =
-      &mut levels_buf[TX_PAD_TOP * (height + TX_PAD_HOR)..];
+    let mut levels_buf = [MaybeUninit::uninit(); TX_PAD_2D];
+    let levels = Self::zeroed_levels(&mut levels_buf, tx_size);
 
     self.txb_init_levels(coeffs_in, height, levels, height + TX_PAD_HOR, cpu);
 
