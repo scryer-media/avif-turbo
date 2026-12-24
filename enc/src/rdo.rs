@@ -301,16 +301,16 @@ fn compute_luma_distortion<T: Pixel>(
   distortion * fi.dist_scale[0]
 }
 
-/// The pixel-domain distortion of the chroma of a block that codes chroma.
-fn compute_chroma_distortion<T: Pixel>(
+/// The pixel-domain distortion of chroma plane `p` of a block that codes
+/// chroma.
+pub(crate) fn compute_chroma_distortion<T: Pixel>(
   fi: &FrameInvariants<T>, ts: &TileStateMut<'_, T>, bsize: BlockSize,
-  tile_bo: TileBlockOffset,
+  tile_bo: TileBlockOffset, p: usize,
 ) -> ScaledDistortion {
-  let mut distortion = ScaledDistortion::zero();
   let area = Area::BlockStartingAt { bo: tile_bo.0 };
   let (visible_w, visible_h) = visible_size(fi, ts, bsize, tile_bo);
   if visible_w == 0 || visible_h == 0 {
-    return distortion;
+    return ScaledDistortion::zero();
   }
 
   let PlaneConfig { xdec, ydec, .. } = ts.input.planes[1].cfg;
@@ -325,20 +325,15 @@ fn compute_chroma_distortion<T: Pixel>(
     (4 + visible_h + ydec) >> ydec
   };
 
-  for p in 1..3 {
-    let input_region = ts.input_tile.planes[p].subregion(area);
-    let rec_region = ts.rec.planes[p].subregion(area);
-    distortion += sse_wxh(
-      &input_region,
-      &rec_region,
-      chroma_w,
-      chroma_h,
-      |_, bsize| distortion_scale(fi, bsize),
-      fi.sequence.bit_depth,
-      fi.cpu_feature_level,
-    ) * fi.dist_scale[p];
-  }
-  distortion
+  sse_wxh(
+    &ts.input_tile.planes[p].subregion(area),
+    &ts.rec.planes[p].subregion(area),
+    chroma_w,
+    chroma_h,
+    |_, bsize| distortion_scale(fi, bsize),
+    fi.sequence.bit_depth,
+    fi.cpu_feature_level,
+  ) * fi.dist_scale[p]
 }
 
 // Compute the transform-domain distortion for an encode
@@ -655,6 +650,31 @@ fn rate_limit<T: Pixel>(
   ((bits * (1 << OD_BITRES) as f64) as u32).saturating_add(2)
 }
 
+/// Ends the trial of a block when its first chroma plane is coded and the
+/// second would come too late.
+pub(crate) struct ChromaBound {
+  /// What the block may cost.
+  bound: f64,
+  /// What the writer told before the block, and the distortion of its luma.
+  tell: u32,
+  luma: ScaledDistortion,
+  /// The distortion of the first chroma plane, once it is coded.
+  first: ScaledDistortion,
+}
+
+impl ChromaBound {
+  /// Takes the distortion of the first plane, and says whether the block
+  /// costs too much already. `tell` is what the writer tells now.
+  pub(crate) fn exceeded<T: Pixel>(
+    &mut self, fi: &FrameInvariants<T>, tell: u32, first: ScaledDistortion,
+  ) -> bool {
+    self.first = first;
+    let mut distortion = self.luma;
+    distortion += first;
+    compute_rd_cost(fi, tell - self.tell, distortion) >= self.bound
+  }
+}
+
 /// What the coefficients of one plane type of a block cost.
 #[derive(Copy, Clone, Default)]
 struct PlaneCost {
@@ -844,6 +864,34 @@ fn weigh_block<T: Pixel>(
   let is_chroma_block =
     has_chroma(tile_bo, bsize, xdec, ydec, fi.sequence.chroma_sampling);
 
+  // Rates from the cost tables add up in any order, and distortions always
+  // do, so what was weighed for one mode holds for the next.
+  let keep = rdo_type == RDOType::PixelDistRealRate
+    && !skip
+    && cw.bc.palette(tile_bo).size == [0; 2];
+  let reuse = keep && fi.config.speed_settings.transform.coeff_rate_tables;
+  let luma_key = (luma_mode, angle_delta.y, sidx);
+  let chroma_key = (chroma_mode, angle_delta.uv, sidx);
+
+  let known_chroma = if !is_chroma_block
+    || fi.sequence.chroma_sampling == ChromaSampling::Cs400
+  {
+    Some(PlaneCost::default())
+  } else if reuse && !chroma_mode.is_cfl() {
+    known_cost(&memo.chroma, chroma_key)
+  } else {
+    None
+  };
+  let known_luma = if reuse { known_cost(&memo.luma, luma_key) } else { None };
+  if let (Some(luma), Some(chroma)) = (known_luma, known_chroma) {
+    // The modes of the block only add to this.
+    let mut distortion = luma.distortion;
+    distortion += chroma.distortion;
+    if compute_rd_cost(fi, luma.rate + chroma.rate, distortion) >= best_rd {
+      return None;
+    }
+  }
+
   let wr = &mut WriterCounter::new();
   let tell = wr.tell_frac();
   if with_partition && bsize >= BlockSize::BLOCK_8X8 && bsize.is_sqr() {
@@ -903,31 +951,12 @@ fn weigh_block<T: Pixel>(
     return Some((compute_rd_cost(fi, rate, distortion), has_coeff));
   }
 
-  // Rates from the cost tables add up in any order, and distortions always
-  // do, so what was weighed for one mode holds for the next.
-  let keep = rdo_type == RDOType::PixelDistRealRate
-    && !skip
-    && cw.bc.palette(tile_bo).size == [0; 2];
-  let reuse = keep && fi.config.speed_settings.transform.coeff_rate_tables;
-  let luma_key = (luma_mode, angle_delta.y, sidx);
-  let chroma_key = (chroma_mode, angle_delta.uv, sidx);
-
-  let known_chroma = if !is_chroma_block
-    || fi.sequence.chroma_sampling == ChromaSampling::Cs400
-  {
-    Some(PlaneCost::default())
-  } else if reuse && !chroma_mode.is_cfl() {
-    known_cost(&memo.chroma, chroma_key)
-  } else {
-    None
-  };
   let mut distortion = ScaledDistortion::zero();
   if let Some(chroma) = known_chroma {
     wr.add_bits_frac(chroma.rate);
     distortion += chroma.distortion;
   }
 
-  let known_luma = if reuse { known_cost(&memo.luma, luma_key) } else { None };
   let luma = if let Some(luma) = known_luma {
     wr.add_bits_frac(luma.rate);
     luma
@@ -985,6 +1014,18 @@ fn weigh_block<T: Pixel>(
       limit.record = Some(trials.chroma.trial.begin());
       limit.edges = Some(&mut trials.edges);
     }
+    limit.chroma = Some(ChromaBound {
+      // DC prediction is tried with other luma modes too, which makes its
+      // whole cost worth knowing.
+      bound: if reuse && chroma_mode == PredictionMode::DC_PRED {
+        f64::INFINITY
+      } else {
+        best_rd
+      },
+      tell,
+      luma: distortion,
+      first: ScaledDistortion::zero(),
+    });
     let start = wr.tell_frac();
     let (has_coeff, _) = write_chroma_tx_blocks(
       fi,
@@ -1005,9 +1046,14 @@ fn weigh_block<T: Pixel>(
     if limit.exceeded {
       return None;
     }
+    let mut chroma_distortion =
+      compute_chroma_distortion(fi, ts, bsize, tile_bo, 2);
+    if let Some(chroma) = &limit.chroma {
+      chroma_distortion += chroma.first;
+    }
     let chroma = PlaneCost {
       rate: wr.tell_frac() - start,
-      distortion: compute_chroma_distortion(fi, ts, bsize, tile_bo),
+      distortion: chroma_distortion,
       has_coeff,
     };
     if reuse && !chroma_mode.is_cfl() {

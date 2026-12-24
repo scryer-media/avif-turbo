@@ -629,6 +629,8 @@ pub struct TrialLimit<'a, T: Pixel> {
   pub(crate) known: Option<KeptLevels<'a, T>>,
   /// The edges of the block, which its trials share.
   pub(crate) edges: Option<&'a mut BlockEdges<T>>,
+  /// Weighs the first chroma plane before the second is coded.
+  pub(crate) chroma: Option<ChromaBound>,
 }
 
 /// The residual of the first transform block of a block. Its prediction reads
@@ -679,6 +681,7 @@ impl<T: Pixel> TrialLimit<'_, T> {
       record: None,
       known: None,
       edges: None,
+      chroma: None,
     }
   }
 
@@ -1667,6 +1670,13 @@ pub fn write_chroma_tx_blocks<T: Pixel, W: Writer>(
         if limit.exceeded {
           return (partition_has_coeff, tx_dist);
         }
+      }
+    }
+    if let (1, Some(chroma)) = (p, &mut limit.chroma) {
+      let first = compute_chroma_distortion(fi, ts, bsize, tile_bo, p);
+      if chroma.exceeded(fi, w.tell_frac(), first) {
+        limit.exceeded = true;
+        return (partition_has_coeff, tx_dist);
       }
     }
   }
