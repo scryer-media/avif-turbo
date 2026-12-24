@@ -129,7 +129,7 @@ fn worker_threads_do_not_change_the_samples() {
     }
 }
 
-/// The value `8-bit/intra/meson.build` lists for the whole stream.
+/// The value that dav1d's own test lists for the whole stream.
 #[test]
 fn all_intra_stream_matches_dav1d() {
     let mut settings = Settings::new();
