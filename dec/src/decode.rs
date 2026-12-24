@@ -16,6 +16,7 @@ use crate::env::{
     get_tx_ctx, BlockContext,
 };
 use crate::error::{Rav1dError, Rav1dResult};
+use crate::fallible::try_resize_with;
 use crate::headers::{
     Rav1dFrameHeader, Rav1dFrameHeaderTiling, Rav1dPixelLayout, Rav1dRestorationType,
     Rav1dSequenceHeader, Rav1dTxfmMode, SgrIdx,
@@ -502,7 +503,7 @@ fn pred_seg_id(
         t.b,
         have_top,
         have_left,
-        &f.cur_segmap.as_ref().unwrap().inner,
+        &f.cur_segmap,
         f.b4_stride as usize,
     )
 }
@@ -1087,8 +1088,8 @@ fn decode_b(
         }
 
         let r#ref = Mv {
-            x: ((src_left - t.b.x * 4) * 8) as i16,
-            y: ((src_top - t.b.y * 4) * 8) as i16,
+            x: i16::try_from((src_left - t.b.x * 4) * 8).map_err(|_| ())?,
+            y: i16::try_from((src_top - t.b.y * 4) * 8).map_err(|_| ())?,
         };
 
         let VarTx {
@@ -1143,7 +1144,7 @@ fn decode_b(
         // Need checked casts here because we're using `from_raw_parts_mut` and an overflow would be UB.
         let [by, bx, bh4, bw4] = [t.b.y, t.b.x, bh4, bw4].map(|it| usize::try_from(it).unwrap());
         let b4_stride = usize::try_from(f.b4_stride).unwrap();
-        let cur_segmap = &f.cur_segmap.as_ref().unwrap().inner;
+        let cur_segmap = &f.cur_segmap;
         let offset = by * b4_stride + bx;
         CaseSet::<32, false>::one((), bw4, 0, |case, ()| {
             for i in 0..bh4 {
@@ -1809,9 +1810,8 @@ fn n_tile_threads(c: &Rav1dContext, tiling: &Rav1dFrameHeaderTiling) -> usize {
     cmp::min(c.n_threads.into(), n_tiles)
 }
 
-fn rav1d_decode_frame_init(c: &Rav1dContext, f: &mut Rav1dFrameData) {
-    // TODO: Fallible allocation
-    f.lf.start_of_tile_row.resize(f.sbh as usize, 0);
+fn rav1d_decode_frame_init(c: &Rav1dContext, f: &mut Rav1dFrameData) -> Rav1dResult {
+    try_resize_with(&mut f.lf.start_of_tile_row, f.sbh as usize, || 0)?;
 
     let frame_hdr = &**f.frame_hdr.as_ref().unwrap();
     let mut sby = 0;
@@ -1825,12 +1825,10 @@ fn rav1d_decode_frame_init(c: &Rav1dContext, f: &mut Rav1dFrameData) {
     }
 
     let n_ts = frame_hdr.tiling.cols as c_int * frame_hdr.tiling.rows as c_int;
-    // TODO: Fallible allocation
-    f.ts.resize_with(n_ts as usize, Default::default);
+    try_resize_with(&mut f.ts, n_ts as usize, Default::default)?;
 
     let a_sz = f.sb128w * frame_hdr.tiling.rows as c_int;
-    // TODO: Fallible allocation
-    f.a.resize_with(a_sz as usize, Default::default);
+    try_resize_with(&mut f.a, a_sz as usize, Default::default)?;
 
     let num_sb128 = f.sb128w * f.sb128h;
     let seq_hdr = &**f.seq_hdr.as_ref().unwrap();
@@ -1840,9 +1838,8 @@ fn rav1d_decode_frame_init(c: &Rav1dContext, f: &mut Rav1dFrameData) {
 
     // Pre-CDEF rows: two sets, which take turns, of two rows for each plane.
     let [y_stride, uv_stride] = f.cur.stride.map(|stride| stride.unsigned_abs());
-    // TODO: Fallible allocation.
     f.lf.cdef_line_buf
-        .resize(64 + y_stride * 4 + uv_stride * 8, 0);
+        .try_resize(64 + y_stride * 4 + uv_stride * 8, 0)?;
     let [y_stride, uv_stride] = [y_stride, uv_stride].map(|stride| bpc.pxstride(stride));
     let y = bpc.pxstride(32usize);
     let uv = y + y_stride * 4;
@@ -1855,9 +1852,8 @@ fn rav1d_decode_frame_init(c: &Rav1dContext, f: &mut Rav1dFrameData) {
     let num_lines = 12;
     let [y_stride, uv_stride] = f.sr_cur.stride.map(|stride| stride.unsigned_abs());
     // lr simd may overread the input, so slightly over-allocate the lpf buffer
-    // TODO: Fallible allocation
     f.lf.lr_line_buf
-        .resize(128 + (y_stride + uv_stride * 2) * num_lines, 0);
+        .try_resize(128 + (y_stride + uv_stride * 2) * num_lines, 0)?;
     let [y_stride, uv_stride] = [y_stride, uv_stride].map(|stride| bpc.pxstride(stride));
     let y = bpc.pxstride(64usize);
     let uv = y + y_stride * num_lines;
@@ -1866,17 +1862,15 @@ fn rav1d_decode_frame_init(c: &Rav1dContext, f: &mut Rav1dFrameData) {
     // update allocation for loopfilter masks
 
     f.lf.mask.clear();
-    // TODO: Fallible allocation.
-    f.lf.mask.resize_with(num_sb128 as usize, Default::default);
+    try_resize_with(&mut f.lf.mask, num_sb128 as usize, Default::default)?;
     // over-allocate by 3 bytes since some of the SIMD implementations
     // index this from the level type and can thus over-read by up to 3 bytes.
-    f.lf.level.resize(4 * num_sb128 as usize * 32 * 32 + 3, 0); // TODO: Fallible allocation
+    f.lf.level
+        .try_resize(4 * num_sb128 as usize * 32 * 32 + 3, 0)?;
 
     f.sr_sb128w = f.sr_cur.p.w + 127 >> 7;
     let lr_mask_sz = f.sr_sb128w * f.sb128h;
-    // TODO: Fallible allocation
-    f.lf.lr_mask
-        .resize_with(lr_mask_sz as usize, Default::default);
+    try_resize_with(&mut f.lf.lr_mask, lr_mask_sz as usize, Default::default)?;
     f.lf.restore_planes = LrRestorePlanes::from_bits_truncate(
         frame_hdr
             .restoration
@@ -1893,13 +1887,12 @@ fn rav1d_decode_frame_init(c: &Rav1dContext, f: &mut Rav1dFrameData) {
     rav1d_calc_lf_values(&mut f.lf.lvl, &frame_hdr, &[0, 0, 0, 0]);
 
     let ipred_edge_sz = f.sbh * f.sb128w << hbd;
-    // TODO: Fallible allocation
-    f.ipred_edge.resize(ipred_edge_sz as usize * 128 * 3, 0);
+    f.ipred_edge
+        .try_resize(ipred_edge_sz as usize * 128 * 3, 0)?;
     f.ipred_edge_off = bpc.pxstride(ipred_edge_sz as usize * 128);
 
     let re_sz = f.sb128h as usize * frame_hdr.tiling.cols as usize;
-    // TODO: Fallible allocation
-    f.lf.tx_lpf_right_edge.resize(re_sz, 0);
+    f.lf.tx_lpf_right_edge.try_resize(re_sz, 0)?;
 
     // init ref mvs
     if frame_hdr.allow_intrabc {
@@ -1908,7 +1901,7 @@ fn rav1d_decode_frame_init(c: &Rav1dContext, f: &mut Rav1dFrameData) {
             seq_hdr,
             frame_hdr,
             n_tile_threads(c, &frame_hdr.tiling),
-        );
+        )?;
     }
 
     // setup dequant tables
@@ -1922,6 +1915,7 @@ fn rav1d_decode_frame_init(c: &Rav1dContext, f: &mut Rav1dFrameData) {
     } else {
         f.qm = Default::default();
     }
+    Ok(())
 }
 
 fn rav1d_decode_frame_init_cdf(c: &Rav1dContext, f: &mut Rav1dFrameData) -> Rav1dResult {
@@ -2038,7 +2032,10 @@ fn decode_tiles_on_threads(
             let worker = thread::Builder::new()
                 .name(format!("rav1d-worker-{n}"))
                 .spawn_scoped(scope, || {
-                    decode_tiles(c, &mut Rav1dTaskContext::new(), f, next_tile, failed)
+                    // Without the memory to help, the other threads take all tiles.
+                    if let Ok(mut t) = Rav1dTaskContext::new() {
+                        decode_tiles(c, &mut t, f, next_tile, failed);
+                    }
                 });
             if worker.is_err() {
                 // The threads there are take the tiles this one would have taken.
@@ -2105,7 +2102,7 @@ fn rav1d_decode_frame(
     t: &mut Rav1dTaskContext,
     f: &mut Rav1dFrameData,
 ) -> Rav1dResult {
-    rav1d_decode_frame_init(c, f);
+    rav1d_decode_frame_init(c, f)?;
     rav1d_decode_frame_init_cdf(c, f)?;
     rav1d_decode_frame_main(c, t, f)
 }
@@ -2124,7 +2121,7 @@ pub fn rav1d_submit_frame(c: &Rav1dContext, state: &mut Rav1dState) -> Rav1dResu
     let f = &mut state.f;
     f.cur = Default::default();
     f.sr_cur = Default::default();
-    f.cur_segmap = None;
+    f.cur_segmap = Default::default();
     f.seq_hdr = None;
     f.frame_hdr = None;
     f.tiles.clear();
@@ -2188,11 +2185,10 @@ fn submit_frame(c: &Rav1dContext, state: &mut Rav1dState) -> Rav1dResult {
     f.bitdepth_max = (1 << f.cur.p.bpc) - 1;
 
     // segmap
-    f.cur_segmap = (frame_hdr.segmentation.enabled).then(|| {
+    if frame_hdr.segmentation.enabled {
         let segmap_size = f.b4_stride as usize * 32 * f.sb128h as usize;
-        // TODO fallible allocation
-        (0..segmap_size).map(|_| Default::default()).collect()
-    });
+        f.cur_segmap.try_resize(segmap_size, Default::default())?;
+    }
 
     rav1d_decode_frame(c, &mut state.t, f)?;
 

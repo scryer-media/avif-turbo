@@ -325,7 +325,8 @@ fn ctx_norm(s: &mut MsacContext, dif: EcWin, rng: c_uint) {
     assert!(rng <= 65535);
     s.dif = dif << d;
     s.rng = rng << d;
-    s.cnt = cnt - d;
+    // This keeps falling while symbols are read past the end of the data.
+    s.cnt = cnt.wrapping_sub(d);
     // unsigned compare avoids redundant refills at eob
     if (cnt as u32) < (d as u32) {
         ctx_refill(s);

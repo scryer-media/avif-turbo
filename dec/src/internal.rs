@@ -1,4 +1,6 @@
+use std::alloc::{alloc, Layout};
 use std::ffi::{c_int, c_uint};
+use std::mem;
 use std::ops::{Deref, Range};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
@@ -12,8 +14,9 @@ use crate::cdef::Rav1dCdefDSPContext;
 use crate::cdf::CdfContext;
 use crate::cpu::{rav1d_get_cpu_flags, CpuFlags};
 use crate::data::Data;
-use crate::disjoint_mut::{DisjointMut, DisjointMutArcSlice};
+use crate::disjoint_mut::DisjointMut;
 use crate::env::BlockContext;
+use crate::error::{Rav1dError, Rav1dResult};
 use crate::filmgrain::{Rav1dFilmGrainDSPContext, GRAIN_HEIGHT, GRAIN_WIDTH};
 use crate::headers::{
     Rav1dContentLightLevel, Rav1dFrameHeader, Rav1dMasteringDisplay, Rav1dSequenceHeader,
@@ -198,11 +201,11 @@ pub(crate) struct Rav1dState {
 }
 
 impl Rav1dState {
-    pub fn new() -> Self {
+    pub fn new() -> Rav1dResult<Self> {
         let mut f = Rav1dFrameData::default();
         // No frame has this sharpness, so the first one sets up `f.lf.lim_lut`.
         f.lf.last_sharpness = u8::MAX;
-        Self {
+        Ok(Self {
             tiles: Default::default(),
             n_tiles: Default::default(),
             seq_hdr: Default::default(),
@@ -216,8 +219,8 @@ impl Rav1dState {
             max_spatial_id: Default::default(),
             new_temporal_unit: Default::default(),
             f,
-            t: Rav1dTaskContext::new(),
-        }
+            t: Rav1dTaskContext::new()?,
+        })
     }
 }
 
@@ -277,8 +280,8 @@ pub(crate) struct TxLpfRightEdge {
 }
 
 impl TxLpfRightEdge {
-    pub fn resize(&mut self, right_edge_size: usize, value: u8) {
-        self.inner.resize(right_edge_size * 32 * 2, value)
+    pub fn try_resize(&mut self, right_edge_size: usize, value: u8) -> Rav1dResult {
+        self.inner.try_resize(right_edge_size * 32 * 2, value)
     }
 
     pub fn get<'a>(
@@ -343,7 +346,8 @@ pub(crate) struct Rav1dFrameData {
     pub cur: Rav1dPicture,
     // after super-resolution upscaling
     pub sr_cur: Rav1dPicture,
-    pub cur_segmap: Option<DisjointMutArcSlice<SegmentId>>, // Previously pooled.
+    /// The segment of each 4x4 block, when the frame has segmentation.
+    pub cur_segmap: DisjointMut<Vec<SegmentId>>,
     pub tiles: Vec<Rav1dTileGroup>,
 
     // for super-resolution
@@ -594,8 +598,8 @@ pub(crate) struct Rav1dTaskContext {
 }
 
 impl Rav1dTaskContext {
-    pub fn new() -> Box<Self> {
-        Box::new(Self {
+    pub fn new() -> Rav1dResult<Box<Self>> {
+        let this = Self {
             ts: Default::default(),
             b: Default::default(),
             l: Default::default(),
@@ -608,6 +612,18 @@ impl Rav1dTaskContext {
             lf_mask: Default::default(),
             top_pre_cdef_toggle: Default::default(),
             cur_sb_cdef_idx: Default::default(),
+        };
+        const { assert!(mem::size_of::<Rav1dTaskContext>() != 0) };
+        // SAFETY: The size of the layout is not 0.
+        let ptr = unsafe { alloc(Layout::new::<Self>()) }.cast::<Self>();
+        if ptr.is_null() {
+            return Err(Rav1dError::OutOfMemory);
+        }
+        // SAFETY: `ptr` is not null, it is from the global allocator with the layout of `Self`,
+        // and it is initialized before the `Box` is made.
+        Ok(unsafe {
+            ptr.write(this);
+            Box::from_raw(ptr)
         })
     }
 }

@@ -80,7 +80,7 @@ fn check(dir: &str, n_threads: u32) {
             ];
             for (apply_grain, expected) in expected {
                 let mut settings = Settings::new();
-                settings.set_n_threads(n_threads);
+                settings.set_n_threads(n_threads).unwrap();
                 settings.set_apply_grain(apply_grain);
                 let actual = decode(&units[vector.unit], &settings).map(|p| picture_md5(&p));
                 if actual.as_deref() != Ok(expected) {
@@ -133,7 +133,7 @@ fn worker_threads_do_not_change_the_samples() {
 #[test]
 fn all_intra_stream_matches_dav1d() {
     let mut settings = Settings::new();
-    settings.set_n_threads(1);
+    settings.set_n_threads(1).unwrap();
     settings.set_apply_grain(false);
     let mut md5 = Md5::new();
     for unit in temporal_units("8-bit/intra/av1-1-b8-02-allintra.ivf") {
@@ -147,7 +147,7 @@ fn all_intra_stream_matches_dav1d() {
 #[test]
 fn inter_frames_are_refused() {
     let mut settings = Settings::new();
-    settings.set_n_threads(1);
+    settings.set_n_threads(1).unwrap();
     let mut intra: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     for vector in VECTORS {
         intra.entry(vector.path).or_default().push(vector.unit);
@@ -177,7 +177,7 @@ fn inter_frames_are_refused() {
 #[test]
 fn malformed_streams_are_survived() {
     let mut settings = Settings::new();
-    settings.set_n_threads(1);
+    settings.set_n_threads(1).unwrap();
     settings.set_frame_size_limit(4096 * 4096);
     let mut files = 0;
     for dir in ["asan", "msan", "ubsan"] {

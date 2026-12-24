@@ -66,8 +66,14 @@ impl Settings {
     ///
     /// The default is 1, 0 is one per logical processor, and 256 is the most.
     /// A frame never uses more threads than it has tiles.
-    pub fn set_n_threads(&mut self, n_threads: u32) {
-        self.inner.n_threads = InRange::new(n_threads.try_into().unwrap()).unwrap();
+    ///
+    /// Returns [`Rav1dError::InvalidArgument`], and changes nothing, for more than 256.
+    pub fn set_n_threads(&mut self, n_threads: u32) -> Result<(), Rav1dError> {
+        self.inner.n_threads = u16::try_from(n_threads)
+            .ok()
+            .and_then(InRange::new)
+            .ok_or(Rav1dError::InvalidArgument)?;
+        Ok(())
     }
 
     pub fn get_n_threads(&self) -> u32 {
@@ -82,8 +88,11 @@ impl Settings {
         self.inner.apply_grain
     }
 
-    pub fn set_operating_point(&mut self, operating_point: u8) {
-        self.inner.operating_point = InRange::new(operating_point).unwrap();
+    /// Returns [`Rav1dError::InvalidArgument`], and changes nothing, for more than 31.
+    pub fn set_operating_point(&mut self, operating_point: u8) -> Result<(), Rav1dError> {
+        self.inner.operating_point =
+            InRange::new(operating_point).ok_or(Rav1dError::InvalidArgument)?;
+        Ok(())
     }
 
     pub fn get_operating_point(&self) -> u8 {
@@ -135,7 +144,7 @@ impl Decoder {
     pub fn with_settings(settings: &Settings) -> Result<Self, Rav1dError> {
         Ok(Self {
             ctx: rav1d_open(&settings.inner),
-            state: Rav1dState::new(),
+            state: Rav1dState::new()?,
             pending_data: None,
         })
     }
@@ -158,15 +167,13 @@ impl Decoder {
     /// After this returned `Ok(())` or `Err(`[`Rav1dError::TryAgain`]`)` there might be decoded frames
     /// available via [`Decoder::get_picture`].
     ///
-    /// # Panics
-    ///
     /// If a previous call returned [`Rav1dError::TryAgain`] then this must not be called again until
-    /// [`Decoder::send_pending_data`] has returned `Ok(())`.
+    /// [`Decoder::send_pending_data`] has returned `Ok(())`. Until then it returns
+    /// [`Rav1dError::InvalidArgument`] and drops `buf`.
     pub fn send_data(&mut self, buf: Box<[u8]>) -> Result<(), Rav1dError> {
-        assert!(
-            self.pending_data.is_none(),
-            "Have pending data that needs to be handled first"
-        );
+        if self.pending_data.is_some() {
+            return Err(Rav1dError::InvalidArgument);
+        }
 
         self.pending_data = Some(buf.into());
         self.send_pending_data()
@@ -371,4 +378,24 @@ impl Debug for Picture {
             .field("chroma_location", &self.chroma_location())
             .finish()
     }
+}
+
+#[test]
+fn settings_out_of_range_are_refused() {
+    let mut settings = Settings::new();
+    settings.set_n_threads(256).unwrap();
+    for n_threads in [257, 1 << 16, u32::MAX] {
+        assert_eq!(
+            settings.set_n_threads(n_threads),
+            Err(Rav1dError::InvalidArgument)
+        );
+    }
+    assert_eq!(settings.get_n_threads(), 256);
+
+    settings.set_operating_point(31).unwrap();
+    assert_eq!(
+        settings.set_operating_point(32),
+        Err(Rav1dError::InvalidArgument)
+    );
+    assert_eq!(settings.get_operating_point(), 31);
 }

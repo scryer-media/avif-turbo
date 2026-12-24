@@ -1,3 +1,4 @@
+use std::collections::TryReserveError;
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 
@@ -73,5 +74,11 @@ impl Display for Rav1dError {
 }
 
 impl Error for Rav1dError {}
+
+impl From<TryReserveError> for Rav1dError {
+    fn from(_: TryReserveError) -> Self {
+        Self::OutOfMemory
+    }
+}
 
 pub type Rav1dResult<T = ()> = Result<T, Rav1dError>;

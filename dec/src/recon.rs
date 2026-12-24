@@ -96,7 +96,8 @@ fn read_golomb(msac: &mut MsacContext) -> u32 {
         val = (val << 1) + rav1d_msac_decode_bool_equi(msac) as u32;
     }
 
-    val - 1
+    // 32 zero bits, which only a broken stream has, shift every bit of `val` out.
+    val.wrapping_sub(1)
 }
 
 trait ReadInt {

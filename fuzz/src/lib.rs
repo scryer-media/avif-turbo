@@ -13,7 +13,7 @@ pub fn decode(obus: &[u8]) -> Result<Option<Picture>, Rav1dError> {
         return Ok(None);
     }
     let mut settings = Settings::new();
-    settings.set_n_threads(1);
+    settings.set_n_threads(1)?;
     settings.set_frame_size_limit(MAX_PIXELS);
     let mut decoder = Decoder::with_settings(&settings)?;
     let mut sent = decoder.send_data(obus.into());

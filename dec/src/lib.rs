@@ -79,6 +79,7 @@ mod disjoint_mut;
 mod enum_map;
 mod env;
 mod error;
+mod fallible;
 mod ffi_safe;
 mod fg_apply;
 mod filmgrain;

@@ -446,6 +446,10 @@ fn parse_tiling(
             widest_tile = cmp::max(widest_tile, tile_w);
             cols += 1;
         }
+        if sbx < sbw {
+            // More tile columns than a frame may have.
+            return Err(Rav1dError::InvalidArgument);
+        }
         log2_cols = tile_log2(1, cols.into());
         if min_log2_tiles != 0 {
             max_tile_area_sb >>= min_log2_tiles + 1;
@@ -464,6 +468,10 @@ fn parse_tiling(
             row_start_sb[rows as usize] = sby as u16;
             sby += tile_h;
             rows += 1;
+        }
+        if sby < sbh {
+            // More tile rows than a frame may have.
+            return Err(Rav1dError::InvalidArgument);
         }
         log2_rows = tile_log2(1, rows.into());
     }
@@ -1232,9 +1240,7 @@ fn parse_obus(
             state.n_tiles = 0;
             return Err(Rav1dError::InvalidArgument);
         }
-        if let Err(_) = state.tiles.try_reserve_exact(1) {
-            return Err(Rav1dError::InvalidArgument);
-        }
+        state.tiles.try_reserve_exact(1)?;
         state.n_tiles += 1 + hdr.end - hdr.start;
         state.tiles.push(Rav1dTileGroup { data, hdr });
 
@@ -1276,13 +1282,11 @@ fn parse_obus(
                 }
                 _ => {}
             }
-            state.seq_hdr = Some(Arc::new(seq_hdr)); // TODO(kkysen) fallible allocation
+            state.seq_hdr = Some(Arc::new(seq_hdr));
         }
         Some(Rav1dObuType::RedundantFrameHdr) if state.frame_hdr.is_some() => {}
         Some(Rav1dObuType::RedundantFrameHdr | Rav1dObuType::Frame | Rav1dObuType::FrameHdr) => {
             state.frame_hdr = None;
-            // TODO(kkysen) C originally re-used this allocation,
-            // but it was also pooling, which we've dropped for now.
 
             let frame_hdr = parse_frame_hdr(
                 c,
@@ -1307,7 +1311,7 @@ fn parse_obus(
                 return Err(Rav1dError::OutOfRange);
             }
 
-            state.frame_hdr = Some(Arc::new(frame_hdr)); // TODO(kkysen) fallible allocation
+            state.frame_hdr = Some(Arc::new(frame_hdr));
 
             if r#type == Some(Rav1dObuType::Frame) {
                 // This is the frame header at the start of a frame OBU.
@@ -1337,7 +1341,7 @@ fn parse_obus(
                     state.content_light = Some(Arc::new(Rav1dContentLightLevel {
                         max_content_light_level,
                         max_frame_average_light_level,
-                    })); // TODO(kkysen) fallible allocation
+                    }));
                 }
                 Some(ObuMetaType::HdrMdcv) => {
                     let primaries =
@@ -1354,7 +1358,7 @@ fn parse_obus(
                         white_point,
                         max_luminance,
                         min_luminance,
-                    })); // TODO(kkysen) fallible allocation
+                    }));
                 }
                 // Ignore metadata OBUs we don't care about, and don't fail for unknown types.
                 Some(ObuMetaType::ItutT35 | ObuMetaType::Scalability | ObuMetaType::Timecode)
