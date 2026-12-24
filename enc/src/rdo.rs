@@ -34,8 +34,8 @@ use crate::palette::{self, PaletteInfo};
 use crate::partition::PartitionType::*;
 use crate::partition::*;
 use crate::predict::{
-  luma_ac, AngleDelta, IntraEdgeFilterParameters, IntraParam, PredictionMode,
-  RAV1E_INTRA_MODES,
+  luma_ac, AngleDelta, CflFit, IntraEdgeFilterParameters, IntraParam,
+  PredictionMode, RAV1E_INTRA_MODES,
 };
 use crate::rdo_tables::*;
 use crate::tiling::*;
@@ -1588,6 +1588,27 @@ pub fn rdo_cfl_alpha<T: Pixel>(
         Some(PredictionMode::UV_CFL_PRED),
         IntraParam::None,
       );
+      PredictionMode::UV_CFL_PRED.predict_intra(
+        tile_rect,
+        &mut rec.subregion_mut(Area::BlockStartingAt { bo: tile_bo.0 }),
+        uv_tx_size,
+        fi.sequence.bit_depth,
+        ac,
+        IntraParam::Alpha(0),
+        None,
+        &edge_buf,
+        fi.cpu_feature_level,
+      );
+      let area = Area::BlockStartingAt { bo: tile_bo.0 };
+      let fit = CflFit::new(
+        &input.subregion(area),
+        ac,
+        rec.subregion(area)[0][0],
+        uv_tx_size.width(),
+        (visible_tx_w, visible_tx_h),
+        fi.sequence.bit_depth,
+      );
+      // Where samples clip, the prediction itself is measured.
       let mut alpha_cost = |alpha: i16| -> u64 {
         let mut rec_region =
           rec.subregion_mut(Area::BlockStartingAt { bo: tile_bo.0 });
@@ -1613,10 +1634,12 @@ pub fn rdo_cfl_alpha<T: Pixel>(
         )
         .0
       };
-      let mut best = (alpha_cost(0), 0);
+      let mut best = (fit.flat(), 0);
       let mut count = 2;
       for alpha in 1i16..=16i16 {
-        let cost = (alpha_cost(alpha), alpha_cost(-alpha));
+        let cost = fit
+          .errors(alpha)
+          .unwrap_or_else(|| (alpha_cost(alpha), alpha_cost(-alpha)));
         if cost.0 < best.0 {
           best = (cost.0, alpha);
           count += 2;

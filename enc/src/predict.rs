@@ -340,6 +340,133 @@ pub fn luma_ac<'ac, T: Pixel>(
   unsafe { slice_assume_init_mut(ac) }
 }
 
+/// The errors of predicting a chroma block from luma, for any scale, found
+/// without predicting it: what a sample differs from the DC prediction by is
+/// matched against its share of luma, and the sums give both signs of a scale.
+pub(crate) struct CflFit {
+  /// Magnitudes of the luma part, with 3 bits of fraction, by row. Zero where
+  /// the error does not count.
+  luma: Aligned<[MaybeUninit<i16>; 32 * 32]>,
+  /// The source less the DC prediction, negated where luma was negative.
+  diff: Aligned<[MaybeUninit<i16>; 32 * 32]>,
+  area: usize,
+  /// The largest magnitude of the luma part.
+  peak: i32,
+  /// How far the DC prediction is from the nearer end of the sample range.
+  room: i32,
+  /// The error with a scale of zero.
+  flat: u64,
+}
+
+impl CflFit {
+  /// `dc` is the DC prediction and `ac` the luma part of a `width` wide
+  /// block. The error counts in the whole 4x4 blocks among the first
+  /// `visible.0` columns and `visible.1` rows of `source`, as in
+  /// `get_weighted_sse`.
+  pub(crate) fn new<T: Pixel>(
+    source: &PlaneRegion<'_, T>, ac: &[i16], dc: T, width: usize,
+    visible: (usize, usize), bit_depth: usize,
+  ) -> Self {
+    let area = ac.len();
+    assert!(area % 16 == 0 && area % width == 0);
+    let mut fit = Self {
+      luma: Aligned::uninit_array(),
+      diff: Aligned::uninit_array(),
+      area,
+      peak: 0,
+      room: i32::cast_from(dc).min((1 << bit_depth) - 1 - i32::cast_from(dc)),
+      flat: 0,
+    };
+    let luma = init_slice_repeat_mut(&mut fit.luma.data[..area], 0);
+    let diff = init_slice_repeat_mut(&mut fit.diff.data[..area], 0);
+    let columns = (visible.0 & !3).min(width);
+    let dc = i16::cast_from(dc);
+    let mut peak = 0;
+    for (((luma, diff), ac), source) in luma
+      .chunks_exact_mut(width)
+      .zip(diff.chunks_exact_mut(width))
+      .zip(ac.chunks_exact(width))
+      .zip(source.rows_iter())
+      .take(visible.1 & !3)
+    {
+      let mut flat = 0;
+      for (((luma, diff), &ac), &source) in
+        luma.iter_mut().zip(diff).zip(ac).zip(source).take(columns)
+      {
+        let d = i16::cast_from(source) - dc;
+        *luma = ac.abs();
+        *diff = if ac < 0 { -d } else { d };
+        peak = peak.max(ac.abs());
+        flat += (i32::from(d) * i32::from(d)) as u32;
+      }
+      fit.flat += u64::from(flat);
+    }
+    fit.peak = i32::from(peak);
+    fit
+  }
+
+  /// The error with a scale of zero.
+  pub(crate) const fn flat(&self) -> u64 {
+    self.flat
+  }
+
+  /// The errors with the scales `alpha` and `-alpha`, for an `alpha` of 1 to
+  /// 16, or `None` if a predicted sample may have to be clipped.
+  pub(crate) fn errors(&self, alpha: i16) -> Option<(u64, u64)> {
+    /// The sums of `s * s` and of `s * diff`, `s` being the scaled luma.
+    fn sums(luma: &[i16], diff: &[i16], alpha: i16) -> (i64, i64) {
+      let (mut squares, mut products) = (0, 0);
+      for (luma, diff) in luma.chunks_exact(16).zip(diff.chunks_exact(16)) {
+        let (mut square, mut product) = (0, 0);
+        for (&luma, &diff) in luma.iter().zip(diff) {
+          let s = (i32::from(luma) * i32::from(alpha) + 32) >> 6;
+          square += s * s;
+          product += s * i32::from(diff);
+        }
+        squares += i64::from(square);
+        products += i64::from(product);
+      }
+      (squares, products)
+    }
+
+    /// The same where the scaled luma, before its shift, fits 16 bits.
+    fn sums_narrow(luma: &[i16], diff: &[i16], alpha: i16) -> (i64, i64) {
+      let (mut squares, mut products) = (0, 0);
+      for (luma, diff) in luma.chunks_exact(16).zip(diff.chunks_exact(16)) {
+        for (&luma, &diff) in luma.iter().zip(diff) {
+          let s = luma.wrapping_mul(alpha).wrapping_add(32) >> 6;
+          squares += i32::from(s) * i32::from(s);
+          products += i32::from(s) * i32::from(diff);
+        }
+      }
+      (i64::from(squares), i64::from(products))
+    }
+
+    debug_assert!((1..=16).contains(&alpha));
+    let largest = self.peak * i32::from(alpha) + 32;
+    if largest >> 6 > self.room {
+      return None;
+    }
+    // SAFETY: `new` wrote the first `area` elements of both.
+    let (luma, diff) = unsafe {
+      (
+        slice_assume_init(&self.luma.data[..self.area]),
+        slice_assume_init(&self.diff.data[..self.area]),
+      )
+    };
+    // With `s` below 512, the sums over a block fit 32 bits if the samples
+    // have 8 bits, which `room` tells.
+    let (squares, products) =
+      if largest <= i32::from(i16::MAX) && self.room < 256 {
+        sums_narrow(luma, diff, alpha)
+      } else {
+        sums(luma, diff, alpha)
+      };
+    let even = self.flat as i64 + squares;
+    Some(((even - 2 * products) as u64, (even + 2 * products) as u64))
+  }
+}
+
 pub(crate) mod rust {
   use super::*;
   use std::mem::size_of;
@@ -1152,6 +1279,72 @@ mod test {
   use super::*;
   use crate::predict::rust::*;
   use num_traits::*;
+  use rand::{Rng, SeedableRng};
+  use rand_chacha::ChaChaRng;
+
+  fn cfl_fit_matches<T: Pixel>(bit_depth: usize) {
+    use crate::dist::rust::get_weighted_sse;
+    use crate::rdo::DistortionScale;
+
+    let mut rng = ChaChaRng::seed_from_u64(bit_depth as u64);
+    let top = (1i32 << bit_depth) - 1;
+    let scale = [DistortionScale::default().0; 64];
+    let mut fitted = 0;
+    for round in 0..400 {
+      let (w, h) =
+        [(4, 4), (4, 16), (8, 8), (16, 4), (16, 16), (32, 32)][round % 6];
+      let visible = if round % 4 == 0 {
+        (rng.random_range(1..=w), rng.random_range(1..=h))
+      } else {
+        (w, h)
+      };
+      let swing = (top * 8) >> (round % 7);
+      let ac: Vec<i16> =
+        (0..w * h).map(|_| rng.random_range(-swing..=swing) as i16).collect();
+      let source: Vec<T> =
+        (0..w * h).map(|_| T::cast_from(rng.random_range(0..=top))).collect();
+      let source = Plane::from_slice(&source, w);
+      let source = source.as_region();
+      let dc = T::cast_from(rng.random_range(0..=top));
+      let fit = CflFit::new(&source, &ac, dc, w, visible, bit_depth);
+      let error = |alpha| {
+        let mut output = Plane::from_slice(&vec![dc; w * h], w);
+        pred_cfl_inner(
+          &mut output.as_region_mut(),
+          &ac,
+          alpha,
+          w,
+          h,
+          bit_depth,
+        );
+        get_weighted_sse(
+          &source,
+          &output.as_region(),
+          &scale,
+          8,
+          visible.0,
+          visible.1,
+          bit_depth,
+          CpuFeatureLevel::RUST,
+        )
+      };
+      assert_eq!(fit.flat(), error(0));
+      for alpha in 1..=16 {
+        if let Some(errors) = fit.errors(alpha) {
+          assert_eq!(errors, (error(alpha), error(-alpha)), "{alpha}");
+          fitted += 1;
+        }
+      }
+    }
+    assert!(fitted > 500, "{fitted}");
+  }
+
+  #[test]
+  fn cfl_fit_gives_the_errors_of_the_predictions() {
+    cfl_fit_matches::<u8>(8);
+    cfl_fit_matches::<u16>(10);
+    cfl_fit_matches::<u16>(12);
+  }
 
   #[test]
   fn pred_matches_u8() {
