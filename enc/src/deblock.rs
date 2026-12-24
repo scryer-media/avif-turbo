@@ -18,15 +18,21 @@ use crate::DeblockState;
 use rayon::iter::*;
 use std::cmp;
 
+#[cfg(any(asm_neon, nasm_x86_64))]
+mod edges;
 #[cfg(asm_neon)]
-mod neon;
+#[path = "deblock/neon.rs"]
+mod lanes;
+#[cfg(nasm_x86_64)]
+#[path = "deblock/x86.rs"]
+mod lanes;
 mod seams;
 
 pub(crate) use seams::{tally_seams, TileBorders};
 
 cfg_if::cfg_if! {
-  if #[cfg(asm_neon)] {
-    use neon::{edge_sse, filter_edge};
+  if #[cfg(any(asm_neon, nasm_x86_64))] {
+    use lanes::{edge_sse, filter_edge};
   } else {
     use self::{edge_sse_rust as edge_sse, filter_edge_rust as filter_edge};
   }
