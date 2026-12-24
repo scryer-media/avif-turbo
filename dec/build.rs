@@ -72,9 +72,6 @@ mod asm {
             defines.push(define);
         };
 
-        define(Define::bool("CONFIG_ASM", true));
-        define(Define::bool("CONFIG_LOG", true)); // TODO(kkysen) should be configurable
-
         if vendor == "apple" || (os == "windows" && matches!(arch, Arch::X86(ArchX86::X86_32))) {
             define(Define::bool("PREFIX", true));
         }
@@ -89,14 +86,6 @@ mod asm {
         if let Arch::X86(arch) = arch {
             define(Define::bool("ARCH_X86_32", arch == ArchX86::X86_32));
             define(Define::bool("ARCH_X86_64", arch == ArchX86::X86_64));
-        }
-        if matches!(arch, Arch::Aarch64) {
-            define(Define::bool(
-                "HAVE_DOTPROD",
-                cfg!(feature = "asm_arm64_dotprod"),
-            ));
-            define(Define::bool("HAVE_I8MM", cfg!(feature = "asm_arm64_i8mm")));
-            define(Define::bool("HAVE_SVE2", cfg!(feature = "asm_arm64_sve2")));
         }
 
         if let Arch::X86(arch) = arch {
@@ -135,7 +124,7 @@ mod asm {
         fs::write(&config_path, &config_contents).unwrap();
 
         // Note that avx* is never (at runtime) supported on x86.
-        let x86_generic = &["cdef_sse", "itx_sse", "msac", "pal", "refmvs"][..];
+        let x86_generic = &["cdef_sse", "itx_sse", "msac", "pal"][..];
         let x86_64_generic = &["cdef_avx2", "itx_avx2", "itx_avx512"][..];
         let x86_bpc8 = &[
             "filmgrain_sse",
@@ -188,9 +177,7 @@ mod asm {
             "mc16_avx512",
         ][..];
 
-        let arm_generic = &["itx", "msac", "refmvs", "looprestoration_common"][..];
-        let arm_dotprod = &["mc_dotprod"][..];
-        let arm_sve_bpc16 = &["mc16_sve"][..];
+        let arm_generic = &["itx", "msac", "looprestoration_common"][..];
         let arm_bpc8 = &[
             "cdef",
             "filmgrain",
@@ -230,9 +217,6 @@ mod asm {
         ][..];
         let arm64_all = &[
             arm_generic,
-            arm_dotprod,
-            #[cfg(feature = "bitdepth_16")]
-            arm_sve_bpc16,
             #[cfg(feature = "bitdepth_8")]
             arm_bpc8,
             #[cfg(feature = "bitdepth_16")]
@@ -290,11 +274,6 @@ mod asm {
             cc.compile(rav1dasm);
         } else {
             let mut cc = cc::Build::new();
-            if cfg!(feature = "asm_arm64_sve2") {
-                cc.flag("-march=armv8.6-a+sve2")
-            } else {
-                cc.flag("-march=armv8.6-a")
-            };
             cc.files(asm_file_paths)
                 .include(".")
                 .include(&out_dir)

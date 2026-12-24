@@ -78,7 +78,7 @@ pub(crate) fn rav1d_prep_grain<BD: BitDepth>(
 ) {
     let GrainBD { grain_lut, scaling } = grain;
     let frame_hdr = &**out.frame_hdr.as_ref().unwrap();
-    let data = &frame_hdr.film_grain.data;
+    let data = &frame_hdr.film_grain;
     let bitdepth_max = (1 << out.p.bpc) - 1;
     let bd = BD::from_c(bitdepth_max);
     let layout = || r#in.p.layout.try_into().unwrap();
@@ -130,7 +130,7 @@ pub(crate) fn rav1d_apply_grain_row<BD: BitDepth>(
     let GrainBD { grain_lut, scaling } = grain;
     let seq_hdr = &**out.seq_hdr.as_ref().unwrap();
     let frame_hdr = &**out.frame_hdr.as_ref().unwrap();
-    let data = &frame_hdr.film_grain.data;
+    let data = &frame_hdr.film_grain;
     let in_data = &r#in.data.as_ref().unwrap().data;
     let out_data = &out.data.as_ref().unwrap().data;
     let w = out.p.w as usize;

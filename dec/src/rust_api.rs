@@ -42,10 +42,8 @@ use crate::in_range::InRange;
 use crate::internal::Rav1dContext;
 use crate::picture::Rav1dPicture;
 pub use crate::picture::RAV1D_PICTURE_ALIGNMENT as PICTURE_ALIGNMENT;
+pub use crate::settings::Rav1dInloopFilterType as InloopFilterType;
 use crate::settings::Rav1dSettings;
-pub use crate::settings::{
-    Rav1dDecodeFrameType as DecodeFrameType, Rav1dInloopFilterType as InloopFilterType,
-};
 use crate::{
     rav1d_close, rav1d_flush, rav1d_get_frame_delay, rav1d_get_picture, rav1d_open, rav1d_send_data,
 };
@@ -120,28 +118,12 @@ impl Settings {
         self.inner.strict_std_compliance
     }
 
-    pub fn set_output_invisible_frames(&mut self, output_invisible_frames: bool) {
-        self.inner.output_invisible_frames = output_invisible_frames;
-    }
-
-    pub fn get_output_invisible_frames(&self) -> bool {
-        self.inner.output_invisible_frames
-    }
-
     pub fn set_inloop_filters(&mut self, inloop_filters: InloopFilterType) {
         self.inner.inloop_filters = inloop_filters;
     }
 
     pub fn get_inloop_filters(&self) -> InloopFilterType {
         self.inner.inloop_filters
-    }
-
-    pub fn set_decode_frame_type(&mut self, decode_frame_type: DecodeFrameType) {
-        self.inner.decode_frame_type = decode_frame_type;
-    }
-
-    pub fn get_decode_frame_type(&self) -> DecodeFrameType {
-        self.inner.decode_frame_type
     }
 }
 

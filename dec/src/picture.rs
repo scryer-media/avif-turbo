@@ -32,7 +32,6 @@ pub const RAV1D_PICTURE_ALIGNMENT: usize = 64;
 
 // TODO(kkysen) Eventually the [`impl Default`] might not be needed.
 #[derive(Clone, Default)]
-#[repr(C)]
 pub struct Rav1dPictureParameters {
     pub w: c_int,
     pub h: c_int,
@@ -350,7 +349,6 @@ impl Rav1dPictureData {
 // This also applies to the `#[derive(Default)]`
 // on [`Rav1dPictureParameters`] and [`Rav1dPixelLayout`].
 #[derive(Clone, Default)]
-#[repr(C)]
 pub struct Rav1dPicture {
     pub seq_hdr: Option<Arc<Rav1dSequenceHeader>>,
     pub frame_hdr: Option<Arc<Rav1dFrameHeader>>,
@@ -419,14 +417,8 @@ impl Rav1dPicture {
 }
 
 #[derive(Clone, Default)]
-#[repr(C)]
 pub(crate) struct Rav1dThreadPicture {
     pub p: Rav1dPicture,
-    pub visible: bool,
-    /// This can be set for inter frames, non-key intra frames,
-    /// or for invisible keyframes that have not yet been made visible
-    /// using the show-existing-frame mechanism.
-    pub showable: bool,
     /// This is the first frame after a temporal delimiter.
     pub new_temporal_unit: bool,
     /// `[0]`: block data (including segmentation map and motion vectors)
@@ -454,8 +446,6 @@ pub(crate) fn rav1d_thread_picture_alloc(
             content_light,
             mastering_display,
         )?,
-        visible: frame_hdr.show_frame != 0,
-        showable: frame_hdr.showable_frame != 0,
         new_temporal_unit: mem::take(new_temporal_unit),
         progress: have_frame_mt.then(Default::default),
     };

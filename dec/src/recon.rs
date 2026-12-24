@@ -3,7 +3,7 @@
 use std::ffi::{c_int, c_uint};
 use std::hint::assert_unchecked;
 use std::ops::BitOr;
-use std::{array, cmp, ptr};
+use std::{array, cmp};
 
 use assert_matches::debug_assert_matches;
 
@@ -11,22 +11,18 @@ use crate::bitdepth::{AsPrimitive, BitDepth, ToPrimitive, BPC};
 use crate::cdef_apply::rav1d_cdef_brow;
 use crate::ctx::CaseSet;
 use crate::env::get_uv_inter_txtp;
-use crate::headers::{
-    Rav1dPixelLayout, Rav1dPixelLayoutSubSampled, Rav1dWarpedMotionParams, Rav1dWarpedMotionType,
-};
+use crate::headers::Rav1dPixelLayout;
 use crate::in_range::InRange;
 use crate::internal::{
-    Bxy, Cf, CodedBlockInfo, Rav1dContext, Rav1dFrameData, Rav1dTaskContext, Rav1dTileStateContext,
-    ScratchEmuEdge, TaskContextScratch, TileStateRef,
+    Cf, CodedBlockInfo, Rav1dContext, Rav1dFrameData, Rav1dTaskContext, Rav1dTileStateContext,
+    ScratchEmuEdge, TaskContextScratch, TileStateRef, EMU_EDGE_STRIDE,
 };
-use crate::intops::{apply_sign64, clip, ulog2};
+use crate::intops::ulog2;
 use crate::intra_edge::EdgeFlags;
 use crate::ipred_prepare::{rav1d_prepare_intra_edges, sm_flag, sm_uv_flag};
 use crate::levels::{
-    Av1Block, Av1BlockInter, Av1BlockIntra, Av1BlockIntraInter, BlockSize, CompInterType, Filter2d,
-    InterIntraPredMode, InterIntraType, IntraPredMode, MotionMode, Mv, TxClass, TxfmSize, TxfmType,
-    CFL_PRED, DCT_DCT, DC_PRED, FILTER_PRED, GLOBALMV, GLOBALMV_GLOBALMV, IDTX, SMOOTH_PRED,
-    WHT_WHT,
+    Av1Block, Av1BlockInter, Av1BlockIntra, Av1BlockIntraInter, BlockSize, IntraPredMode, Mv,
+    TxClass, TxfmSize, TxfmType, CFL_PRED, DCT_DCT, DC_PRED, FILTER_PRED, IDTX, WHT_WHT,
 };
 use crate::lf_apply::{rav1d_copy_lpf, rav1d_loopfilter_sbrow_cols, rav1d_loopfilter_sbrow_rows};
 use crate::lr_apply::rav1d_lr_sbrow;
@@ -35,18 +31,14 @@ use crate::msac::{
     rav1d_msac_decode_hi_tok, rav1d_msac_decode_symbol_adapt16, rav1d_msac_decode_symbol_adapt4,
     rav1d_msac_decode_symbol_adapt8, MsacContext,
 };
-use crate::picture::Rav1dThreadPicture;
 use crate::picture::{Rav1dPictureDataComponent, Rav1dPictureDataComponentOffset};
-use crate::pixels::Pixels as _;
 use crate::scan::DAV1D_SCANS;
 use crate::settings::Rav1dInloopFilterType;
 use crate::strided::Strided as _;
 use crate::tables::{
-    LoCtxOffset, TxfmInfo, DAV1D_FILTER_2D, DAV1D_FILTER_MODE_TO_Y_MODE, DAV1D_LO_CTX_OFFSETS,
-    DAV1D_SKIP_CTX, DAV1D_TXFM_DIMENSIONS, DAV1D_TXTP_FROM_UVMODE, DAV1D_TX_TYPES_PER_SET,
-    DAV1D_TX_TYPE_CLASS,
+    LoCtxOffset, TxfmInfo, DAV1D_FILTER_MODE_TO_Y_MODE, DAV1D_LO_CTX_OFFSETS, DAV1D_SKIP_CTX,
+    DAV1D_TXFM_DIMENSIONS, DAV1D_TXTP_FROM_UVMODE, DAV1D_TX_TYPES_PER_SET, DAV1D_TX_TYPE_CLASS,
 };
-use crate::wedge::{DAV1D_II_MASKS, DAV1D_WEDGE_MASKS};
 use crate::with_offset::WithOffset;
 
 pub(crate) type ReconBIntraFn = fn(
@@ -66,7 +58,7 @@ pub(crate) type ReconBInterFn = fn(
     BlockSize,
     &Av1Block,
     &Av1BlockInter,
-) -> Result<(), ()>;
+) -> ();
 
 pub(crate) type FilterSbrowFn =
     fn(&Rav1dContext, &Rav1dFrameData, &mut Rav1dTaskContext, c_int) -> ();
@@ -685,7 +677,7 @@ fn decode_coefs<BD: BitDepth>(
         let hi_cdf = &mut ts_c.cdf.coef.br_tok[cmp::min(t_dim.ctx, 3) as usize][chroma];
 
         let lo_cdf = &mut ts_c.cdf.coef.base_tok[t_dim.ctx as usize][chroma];
-        let levels = scratch.inter_intra_mut().levels_pal.levels_mut();
+        let levels = scratch.levels_pal.levels_mut();
 
         let slw = cmp::min(t_dim.lw, TxfmSize::S32x32 as u8);
         let slh = cmp::min(t_dim.lh, TxfmSize::S32x32 as u8);
@@ -1266,8 +1258,7 @@ fn read_coef_tree<BD: BitDepth>(
                     case.set_disjoint(dir, cf_ctx);
                 },
             );
-            let txtp_map =
-                &mut t.scratch.inter_intra_mut().ac_txtp_map.txtp_map_mut()[by4 * 32 + bx4..];
+            let txtp_map = &mut t.scratch.ac_txtp_map.txtp_map_mut()[by4 * 32 + bx4..];
             CaseSet::<16, false>::one((), txw as usize, 0, |case, ()| {
                 for txtp_map in txtp_map.chunks_mut(32).take(txh as usize) {
                     case.set(txtp_map, txtp);
@@ -1460,16 +1451,14 @@ pub(crate) fn rav1d_read_coef_blocks<BD: BitDepth>(
                     t.b.x += init_x as c_int;
                     while x < sub_cw4 {
                         let mut cf_ctx = 0x40;
-                        let mut txtp = match b.ii {
-                            Av1BlockIntraInter::Intra(_) => DCT_DCT,
-                            Av1BlockIntraInter::Inter(_) => {
-                                t.scratch.inter_intra().ac_txtp_map.txtp_map()[(by4 as usize
-                                    + (y << ss_ver) as usize)
-                                    * 32
-                                    + bx4
-                                    + (x << ss_hor) as usize]
-                            }
-                        };
+                        let mut txtp =
+                            match b.ii {
+                                Av1BlockIntraInter::Intra(_) => DCT_DCT,
+                                Av1BlockIntraInter::Inter(_) => t.scratch.ac_txtp_map.txtp_map()
+                                    [(by4 as usize + (y << ss_ver) as usize) * 32
+                                        + bx4
+                                        + (x << ss_hor) as usize],
+                            };
                         let a_start = cbx4 + x as usize;
                         let a_len = uv_t_dim.w as usize;
                         let a_ccoef = &f.a[t.a].ccoef[pl];
@@ -1530,33 +1519,21 @@ pub(crate) fn rav1d_read_coef_blocks<BD: BitDepth>(
     }
 }
 
-enum MaybeTempPixels<'a, TmpStride> {
-    NonTemp {
-        dst: Rav1dPictureDataComponentOffset<'a>,
-    },
-    Temp {
-        tmp: &'a mut [i16],
-        tmp_stride: TmpStride,
-    },
-}
-
-fn mc<BD: BitDepth>(
+/// Predict a block by copying an already decoded part of the same picture,
+/// interpolating between two samples where chroma subsampling makes `mv` point halfway.
+fn copy_block<BD: BitDepth>(
     f: &Rav1dFrameData,
     emu_edge: &mut ScratchEmuEdge,
-    dst: MaybeTempPixels<()>,
+    dst: Rav1dPictureDataComponentOffset,
     bw4: c_int,
     bh4: c_int,
     bx: c_int,
     by: c_int,
     pl: usize,
     mv: Mv,
-    refp: &Rav1dThreadPicture,
-    refidx: usize,
-    filter_2d: Filter2d,
-) -> Result<(), ()> {
+) {
     let bd = BD::from_c(f.bitdepth_max);
-    let ref_data = &refp.p.data.as_ref().unwrap().data;
-    let cur_data = &f.cur.data.as_ref().unwrap().data;
+    let src = &f.cur.data.as_ref().unwrap().data[pl];
 
     let ss_ver = (pl != 0 && f.cur.p.layout == Rav1dPixelLayout::I420) as c_int;
     let ss_hor = (pl != 0 && f.cur.p.layout != Rav1dPixelLayout::I444) as c_int;
@@ -1567,329 +1544,41 @@ fn mc<BD: BitDepth>(
     let mx = mvx & 15 >> (ss_hor == 0) as c_int;
     let my = mvy & 15 >> (ss_ver == 0) as c_int;
 
-    if refp.p.p.w == f.cur.p.w && refp.p.p.h == f.cur.p.h {
-        let dx = bx * h_mul + (mvx >> 3 + ss_hor);
-        let dy = by * v_mul + (mvy >> 3 + ss_ver);
-        let w;
-        let h;
+    let dx = bx * h_mul + (mvx >> 3 + ss_hor);
+    let dy = by * v_mul + (mvy >> 3 + ss_ver);
+    let w = f.bw * 4 >> ss_hor;
+    let h = f.bh * 4 >> ss_ver;
 
-        if !ref_data[0].ref_eq(&cur_data[0]) {
-            w = f.cur.p.w + ss_hor >> ss_hor;
-            h = f.cur.p.h + ss_ver >> ss_ver;
-        } else {
-            w = f.bw * 4 >> ss_hor;
-            h = f.bh * 4 >> ss_ver;
-        }
-        let r#ref = if dx < (mx != 0) as c_int * 3
-            || dy < (my != 0) as c_int * 3
-            || dx + bw4 * h_mul + (mx != 0) as c_int * 4 > w
-            || dy + bh4 * v_mul + (my != 0) as c_int * 4 > h
-        {
-            let emu_edge_buf = emu_edge.buf_mut::<BD>();
-            f.dsp.mc.emu_edge.call::<BD>(
-                (bw4 * h_mul + (mx != 0) as c_int * 7) as isize,
-                (bh4 * v_mul + (my != 0) as c_int * 7) as isize,
-                w as isize,
-                h as isize,
-                (dx - (mx != 0) as c_int * 3) as isize,
-                (dy - (my != 0) as c_int * 3) as isize,
-                emu_edge_buf,
-                192,
-                &ref_data[pl],
-            );
-            let stride = 192;
-            Rav1dPictureDataComponentOffset {
-                data: &Rav1dPictureDataComponent::wrap_buf::<BD>(emu_edge_buf, stride),
-                offset: stride * (my != 0) as usize * 3 + (mx != 0) as usize * 3,
-            }
-        } else {
-            let r#ref = &ref_data[pl];
-            r#ref.with_offset::<BD>() + (dy as isize * r#ref.pixel_stride::<BD>()) + dx as usize
-        };
-
-        let w = bw4 * h_mul;
-        let h = bh4 * v_mul;
-        let mx = mx << (ss_hor == 0) as u8;
-        let my = my << (ss_ver == 0) as u8;
-        match dst {
-            MaybeTempPixels::NonTemp { dst } => {
-                f.dsp.mc.mc[filter_2d].call::<BD>(dst, r#ref, w, h, mx, my, bd);
-            }
-            MaybeTempPixels::Temp { tmp, tmp_stride: _ } => {
-                f.dsp.mc.mct[filter_2d].call::<BD>(tmp, r#ref, w, h, mx, my, bd);
-            }
+    let src = if dx < (mx != 0) as c_int * 3
+        || dy < (my != 0) as c_int * 3
+        || dx + bw4 * h_mul + (mx != 0) as c_int * 4 > w
+        || dy + bh4 * v_mul + (my != 0) as c_int * 4 > h
+    {
+        let emu_edge_buf = emu_edge.buf_mut::<BD>();
+        f.dsp.mc.emu_edge.call::<BD>(
+            (bw4 * h_mul + (mx != 0) as c_int * 7) as isize,
+            (bh4 * v_mul + (my != 0) as c_int * 7) as isize,
+            w as isize,
+            h as isize,
+            (dx - (mx != 0) as c_int * 3) as isize,
+            (dy - (my != 0) as c_int * 3) as isize,
+            emu_edge_buf,
+            EMU_EDGE_STRIDE,
+            src,
+        );
+        Rav1dPictureDataComponentOffset {
+            data: &Rav1dPictureDataComponent::wrap_buf::<BD>(emu_edge_buf, EMU_EDGE_STRIDE),
+            offset: EMU_EDGE_STRIDE * (my != 0) as usize * 3 + (mx != 0) as usize * 3,
         }
     } else {
-        assert!(!ptr::eq(refp, &f.sr_cur));
+        src.with_offset::<BD>() + (dy as isize * src.pixel_stride::<BD>()) + dx as usize
+    };
 
-        let orig_pos_y = (by * v_mul << 4) + mvy * (1 << (ss_ver == 0) as c_int);
-        let orig_pos_x = (bx * h_mul << 4) + mvx * (1 << (ss_hor == 0) as c_int);
-
-        let scale_mv = |val, scale| {
-            let tmp = val as i64 * scale as i64 + ((scale - 0x4000) * 8) as i64;
-            apply_sign64(((tmp.abs() + 128) >> 8) as c_int, tmp) + 32
-        };
-
-        let pos_x = scale_mv(orig_pos_x, f.svc[refidx][0].scale);
-        let pos_y = scale_mv(orig_pos_y, f.svc[refidx][1].scale);
-        let left = pos_x >> 10;
-        let top = pos_y >> 10;
-        let right = (pos_x + (bw4 * h_mul - 1) * (*f).svc[refidx][0].step >> 10) + 1;
-        let bottom = (pos_y + (bh4 * v_mul - 1) * (*f).svc[refidx][1].step >> 10) + 1;
-
-        let w = refp.p.p.w + ss_hor >> ss_hor;
-        let h = refp.p.p.h + ss_ver >> ss_ver;
-        let r#ref = if left < 3 || top < 3 || right + 4 > w || bottom + 4 > h {
-            let emu_edge_buf = emu_edge.buf_mut::<BD>();
-            f.dsp.mc.emu_edge.call::<BD>(
-                (right - left + 7) as isize,
-                (bottom - top + 7) as isize,
-                w as isize,
-                h as isize,
-                (left - 3) as isize,
-                (top - 3) as isize,
-                emu_edge_buf,
-                320,
-                &ref_data[pl],
-            );
-            let stride = 320;
-            Rav1dPictureDataComponentOffset {
-                data: &Rav1dPictureDataComponent::wrap_buf::<BD>(emu_edge_buf, stride),
-                offset: stride * 3 + 3,
-            }
-        } else {
-            let r#ref = &ref_data[pl];
-            r#ref.with_offset::<BD>() + (top as isize * r#ref.pixel_stride::<BD>()) + left as isize
-        };
-
-        let w = bw4 * h_mul;
-        let h = bh4 * v_mul;
-        let mx = pos_x & 0x3ff;
-        let my = pos_y & 0x3ff;
-        let dx = f.svc[refidx][0].step;
-        let dy = f.svc[refidx][1].step;
-        match dst {
-            MaybeTempPixels::NonTemp { dst } => {
-                f.dsp.mc.mc_scaled[filter_2d].call::<BD>(dst, r#ref, w, h, mx, my, dx, dy, bd);
-            }
-            MaybeTempPixels::Temp { tmp, tmp_stride: _ } => {
-                f.dsp.mc.mct_scaled[filter_2d].call::<BD>(tmp, r#ref, w, h, mx, my, dx, dy, bd);
-            }
-        }
-    }
-
-    Ok(())
-}
-
-fn obmc<BD: BitDepth>(
-    f: &Rav1dFrameData,
-    t: &mut Rav1dTaskContext,
-    dst: Rav1dPictureDataComponentOffset,
-    b_dim: &[u8; 4],
-    pl: usize,
-    bx4: c_int,
-    by4: c_int,
-    w4: c_int,
-    h4: c_int,
-) -> Result<(), ()> {
-    assert!(t.b.x & 1 == 0 && t.b.y & 1 == 0);
-    let r = &t.rt.r[(t.b.y as usize & 31) + 5 - 1..];
-    let scratch = t.scratch.inter_mut();
-    let lap = scratch.lap_inter.lap_mut::<BD>();
-    let ss_ver = (pl != 0 && f.cur.p.layout == Rav1dPixelLayout::I420) as c_int;
-    let ss_hor = (pl != 0 && f.cur.p.layout != Rav1dPixelLayout::I444) as c_int;
-    let h_mul = 4 >> ss_hor;
-    let v_mul = 4 >> ss_ver;
-    let ts = &f.ts[t.ts];
-
-    if t.b.y > ts.tiling.row_start
-        && (pl == 0 || b_dim[0] as c_int * h_mul + b_dim[1] as c_int * v_mul >= 16)
-    {
-        let mut i = 0;
-        let mut x = 0;
-        while x < w4 && i < cmp::min(b_dim[2], 4) {
-            // only odd blocks are considered for overlap handling, hence +1
-            let a_r = *f.rf.r.index(r[0] + t.b.x as usize + x as usize + 1);
-            let a_b_dim = a_r.bs.dimensions();
-            let step4 = clip(a_b_dim[0], 2, 16);
-
-            if a_r.r#ref.r#ref[0] > 0 {
-                let ow4 = cmp::min(step4, b_dim[0]);
-                let oh4 = cmp::min(b_dim[1], 16) >> 1;
-                mc::<BD>(
-                    f,
-                    &mut scratch.emu_edge,
-                    MaybeTempPixels::NonTemp {
-                        dst: Rav1dPictureDataComponentOffset {
-                            data: &Rav1dPictureDataComponent::wrap_buf::<BD>(
-                                lap,
-                                ow4 as usize * h_mul as usize,
-                            ),
-                            offset: 0,
-                        },
-                    },
-                    ow4 as c_int,
-                    oh4 as c_int * 3 + 3 >> 2,
-                    t.b.x + x,
-                    t.b.y,
-                    pl,
-                    a_r.mv.mv[0],
-                    &f.refp[a_r.r#ref.r#ref[0] as usize - 1],
-                    a_r.r#ref.r#ref[0] as usize - 1,
-                    DAV1D_FILTER_2D[*f.a[t.a].filter[1].index((bx4 + x + 1) as usize) as usize]
-                        [*f.a[t.a].filter[0].index((bx4 + x + 1) as usize) as usize],
-                )?;
-                f.dsp.mc.blend_h.call::<BD>(
-                    dst + (x * h_mul) as usize,
-                    lap,
-                    h_mul * ow4 as c_int,
-                    v_mul * oh4 as c_int,
-                );
-                i += 1;
-            }
-            x += step4 as c_int;
-        }
-    }
-
-    if t.b.x > ts.tiling.col_start {
-        let mut i = 0;
-        let mut y = 0;
-        while y < h4 && i < cmp::min(b_dim[3], 4) {
-            // only odd blocks are considered for overlap handling, hence +1
-            let l_r = *f.rf.r.index(r[y as usize + 1 + 1] + t.b.x as usize - 1);
-            let l_b_dim = l_r.bs.dimensions();
-            let step4 = clip(l_b_dim[1], 2, 16);
-
-            if l_r.r#ref.r#ref[0] > 0 {
-                let ow4 = cmp::min(b_dim[0], 16) >> 1;
-                let oh4 = cmp::min(step4, b_dim[1]);
-                mc::<BD>(
-                    f,
-                    &mut scratch.emu_edge,
-                    MaybeTempPixels::NonTemp {
-                        dst: Rav1dPictureDataComponentOffset {
-                            data: &Rav1dPictureDataComponent::wrap_buf::<BD>(
-                                lap,
-                                ow4 as usize * h_mul as usize,
-                            ),
-                            offset: 0,
-                        },
-                    },
-                    ow4 as c_int,
-                    oh4 as c_int,
-                    t.b.x,
-                    t.b.y + y,
-                    pl,
-                    l_r.mv.mv[0],
-                    &f.refp[l_r.r#ref.r#ref[0] as usize - 1],
-                    l_r.r#ref.r#ref[0] as usize - 1,
-                    DAV1D_FILTER_2D[*t.l.filter[1].index((by4 + y + 1) as usize) as usize]
-                        [*t.l.filter[0].index((by4 + y + 1) as usize) as usize],
-                )?;
-                f.dsp.mc.blend_v.call::<BD>(
-                    dst + (y * v_mul) as isize * dst.pixel_stride::<BD>(),
-                    lap,
-                    h_mul * ow4 as c_int,
-                    v_mul * oh4 as c_int,
-                );
-                i += 1;
-            }
-            y += step4 as c_int;
-        }
-    }
-    Ok(())
-}
-
-fn warp_affine<BD: BitDepth>(
-    f: &Rav1dFrameData,
-    emu_edge: &mut ScratchEmuEdge,
-    b: Bxy,
-    mut dst: MaybeTempPixels<usize>,
-    b_dim: &[u8; 4],
-    pl: usize,
-    refp: &Rav1dThreadPicture,
-    wmp: &Rav1dWarpedMotionParams,
-) -> Result<(), ()> {
-    let abcd = &wmp.abcd.get();
-    let bd = BD::from_c(f.bitdepth_max);
-    let ref_data = &refp.p.data.as_ref().unwrap().data;
-
-    let ss_ver = (pl != 0 && f.cur.p.layout == Rav1dPixelLayout::I420) as c_int;
-    let ss_hor = (pl != 0 && f.cur.p.layout != Rav1dPixelLayout::I444) as c_int;
-    let h_mul = 4 >> ss_hor;
-    let v_mul = 4 >> ss_ver;
-    assert!(b_dim[0] as c_int * h_mul & 7 == 0 && b_dim[1] as c_int * v_mul & 7 == 0);
-    let mat = &wmp.matrix;
-    let width = refp.p.p.w + ss_hor >> ss_hor;
-    let height = refp.p.p.h + ss_ver >> ss_ver;
-
-    for y in (0..b_dim[1] as c_int * v_mul).step_by(8) {
-        let src_y = b.y * 4 + ((y + 4) << ss_ver);
-        let mat3_y = mat[3] as i64 * src_y as i64 + mat[0] as i64;
-        let mat5_y = mat[5] as i64 * src_y as i64 + mat[1] as i64;
-        for x in (0..b_dim[0] as c_int * h_mul).step_by(8) {
-            // Calculate transformation relative to
-            // center of 8x8 block in luma pixel units.
-            let src_x = b.x * 4 + ((x + 4) << ss_hor);
-            let mvx = mat[2] as i64 * src_x as i64 + mat3_y >> ss_hor;
-            let mvy = mat[4] as i64 * src_x as i64 + mat5_y >> ss_ver;
-
-            let dx = (mvx >> 16) as i32 - 4;
-            let mx = (mvx as i32 & 0xffff) - wmp.alpha() as i32 * 4 - wmp.beta() as i32 * 7 & !0x3f;
-
-            let dy = (mvy >> 16) as i32 - 4;
-            let my =
-                (mvy as i32 & 0xffff) - wmp.gamma() as i32 * 4 - wmp.delta() as i32 * 4 & !0x3f;
-
-            let r#ref = if dx < 3 || dx + 8 + 4 > width || dy < 3 || dy + 8 + 4 > height {
-                let emu_edge_buf = emu_edge.buf_mut::<BD>();
-                f.dsp.mc.emu_edge.call::<BD>(
-                    15,
-                    15,
-                    width as isize,
-                    height as isize,
-                    (dx - 3) as isize,
-                    (dy - 3) as isize,
-                    emu_edge_buf,
-                    32,
-                    &ref_data[pl],
-                );
-                let stride = 32;
-                Rav1dPictureDataComponentOffset {
-                    data: &Rav1dPictureDataComponent::wrap_buf::<BD>(emu_edge_buf, stride),
-                    offset: stride * 3 + 3,
-                }
-            } else {
-                let r#ref = &ref_data[pl];
-                r#ref.with_offset::<BD>() + (dy as isize * r#ref.pixel_stride::<BD>()) + dx as usize
-            };
-            let x = x as usize;
-            match dst {
-                MaybeTempPixels::Temp {
-                    ref mut tmp,
-                    tmp_stride,
-                } => {
-                    f.dsp
-                        .mc
-                        .warp8x8t
-                        .call(&mut tmp[x..], tmp_stride, r#ref, abcd, mx, my, bd);
-                }
-                MaybeTempPixels::NonTemp { dst } => {
-                    f.dsp.mc.warp8x8.call(dst + x, r#ref, abcd, mx, my, bd);
-                }
-            }
-        }
-        dst = match dst {
-            MaybeTempPixels::NonTemp { dst } => MaybeTempPixels::NonTemp {
-                dst: dst + 8 * dst.pixel_stride::<BD>(),
-            },
-            MaybeTempPixels::Temp { tmp, tmp_stride } => MaybeTempPixels::Temp {
-                tmp: &mut tmp[8 * tmp_stride..],
-                tmp_stride,
-            },
-        };
-    }
-    Ok(())
+    let w = bw4 * h_mul;
+    let h = bh4 * v_mul;
+    let mx = mx << (ss_hor == 0) as u8;
+    let my = my << (ss_ver == 0) as u8;
+    f.dsp.mc.put_bilin.call::<BD>(dst, src, w, h, mx, my, bd);
 }
 
 pub(crate) fn rav1d_recon_b_intra<BD: BitDepth>(
@@ -1939,7 +1628,7 @@ pub(crate) fn rav1d_recon_b_intra<BD: BitDepth>(
                 let y_dst = &cur_data[0];
                 let y_dst = y_dst.with_offset::<BD>()
                     + 4 * (t.b.y as isize * y_dst.pixel_stride::<BD>() + t.b.x as isize);
-                let scratch = t.scratch.inter_intra_mut();
+                let scratch = &mut t.scratch;
                 let pal_idx = if t.frame_thread.pass != 0 {
                     let p = (t.frame_thread.pass & 1) as usize;
                     let frame_thread = &ts.frame_thread[p];
@@ -1958,7 +1647,7 @@ pub(crate) fn rav1d_recon_b_intra<BD: BitDepth>(
                         ((y >> 1) + (x & 1)) * (f.b4_stride as usize >> 1) + (x >> 1) + (y & 1);
                     &*f.frame_thread.pal.index::<BD>(index)
                 } else {
-                    scratch.interintra_edge_pal.pal.buf::<BD>()
+                    scratch.pal.buf::<BD>()
                 };
                 f.dsp
                     .ipred
@@ -2018,12 +1707,7 @@ pub(crate) fn rav1d_recon_b_intra<BD: BitDepth>(
                         } else {
                             None
                         };
-                        let edge_array = t
-                            .scratch
-                            .inter_intra_mut()
-                            .interintra_edge_pal
-                            .edge
-                            .buf_mut::<BD>();
+                        let edge_array = t.scratch.edge.buf_mut::<BD>();
                         let edge_offset = 128;
                         m = rav1d_prepare_intra_edges(
                             t.b.x,
@@ -2142,7 +1826,7 @@ pub(crate) fn rav1d_recon_b_intra<BD: BitDepth>(
             if intra.uv_mode == CFL_PRED {
                 assert!(init_x == 0 && init_y == 0);
 
-                let scratch = t.scratch.inter_intra_mut();
+                let scratch = &mut t.scratch;
                 let ac = scratch.ac_txtp_map.ac_mut();
                 let y_src = &cur_data[0];
                 let y_src = y_src.with_offset::<BD>()
@@ -2176,7 +1860,7 @@ pub(crate) fn rav1d_recon_b_intra<BD: BitDepth>(
                     let ypos = t.b.y >> ss_ver;
                     let xstart = ts.tiling.col_start >> ss_hor;
                     let ystart = ts.tiling.row_start >> ss_ver;
-                    let edge_array = scratch.interintra_edge_pal.edge.buf_mut::<BD>();
+                    let edge_array = scratch.edge.buf_mut::<BD>();
                     let edge_offset = 128;
                     let uv_dst = &cur_data[1 + pl];
                     let uv_dst = uv_dst.with_offset::<BD>()
@@ -2231,11 +1915,8 @@ pub(crate) fn rav1d_recon_b_intra<BD: BitDepth>(
                             .index((pal_idx_offset as usize.., ..len as usize)),
                     )
                 } else {
-                    let scratch = t.scratch.inter_intra_mut();
-                    (
-                        scratch.interintra_edge_pal.pal.buf::<BD>(),
-                        scratch.pal_idx_uv.as_slice(),
-                    )
+                    let scratch = &mut t.scratch;
+                    (scratch.pal.buf::<BD>(), scratch.pal_idx_uv.as_slice())
                 };
 
                 for pl in 1..3 {
@@ -2314,12 +1995,7 @@ pub(crate) fn rav1d_recon_b_intra<BD: BitDepth>(
                             ypos = t.b.y >> ss_ver;
                             xstart = ts.tiling.col_start >> ss_hor;
                             ystart = ts.tiling.row_start >> ss_ver;
-                            let edge_array = t
-                                .scratch
-                                .inter_intra_mut()
-                                .interintra_edge_pal
-                                .edge
-                                .buf_mut::<BD>();
+                            let edge_array = t.scratch.edge.buf_mut::<BD>();
                             let edge_offset = 128;
                             m = rav1d_prepare_intra_edges(
                                 xpos,
@@ -2444,7 +2120,7 @@ pub(crate) fn rav1d_recon_b_inter<BD: BitDepth>(
     bs: BlockSize,
     b: &Av1Block,
     inter: &Av1BlockInter,
-) -> Result<(), ()> {
+) {
     let bd = BD::from_c(f.bitdepth_max);
     let cur_data = &f.cur.data.as_ref().unwrap().data;
 
@@ -2463,18 +2139,6 @@ pub(crate) fn rav1d_recon_b_inter<BD: BitDepth>(
     let has_chroma = f.cur.p.layout != Rav1dPixelLayout::I400
         && (bw4 > ss_hor || t.b.x & 1 != 0)
         && (bh4 > ss_ver || t.b.y & 1 != 0);
-    let chr_layout_idx = if f.cur.p.layout == Rav1dPixelLayout::I400 {
-        Rav1dPixelLayout::I400
-    } else {
-        Rav1dPixelLayout::I444 - f.cur.p.layout
-    } as usize;
-    let chr_layout_idx_w_mask = f
-        .cur
-        .p
-        .layout
-        .try_into()
-        .unwrap_or(Rav1dPixelLayoutSubSampled::I444);
-
     // prediction
     let cbh4 = bh4 + ss_ver >> ss_ver;
     let cbw4 = bw4 + ss_hor >> ss_hor;
@@ -2483,611 +2147,22 @@ pub(crate) fn rav1d_recon_b_inter<BD: BitDepth>(
         + 4 * (t.b.y as isize * y_dst.pixel_stride::<BD>() + t.b.x as isize);
     let uvdstoff = 4
         * ((t.b.x >> ss_hor) as isize + (t.b.y >> ss_ver) as isize * BD::pxstride(f.cur.stride[1]));
-    let frame_hdr = &**f.frame_hdr.as_ref().unwrap();
-    if frame_hdr.frame_type.is_key_or_intra() {
-        // intrabc
-        assert!(!frame_hdr.size.super_res.enabled);
-        let scratch = t.scratch.inter_mut();
-        mc::<BD>(
-            f,
-            &mut scratch.emu_edge,
-            MaybeTempPixels::NonTemp { dst: y_dst },
-            bw4,
-            bh4,
-            t.b.x,
-            t.b.y,
-            0,
-            inter.nd.one_d.mv[0],
-            &f.sr_cur,
-            0, // unused
-            Filter2d::Bilinear,
-        )?;
-        if has_chroma {
-            for pl in 1..3 {
-                mc::<BD>(
-                    f,
-                    &mut scratch.emu_edge,
-                    MaybeTempPixels::NonTemp {
-                        dst: cur_data[pl].with_offset::<BD>() + uvdstoff,
-                    },
-                    bw4 << (bw4 == ss_hor) as c_int,
-                    bh4 << (bh4 == ss_ver) as c_int,
-                    t.b.x & !ss_hor,
-                    t.b.y & !ss_ver,
-                    pl,
-                    inter.nd.one_d.mv[0],
-                    &f.sr_cur,
-                    0, // unused
-                    Filter2d::Bilinear,
-                )?;
-            }
-        }
-    } else if let Some(comp_inter_type) = inter.comp_type {
-        let filter_2d = inter.filter2d;
-        // Maximum super block size is 128x128
-        let scratch = t.scratch.inter_mut();
-        let scratch_inter = scratch.lap_inter.inter_mut();
-        let tmp = &mut scratch_inter.compinter;
-        let mut jnt_weight = 0;
-        let seg_mask = &mut scratch_inter.seg_mask;
-
-        for i in 0..2 {
-            let refp = &f.refp[inter.r#ref[i] as usize];
-
-            if inter.inter_mode == GLOBALMV_GLOBALMV
-                && f.gmv_warp_allowed[inter.r#ref[i] as usize] != 0
-            {
-                warp_affine::<BD>(
-                    f,
-                    &mut scratch.emu_edge,
-                    t.b,
-                    MaybeTempPixels::Temp {
-                        tmp: &mut tmp[i],
-                        tmp_stride: bw4 as usize * 4,
-                    },
-                    b_dim,
-                    0,
-                    refp,
-                    &frame_hdr.gmv[inter.r#ref[i] as usize],
-                )?;
-            } else {
-                mc::<BD>(
-                    f,
-                    &mut scratch.emu_edge,
-                    MaybeTempPixels::Temp {
-                        tmp: &mut tmp[i],
-                        tmp_stride: (),
-                    },
-                    bw4,
-                    bh4,
-                    t.b.x,
-                    t.b.y,
-                    0,
-                    inter.nd.one_d.mv[i],
-                    refp,
-                    inter.r#ref[i] as usize,
-                    filter_2d,
-                )?;
-            }
-        }
-
-        let mut mask = &[][..];
-        match comp_inter_type {
-            CompInterType::Avg => {
-                f.dsp
-                    .mc
-                    .avg
-                    .call::<BD>(y_dst, &tmp[0], &tmp[1], bw4 * 4, bh4 * 4, bd);
-            }
-            CompInterType::WeightedAvg => {
-                jnt_weight =
-                    f.jnt_weights[inter.r#ref[0] as usize][inter.r#ref[1] as usize] as c_int;
-                f.dsp.mc.w_avg.call::<BD>(
-                    y_dst,
-                    &tmp[0],
-                    &tmp[1],
-                    bw4 * 4,
-                    bh4 * 4,
-                    jnt_weight,
-                    bd,
-                );
-            }
-            CompInterType::Seg => {
-                f.dsp.mc.w_mask[chr_layout_idx_w_mask].call(
-                    y_dst,
-                    &tmp[inter.nd.one_d.mask_sign() as usize],
-                    &tmp[!inter.nd.one_d.mask_sign() as usize],
-                    bw4 * 4,
-                    bh4 * 4,
-                    seg_mask,
-                    inter.nd.one_d.mask_sign() as c_int,
-                    bd,
-                );
-                mask = &seg_mask[..];
-            }
-            CompInterType::Wedge => {
-                mask = DAV1D_WEDGE_MASKS[bs as usize][0][0][inter.nd.one_d.wedge_idx as usize];
-                f.dsp.mc.mask.call::<BD>(
-                    y_dst,
-                    &tmp[inter.nd.one_d.mask_sign() as usize],
-                    &tmp[!inter.nd.one_d.mask_sign() as usize],
-                    bw4 * 4,
-                    bh4 * 4,
-                    mask,
-                    bd,
-                );
-                if has_chroma {
-                    mask = DAV1D_WEDGE_MASKS[bs as usize][chr_layout_idx]
-                        [inter.nd.one_d.mask_sign() as usize]
-                        [inter.nd.one_d.wedge_idx as usize];
-                }
-            }
-        }
-
-        // chroma
-        if has_chroma {
-            for pl in 0..2 {
-                for i in 0..2 {
-                    let refp = &f.refp[inter.r#ref[i] as usize];
-                    if inter.inter_mode == GLOBALMV_GLOBALMV
-                        && cmp::min(cbw4, cbh4) > 1
-                        && f.gmv_warp_allowed[inter.r#ref[i] as usize] != 0
-                    {
-                        warp_affine::<BD>(
-                            f,
-                            &mut scratch.emu_edge,
-                            t.b,
-                            MaybeTempPixels::Temp {
-                                tmp: &mut tmp[i],
-                                tmp_stride: bw4 as usize * 4 >> ss_hor,
-                            },
-                            b_dim,
-                            1 + pl,
-                            refp,
-                            &frame_hdr.gmv[inter.r#ref[i] as usize],
-                        )?;
-                    } else {
-                        mc::<BD>(
-                            f,
-                            &mut scratch.emu_edge,
-                            MaybeTempPixels::Temp {
-                                tmp: &mut tmp[i],
-                                tmp_stride: (),
-                            },
-                            bw4,
-                            bh4,
-                            t.b.x,
-                            t.b.y,
-                            1 + pl,
-                            inter.nd.one_d.mv[i],
-                            refp,
-                            inter.r#ref[i] as usize,
-                            filter_2d,
-                        )?;
-                    }
-                }
-
-                let uv_dst = cur_data[1 + pl].with_offset::<BD>() + uvdstoff;
-                match comp_inter_type {
-                    CompInterType::Avg => {
-                        f.dsp.mc.avg.call::<BD>(
-                            uv_dst,
-                            &tmp[0],
-                            &tmp[1],
-                            bw4 * 4 >> ss_hor,
-                            bh4 * 4 >> ss_ver,
-                            bd,
-                        );
-                    }
-                    CompInterType::WeightedAvg => {
-                        f.dsp.mc.w_avg.call::<BD>(
-                            uv_dst,
-                            &tmp[0],
-                            &tmp[1],
-                            bw4 * 4 >> ss_hor,
-                            bh4 * 4 >> ss_ver,
-                            jnt_weight,
-                            bd,
-                        );
-                    }
-                    CompInterType::Seg | CompInterType::Wedge => {
-                        f.dsp.mc.mask.call::<BD>(
-                            uv_dst,
-                            &tmp[inter.nd.one_d.mask_sign() as usize],
-                            &tmp[!inter.nd.one_d.mask_sign() as usize],
-                            bw4 * 4 >> ss_hor,
-                            bh4 * 4 >> ss_ver,
-                            mask,
-                            bd,
-                        );
-                    }
-                }
-            }
-        }
-    } else {
-        let refp = &f.refp[inter.r#ref[0] as usize];
-        let filter_2d = inter.filter2d;
-
-        if cmp::min(bw4, bh4) > 1
-            && (inter.inter_mode == GLOBALMV && f.gmv_warp_allowed[inter.r#ref[0] as usize] != 0
-                || inter.motion_mode == MotionMode::Warp
-                    && t.warpmv.r#type > Rav1dWarpedMotionType::Translation)
-        {
-            warp_affine::<BD>(
+    let emu_edge = &mut t.scratch.emu_edge;
+    copy_block::<BD>(f, emu_edge, y_dst, bw4, bh4, t.b.x, t.b.y, 0, inter.mv);
+    if has_chroma {
+        for pl in 1..3 {
+            copy_block::<BD>(
                 f,
-                &mut t.scratch.inter_mut().emu_edge,
-                t.b,
-                MaybeTempPixels::NonTemp { dst: y_dst },
-                b_dim,
-                0,
-                refp,
-                if inter.motion_mode == MotionMode::Warp {
-                    &t.warpmv
-                } else {
-                    &frame_hdr.gmv[inter.r#ref[0] as usize]
-                },
-            )?;
-        } else {
-            mc::<BD>(
-                f,
-                &mut t.scratch.inter_mut().emu_edge,
-                MaybeTempPixels::NonTemp { dst: y_dst },
-                bw4,
-                bh4,
-                t.b.x,
-                t.b.y,
-                0,
-                inter.nd.one_d.mv[0],
-                refp,
-                inter.r#ref[0] as usize,
-                filter_2d,
-            )?;
-            if inter.motion_mode == MotionMode::Obmc {
-                obmc::<BD>(f, t, y_dst, b_dim, 0, bx4, by4, w4, h4)?;
-            }
-        }
-        if let Some(interintra_type) = inter.interintra_type {
-            let interintra_edge_pal = &mut t.scratch.inter_intra_mut().interintra_edge_pal;
-            let tl_edge_array = interintra_edge_pal.edge.buf_mut::<BD>();
-            let tl_edge_offset = 32;
-            let mut m = match inter.nd.one_d.interintra_mode.get() {
-                InterIntraPredMode::Smooth => SMOOTH_PRED,
-                mode => mode as IntraPredMode,
-            };
-            let mut angle = 0;
-            let top_sb_edge_slice = if t.b.y & f.sb_step - 1 == 0 {
-                let sby = t.b.y >> f.sb_shift;
-                let offset =
-                    (f.ipred_edge_off * 0) as isize + (f.sb128w * 128 * (sby - 1)) as isize;
-                Some((&f.ipred_edge, offset))
-            } else {
-                None
-            };
-            m = rav1d_prepare_intra_edges(
-                t.b.x,
-                t.b.x > ts.tiling.col_start,
-                t.b.y,
-                t.b.y > ts.tiling.row_start,
-                ts.tiling.col_end,
-                ts.tiling.row_end,
-                EdgeFlags::empty(),
-                y_dst,
-                top_sb_edge_slice,
-                m,
-                &mut angle,
-                bw4,
-                bh4,
-                0,
-                tl_edge_array,
-                tl_edge_offset,
-                bd,
+                emu_edge,
+                cur_data[pl].with_offset::<BD>() + uvdstoff,
+                bw4 << (bw4 == ss_hor) as c_int,
+                bh4 << (bh4 == ss_ver) as c_int,
+                t.b.x & !ss_hor,
+                t.b.y & !ss_ver,
+                pl,
+                inter.mv,
             );
-            let tmp = interintra_edge_pal.interintra.buf_mut::<BD>();
-            f.dsp.ipred.intra_pred[m as usize].call(
-                Rav1dPictureDataComponentOffset {
-                    data: &Rav1dPictureDataComponent::wrap_buf::<BD>(tmp, 4 * bw4 as usize),
-                    offset: 0,
-                },
-                tl_edge_array,
-                tl_edge_offset,
-                bw4 * 4,
-                bh4 * 4,
-                0,
-                0,
-                0,
-                bd,
-            );
-            let ii_mask = match interintra_type {
-                InterIntraType::Blend => {
-                    DAV1D_II_MASKS[bs as usize][0][inter.nd.one_d.interintra_mode.get() as usize]
-                }
-                InterIntraType::Wedge => {
-                    DAV1D_WEDGE_MASKS[bs as usize][0][0][inter.nd.one_d.wedge_idx as usize]
-                }
-            };
-            f.dsp
-                .mc
-                .blend
-                .call::<BD>(y_dst, tmp, bw4 * 4, bh4 * 4, ii_mask);
         }
-
-        if has_chroma {
-            // sub8x8 derivation
-            let mut is_sub8x8 = bw4 == ss_hor || bh4 == ss_ver;
-            let r = if is_sub8x8 {
-                assert!(ss_hor == 1);
-                let r = &t.rt.r[(t.b.y as usize & 31) + 5 - 1..];
-                if bw4 == 1 {
-                    is_sub8x8 &= f.rf.r.index(r[1] + t.b.x as usize - 1).r#ref.r#ref[0] > 0;
-                }
-                if bh4 == ss_ver {
-                    is_sub8x8 &= f.rf.r.index(r[0] + t.b.x as usize).r#ref.r#ref[0] > 0;
-                }
-                if bw4 == 1 && bh4 == ss_ver {
-                    is_sub8x8 &= f.rf.r.index(r[0] + t.b.x as usize - 1).r#ref.r#ref[0] > 0;
-                }
-                r
-            } else {
-                &[] // Never actually used.
-            };
-
-            // chroma prediction
-            if is_sub8x8 {
-                let mut h_off = 0isize;
-                let mut v_off = 0isize;
-                if bw4 == 1 && bh4 == ss_ver {
-                    for pl in 0..2 {
-                        let r = *f.rf.r.index(r[0] + t.b.x as usize - 1);
-                        mc::<BD>(
-                            f,
-                            &mut t.scratch.inter_mut().emu_edge,
-                            MaybeTempPixels::NonTemp {
-                                dst: cur_data[1 + pl].with_offset::<BD>() + uvdstoff,
-                            },
-                            bw4,
-                            bh4,
-                            t.b.x - 1,
-                            t.b.y - 1,
-                            1 + pl,
-                            r.mv.mv[0],
-                            &f.refp[r.r#ref.r#ref[0] as usize - 1],
-                            r.r#ref.r#ref[0] as usize - 1,
-                            if t.frame_thread.pass != 2 {
-                                t.tl_4x4_filter
-                            } else {
-                                f.frame_thread
-                                    .b
-                                    .index(
-                                        (t.b.y as usize - 1) * f.b4_stride as usize
-                                            + t.b.x as usize
-                                            - 1,
-                                    )
-                                    .ii
-                                    .filter2d()
-                            },
-                        )?;
-                    }
-                    v_off = 2 * BD::pxstride(f.cur.stride[1]);
-                    h_off = 2;
-                }
-                if bw4 == 1 {
-                    let left_filter_2d = DAV1D_FILTER_2D
-                        [*t.l.filter[1].index(by4 as usize) as usize]
-                        [*t.l.filter[0].index(by4 as usize) as usize];
-                    for pl in 0..2 {
-                        let r = *f.rf.r.index(r[1] + t.b.x as usize - 1);
-                        mc::<BD>(
-                            f,
-                            &mut t.scratch.inter_mut().emu_edge,
-                            MaybeTempPixels::NonTemp {
-                                dst: cur_data[1 + pl].with_offset::<BD>() + uvdstoff + v_off,
-                            },
-                            bw4,
-                            bh4,
-                            t.b.x - 1,
-                            t.b.y,
-                            1 + pl,
-                            r.mv.mv[0],
-                            &f.refp[r.r#ref.r#ref[0] as usize - 1],
-                            r.r#ref.r#ref[0] as usize - 1,
-                            if t.frame_thread.pass != 2 {
-                                left_filter_2d
-                            } else {
-                                f.frame_thread
-                                    .b
-                                    .index(
-                                        t.b.y as usize * f.b4_stride as usize + t.b.x as usize - 1,
-                                    )
-                                    .ii
-                                    .filter2d()
-                            },
-                        )?;
-                    }
-                    h_off = 2;
-                }
-                if bh4 == ss_ver {
-                    let top_filter_2d = DAV1D_FILTER_2D
-                        [*f.a[t.a].filter[1].index(bx4 as usize) as usize]
-                        [*f.a[t.a].filter[0].index(bx4 as usize) as usize];
-                    for pl in 0..2 {
-                        let r = *f.rf.r.index(r[0] + t.b.x as usize);
-                        mc::<BD>(
-                            f,
-                            &mut t.scratch.inter_mut().emu_edge,
-                            MaybeTempPixels::NonTemp {
-                                dst: cur_data[1 + pl].with_offset::<BD>() + uvdstoff + h_off,
-                            },
-                            bw4,
-                            bh4,
-                            t.b.x,
-                            t.b.y - 1,
-                            1 + pl,
-                            r.mv.mv[0],
-                            &f.refp[r.r#ref.r#ref[0] as usize - 1],
-                            r.r#ref.r#ref[0] as usize - 1,
-                            if t.frame_thread.pass != 2 {
-                                top_filter_2d
-                            } else {
-                                f.frame_thread
-                                    .b
-                                    .index(
-                                        (t.b.y as usize - 1) * f.b4_stride as usize
-                                            + t.b.x as usize,
-                                    )
-                                    .ii
-                                    .filter2d()
-                            },
-                        )?;
-                    }
-                    v_off = 2 * BD::pxstride(f.cur.stride[1]);
-                }
-                for pl in 0..2 {
-                    mc::<BD>(
-                        f,
-                        &mut t.scratch.inter_mut().emu_edge,
-                        MaybeTempPixels::NonTemp {
-                            dst: cur_data[1 + pl].with_offset::<BD>() + uvdstoff + h_off + v_off,
-                        },
-                        bw4,
-                        bh4,
-                        t.b.x,
-                        t.b.y,
-                        1 + pl,
-                        inter.nd.one_d.mv[0],
-                        refp,
-                        inter.r#ref[0] as usize,
-                        filter_2d,
-                    )?;
-                }
-            } else {
-                if cmp::min(cbw4, cbh4) > 1
-                    && (inter.inter_mode == GLOBALMV
-                        && f.gmv_warp_allowed[inter.r#ref[0] as usize] != 0
-                        || inter.motion_mode == MotionMode::Warp
-                            && t.warpmv.r#type > Rav1dWarpedMotionType::Translation)
-                {
-                    for pl in 0..2 {
-                        warp_affine::<BD>(
-                            f,
-                            &mut t.scratch.inter_mut().emu_edge,
-                            t.b,
-                            MaybeTempPixels::NonTemp {
-                                dst: cur_data[1 + pl].with_offset::<BD>() + uvdstoff,
-                            },
-                            b_dim,
-                            1 + pl,
-                            refp,
-                            if inter.motion_mode == MotionMode::Warp {
-                                &t.warpmv
-                            } else {
-                                &frame_hdr.gmv[inter.r#ref[0] as usize]
-                            },
-                        )?;
-                    }
-                } else {
-                    for pl in 0..2 {
-                        mc::<BD>(
-                            f,
-                            &mut t.scratch.inter_mut().emu_edge,
-                            MaybeTempPixels::NonTemp {
-                                dst: cur_data[1 + pl].with_offset::<BD>() + uvdstoff,
-                            },
-                            bw4 << (bw4 == ss_hor) as c_int,
-                            bh4 << (bh4 == ss_ver) as c_int,
-                            t.b.x & !ss_hor,
-                            t.b.y & !ss_ver,
-                            1 + pl,
-                            inter.nd.one_d.mv[0],
-                            refp,
-                            inter.r#ref[0] as usize,
-                            filter_2d,
-                        )?;
-                        let uv_dst = cur_data[1 + pl].with_offset::<BD>() + uvdstoff;
-                        if inter.motion_mode == MotionMode::Obmc {
-                            obmc::<BD>(f, t, uv_dst, b_dim, 1 + pl, bx4, by4, w4, h4)?;
-                        }
-                    }
-                }
-                if let Some(interintra_type) = inter.interintra_type {
-                    // FIXME for 8x32 with 4:2:2 subsampling, this probably does
-                    // the wrong thing since it will select 4x16, not 4x32, as a
-                    // transform size...
-                    let ii_mask = match interintra_type {
-                        InterIntraType::Blend => {
-                            DAV1D_II_MASKS[bs as usize][chr_layout_idx]
-                                [inter.nd.one_d.interintra_mode.get() as usize]
-                        }
-                        InterIntraType::Wedge => {
-                            DAV1D_WEDGE_MASKS[bs as usize][chr_layout_idx][0]
-                                [inter.nd.one_d.wedge_idx as usize]
-                        }
-                    };
-
-                    for pl in 0..2 {
-                        let interintra_edge_pal =
-                            &mut t.scratch.inter_intra_mut().interintra_edge_pal;
-                        let tl_edge_array = interintra_edge_pal.edge.buf_mut::<BD>();
-                        let tl_edge_offset = 32;
-                        let mut m = match inter.nd.one_d.interintra_mode.get() {
-                            InterIntraPredMode::Smooth => SMOOTH_PRED,
-                            mode => mode as IntraPredMode,
-                        };
-                        let mut angle = 0;
-                        let uv_dst = cur_data[1 + pl].with_offset::<BD>() + uvdstoff;
-                        let top_sb_edge_slice = if t.b.y & f.sb_step - 1 == 0 {
-                            let sby = t.b.y >> f.sb_shift;
-                            let offset = (f.ipred_edge_off * (pl + 1)) as isize
-                                + (f.sb128w * 128 * (sby - 1)) as isize;
-                            Some((&f.ipred_edge, offset))
-                        } else {
-                            None
-                        };
-                        m = rav1d_prepare_intra_edges(
-                            t.b.x >> ss_hor,
-                            (t.b.x >> ss_hor) > (ts.tiling.col_start >> ss_hor),
-                            t.b.y >> ss_ver,
-                            (t.b.y >> ss_ver) > (ts.tiling.row_start >> ss_ver),
-                            ts.tiling.col_end >> ss_hor,
-                            ts.tiling.row_end >> ss_ver,
-                            EdgeFlags::empty(),
-                            uv_dst,
-                            top_sb_edge_slice,
-                            m,
-                            &mut angle,
-                            cbw4,
-                            cbh4,
-                            0,
-                            tl_edge_array,
-                            tl_edge_offset,
-                            bd,
-                        );
-                        let tmp = interintra_edge_pal.interintra.buf_mut::<BD>();
-                        f.dsp.ipred.intra_pred[m as usize].call(
-                            Rav1dPictureDataComponentOffset {
-                                data: &Rav1dPictureDataComponent::wrap_buf::<BD>(
-                                    tmp,
-                                    4 * cbw4 as usize,
-                                ),
-                                offset: 0,
-                            },
-                            tl_edge_array,
-                            tl_edge_offset,
-                            cbw4 * 4,
-                            cbh4 * 4,
-                            0,
-                            0,
-                            0,
-                            bd,
-                        );
-                        f.dsp
-                            .mc
-                            .blend
-                            .call::<BD>(uv_dst, tmp, cbw4 * 4, cbh4 * 4, ii_mask);
-                    }
-                }
-            }
-        }
-        t.tl_4x4_filter = filter_2d;
     }
 
     let cw4 = w4 + ss_hor >> ss_hor;
@@ -3115,7 +2190,7 @@ pub(crate) fn rav1d_recon_b_inter<BD: BitDepth>(
                 },
             );
         }
-        return Ok(());
+        return;
     }
 
     let uvtx = &DAV1D_TXFM_DIMENSIONS[b.uvtx as usize];
@@ -3195,7 +2270,7 @@ pub(crate) fn rav1d_recon_b_inter<BD: BitDepth>(
                                 txtp = cbi.txtp();
                             } else {
                                 let mut cf_ctx = 0;
-                                txtp = t.scratch.inter_intra().ac_txtp_map.txtp_map()
+                                txtp = t.scratch.ac_txtp_map.txtp_map()
                                     [((by4 + (y << ss_ver)) * 32 + bx4 + (x << ss_hor)) as usize];
                                 let a_ccoef = &f.a[t.a].ccoef[pl];
                                 let a_start = (cbx4 + x) as usize;
@@ -3253,7 +2328,6 @@ pub(crate) fn rav1d_recon_b_inter<BD: BitDepth>(
             }
         }
     }
-    Ok(())
 }
 
 pub(crate) fn rav1d_filter_sbrow_deblock_cols<BD: BitDepth>(
@@ -3470,7 +2544,7 @@ pub(crate) fn rav1d_copy_pal_block_y<BD: BitDepth>(
         let index = ((y >> 1) + (x & 1)) * (f.b4_stride as usize >> 1) + (x >> 1) + (y & 1);
         &f.frame_thread.pal.index::<BD>(index)[0]
     } else {
-        &t.scratch.inter_intra().interintra_edge_pal.pal.buf::<BD>()[0]
+        &t.scratch.pal.buf::<BD>()[0]
     };
     let al_pal = t.al_pal.select_mut::<BD>();
     for al_pal in &mut al_pal[0][bx4..][..bw4] {
@@ -3495,7 +2569,7 @@ pub(crate) fn rav1d_copy_pal_block_uv<BD: BitDepth>(
         let index = ((y >> 1) + (x & 1)) * (f.b4_stride as usize >> 1) + (x >> 1) + (y & 1);
         &*f.frame_thread.pal.index::<BD>(index)
     } else {
-        t.scratch.inter_intra().interintra_edge_pal.pal.buf::<BD>()
+        t.scratch.pal.buf::<BD>()
     };
     // see aomedia bug 2183 for why we use luma coordinates here
     let al_pal = t.al_pal.select_mut::<BD>();
@@ -3620,12 +2694,7 @@ pub(crate) fn rav1d_read_pal_plane<BD: BitDepth>(
             + ((t.b.x >> 1) + (t.b.y & 1)) as isize) as usize;
         &mut f.frame_thread.pal.index_mut::<BD>(pal_start)[pli]
     } else {
-        &mut t
-            .scratch
-            .inter_intra_mut()
-            .interintra_edge_pal
-            .pal
-            .buf_mut::<BD>()[pli]
+        &mut t.scratch.pal.buf_mut::<BD>()[pli]
     };
     let pal = &mut pal[..pal_sz];
     if i < pal.len() {
@@ -3691,12 +2760,7 @@ pub(crate) fn rav1d_read_pal_uv<BD: BitDepth>(
                 + ((t.b.x >> 1) + (t.b.y & 1)) as isize) as usize,
         )[2]
     } else {
-        &mut t
-            .scratch
-            .inter_intra_mut()
-            .interintra_edge_pal
-            .pal
-            .buf_mut::<BD>()[2]
+        &mut t.scratch.pal.buf_mut::<BD>()[2]
     };
     let pal = &mut pal[..pal_sz as usize];
     if rav1d_msac_decode_bool_equi(&mut ts_c.msac) {

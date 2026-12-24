@@ -1,4 +1,5 @@
-//! Expected pictures, one row per temporal unit that opens with an intra frame.
+//! Expected pictures, one row per temporal unit that opens with an intra frame,
+//! within the first 400 units of a stream.
 //!
 //! The values are the MD5 that dav1d 1.5.3 prints for the first picture of
 //! that temporal unit, decoded alone behind the sequence header in force
@@ -191,7 +192,6 @@ pub const VECTORS: &[Vector] = &[
     grain("12-bit/argon/test15549_5522_4902.obu", 1, "26e321012225facb71a5abf24627b870", "f9369a13590a01fc812fd9cbc6dc7fe7"),
     plain("12-bit/argon/test15549_5522_4902.obu", 6, "5759a7f7ab476dbfeb8a645807bcddb3"),
     plain("12-bit/argon/test15549_5522_4902.obu", 11, "6407c3f13defb8725cf70cf3c3c66f89"),
-    plain("12-bit/argon/test15549_5522_4902.obu", 14, "9bae1add5204064f9cc9613fb12f69e5"),
     plain("12-bit/argon/test16153.obu", 0, "a1220a09623ea89fbba44e5f5748e83c"),
     plain("12-bit/data/00000686.ivf", 0, "bf13d1216d60a03f1423a75a505fae4f"),
     plain("12-bit/data/00000687.ivf", 0, "3cc2c634451e5d9ca9a041d2fddecdf2"),

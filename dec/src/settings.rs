@@ -16,19 +16,6 @@ bitflags! {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
-pub enum Rav1dDecodeFrameType {
-    /// decode and return all frames
-    #[default]
-    All = 0,
-    /// decode and return frames referenced by other frames only
-    Reference = 1,
-    /// decode and return intra frames only (includes keyframes)
-    Intra = 2,
-    /// decode and return keyframes only
-    Key = 3,
-}
-
 pub(crate) struct Rav1dSettings {
     pub n_threads: InRange<u16, 0, { RAV1D_MAX_THREADS as _ }>,
     pub max_frame_delay: InRange<u16, 0, { RAV1D_MAX_FRAME_DELAY as _ }>,
@@ -37,9 +24,7 @@ pub(crate) struct Rav1dSettings {
     pub all_layers: bool,
     pub frame_size_limit: c_uint,
     pub strict_std_compliance: bool,
-    pub output_invisible_frames: bool,
     pub inloop_filters: Rav1dInloopFilterType,
-    pub decode_frame_type: Rav1dDecodeFrameType,
 }
 
 impl Default for Rav1dSettings {
@@ -52,9 +37,7 @@ impl Default for Rav1dSettings {
             all_layers: true,
             frame_size_limit: 0,
             strict_std_compliance: false,
-            output_invisible_frames: false,
             inloop_filters: Rav1dInloopFilterType::all(),
-            decode_frame_type: Rav1dDecodeFrameType::All,
         }
     }
 }

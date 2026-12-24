@@ -42,6 +42,13 @@ pub enum Rav1dError {
     ///
     /// The provided bitstream is not supported by `rav1d`.
     UnsupportedBitstream,
+
+    /// The frame needs another frame.
+    ///
+    /// The stream holds a frame that is predicted from an earlier one,
+    /// or asks to show an earlier one again.
+    /// Only intra frames, which stand alone, can be decoded.
+    NeedsReference,
 }
 
 impl Rav1dError {
@@ -51,6 +58,7 @@ impl Rav1dError {
             Rav1dError::InvalidArgument => "Invalid argument",
             Rav1dError::OutOfMemory => "Not enough memory available",
             Rav1dError::UnsupportedBitstream => "Unsupported bitstream",
+            Rav1dError::NeedsReference => "The frame needs another frame",
             Rav1dError::Other => "Other error",
             Rav1dError::NoEntity => "No sequence header found",
             Rav1dError::OutOfRange => "Out of range",

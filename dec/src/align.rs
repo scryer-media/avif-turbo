@@ -303,9 +303,9 @@ fn align_vec_fails() {
 #[test]
 #[should_panic]
 fn under_aligned_storage_fails() {
-    let mut v = AlignedVec::<u128, Align1<[u8; 1]>>::new();
+    let mut v = AlignedVec::<u128, Align2<[u8; 2]>>::new();
 
-    // Would be UB: unaligned write of type u128 to pointer aligned to 1 (or 8 in most allocators,
-    // but statically we only ensure an alignment of 1).
+    // Would be UB: unaligned write of type u128 to pointer aligned to 2 (or 8 in most allocators,
+    // but statically we only ensure an alignment of 2).
     v.resize(1, 0u128);
 }

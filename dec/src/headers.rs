@@ -6,19 +6,14 @@ use std::ops::{BitAnd, Sub};
 use av_data::pixel;
 use strum::{EnumCount, FromRepr};
 
-use crate::align::ArrayDefault;
 use crate::enum_map::EnumKey;
 use crate::error::Rav1dError;
 use crate::levels::SegmentId;
-use crate::relaxed_atomic::RelaxedAtomic;
 
 pub(crate) const RAV1D_MAX_CDEF_STRENGTHS: usize = 8;
 pub(crate) const RAV1D_MAX_OPERATING_POINTS: usize = 32;
 pub(crate) const RAV1D_MAX_TILE_COLS: usize = 64;
 pub(crate) const RAV1D_MAX_TILE_ROWS: usize = 64;
-pub(crate) const RAV1D_PRIMARY_REF_NONE: u8 = 7;
-pub(crate) const RAV1D_REFS_PER_FRAME: usize = 7;
-pub(crate) const RAV1D_TOTAL_REFS_PER_FRAME: usize = RAV1D_REFS_PER_FRAME + 1;
 
 #[derive(Clone, Copy, PartialEq, Eq, FromRepr)]
 pub enum Rav1dObuType {
@@ -38,27 +33,6 @@ pub enum Rav1dTxfmMode {
     Only4x4 = 0,
     Largest = 1,
     Switchable = 2,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, FromRepr, Default, Debug)]
-pub enum Rav1dFilterMode {
-    #[default] // Not really a real default.
-    Regular8Tap = 0,
-    Smooth8Tap = 1,
-    Sharp8Tap = 2,
-    Bilinear = 3,
-    Switchable = 4,
-}
-
-impl ArrayDefault for Rav1dFilterMode {
-    fn default() -> Self {
-        Default::default()
-    }
-}
-
-impl Rav1dFilterMode {
-    pub const N_FILTERS: usize = 4;
-    pub const N_SWITCHABLE_FILTERS: Self = Self::Bilinear;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, FromRepr)]
@@ -127,39 +101,6 @@ impl Rav1dRestorationType {
             3 => Self::SgrProj(SgrIdx::I0),
             _ => return None,
         })
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, FromRepr)]
-pub enum Rav1dWarpedMotionType {
-    Identity = 0,
-    Translation = 1,
-    RotZoom = 2,
-    Affine = 3,
-}
-
-#[derive(Clone)]
-pub struct Rav1dWarpedMotionParams {
-    pub r#type: Rav1dWarpedMotionType,
-    pub matrix: [i32; 6],
-    pub abcd: RelaxedAtomic<[i16; 4]>,
-}
-
-impl Rav1dWarpedMotionParams {
-    pub fn alpha(&self) -> i16 {
-        self.abcd.get()[0]
-    }
-
-    pub fn beta(&self) -> i16 {
-        self.abcd.get()[1]
-    }
-
-    pub fn gamma(&self) -> i16 {
-        self.abcd.get()[2]
-    }
-
-    pub fn delta(&self) -> i16 {
-        self.abcd.get()[3]
     }
 }
 
@@ -242,23 +183,10 @@ impl From<Rav1dPixelLayoutSubSampled> for Rav1dPixelLayout {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, FromRepr, Default)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Rav1dFrameType {
-    #[default] // Not really a real default.
-    Key = 0,
-    Inter = 1,
-    Intra = 2,
-    Switch = 3,
-}
-
-impl Rav1dFrameType {
-    pub const fn is_inter_or_switch(&self) -> bool {
-        matches!(self, Self::Inter | Self::Switch)
-    }
-
-    pub const fn is_key_or_intra(&self) -> bool {
-        matches!(self, Self::Key | Self::Intra)
-    }
+    Key,
+    Intra,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, FromRepr, Default)]
@@ -561,7 +489,6 @@ impl From<Rav1dColorRange> for pixel::YUVRange {
     }
 }
 
-#[repr(C)]
 pub struct Rav1dContentLightLevel {
     /// Maximum content light level (MaxCLL) in candela per square metre.
     pub max_content_light_level: u16,
@@ -569,7 +496,6 @@ pub struct Rav1dContentLightLevel {
     pub max_frame_average_light_level: u16,
 }
 
-#[repr(C)]
 pub struct Rav1dMasteringDisplay {
     /// Red/green/blue XY coordinates of primaries in CIE 1931 color space as 0.16 fixed-point number.
     pub primaries: [[u16; 2]; 3],
@@ -582,23 +508,9 @@ pub struct Rav1dMasteringDisplay {
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-#[repr(C)]
 pub struct Rav1dSequenceHeaderOperatingPoint {
-    pub major_level: u8,
-    pub minor_level: u8,
-    pub initial_display_delay: u8,
     pub idc: u16,
-    pub tier: u8,
-    pub decoder_model_param_present: u8,
-    pub display_model_param_present: u8,
-}
-
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-#[repr(C)]
-pub struct Rav1dSequenceHeaderOperatingParameterInfo {
-    pub decoder_buffer_delay: u32,
-    pub encoder_buffer_delay: u32,
-    pub low_delay_mode: u8,
+    pub decoder_model_param_present: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, FromRepr)]
@@ -622,10 +534,8 @@ impl TryFrom<u8> for Rav1dProfile {
     }
 }
 
-#[derive(Clone)]
-#[repr(C)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Rav1dSequenceHeader {
-    pub profile: Rav1dProfile,
     pub max_width: c_int,
     pub max_height: c_int,
     pub layout: Rav1dPixelLayout,
@@ -637,37 +547,18 @@ pub struct Rav1dSequenceHeader {
     pub color_range: Rav1dColorRange,
     pub num_operating_points: u8,
     pub operating_points: [Rav1dSequenceHeaderOperatingPoint; RAV1D_MAX_OPERATING_POINTS],
-    pub still_picture: u8,
     pub reduced_still_picture_header: u8,
-    pub timing_info_present: u8,
-    /// > 0 if defined, 0 otherwise
-    pub num_units_in_tick: u32,
-    /// > 0 if defined, 0 otherwise
-    pub time_scale: u32,
-    pub equal_picture_interval: u8,
-    pub num_ticks_per_picture: u32,
-    pub decoder_model_info_present: u8,
-    pub encoder_decoder_buffer_delay_length: u8,
-    /// > 0 if defined, 0 otherwise
-    pub num_units_in_decoding_tick: u32,
+    pub equal_picture_interval: bool,
+    pub decoder_model_info_present: bool,
     pub buffer_removal_delay_length: u8,
     pub frame_presentation_delay_length: u8,
-    pub display_model_info_present: u8,
     pub width_n_bits: u8,
     pub height_n_bits: u8,
-    pub frame_id_numbers_present: u8,
-    pub delta_frame_id_n_bits: u8,
+    pub frame_id_numbers_present: bool,
     pub frame_id_n_bits: u8,
     pub sb128: u8,
     pub filter_intra: u8,
     pub intra_edge_filter: u8,
-    pub inter_intra: u8,
-    pub masked_compound: u8,
-    pub warped_motion: u8,
-    pub dual_filter: u8,
-    pub order_hint: u8,
-    pub jnt_comp: u8,
-    pub ref_frame_mvs: u8,
     pub screen_content_tools: Rav1dAdaptiveBoolean,
     pub force_integer_mv: Rav1dAdaptiveBoolean,
     pub order_hint_n_bits: u8,
@@ -677,156 +568,25 @@ pub struct Rav1dSequenceHeader {
     pub ss_hor: u8,
     pub ss_ver: u8,
     pub monochrome: u8,
-    pub color_description_present: u8,
     pub separate_uv_delta_q: u8,
     pub film_grain_present: u8,
-    pub operating_parameter_info:
-        [Rav1dSequenceHeaderOperatingParameterInfo; RAV1D_MAX_OPERATING_POINTS],
-}
-
-impl Rav1dSequenceHeader {
-    /// TODO(kkysen) We should split [`Rav1dSequenceHeader`] into an inner `struct`
-    /// without the `operating_parameter_info` field
-    /// so that we can just `#[derive(PartialEq, Eq)]` it.
-    pub fn eq_without_operating_parameter_info(&self, other: &Self) -> bool {
-        // Destructure so that there's a compile error
-        // if we add fields and forget to update them here.
-        let Self {
-            profile,
-            max_width,
-            max_height,
-            layout,
-            pri,
-            trc,
-            mtrx,
-            chr,
-            hbd,
-            color_range,
-            num_operating_points,
-            operating_points,
-            still_picture,
-            reduced_still_picture_header,
-            timing_info_present,
-            num_units_in_tick,
-            time_scale,
-            equal_picture_interval,
-            num_ticks_per_picture,
-            decoder_model_info_present,
-            encoder_decoder_buffer_delay_length,
-            num_units_in_decoding_tick,
-            buffer_removal_delay_length,
-            frame_presentation_delay_length,
-            display_model_info_present,
-            width_n_bits,
-            height_n_bits,
-            frame_id_numbers_present,
-            delta_frame_id_n_bits,
-            frame_id_n_bits,
-            sb128,
-            filter_intra,
-            intra_edge_filter,
-            inter_intra,
-            masked_compound,
-            warped_motion,
-            dual_filter,
-            order_hint,
-            jnt_comp,
-            ref_frame_mvs,
-            screen_content_tools,
-            force_integer_mv,
-            order_hint_n_bits,
-            super_res,
-            cdef,
-            restoration,
-            ss_hor,
-            ss_ver,
-            monochrome,
-            color_description_present,
-            separate_uv_delta_q,
-            film_grain_present,
-            operating_parameter_info: _,
-        } = self;
-        true && *profile == other.profile
-            && *max_width == other.max_width
-            && *max_height == other.max_height
-            && *layout == other.layout
-            && *pri == other.pri
-            && *trc == other.trc
-            && *mtrx == other.mtrx
-            && *chr == other.chr
-            && *hbd == other.hbd
-            && *color_range == other.color_range
-            && *num_operating_points == other.num_operating_points
-            && *operating_points == other.operating_points
-            && *still_picture == other.still_picture
-            && *reduced_still_picture_header == other.reduced_still_picture_header
-            && *timing_info_present == other.timing_info_present
-            && *num_units_in_tick == other.num_units_in_tick
-            && *time_scale == other.time_scale
-            && *equal_picture_interval == other.equal_picture_interval
-            && *num_ticks_per_picture == other.num_ticks_per_picture
-            && *decoder_model_info_present == other.decoder_model_info_present
-            && *encoder_decoder_buffer_delay_length == other.encoder_decoder_buffer_delay_length
-            && *num_units_in_decoding_tick == other.num_units_in_decoding_tick
-            && *buffer_removal_delay_length == other.buffer_removal_delay_length
-            && *frame_presentation_delay_length == other.frame_presentation_delay_length
-            && *display_model_info_present == other.display_model_info_present
-            && *width_n_bits == other.width_n_bits
-            && *height_n_bits == other.height_n_bits
-            && *frame_id_numbers_present == other.frame_id_numbers_present
-            && *delta_frame_id_n_bits == other.delta_frame_id_n_bits
-            && *frame_id_n_bits == other.frame_id_n_bits
-            && *sb128 == other.sb128
-            && *filter_intra == other.filter_intra
-            && *intra_edge_filter == other.intra_edge_filter
-            && *inter_intra == other.inter_intra
-            && *masked_compound == other.masked_compound
-            && *warped_motion == other.warped_motion
-            && *dual_filter == other.dual_filter
-            && *order_hint == other.order_hint
-            && *jnt_comp == other.jnt_comp
-            && *ref_frame_mvs == other.ref_frame_mvs
-            && *screen_content_tools == other.screen_content_tools
-            && *force_integer_mv == other.force_integer_mv
-            && *order_hint_n_bits == other.order_hint_n_bits
-            && *super_res == other.super_res
-            && *cdef == other.cdef
-            && *restoration == other.restoration
-            && *ss_hor == other.ss_hor
-            && *ss_ver == other.ss_ver
-            && *monochrome == other.monochrome
-            && *color_description_present == other.color_description_present
-            && *separate_uv_delta_q == other.separate_uv_delta_q
-            && *film_grain_present == other.film_grain_present
-    }
 }
 
 #[derive(Clone, Default)]
-#[repr(C)]
 pub struct Rav1dSegmentationData {
     pub delta_q: i16,
     pub delta_lf_y_v: i8,
     pub delta_lf_y_h: i8,
     pub delta_lf_u: i8,
     pub delta_lf_v: i8,
-    pub r#ref: i8,
     pub skip: u8,
-    pub globalmv: u8,
 }
 
 #[derive(Clone, Default)]
-#[repr(C)]
 pub struct Rav1dSegmentationDataSet {
     pub d: [Rav1dSegmentationData; SegmentId::COUNT],
     pub preskip: u8,
     pub last_active_segid: i8,
-}
-
-#[derive(Clone, Default)]
-#[repr(C)]
-pub struct Rav1dLoopfilterModeRefDeltas {
-    pub mode_delta: [i8; 2],
-    pub ref_delta: [i8; RAV1D_TOTAL_REFS_PER_FRAME],
 }
 
 #[derive(Clone, Default)]
@@ -997,66 +757,37 @@ impl From<Rav1dFilmGrainData> for Dav1dFilmGrainData {
 }
 
 #[derive(Clone, Default)]
-#[repr(C)]
-pub struct Rav1dFrameHeaderFilmGrain {
-    pub data: Rav1dFilmGrainData,
-    pub present: u8,
-    pub update: u8,
-}
-
-#[derive(Clone, Copy, Default)]
-#[repr(C)]
-pub struct Rav1dFrameHeaderOperatingPoint {
-    pub buffer_removal_time: u32,
-}
-
-#[derive(Clone, Default)]
-#[repr(C)]
 pub struct Rav1dFrameHeaderSuperRes {
     pub width_scale_denominator: u8,
     pub enabled: bool,
 }
 
 #[derive(Clone)]
-#[repr(C)]
 pub struct Rav1dFrameHeaderTiling {
-    pub uniform: u8,
     pub n_bytes: u8,
-    pub min_log2_cols: u8,
-    pub max_log2_cols: u8,
     pub log2_cols: u8,
     pub cols: u8,
-    pub min_log2_rows: u8,
-    pub max_log2_rows: u8,
     pub log2_rows: u8,
     pub rows: u8,
     pub col_start_sb: [u16; RAV1D_MAX_TILE_COLS + 1],
     pub row_start_sb: [u16; RAV1D_MAX_TILE_ROWS + 1],
-    pub update: u16,
 }
 
 impl Default for Rav1dFrameHeaderTiling {
     fn default() -> Self {
         Self {
-            uniform: Default::default(),
             n_bytes: Default::default(),
-            min_log2_cols: Default::default(),
-            max_log2_cols: Default::default(),
             log2_cols: Default::default(),
             cols: Default::default(),
-            min_log2_rows: Default::default(),
-            max_log2_rows: Default::default(),
             log2_rows: Default::default(),
             rows: Default::default(),
             col_start_sb: [Default::default(); RAV1D_MAX_TILE_COLS + 1],
             row_start_sb: [Default::default(); RAV1D_MAX_TILE_ROWS + 1],
-            update: Default::default(),
         }
     }
 }
 
 #[derive(Clone, Default)]
-#[repr(C)]
 pub struct Rav1dFrameHeaderQuant {
     pub yac: u8,
     pub ydc_delta: i8,
@@ -1071,12 +802,8 @@ pub struct Rav1dFrameHeaderQuant {
 }
 
 #[derive(Clone, Default)]
-#[repr(C)]
 pub struct Rav1dFrameHeaderSegmentation {
-    pub enabled: u8,
-    pub update_map: u8,
-    pub temporal: u8,
-    pub update_data: u8,
+    pub enabled: bool,
     pub seg_data: Rav1dSegmentationDataSet,
     /// TODO compress `[bool; 8]` into `u8`.
     pub lossless: [bool; SegmentId::COUNT],
@@ -1084,14 +811,12 @@ pub struct Rav1dFrameHeaderSegmentation {
 }
 
 #[derive(Clone, Default)]
-#[repr(C)]
 pub struct Rav1dFrameHeaderDeltaQ {
     pub present: u8,
     pub res_log2: u8,
 }
 
 #[derive(Clone, Default)]
-#[repr(C)]
 pub struct Rav1dFrameHeaderDeltaLF {
     pub present: u8,
     pub res_log2: u8,
@@ -1099,26 +824,22 @@ pub struct Rav1dFrameHeaderDeltaLF {
 }
 
 #[derive(Clone, Default)]
-#[repr(C)]
 pub struct Rav1dFrameHeaderDelta {
     pub q: Rav1dFrameHeaderDeltaQ,
     pub lf: Rav1dFrameHeaderDeltaLF,
 }
 
 #[derive(Clone, Default)]
-#[repr(C)]
 pub struct Rav1dFrameHeaderLoopFilter {
     pub level_y: [u8; 2],
     pub level_u: u8,
     pub level_v: u8,
-    pub mode_ref_delta_enabled: u8,
-    pub mode_ref_delta_update: u8,
-    pub mode_ref_deltas: Rav1dLoopfilterModeRefDeltas,
+    pub mode_ref_delta_enabled: bool,
+    pub intra_delta: i8,
     pub sharpness: u8,
 }
 
 #[derive(Clone, Default)]
-#[repr(C)]
 pub struct Rav1dFrameHeaderCdef {
     pub damping: u8,
     pub n_bits: u8,
@@ -1127,75 +848,34 @@ pub struct Rav1dFrameHeaderCdef {
 }
 
 #[derive(Clone, Default)]
-#[repr(C)]
 pub struct Rav1dFrameHeaderRestoration {
     pub r#type: [Rav1dRestorationType; 3],
     pub unit_size: [u8; 2],
 }
 
 #[derive(Clone, Default)]
-#[repr(C)]
 pub struct Rav1dFrameSize {
     pub width: [c_int; 2],
     pub height: c_int,
-    pub render_width: c_int,
-    pub render_height: c_int,
     pub super_res: Rav1dFrameHeaderSuperRes,
-    pub have_render_size: u8,
 }
 
 #[derive(Clone, Default)]
-#[repr(C)]
-pub struct Rav1dFrameSkipMode {
-    pub allowed: u8,
-    pub enabled: u8,
-    pub refs: [i8; 2],
-}
-
-#[derive(Clone, Default)]
-#[repr(C)]
 pub struct Rav1dFrameHeader {
     pub size: Rav1dFrameSize,
-    pub film_grain: Rav1dFrameHeaderFilmGrain,
-    pub frame_type: Rav1dFrameType,
-    pub frame_offset: u8,
-    pub temporal_id: u8,
+    pub film_grain: Rav1dFilmGrainData,
     pub spatial_id: u8,
-    pub show_existing_frame: u8,
-    pub existing_frame_idx: u8,
-    pub frame_id: u32,
-    pub frame_presentation_delay: u32,
-    pub show_frame: u8,
-    pub showable_frame: u8,
-    pub error_resilient_mode: u8,
-    pub disable_cdf_update: u8,
+    pub show_frame: bool,
+    pub disable_cdf_update: bool,
     pub allow_screen_content_tools: bool,
-    pub force_integer_mv: bool,
-    pub frame_size_override: bool,
-    pub primary_ref_frame: u8,
-    pub buffer_removal_time_present: u8,
-    pub operating_points: [Rav1dFrameHeaderOperatingPoint; RAV1D_MAX_OPERATING_POINTS],
-    pub refresh_frame_flags: u8,
     pub allow_intrabc: bool,
-    pub frame_ref_short_signaling: u8,
-    pub refidx: [i8; RAV1D_REFS_PER_FRAME],
-    pub hp: bool,
-    pub subpel_filter_mode: Rav1dFilterMode,
-    pub switchable_motion_mode: u8,
-    pub use_ref_frame_mvs: u8,
-    pub refresh_context: u8,
     pub tiling: Rav1dFrameHeaderTiling,
     pub quant: Rav1dFrameHeaderQuant,
     pub segmentation: Rav1dFrameHeaderSegmentation,
     pub delta: Rav1dFrameHeaderDelta,
-    pub all_lossless: bool,
     pub loopfilter: Rav1dFrameHeaderLoopFilter,
     pub cdef: Rav1dFrameHeaderCdef,
     pub restoration: Rav1dFrameHeaderRestoration,
     pub txfm_mode: Rav1dTxfmMode,
-    pub switchable_comp_refs: u8,
-    pub skip_mode: Rav1dFrameSkipMode,
-    pub warp_motion: u8,
     pub reduced_txtp_set: u8,
-    pub gmv: [Rav1dWarpedMotionParams; RAV1D_REFS_PER_FRAME],
 }

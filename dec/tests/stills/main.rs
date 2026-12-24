@@ -143,6 +143,37 @@ fn all_intra_stream_matches_dav1d() {
     assert_eq!(md5.finish(), "4f00f5a1a173a99c1bf0406dea809182");
 }
 
+/// Temporal units without a vector hold frames that are predicted from earlier
+/// ones. In long streams the vectors stop before the intra frames do.
+#[test]
+fn inter_frames_are_refused() {
+    let mut settings = Settings::new();
+    settings.set_n_threads(1);
+    let mut intra: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for vector in VECTORS {
+        intra.entry(vector.path).or_default().push(vector.unit);
+    }
+    let mut refused = 0;
+    let mut wrong = Vec::new();
+    for (path, intra) in intra {
+        for (unit, data) in temporal_units(path).iter().enumerate() {
+            if intra.contains(&unit) {
+                continue;
+            }
+            match decode(data, &settings) {
+                Err(Rav1dError::NeedsReference) => refused += 1,
+                Ok(_) if intra.iter().all(|&listed| listed < unit) => break,
+                result => {
+                    let result = result.map(|p| picture_md5(&p));
+                    wrong.push(format!("{path} unit {unit}: {result:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert!(refused > 1000, "only {refused} inter frames found");
+}
+
 /// Streams that once broke dav1d end in a picture or in an error.
 #[test]
 fn malformed_streams_are_survived() {

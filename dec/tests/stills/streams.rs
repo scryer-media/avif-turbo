@@ -97,7 +97,7 @@ fn annex_b(mut data: &[u8]) -> Vec<Vec<u8>> {
 }
 
 /// The temporal units of a stream, each one decodable on its own if its
-/// frames are: one without a sequence header gets the last one seen.
+/// frames are: it starts with the last sequence header of the units before it.
 pub fn temporal_units(path: &str, data: &[u8]) -> Vec<Vec<u8>> {
     let units = if path.ends_with(".ivf") {
         ivf(data)
@@ -110,16 +110,15 @@ pub fn temporal_units(path: &str, data: &[u8]) -> Vec<Vec<u8>> {
     units
         .into_iter()
         .map(|unit| {
-            let own = obus(&unit)
+            let standalone = [&sequence_header[..], &unit[..]].concat();
+            if let Some((_, obu)) = obus(&unit)
                 .into_iter()
                 .filter(|&(kind, _)| kind == OBU_SEQUENCE_HEADER)
-                .last();
-            if let Some((_, obu)) = own {
+                .last()
+            {
                 sequence_header = obu.to_vec();
-                unit
-            } else {
-                [&sequence_header[..], &unit[..]].concat()
             }
+            standalone
         })
         .collect()
 }

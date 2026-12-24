@@ -117,8 +117,6 @@ mod settings;
 mod strided;
 mod tables;
 mod thread_task;
-mod warpmv;
-mod wedge;
 mod with_offset;
 mod wrap_fn_ptr;
 
@@ -256,9 +254,7 @@ pub(crate) fn rav1d_open(s: &Rav1dSettings) -> Rav1dResult<Arc<Rav1dContext>> {
         all_layers: s.all_layers,
         frame_size_limit,
         strict_std_compliance: s.strict_std_compliance,
-        output_invisible_frames: s.output_invisible_frames,
         inloop_filters: s.inloop_filters,
-        decode_frame_type: s.decode_frame_type,
         fc,
         task_thread,
         state,
@@ -291,7 +287,7 @@ impl Rav1dFilmGrainData {
 
 impl Rav1dPicture {
     fn has_grain(&self) -> bool {
-        self.frame_hdr.as_ref().unwrap().film_grain.data.has_grain()
+        self.frame_hdr.as_ref().unwrap().film_grain.has_grain()
     }
 }
 
@@ -384,7 +380,7 @@ fn drain_picture(c: &Rav1dContext, state: &mut Rav1dState, out: &mut Rav1dPictur
             })?;
         if out_delayed.p.data.is_some() {
             let progress = out_delayed.progress.as_ref().unwrap()[1].load(Ordering::Relaxed);
-            if (out_delayed.visible || c.output_invisible_frames) && progress != FRAME_ERROR {
+            if progress != FRAME_ERROR {
                 state.out = out_delayed.clone();
             }
             let _ = mem::take(out_delayed);

@@ -1,16 +1,14 @@
 #![deny(unsafe_code)]
 
+use std::fmt;
 use std::fmt::{Display, Formatter};
-use std::ops::Neg;
-use std::{fmt, mem};
 
 use bitflags::bitflags;
 use strum::{EnumCount, FromRepr};
 use zerocopy::{AsBytes, FromBytes, FromZeroes};
 
 use crate::align::ArrayDefault;
-use crate::enum_map::{DefaultValue, EnumKey};
-use crate::headers::Rav1dFilterMode;
+use crate::enum_map::DefaultValue;
 use crate::in_range::InRange;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, FromRepr)]
@@ -50,7 +48,6 @@ pub enum TxfmSize {
 }
 
 impl TxfmSize {
-    pub const NUM_SQUARE: usize = Self::S64x64 as usize + 1;
     pub const _NUM_RECT: usize = Self::COUNT;
 }
 
@@ -178,15 +175,6 @@ pub const HOR_PRED: IntraPredMode = 2;
 pub const VERT_PRED: IntraPredMode = 1;
 pub const DC_PRED: IntraPredMode = 0;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, FromRepr, EnumCount, Default)]
-pub enum InterIntraPredMode {
-    #[default]
-    Dc = 0,
-    Vert = 1,
-    Hor = 2,
-    Smooth = 3,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, FromRepr, EnumCount)]
 pub enum BlockPartition {
     #[default]
@@ -233,66 +221,6 @@ pub enum BlockSize {
     Bs4x4 = 21,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, EnumCount, Default, FromRepr)]
-pub enum Filter2d {
-    #[default]
-    Regular8Tap = 0,
-    RegularSmooth8Tap = 1,
-    RegularSharp8Tap = 2,
-    SharpRegular8Tap = 3,
-    SharpSmooth8Tap = 4,
-    Sharp8Tap = 5,
-    SmoothRegular8Tap = 6,
-    Smooth8Tap = 7,
-    SmoothSharp8Tap = 8,
-    Bilinear = 9,
-}
-
-impl EnumKey<{ Self::COUNT }> for Filter2d {
-    const VALUES: [Self; Self::COUNT] = [
-        Self::Regular8Tap,
-        Self::RegularSmooth8Tap,
-        Self::RegularSharp8Tap,
-        Self::SharpRegular8Tap,
-        Self::SharpSmooth8Tap,
-        Self::Sharp8Tap,
-        Self::SmoothRegular8Tap,
-        Self::Smooth8Tap,
-        Self::SmoothSharp8Tap,
-        Self::Bilinear,
-    ];
-
-    fn as_usize(self) -> usize {
-        self as usize
-    }
-}
-
-impl Filter2d {
-    pub const fn h(&self) -> Rav1dFilterMode {
-        use Filter2d::*;
-        match *self {
-            Regular8Tap | RegularSmooth8Tap | RegularSharp8Tap => Rav1dFilterMode::Regular8Tap,
-            SharpRegular8Tap | SharpSmooth8Tap | Sharp8Tap => Rav1dFilterMode::Sharp8Tap,
-            SmoothRegular8Tap | Smooth8Tap | SmoothSharp8Tap => Rav1dFilterMode::Smooth8Tap,
-            Bilinear => Rav1dFilterMode::Bilinear,
-        }
-    }
-
-    pub const fn v(&self) -> Rav1dFilterMode {
-        use Filter2d::*;
-        match *self {
-            Regular8Tap | SharpRegular8Tap | SmoothRegular8Tap => Rav1dFilterMode::Regular8Tap,
-            RegularSharp8Tap | Sharp8Tap | SmoothSharp8Tap => Rav1dFilterMode::Sharp8Tap,
-            RegularSmooth8Tap | SharpSmooth8Tap | Smooth8Tap => Rav1dFilterMode::Smooth8Tap,
-            Bilinear => Rav1dFilterMode::Bilinear,
-        }
-    }
-
-    pub const fn hv(&self) -> (Rav1dFilterMode, Rav1dFilterMode) {
-        (self.h(), self.v())
-    }
-}
-
 bitflags! {
     #[repr(transparent)]
     #[derive(Clone, Copy)]
@@ -302,51 +230,10 @@ bitflags! {
     }
 }
 
-pub type InterPredMode = u8;
-pub const _N_INTER_PRED_MODES: usize = 4;
-pub const NEWMV: InterPredMode = 3;
-pub const GLOBALMV: InterPredMode = 2;
-pub const NEARMV: InterPredMode = 1;
-pub const NEARESTMV: InterPredMode = 0;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
-pub enum DrlProximity {
-    #[default]
-    Nearest,
-    Nearer,
-    Near,
-    Nearish,
-}
-
-pub type CompInterPredMode = u8;
-pub const N_COMP_INTER_PRED_MODES: usize = 8;
-pub const NEWMV_NEWMV: CompInterPredMode = 7;
-pub const GLOBALMV_GLOBALMV: CompInterPredMode = 6;
-pub const NEWMV_NEARMV: CompInterPredMode = 5;
-pub const NEARMV_NEWMV: CompInterPredMode = 4;
-pub const NEWMV_NEARESTMV: CompInterPredMode = 3;
-pub const NEARESTMV_NEWMV: CompInterPredMode = 2;
-pub const NEARMV_NEARMV: CompInterPredMode = 1;
-pub const NEARESTMV_NEARESTMV: CompInterPredMode = 0;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum CompInterType {
-    WeightedAvg = 1,
-    Avg = 2,
-    Seg = 3,
-    Wedge = 4,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum InterIntraType {
-    Blend,
-    Wedge,
-}
-
 /// A motion vector.
 ///
 /// This is `align(4)` because the C version is a `union` with a `uint32_t`.
-/// Being `align(4)` significantly speeds up things like `add_spatial_candidate`.
+/// Being `align(4)` lets both halves be compared with one load.
 #[derive(Clone, Copy, Eq, Default, FromZeroes, FromBytes, AsBytes)]
 #[repr(C, align(4))]
 pub struct Mv {
@@ -365,28 +252,6 @@ impl Mv {
     pub fn is_invalid(self) -> bool {
         self == Self::INVALID
     }
-
-    #[allow(dead_code)]
-    pub fn is_valid(self) -> bool {
-        !self.is_invalid()
-    }
-
-    /// Create a potentially [`UnalignedMv`] copy of this [`Mv`].
-    pub fn into_unaligned(self) -> UnalignedMv {
-        let Self { y, x } = self;
-        UnalignedMv { y, x }
-    }
-}
-
-impl Neg for Mv {
-    type Output = Self;
-
-    fn neg(self) -> Self::Output {
-        Self {
-            y: -self.y,
-            x: -self.x,
-        }
-    }
 }
 
 impl PartialEq for Mv {
@@ -400,42 +265,7 @@ impl PartialEq for Mv {
     }
 }
 
-/// A motion vector without alignment requirements.
-///
-/// In [`RefMvsTemporalBlock`], we have an [`UnalignedMv`] in a `packed` `struct`.
-/// We cannot use a regular [`Mv`] `struct` there because Rust
-/// does not permit an aligned `struct` to be inside a packed `struct`.
-/// Instead, [`RefMvsTemporalBlock`] uses [`UnalignedMv`], and we provide conversion methods.
-///
-/// This must be [`Copy`] because it will be in a `packed` `struct`,
-/// where we cannot take a reference.
-///
-/// [`RefMvsTemporalBlock`]: crate::refmvs::RefMvsTemporalBlock
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-#[repr(C)]
-pub struct UnalignedMv {
-    pub y: i16,
-    pub x: i16,
-}
-
-impl UnalignedMv {
-    /// Create an aligned [`Mv`] from this [`UnalignedMv`].
-    pub fn into_aligned(self) -> Mv {
-        let Self { y, x } = self;
-        Mv { y, x }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, FromRepr, Default)]
-pub enum MotionMode {
-    #[default]
-    Translation = 0,
-    Obmc = 1,
-    Warp = 2,
-}
-
 #[derive(Clone, Default)]
-#[repr(C)]
 pub struct Av1BlockIntra {
     pub y_mode: u8,
     pub uv_mode: u8,
@@ -446,124 +276,11 @@ pub struct Av1BlockIntra {
     pub cfl_alpha: [i8; 2],
 }
 
-/// Really an [`InterIntraPredMode`],
-/// but stored as a `u8` so there are no invalid bits.
-#[derive(Clone, Copy, PartialEq, Eq, FromZeroes, FromBytes, AsBytes)]
-#[repr(transparent)]
-pub struct MaskedInterIntraPredMode(u8);
-
-impl MaskedInterIntraPredMode {
-    pub const fn get(self) -> InterIntraPredMode {
-        // Should just be an `& 3`.
-        match InterIntraPredMode::from_repr(self.0 as usize % InterIntraPredMode::COUNT) {
-            Some(it) => it,
-            None => unreachable!(),
-        }
-    }
-
-    pub const fn new(this: InterIntraPredMode) -> Self {
-        Self(this as u8)
-    }
-}
-
-impl Default for MaskedInterIntraPredMode {
-    fn default() -> Self {
-        Self::new(Default::default())
-    }
-}
-
-impl From<InterIntraPredMode> for MaskedInterIntraPredMode {
-    fn from(value: InterIntraPredMode) -> Self {
-        MaskedInterIntraPredMode::new(value)
-    }
-}
-
-impl From<MaskedInterIntraPredMode> for InterIntraPredMode {
-    fn from(value: MaskedInterIntraPredMode) -> Self {
-        value.get()
-    }
-}
-
-#[derive(Clone, Default, FromZeroes, FromBytes, AsBytes)]
-#[repr(C)]
-pub struct Av1BlockInter1d {
-    pub mv: [Mv; 2],
-    pub wedge_idx: u8,
-
-    /// Stored as a [`u8`] since [`bool`] is not [`FromBytes`].
-    pub mask_sign: u8,
-
-    pub interintra_mode: MaskedInterIntraPredMode,
-
-    /// For `impl `[`AsBytes`].
-    pub _padding: u8,
-}
-
-impl Av1BlockInter1d {
-    pub fn mask_sign(&self) -> bool {
-        self.mask_sign != 0
-    }
-}
-
-#[derive(Clone, FromZeroes, FromBytes, AsBytes)]
-#[repr(C)]
-pub struct Av1BlockInter2d {
-    pub mv2d: Mv,
-
-    /// These are `i14`s (except for an [`i16::MIN`] stored as a discriminant).
-    /// Not sure how we could stably use that niche, though.
-    pub matrix: [i16; 4],
-}
-
+/// A block predicted by intra block copy.
 #[derive(Clone)]
-#[repr(C)]
-pub struct Av1BlockInterNd {
-    /// Make [`Av1BlockInter1d`] the field instead of [`Av1BlockInter2d`]
-    /// simply because it is used much more often, so it's more convenient.
-    ///
-    /// `[`[`u8`]`; 12]` is not used because it has a lower alignment.
-    /// [`Av1BlockInter1d`] and [`Av1BlockInter2d`] both have the same size and alignment.
-    pub one_d: Av1BlockInter1d,
-}
-
-impl Av1BlockInterNd {
-    pub fn two_d(&self) -> &Av1BlockInter2d {
-        // These asserts ensure this is a no-op.
-        const _: () =
-            assert!(mem::size_of::<Av1BlockInter1d>() == mem::size_of::<Av1BlockInter2d>());
-        const _: () =
-            assert!(mem::align_of::<Av1BlockInter1d>() == mem::align_of::<Av1BlockInter2d>());
-        FromBytes::ref_from(AsBytes::as_bytes(&self.one_d)).unwrap()
-    }
-}
-
-impl From<Av1BlockInter1d> for Av1BlockInterNd {
-    fn from(one_d: Av1BlockInter1d) -> Self {
-        Self { one_d }
-    }
-}
-
-impl From<Av1BlockInter2d> for Av1BlockInterNd {
-    fn from(two_d: Av1BlockInter2d) -> Self {
-        let one_d = <Av1BlockInter1d as FromBytes>::ref_from(AsBytes::as_bytes(&two_d))
-            .unwrap()
-            .clone(); // Cheap 12-byte clone.
-        Self { one_d }
-    }
-}
-
-#[derive(Clone)]
-#[repr(C)]
 pub struct Av1BlockInter {
-    pub nd: Av1BlockInterNd,
-    pub comp_type: Option<CompInterType>,
-    pub inter_mode: u8,
-    pub motion_mode: MotionMode,
-    pub drl_idx: DrlProximity,
-    pub r#ref: [i8; 2],
+    pub mv: Mv,
     pub max_ytx: TxfmSize,
-    pub filter2d: Filter2d,
-    pub interintra_type: Option<InterIntraType>,
     pub tx_split0: u8,
     pub tx_split1: u16,
 }
@@ -571,18 +288,6 @@ pub struct Av1BlockInter {
 pub enum Av1BlockIntraInter {
     Intra(Av1BlockIntra),
     Inter(Av1BlockInter),
-}
-
-impl Av1BlockIntraInter {
-    pub fn filter2d(&self) -> Filter2d {
-        // More optimal code if we use a default instead of just panicking.
-        match self {
-            Self::Inter(inter) => Some(inter),
-            _ => None,
-        }
-        .map(|inter| inter.filter2d)
-        .unwrap_or_default()
-    }
 }
 
 impl Default for Av1BlockIntraInter {
@@ -609,14 +314,6 @@ impl SegmentId {
     pub fn get(&self) -> usize {
         self.id.get() as usize
     }
-
-    pub fn min() -> Self {
-        Self::new(0).unwrap()
-    }
-
-    pub fn max() -> Self {
-        Self::new(Self::COUNT as u8 - 1).unwrap()
-    }
 }
 
 impl Display for SegmentId {
@@ -626,13 +323,11 @@ impl Display for SegmentId {
 }
 
 #[derive(Default)]
-#[repr(C)]
 pub struct Av1Block {
     pub bl: BlockLevel,
     pub bs: u8,
     pub bp: BlockPartition,
     pub seg_id: SegmentId,
-    pub skip_mode: u8,
     pub skip: u8,
     pub uvtx: TxfmSize,
     pub ii: Av1BlockIntraInter,

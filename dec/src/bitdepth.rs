@@ -223,12 +223,6 @@ pub trait BitDepth: Clone + Copy {
     fn bitdepth_max(&self) -> Self::Pixel;
 
     fn get_intermediate_bits(&self) -> u8;
-
-    const PREP_BIAS: i16;
-
-    fn sub_prep_bias(pixel: i32) -> i16 {
-        (pixel - i32::from(Self::PREP_BIAS)) as i16
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -274,9 +268,6 @@ impl BitDepth for BitDepth8 {
     fn get_intermediate_bits(&self) -> u8 {
         4
     }
-
-    /// Output in interval `[-5132, 9212]`; fits in [`i16`] as is.
-    const PREP_BIAS: i16 = 0;
 }
 
 #[derive(Clone, Copy)]
@@ -323,10 +314,6 @@ impl BitDepth for BitDepth16 {
     fn get_intermediate_bits(&self) -> u8 {
         14 - self.bitdepth()
     }
-
-    /// Output in interval `[-20588, 36956]` (10-bit), `[-20602, 36983]` (12-bit)
-    /// Subtract a bias to ensure the output fits in [`i16`].
-    const PREP_BIAS: i16 = 8192;
 }
 
 pub struct DisplayPixel8(<BitDepth8 as BitDepth>::Pixel);
@@ -364,22 +351,17 @@ pub type LeftPixelRow2px<Pixel> = [Pixel; 2];
 ///
 /// That is, it statically selects which [`BitDepth`] `fn`
 /// (i.e., `bpc8` or `bpc16`) to return based on `$BD:ty`,
-/// declares it inline* with `$decl_fn:path`, and then returns it.
+/// declares it inline with `$decl_fn:path`, and then returns it.
 ///
 /// # Args
 ///
-/// * `$decl_fn:path` (optional):
+/// * `$decl_fn:path`:
 ///     A path to a macro that, given a `fn $fn_name:ident`,
 ///     declares and returns an `extern "C" fn`
 ///     with the appropriate signature for this `fn`.
 ///     This should usually be `mod::decl_fn`,
 ///     where the `mod` is defined by [`wrap_fn_ptr!`],
 ///     but it doesn't have to be.
-///
-///     \* If omitted, this defaults to [`fn_identity`],
-///     which returns the `fn` given without declaring one inline.
-///     This should be used when the `fn` you are selecting
-///     is already declared elsewhere.
 ///
 /// * `$BD:ty`:
 ///     A `<BD: `[`BitDepth`]`>` generic type parameter.
@@ -424,29 +406,14 @@ macro_rules! bd_fn {
             }
         }
     }};
-
-    ($BD:ty, $name:ident, $asm:ident) => {{
-        use $crate::bitdepth::fn_identity;
-
-        bd_fn!(fn_identity, $BD, $name, $asm)
-    }};
 }
 
 /// Select and declare a [`BitDepth`]-dependent `extern "C" fn`.
 ///
 /// Similar to [`bd_fn!`] except that it selects which [`BitDepth`] `fn`
 /// based on `$bpc:literal bpc` instead of `$BD:ty`.
-#[cfg(all(
-    feature = "asm",
-    any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(all(feature = "asm", any(target_arch = "x86", target_arch = "x86_64")))]
 macro_rules! bpc_fn {
-    ($bpc:literal bpc, $name:ident, $asm:ident) => {{
-        use $crate::bitdepth::fn_identity;
-
-        bpc_fn!(fn_identity, $bpc bpc, $name, $asm)
-    }};
-
     ($decl_fn:path, $bpc:literal bpc, $name:ident, $asm:ident) => {{
         use paste::paste;
 
@@ -456,19 +423,7 @@ macro_rules! bpc_fn {
     }};
 }
 
-#[allow(unused)]
-macro_rules! fn_identity {
-    (fn $name:ident) => {
-        $name
-    };
-}
-
 #[cfg(feature = "asm")]
 pub(crate) use bd_fn;
-#[cfg(all(
-    feature = "asm",
-    any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(all(feature = "asm", any(target_arch = "x86", target_arch = "x86_64")))]
 pub(crate) use bpc_fn;
-#[allow(unused)]
-pub(crate) use fn_identity;

@@ -63,11 +63,6 @@ pub trait Pixels {
     fn wrapping_as_ptr_at<BD: BitDepth>(&self, pixel_offset: usize) -> *const BD::Pixel {
         self.as_ptr::<BD>().wrapping_add(pixel_offset)
     }
-
-    /// Determine if they reference the same data.
-    fn ref_eq(&self, other: &Self) -> bool {
-        self.as_byte_mut_ptr() == other.as_byte_mut_ptr()
-    }
 }
 
 impl<'a, P: Pixels> Pixels for &'a P {

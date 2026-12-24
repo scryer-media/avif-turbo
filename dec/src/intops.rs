@@ -1,6 +1,6 @@
-use std::ffi::{c_int, c_uint, c_ulonglong};
+use std::ffi::{c_int, c_uint};
 
-use crate::attributes::{clz, clzll};
+use crate::attributes::clz;
 use crate::bitdepth::{AsPrimitive, ToPrimitive};
 
 /// # Safety
@@ -52,22 +52,8 @@ pub fn apply_sign(v: c_int, s: c_int) -> c_int {
 }
 
 #[inline]
-pub fn apply_sign64(v: c_int, s: i64) -> c_int {
-    if s < 0 {
-        -v
-    } else {
-        v
-    }
-}
-
-#[inline]
 pub fn ulog2(v: c_uint) -> c_int {
     return 31 - clz(v);
-}
-
-#[inline]
-pub fn u64log2(v: u64) -> c_int {
-    return 63 - clzll(v as c_ulonglong);
 }
 
 #[inline]

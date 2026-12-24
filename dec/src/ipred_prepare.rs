@@ -19,9 +19,6 @@ use crate::strided::Strided as _;
 
 #[inline]
 pub fn sm_flag(b: &BlockContext, idx: usize) -> c_int {
-    if *b.intra.index(idx) == 0 {
-        return 0;
-    }
     let m = *b.mode.index(idx);
     if m == SMOOTH_PRED || m == SMOOTH_H_PRED || m == SMOOTH_V_PRED {
         512

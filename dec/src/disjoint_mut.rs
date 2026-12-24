@@ -88,10 +88,6 @@ impl<T: AsMutPtr> DisjointMut<T> {
     pub const fn inner(&self) -> *mut T {
         self.inner.get()
     }
-
-    pub fn into_inner(self) -> T {
-        self.inner.into_inner()
-    }
 }
 
 #[cfg_attr(not(debug_assertions), repr(transparent))]
@@ -960,10 +956,6 @@ impl<V: Clone> DisjointMut<Vec<V>> {
 }
 
 impl<V> DisjointMut<Vec<V>> {
-    pub fn clear(&mut self) {
-        self.inner.get_mut().clear()
-    }
-
     pub fn resize_with<F>(&mut self, new_len: usize, f: F)
     where
         F: FnMut() -> V,
