@@ -549,3 +549,89 @@ impl Rav1dMCDSPContext {
         Self::default::<BD>().init::<BD>(flags)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::align::Align64;
+    use crate::bitdepth::{BitDepth16, BitDepth8};
+    use crate::cpu::rav1d_get_cpu_flags;
+
+    const STRIDE: usize = 192;
+    const LEN: usize = STRIDE * 130;
+
+    /// What the CPU has, and on x86-64 also less: code for an older CPU is only
+    /// reached here on a newer one.
+    fn cpu_levels() -> Vec<CpuFlags> {
+        let all = rav1d_get_cpu_flags();
+        #[cfg(target_arch = "x86_64")]
+        return vec![
+            all - CpuFlags::AVX512ICL - CpuFlags::AVX2,
+            all - CpuFlags::AVX512ICL,
+            all,
+        ];
+        #[cfg(not(target_arch = "x86_64"))]
+        vec![all]
+    }
+
+    fn put_bilin<BD: BitDepth>(
+        dsp: &Rav1dMCDSPContext,
+        src: &mut Align64<[BD::Pixel; LEN]>,
+        [w, h, mx, my]: [i32; 4],
+        bd: BD,
+    ) -> Vec<BD::Pixel> {
+        let mut dst = Align64([BD::Pixel::from(0u8); LEN]);
+        dsp.put_bilin.call::<BD>(
+            Rav1dPictureDataComponent::wrap_buf::<BD>(&mut dst.0, STRIDE).with_offset::<BD>(),
+            Rav1dPictureDataComponent::wrap_buf::<BD>(&mut src.0, STRIDE).with_offset::<BD>()
+                + 3usize,
+            w,
+            h,
+            mx,
+            my,
+            bd,
+        );
+        dst.0.to_vec()
+    }
+
+    fn compare<BD: BitDepth>(bd: BD, pixel: impl Fn(u32) -> BD::Pixel) {
+        let max: u32 = bd.into_c() as u32;
+        let mut seed = 1u32;
+        // Half of the samples are the least or the most there is.
+        let mut src = Align64(std::array::from_fn(|_| {
+            seed = seed.wrapping_mul(0x915f_77f5).wrapping_add(1);
+            pixel(match seed >> 30 {
+                0 => 0,
+                1 => max,
+                _ => seed >> 8 & max,
+            })
+        }));
+        let portable = Rav1dMCDSPContext::default::<BD>();
+        let levels = cpu_levels();
+        for w in [2, 4, 8, 16, 32, 64, 128] {
+            for h in [2, w] {
+                for mx in [0, 1, 8, 15] {
+                    for my in [0, 1, 8, 15] {
+                        let block = [w, h, mx, my];
+                        let expected = put_bilin(&portable, &mut src, block, bd);
+                        for &flags in &levels {
+                            let dsp = Rav1dMCDSPContext::new::<BD>(flags);
+                            assert!(
+                                put_bilin(&dsp, &mut src, block, bd) == expected,
+                                "{w}x{h}, mx {mx}, my {my}, up to {max}, CPU flags {:#x}",
+                                flags.bits()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn put_bilin_is_that_of_the_portable_code() {
+        compare(BitDepth8::new(()), |px| px as u8);
+        compare(BitDepth16::new(0x3ff), |px| px as u16);
+        compare(BitDepth16::new(0xfff), |px| px as u16);
+    }
+}
