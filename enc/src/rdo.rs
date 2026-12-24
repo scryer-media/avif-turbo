@@ -265,7 +265,7 @@ fn visible_size<T: Pixel>(
 }
 
 /// The pixel-domain distortion of the luma of a block.
-fn compute_luma_distortion<T: Pixel>(
+pub(crate) fn compute_luma_distortion<T: Pixel>(
   fi: &FrameInvariants<T>, ts: &TileStateMut<'_, T>, bsize: BlockSize,
   tile_bo: TileBlockOffset,
 ) -> ScaledDistortion {

@@ -17,6 +17,7 @@
 //! on the pool or the host.
 
 mod clean;
+mod direct;
 mod planar;
 #[cfg(test)]
 mod planar_tests;

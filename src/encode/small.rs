@@ -57,7 +57,7 @@ mod tests {
                 .partition
                 .bound_split_search
         };
-        for speed in 4..=8 {
+        for speed in 4..=7 {
             assert!(!bounded(speed, 70, 105));
             assert!(!bounded(speed, 200, 200));
             assert!(bounded(speed, 201, 200));

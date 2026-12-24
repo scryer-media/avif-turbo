@@ -48,6 +48,38 @@ pub struct SpeedSettings {
 
   /// Speed settings related to intra prediction mode selection
   pub prediction: PredictionSpeedSettings,
+
+  /// Decides blocks from what prediction leaves of the source, and codes
+  /// each once, in place of the searches the other settings shape. Of the
+  /// partition range it keeps to blocks from 8x8 up. No preset sets it.
+  pub direct: Option<DirectSettings>,
+}
+
+/// Settings of the blocks that are decided without coding candidates.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DirectSettings {
+  /// Looks at the five commonest luma modes, and then only at those like the
+  /// best of them.
+  ///
+  /// Enabled is faster.
+  pub fewer_modes: bool,
+
+  /// A block is not split when prediction leaves less than this of it, in
+  /// thousandths of a sample per sample at a multiplier of one.
+  ///
+  /// Higher is faster.
+  pub flat: u16,
+
+  /// Codes a 16x16 both whole and split when the estimates are less than
+  /// this many percent apart, and keeps the cheaper.
+  ///
+  /// Higher is slower.
+  pub close_layouts: u16,
+
+  /// The same for the two best luma modes of a block.
+  ///
+  /// Higher is slower.
+  pub close_modes: u16,
 }
 
 impl Default for SpeedSettings {
@@ -83,6 +115,7 @@ impl Default for SpeedSettings {
         prediction_modes: PredictionModesSetting::ComplexAll,
         fine_directional_intra: true,
       },
+      direct: None,
     }
   }
 }

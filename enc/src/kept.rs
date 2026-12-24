@@ -266,7 +266,26 @@ pub(crate) struct KeptBlock<T: Pixel> {
   chroma: CodedPlanes<T>,
 }
 
+impl<T: Pixel> Default for KeptBlock<T> {
+  fn default() -> Self {
+    KeptBlock {
+      of: None,
+      luma: CodedPlanes::default(),
+      chroma: CodedPlanes::default(),
+    }
+  }
+}
+
 impl<T: Pixel> KeptBlock<T> {
+  /// Starts over with a block that is coded in this way. Its luma and its
+  /// chroma are to be recorded.
+  pub fn begin(
+    &mut self, of: (TileBlockOffset, BlockSize, TxSize, TxType),
+  ) -> [&mut CodedPlanes<T>; 2] {
+    self.of = Some(of);
+    [self.luma.begin(), self.chroma.begin()]
+  }
+
   /// The luma and the chroma of a block coded in this way, if they are here.
   pub fn planes(
     &self, of: (TileBlockOffset, BlockSize, TxSize, TxType), luma: PlaneKey,
@@ -288,12 +307,14 @@ impl<T: Pixel> KeptBlock<T> {
 #[derive(Debug)]
 pub(crate) struct KeptBlocks<T: Pixel> {
   trials: Option<Box<BlockTrials<T>>>,
+  /// A block that is recorded while it is coded, and not yet in its place.
+  spare: Option<Box<KeptBlock<T>>>,
   blocks: Vec<Option<Box<KeptBlock<T>>>>,
 }
 
 impl<T: Pixel> Default for KeptBlocks<T> {
   fn default() -> Self {
-    KeptBlocks { trials: None, blocks: Vec::new() }
+    KeptBlocks { trials: None, spare: None, blocks: Vec::new() }
   }
 }
 
@@ -327,22 +348,41 @@ impl<T: Pixel> KeptBlocks<T> {
     self.trials = Some(trials);
   }
 
+  fn place(
+    &mut self, bo: TileBlockOffset, bsize: BlockSize,
+  ) -> &mut Option<Box<KeptBlock<T>>> {
+    let place = place(bo, bsize);
+    if self.blocks.len() <= place {
+      self.blocks.resize_with(place + 1, || None);
+    }
+    &mut self.blocks[place]
+  }
+
+  /// Room to record a block in while it is coded, to be given to `recorded`.
+  pub fn spare(&mut self) -> Box<KeptBlock<T>> {
+    self.spare.take().unwrap_or_default()
+  }
+
+  pub fn recorded(&mut self, block: Box<KeptBlock<T>>) {
+    self.spare = Some(block);
+  }
+
+  /// Keeps the block that was recorded last, which is the one at `bo`.
+  pub fn keep_recorded(&mut self, bo: TileBlockOffset, bsize: BlockSize) {
+    let recorded = self.spare.take();
+    debug_assert!(recorded
+      .as_ref()
+      .and_then(|block| block.of)
+      .is_some_and(|of| (of.0, of.1) == (bo, bsize)));
+    self.spare = mem::replace(self.place(bo, bsize), recorded);
+  }
+
   /// Keeps the best trials of a block.
   pub fn keep(
     &mut self, of: (TileBlockOffset, BlockSize, TxSize, TxType),
     trials: &BlockTrials<T>,
   ) {
-    let place = place(of.0, of.1);
-    if self.blocks.len() <= place {
-      self.blocks.resize_with(place + 1, || None);
-    }
-    let block = self.blocks[place].get_or_insert_with(|| {
-      Box::new(KeptBlock {
-        of: None,
-        luma: CodedPlanes::default(),
-        chroma: CodedPlanes::default(),
-      })
-    });
+    let block = self.place(of.0, of.1).get_or_insert_default();
     block.of = Some(of);
     for (to, from) in [
       (&mut block.luma, &trials.luma.best),

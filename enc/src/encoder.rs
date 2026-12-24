@@ -23,6 +23,7 @@ use crate::api::*;
 use crate::cdef::*;
 use crate::context::*;
 use crate::deblock::*;
+use crate::direct::{encode_superblock, Output};
 use crate::ec::*;
 use crate::frame::*;
 use crate::header::*;
@@ -1147,17 +1148,21 @@ pub fn encode_block_pre_cdef<T: Pixel, W: Writer>(
 }
 
 /// Codes a block, taking from `kept` what its search found, if it did find it
-/// and nothing around the block has changed since.
+/// and nothing around the block has changed since. What is coded is recorded in
+/// `record`, for the block to be coded again.
+///
+/// Returns whether there are coefficients.
 ///
 /// # Panics
 ///
 /// - If chroma from luma is chosen for a block size that does not allow it
-fn encode_block_post_cdef<T: Pixel, W: Writer>(
+pub(crate) fn encode_block_post_cdef<T: Pixel, W: Writer>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
   cw: &mut ContextWriter, w: &mut W, decision: &PartitionParameters,
   bsize: BlockSize, tile_bo: TileBlockOffset, skip: bool, tx_size: TxSize,
   tx_type: TxType, kept: Option<&KeptBlock<T>>,
-) {
+  record: Option<&mut KeptBlock<T>>,
+) -> bool {
   let PartitionParameters {
     pred_mode_luma: luma_mode,
     pred_mode_chroma: chroma_mode,
@@ -1181,20 +1186,23 @@ fn encode_block_post_cdef<T: Pixel, W: Writer>(
     tx_size,
   );
 
+  let of = (tile_bo, bsize, tx_size, tx_type);
+  let luma_key = (luma_mode, angle_delta.y, sidx);
+  let chroma_key = (chroma_mode, angle_delta.uv, sidx);
   let [luma, chroma] = match kept {
-    Some(kept) if !skip => kept.planes(
-      (tile_bo, bsize, tx_size, tx_type),
-      (luma_mode, angle_delta.y, sidx),
-      (chroma_mode, angle_delta.uv, sidx),
-    ),
+    Some(kept) if !skip => kept.planes(of, luma_key, chroma_key),
     _ => [None; 2],
   };
+  debug_assert!(record.is_none() || (!skip && kept.is_none()));
+  let [mut new_luma, mut new_chroma] =
+    record.map_or([None, None], |record| record.begin(of).map(Some));
   let mut limit = TrialLimit::none();
+  limit.record = new_luma.as_deref_mut();
   if let Some(luma) = luma {
     luma.restore(&mut ts.rec, 0..1, tile_bo, bsize);
     limit.known = Some(luma.levels());
   }
-  write_luma_tx_blocks(
+  let (luma_has_coeff, _) = write_luma_tx_blocks(
     fi,
     ts,
     cw,
@@ -1210,12 +1218,16 @@ fn encode_block_post_cdef<T: Pixel, W: Writer>(
     true,
     &mut limit,
   );
+  if let Some(luma) = new_luma {
+    luma.finish(luma_key, &ts.rec, 0..1, tile_bo, bsize);
+  }
   let mut limit = TrialLimit::none();
+  limit.record = new_chroma.as_deref_mut();
   if let Some(chroma) = chroma {
     chroma.restore(&mut ts.rec, 1..3, tile_bo, bsize);
     limit.known = Some(chroma.levels());
   }
-  write_chroma_tx_blocks(
+  let (chroma_has_coeff, _) = write_chroma_tx_blocks(
     fi,
     ts,
     cw,
@@ -1231,10 +1243,16 @@ fn encode_block_post_cdef<T: Pixel, W: Writer>(
     true,
     &mut limit,
   );
+  if let Some(chroma) = new_chroma {
+    if fi.sequence.chroma_sampling != ChromaSampling::Cs400 {
+      chroma.finish(chroma_key, &ts.rec, 1..3, tile_bo, bsize);
+    }
+  }
   #[cfg(debug_assertions)]
   assert_kept_is_coded(
     fi, ts, cw, decision, bsize, tile_bo, tx_size, tx_type, luma, chroma,
   );
+  luma_has_coeff | chroma_has_coeff
 }
 
 /// Codes a block again without writing it, to check what its search kept.
@@ -1730,6 +1748,7 @@ pub fn encode_block_with_modes<T: Pixel, W: Writer>(
     tx_size,
     tx_type,
     kept.as_deref(),
+    None,
   );
   ts.kept.put(tile_bo, bsize, kept);
 }
@@ -2109,6 +2128,7 @@ fn encode_partition_topdown<T: Pixel, W: Writer>(
         tx_size,
         tx_type,
         kept.as_deref().filter(|_| current),
+        None,
       );
       ts.kept.put(tile_bo, bsize, kept);
     }
@@ -2552,7 +2572,17 @@ fn encode_tile<'a, T: Pixel, W: Writer + StorageBackend>(
         tile_bo.0.y + BlockSize::BLOCK_64X64.height_mi() > ts.mi_height;
 
       // Encode SuperBlock
-      if fi.config.speed_settings.partition.encode_bottomup
+      if let Some(settings) = fi.config.speed_settings.direct {
+        // A single CDEF strength has no index to leave a place for.
+        if deferred.is_none() && !fi.sequence.enable_restoration {
+          let mut out = Output { before: &mut w, after: None };
+          encode_superblock(fi, ts, &mut cw, &mut out, settings, tile_bo);
+          continue;
+        }
+        let mut out =
+          Output { before: &mut w_pre_cdef, after: Some(&mut w_post_cdef) };
+        encode_superblock(fi, ts, &mut cw, &mut out, settings, tile_bo);
+      } else if fi.config.speed_settings.partition.encode_bottomup
         || is_straddle_sbx
         || is_straddle_sby
       {

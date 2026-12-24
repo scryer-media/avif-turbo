@@ -266,6 +266,7 @@ impl fmt::Display for EncoderConfig {
         "fine_directional_intra",
         self.speed_settings.prediction.fine_directional_intra.to_string(),
       ),
+      ("direct", format!("{:?}", self.speed_settings.direct)),
     ];
     write!(
       f,

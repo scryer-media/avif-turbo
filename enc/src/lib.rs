@@ -55,6 +55,7 @@ mod cpu_features;
 
 mod activity;
 pub(crate) mod asm;
+mod direct;
 mod dist;
 mod ec;
 mod partition;
@@ -114,8 +115,8 @@ pub mod config {
     NUM_UV_POINTS, NUM_Y_COEFFS, NUM_Y_POINTS,
   };
   pub use crate::api::{
-    Config, EncoderConfig, InvalidConfig, PredictionModesSetting,
-    SpeedSettings,
+    Config, DirectSettings, EncoderConfig, InvalidConfig,
+    PredictionModesSetting, SpeedSettings,
   };
   pub use crate::cpu_features::CpuFeatureLevel;
 }

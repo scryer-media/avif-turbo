@@ -18,6 +18,7 @@
 //   cost tables.
 // - Loop restoration stops at speed 3, not 8.
 // - The search of a split is bounded by the cost of the whole block.
+// - Speeds 8 to 10 decide blocks directly, down to 8x8, and run CDEF.
 
 //! Maps speed and quality to encoder settings.
 
@@ -46,14 +47,15 @@ pub(super) fn speed_settings(speed: u8, quantizer: u8) -> (SpeedSettings, usize)
     let max_block = if quality_below_80 { 16 } else { 64 };
     let mut s = SpeedSettings::from_preset(speed);
     s.fast_deblock = speed >= 7 && !quality_below_80;
-    s.transform.reduced_tx_set = speed == 4 || speed >= 9;
-    s.transform.tx_domain_rate = speed >= 10;
+    s.transform.reduced_tx_set = speed == 4 || speed >= 8;
+    s.transform.tx_domain_rate = false;
+    s.direct = super::direct::settings(speed);
     s.partition.encode_bottomup = speed <= 2;
-    s.partition.bound_split_search = (4..=8).contains(&speed);
+    s.partition.bound_split_search = (4..=7).contains(&speed);
     s.transform.rdo_tx_decision = speed <= 4 && !quality_below_80;
     s.transform.prune_tx_search = speed == 4;
-    s.transform.coeff_rate_tables = (4..=9).contains(&speed);
-    s.cdef = quality_above_55 && speed <= 9;
+    s.transform.coeff_rate_tables = (4..=7).contains(&speed);
+    s.cdef = quality_above_55;
     s.lrf = quality_above_55 && speed <= 3;
     s.sgr_complexity = if speed <= 2 {
         SGRComplexityLevel::Full
@@ -71,8 +73,7 @@ pub(super) fn speed_settings(speed: u8, quantizer: u8) -> (SpeedSettings, usize)
         1 if quality_above_55 => (4, 64.min(max_block)),
         2 if quality_above_55 => (4, 32.min(max_block)),
         1..=4 => (4, 16),
-        5..=8 => (8, 16),
-        _ => (16, 16),
+        _ => (8, 16),
     };
     let block = |side: u8| match side {
         4 => BlockSize::BLOCK_4X4,

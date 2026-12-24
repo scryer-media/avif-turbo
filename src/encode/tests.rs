@@ -535,8 +535,8 @@ fn sequence_headers_describe_the_picture() {
 }
 
 /// Each speed's filter choices show in the sequence header: above quality
-/// 55, CDEF runs up to speed 9 and loop restoration up to speed 3; at 55
-/// or below neither runs. A side under 32 pixels turns both off.
+/// 55, CDEF runs at every speed and loop restoration up to speed 3; at 55 or
+/// below neither runs. A side under 32 pixels turns both off.
 #[test]
 fn speed_and_quality_choose_the_loop_filters() {
     let (w, h) = (64, 48);
@@ -546,7 +546,7 @@ fn speed_and_quality_choose_the_loop_filters() {
         (3, 85, true, true),
         (4, 85, true, false),
         (9, 85, true, false),
-        (10, 85, false, false),
+        (10, 85, true, false),
         (4, 40, false, false),
         (10, 40, false, false),
     ];
@@ -699,14 +699,15 @@ fn settings_fields(s: &SpeedSettings) -> Vec<(&'static str, String)> {
             "fine_directional_intra",
             format!("{:?}", s.prediction.fine_directional_intra),
         ),
+        ("direct", format!("{:?}", s.direct)),
     ]
 }
 
-/// The still-picture settings of three speeds, field by field, and the smallest tile side each allows. Any change to a
+/// The still-picture settings of four speeds, field by field, and the smallest tile side each allows. Any change to a
 /// per-speed setting changes the output, so it must change this table too.
 #[test]
 fn speeds_use_these_settings() {
-    let cases: [(u8, u8, usize, [&str; 18]); 3] = [
+    let cases: [(u8, u8, usize, [&str; 19]); 4] = [
         (
             4,
             85,
@@ -730,6 +731,7 @@ fn speeds_use_these_settings() {
                 "true",
                 "Simple",
                 "true",
+                "None",
             ],
         ),
         (
@@ -755,6 +757,7 @@ fn speeds_use_these_settings() {
                 "true",
                 "Simple",
                 "true",
+                "None",
             ],
         ),
         (
@@ -780,6 +783,33 @@ fn speeds_use_these_settings() {
                 "true",
                 "Simple",
                 "false",
+                "None",
+            ],
+        ),
+        (
+            9,
+            80,
+            128,
+            [
+                "true",
+                "true",
+                "false",
+                "false",
+                "Reduced",
+                "Simple",
+                "false",
+                "false",
+                "BLOCK_8X8",
+                "PartitionRange { min: BLOCK_8X8, max: BLOCK_16X16 }",
+                "true",
+                "true",
+                "false",
+                "false",
+                "false",
+                "false",
+                "Simple",
+                "false",
+                "Some(DirectSettings { fewer_modes: false, flat: 800, close_layouts: 10, close_modes: 0 })",
             ],
         ),
     ];
