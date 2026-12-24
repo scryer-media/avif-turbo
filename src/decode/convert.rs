@@ -1,4 +1,6 @@
-//! YUV planes to RGBA8, one row at a time.
+//! YUV planes to RGBA of 8 or 16 bits, one row at a time.
+
+use std::marker::PhantomData;
 
 use rav1d::{Picture as Planar, PixelLayout, PlanarImageComponent};
 
@@ -41,9 +43,89 @@ impl Matrix {
     }
 }
 
+/// A sample of the converted picture.
+pub(super) trait Output: Copy + Default {
+    /// The largest value, which is opaque.
+    const LARGEST: u32;
+
+    /// The bits of the values [`Self::pack`] takes, for a file of `depth`
+    /// bits.
+    fn bits(depth: u32) -> u32;
+
+    /// A value of [`Self::bits`] bits, held to its range.
+    fn pack(value: i32, bits: u32) -> Self;
+
+    fn from_max(value: u32) -> Self;
+
+    fn to_u32(self) -> u32;
+
+    /// [`Planes::convert_row`] by the fastest way there is.
+    fn convert_row(planes: &Planes<'_>, conversion: &Conversion<Self>, y: usize, row: &mut [Self]);
+}
+
+impl Output for u8 {
+    const LARGEST: u32 = 255;
+
+    #[inline(always)]
+    fn bits(_: u32) -> u32 {
+        8
+    }
+
+    #[inline(always)]
+    fn pack(value: i32, _: u32) -> Self {
+        value.clamp(0, 255) as u8
+    }
+
+    #[inline(always)]
+    fn from_max(value: u32) -> Self {
+        value.min(Self::LARGEST) as u8
+    }
+
+    #[inline(always)]
+    fn to_u32(self) -> u32 {
+        self.into()
+    }
+
+    fn convert_row(planes: &Planes<'_>, conversion: &Conversion<u8>, y: usize, row: &mut [u8]) {
+        planes.convert_row(conversion, y, row);
+    }
+}
+
+impl Output for u16 {
+    const LARGEST: u32 = 65_535;
+
+    /// The file's own depth, so that nothing is rounded away before the
+    /// value is widened.
+    #[inline(always)]
+    fn bits(depth: u32) -> u32 {
+        depth
+    }
+
+    /// Widens by repeating the high bits below the low ones.
+    #[inline(always)]
+    fn pack(value: i32, bits: u32) -> Self {
+        let value = value.clamp(0, (1 << bits) - 1) as u32;
+        (value << (16 - bits) | value >> (2 * bits - 16)) as u16
+    }
+
+    #[inline(always)]
+    fn from_max(value: u32) -> Self {
+        value.min(Self::LARGEST) as u16
+    }
+
+    #[inline(always)]
+    fn to_u32(self) -> u32 {
+        self.into()
+    }
+
+    fn convert_row(planes: &Planes<'_>, conversion: &Conversion<u16>, y: usize, row: &mut [u16]) {
+        planes.convert_each(conversion, y, row);
+    }
+}
+
 /// Fixed-point YUV to RGB for one picture: 16 fractional bits, with the
-/// range offsets and the scale to 8 bits folded in.
-pub(super) struct Conversion {
+/// range offsets and the scale to the output's bits folded in.
+pub(super) struct Conversion<T> {
     matrix: Matrix,
     luma_offset: i32,
     chroma_offset: i32,
@@ -52,12 +134,15 @@ pub(super) struct Conversion {
     cb_to_g: i32,
     cr_to_g: i32,
     cb_to_b: i32,
+    /// The bits of a converted value before it is packed.
+    bits: u32,
+    output: PhantomData<T>,
 }
 
 const FRACTION_BITS: u32 = 16;
 const ONE: f64 = (1u32 << FRACTION_BITS) as f64;
 
-impl Conversion {
+impl<T: Output> Conversion<T> {
     /// The conversion for a bit depth, range and matrix.
     pub fn of(depth: u8, full: bool, matrix: Matrix) -> Self {
         let depth = u32::from(depth);
@@ -75,7 +160,8 @@ impl Conversion {
             )
         };
         let chroma_offset = f64::from(128u32 << shift);
-        let to_8_bit = 255.0;
+        let bits = T::bits(depth);
+        let white = f64::from((1u32 << bits) - 1);
         let fixed = |value: f64| (value * ONE).round() as i32;
         // Identity and YCgCo use sums of whole samples: every plane has the
         // scale of luma, and the difference planes no factors of their own.
@@ -84,27 +170,23 @@ impl Conversion {
             Matrix::Identity | Matrix::YCgCo => (0.0, 0.0),
         };
         let green = 1.0 - red - blue;
-        let chroma = to_8_bit * 2.0 / chroma_span;
+        let chroma = white * 2.0 / chroma_span;
         Self {
             matrix,
             luma_offset: luma_offset as i32,
             chroma_offset: chroma_offset as i32,
-            luma_scale: fixed(to_8_bit / luma_span),
+            luma_scale: fixed(white / luma_span),
             cr_to_r: fixed(chroma * (1.0 - red)),
             cb_to_g: fixed(chroma * blue * (1.0 - blue) / green),
             cr_to_g: fixed(chroma * red * (1.0 - red) / green),
             cb_to_b: fixed(chroma * (1.0 - blue)),
+            bits,
+            output: PhantomData,
         }
     }
 
-    /// [`Self::of`] for a matrix code that is known to be supported.
-    #[cfg(test)]
-    fn new(depth: u8, full: bool, code: u16) -> Self {
-        Self::of(depth, full, Matrix::from_code(code).unwrap())
-    }
-
     #[inline(always)]
-    fn rgb(&self, y: i32, cb: i32, cr: i32) -> [u8; 3] {
+    fn rgb(&self, y: i32, cb: i32, cr: i32) -> [T; 3] {
         match self.matrix {
             Matrix::Identity => self.rgb_identity(y, cb, cr),
             Matrix::YCgCo => self.rgb_ycgco(y, cb, cr),
@@ -114,7 +196,7 @@ impl Conversion {
 
     /// Green, blue and red as three planes, each with the luma range.
     #[inline(always)]
-    fn rgb_identity(&self, green: i32, blue: i32, red: i32) -> [u8; 3] {
+    fn rgb_identity(&self, green: i32, blue: i32, red: i32) -> [T; 3] {
         [red, green, blue].map(|value| self.grey(value))
     }
 
@@ -122,18 +204,45 @@ impl Conversion {
     /// difference is half of green less the same quarters, the second half
     /// of red less half of blue.
     #[inline(always)]
-    fn rgb_ycgco(&self, y: i32, cg: i32, co: i32) -> [u8; 3] {
+    fn rgb_ycgco(&self, y: i32, cg: i32, co: i32) -> [T; 3] {
         let cg = cg - self.chroma_offset;
         let co = co - self.chroma_offset;
         [y - cg + co, y + cg, y - cg - co].map(|value| self.grey(value))
     }
 
-    /// A sample with the luma range, to 8 bits. A monochrome picture is this
-    /// whatever its matrix.
+    /// A sample with the luma range. A monochrome picture is this whatever
+    /// its matrix.
     #[inline(always)]
-    fn grey(&self, y: i32) -> u8 {
+    fn grey(&self, y: i32) -> T {
+        self.round((y - self.luma_offset) * self.luma_scale)
+    }
+
+    /// A fixed-point value to the output.
+    #[inline(always)]
+    fn round(&self, value: i32) -> T {
         const ROUND: i32 = 1 << (FRACTION_BITS - 1);
-        (((y - self.luma_offset) * self.luma_scale + ROUND) >> FRACTION_BITS).clamp(0, 255) as u8
+        T::pack((value + ROUND) >> FRACTION_BITS, self.bits)
+    }
+
+    /// [`Self::rgb`] for a matrix of luma weights.
+    #[inline(always)]
+    fn rgb_matrix(&self, y: i32, cb: i32, cr: i32) -> [T; 3] {
+        let luma = (y - self.luma_offset) * self.luma_scale;
+        let cb = cb - self.chroma_offset;
+        let cr = cr - self.chroma_offset;
+        [
+            self.round(luma + self.cr_to_r * cr),
+            self.round(luma - self.cb_to_g * cb - self.cr_to_g * cr),
+            self.round(luma + self.cb_to_b * cb),
+        ]
+    }
+}
+
+impl Conversion<u8> {
+    /// [`Self::of`] for a matrix code that is known to be supported.
+    #[cfg(test)]
+    fn new(depth: u8, full: bool, code: u16) -> Self {
+        Self::of(depth, full, Matrix::from_code(code).unwrap())
     }
 
     /// A 4:4:4 8-bit row through the matrix, opaque. NEON on ARM64, sixteen
@@ -214,21 +323,6 @@ impl Conversion {
             }
         }
         blocks * 16
-    }
-
-    /// [`Self::rgb`] for a matrix of luma weights.
-    #[inline(always)]
-    fn rgb_matrix(&self, y: i32, cb: i32, cr: i32) -> [u8; 3] {
-        const ROUND: i32 = 1 << (FRACTION_BITS - 1);
-        let clamp = |value: i32| ((value + ROUND) >> FRACTION_BITS).clamp(0, 255) as u8;
-        let luma = (y - self.luma_offset) * self.luma_scale;
-        let cb = cb - self.chroma_offset;
-        let cr = cr - self.chroma_offset;
-        [
-            clamp(luma + self.cr_to_r * cr),
-            clamp(luma - self.cb_to_g * cb - self.cr_to_g * cr),
-            clamp(luma + self.cb_to_b * cb),
-        ]
     }
 }
 
@@ -333,7 +427,7 @@ impl<'a> Planes<'a> {
     /// planes: a grid cuts its last column. Subsampled chroma is taken from
     /// the nearest sample. 8-bit 4:4:4, which this crate's encoder writes,
     /// takes the fast path.
-    pub fn convert_row(&self, conversion: &Conversion, y: usize, row: &mut [u8]) {
+    pub fn convert_row(&self, conversion: &Conversion<u8>, y: usize, row: &mut [u8]) {
         match self.chroma_shift {
             Some((0, 0)) if !self.high_bit_depth => {
                 let pixels = row.as_chunks_mut::<4>().0;
@@ -356,6 +450,14 @@ impl<'a> Planes<'a> {
                     }
                 }
             }
+            _ => self.convert_each(conversion, y, row),
+        }
+    }
+
+    /// The same for any kind of picture and output, one pixel at a time.
+    fn convert_each<T: Output>(&self, conversion: &Conversion<T>, y: usize, row: &mut [T]) {
+        let opaque = T::from_max(T::LARGEST);
+        match self.chroma_shift {
             Some((shift_x, shift_y)) => {
                 let chroma_y = y >> shift_y;
                 for (x, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
@@ -363,31 +465,31 @@ impl<'a> Planes<'a> {
                     let b = self.sample(self.cb, self.chroma_stride, x >> shift_x, chroma_y);
                     let r = self.sample(self.cr, self.chroma_stride, x >> shift_x, chroma_y);
                     let [red, green, blue] = conversion.rgb(l, b, r);
-                    *pixel = [red, green, blue, 255];
+                    *pixel = [red, green, blue, opaque];
                 }
             }
             None => {
                 for (x, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                     let l = self.sample(self.luma, self.luma_stride, x, y);
                     let grey = conversion.grey(l);
-                    *pixel = [grey, grey, grey, 255];
+                    *pixel = [grey, grey, grey, opaque];
                 }
             }
         }
     }
 
-    /// The luma of an alpha picture, scaled to 8 bits, into every fourth
-    /// byte of `row`.
-    pub fn alpha_row(&self, scale: &AlphaScale, y: usize, row: &mut [u8]) {
+    /// The luma of an alpha picture into every fourth sample of `row`.
+    pub fn alpha_row<T: Output>(&self, scale: &AlphaScale, y: usize, row: &mut [T]) {
         let pixels = row.as_chunks_mut::<4>().0;
         for (x, pixel) in pixels.iter_mut().enumerate() {
-            pixel[3] = scale.to_8_bit(self.sample(self.luma, self.luma_stride, x, y));
+            pixel[3] = scale.scaled(self.sample(self.luma, self.luma_stride, x, y));
         }
     }
 }
 
-/// Alpha samples of one bit depth and range, to 8 bits.
+/// Alpha samples of one bit depth and range, to the output.
 pub(super) struct AlphaScale {
+    depth: u32,
     offset: u32,
     span: u32,
 }
@@ -400,13 +502,19 @@ impl AlphaScale {
         } else {
             (16 << shift, 219 << shift)
         };
-        Self { offset, span }
+        Self {
+            depth: depth.into(),
+            offset,
+            span,
+        }
     }
 
     #[inline(always)]
-    fn to_8_bit(&self, sample: i32) -> u8 {
+    fn scaled<T: Output>(&self, sample: i32) -> T {
         let value = (sample as u32).saturating_sub(self.offset).min(self.span);
-        ((value * 255 + self.span / 2) / self.span) as u8
+        let bits = T::bits(self.depth);
+        let most = (1 << bits) - 1;
+        T::pack(((value * most + self.span / 2) / self.span) as i32, bits)
     }
 }
 
@@ -431,30 +539,30 @@ fn plane_slice(
 }
 
 /// Multiplies each RGBA pixel's colour by its alpha, in place.
-pub(super) fn premultiply(out: &mut [u8]) {
+pub(super) fn premultiply<T: Output>(out: &mut [T]) {
     for pixel in out.as_chunks_mut::<4>().0.iter_mut() {
-        let alpha = u32::from(pixel[3]);
-        if alpha == 255 {
+        let alpha = pixel[3].to_u32();
+        if alpha == T::LARGEST {
             continue;
         }
         for channel in &mut pixel[..3] {
-            *channel = ((u32::from(*channel) * alpha + 127) / 255) as u8;
+            // At most 65,535 squared and half of 65,535, which fits.
+            *channel = T::from_max((channel.to_u32() * alpha + T::LARGEST / 2) / T::LARGEST);
         }
     }
 }
 
 /// Divides each premultiplied RGBA pixel's colour by its alpha, in place.
-pub(super) fn demultiply(out: &mut [u8]) {
+pub(super) fn demultiply<T: Output>(out: &mut [T]) {
     for pixel in out.as_chunks_mut::<4>().0.iter_mut() {
-        let alpha = u32::from(pixel[3]);
-        if alpha == 255 {
+        let alpha = pixel[3].to_u32();
+        if alpha == T::LARGEST {
             continue;
         }
         for channel in &mut pixel[..3] {
             // Fully transparent colour has no value to recover: zero.
-            *channel = (u32::from(*channel) * 255 + alpha / 2)
-                .checked_div(alpha)
-                .map_or(0, |value| value.min(255)) as u8;
+            let value = (channel.to_u32() * T::LARGEST + alpha / 2).checked_div(alpha);
+            *channel = value.map_or(T::default(), T::from_max);
         }
     }
 }
@@ -1017,6 +1125,380 @@ mod tests {
         }
         // The files that name no matrix are read as BT.601.
         assert_eq!(Matrix::from_code(2), Matrix::from_code(6));
+    }
+
+    /// The same equations at the file's own depth: each result is rounded to
+    /// that many bits and then widened to 16 by repeating its high bits.
+    #[test]
+    fn samples_give_16_bit_colours_of_the_depth_of_the_file() {
+        type Case = (u16, bool, u8, &'static [([i32; 3], [u16; 3])]);
+        let cases: &[Case] = &[
+            (
+                0,
+                true,
+                8,
+                &[
+                    ([120, 100, 160], [41120, 30840, 25700]),
+                    ([180, 150, 90], [23130, 46260, 38550]),
+                    ([235, 128, 128], [32896, 60395, 32896]),
+                ],
+            ),
+            (
+                0,
+                true,
+                10,
+                &[
+                    ([480, 400, 640], [41000, 30750, 25625]),
+                    ([720, 600, 360], [23062, 46125, 38437]),
+                    ([940, 512, 512], [32800, 60218, 32800]),
+                ],
+            ),
+            (
+                0,
+                true,
+                12,
+                &[
+                    ([1920, 1600, 2560], [40970, 30727, 25606]),
+                    ([2880, 2400, 1440], [23045, 46091, 38409]),
+                    ([3760, 2048, 2048], [32776, 60174, 32776]),
+                ],
+            ),
+            (
+                0,
+                false,
+                8,
+                &[
+                    ([120, 100, 160], [43176, 31097, 25186]),
+                    ([180, 150, 90], [22102, 49087, 40092]),
+                    ([235, 130, 130], [34181, 65535, 34181]),
+                ],
+            ),
+            (
+                0,
+                false,
+                10,
+                &[
+                    ([480, 400, 640], [43114, 31134, 25112]),
+                    ([720, 600, 360], [22165, 49071, 40103]),
+                    ([940, 512, 512], [33504, 65535, 33504]),
+                ],
+            ),
+            (
+                0,
+                false,
+                12,
+                &[
+                    ([1920, 1600, 2560], [43098, 31127, 25142]),
+                    ([2881, 2400, 1440], [22149, 49099, 40105]),
+                    ([3760, 2048, 2048], [33512, 65535, 33512]),
+                ],
+            ),
+            (
+                1,
+                true,
+                8,
+                &[
+                    ([120, 100, 160], [43690, 28270, 17476]),
+                    ([180, 150, 90], [30840, 49858, 56797]),
+                    ([235, 128, 128], [60395, 60395, 60395]),
+                ],
+            ),
+            (
+                1,
+                true,
+                10,
+                &[
+                    ([480, 402, 641], [43754, 28187, 17681]),
+                    ([720, 600, 360], [30814, 49648, 56567]),
+                    ([940, 512, 512], [60218, 60218, 60218]),
+                ],
+            ),
+            (
+                1,
+                true,
+                12,
+                &[
+                    ([1920, 1600, 2560], [43626, 28230, 17428]),
+                    ([2880, 2400, 1441], [30791, 49580, 56541]),
+                    ([3760, 2048, 2048], [60174, 60174, 60174]),
+                ],
+            ),
+            (
+                1,
+                false,
+                8,
+                &[
+                    ([121, 100, 160], [46260, 28527, 16191]),
+                    ([182, 150, 90], [32125, 53713, 61680]),
+                    ([235, 128, 128], [65535, 65535, 65535]),
+                ],
+            ),
+            (
+                1,
+                false,
+                10,
+                &[
+                    ([482, 400, 640], [45996, 28443, 16079]),
+                    ([721, 600, 360], [31646, 53171, 61115]),
+                    ([940, 512, 512], [65535, 65535, 65535]),
+                ],
+            ),
+            (
+                1,
+                false,
+                12,
+                &[
+                    ([1920, 1600, 2560], [45867, 28278, 15923]),
+                    ([2881, 2400, 1440], [31591, 53100, 61038]),
+                    ([3760, 2048, 2048], [65535, 65535, 65535]),
+                ],
+            ),
+            (
+                6,
+                true,
+                8,
+                &[
+                    ([120, 100, 160], [42405, 27499, 17990]),
+                    ([180, 151, 90], [32639, 51143, 56797]),
+                    ([235, 128, 128], [60395, 60395, 60395]),
+                ],
+            ),
+            (
+                6,
+                true,
+                10,
+                &[
+                    ([480, 401, 641], [42345, 27290, 18129]),
+                    ([720, 600, 360], [32479, 51121, 56118]),
+                    ([940, 512, 512], [60218, 60218, 60218]),
+                ],
+            ),
+            (
+                6,
+                true,
+                12,
+                &[
+                    ([1920, 1601, 2560], [42218, 27334, 18052]),
+                    ([2880, 2400, 1441], [32471, 51084, 56077]),
+                    ([3760, 2048, 2048], [60174, 60174, 60174]),
+                ],
+            ),
+            (
+                6,
+                false,
+                8,
+                &[
+                    ([120, 100, 160], [44204, 27242, 16705]),
+                    ([180, 150, 90], [33410, 54741, 60395]),
+                    ([235, 128, 128], [65535, 65535, 65535]),
+                ],
+            ),
+            (
+                6,
+                false,
+                10,
+                &[
+                    ([481, 400, 640], [44331, 27354, 16656]),
+                    ([721, 600, 360], [33568, 54901, 60539]),
+                    ([940, 512, 512], [65535, 65535, 65535]),
+                ],
+            ),
+            (
+                6,
+                false,
+                12,
+                &[
+                    ([1920, 1600, 2560], [44250, 27254, 16612]),
+                    ([2880, 2400, 1440], [33496, 54797, 60478]),
+                    ([3760, 2048, 2048], [65535, 65535, 65535]),
+                ],
+            ),
+            (
+                8,
+                true,
+                8,
+                &[
+                    ([120, 100, 160], [46260, 23644, 29812]),
+                    ([180, 150, 90], [30840, 51914, 50372]),
+                    ([235, 128, 128], [60395, 60395, 60395]),
+                ],
+            ),
+            (
+                8,
+                true,
+                10,
+                &[
+                    ([480, 400, 640], [46125, 23575, 29725]),
+                    ([720, 600, 360], [30750, 51762, 50225]),
+                    ([940, 512, 512], [60218, 60218, 60218]),
+                ],
+            ),
+            (
+                8,
+                true,
+                12,
+                &[
+                    ([1920, 1600, 2560], [46091, 23557, 29703]),
+                    ([2880, 2400, 1440], [30727, 51724, 50188]),
+                    ([3760, 2048, 2048], [60174, 60174, 60174]),
+                ],
+            ),
+            (
+                8,
+                false,
+                8,
+                &[
+                    ([121, 100, 160], [49344, 23130, 30326]),
+                    ([181, 150, 90], [31354, 56026, 54227]),
+                    ([235, 128, 128], [65535, 65535, 65535]),
+                ],
+            ),
+            (
+                8,
+                false,
+                10,
+                &[
+                    ([480, 400, 640], [49071, 22742, 29917]),
+                    ([720, 600, 360], [31134, 55670, 53876]),
+                    ([940, 512, 512], [65535, 65535, 65535]),
+                ],
+            ),
+            (
+                8,
+                false,
+                12,
+                &[
+                    ([1921, 1600, 2560], [49099, 22757, 29943]),
+                    ([2880, 2400, 1440], [31127, 55661, 53869]),
+                    ([3760, 2048, 2048], [65535, 65535, 65535]),
+                ],
+            ),
+            (
+                9,
+                true,
+                8,
+                &[
+                    ([120, 100, 160], [42919, 27242, 17219]),
+                    ([180, 150, 90], [31868, 50886, 56797]),
+                    ([235, 128, 128], [60395, 60395, 60395]),
+                ],
+            ),
+            (
+                9,
+                true,
+                10,
+                &[
+                    ([480, 400, 640], [42857, 27226, 17232]),
+                    ([720, 602, 360], [31775, 50737, 56951]),
+                    ([940, 512, 512], [60218, 60218, 60218]),
+                ],
+            ),
+            (
+                9,
+                true,
+                12,
+                &[
+                    ([1920, 1600, 2560], [42810, 27222, 17236]),
+                    ([2880, 2400, 1441], [31767, 50716, 56685]),
+                    ([3760, 2048, 2048], [60174, 60174, 60174]),
+                ],
+            ),
+            (
+                9,
+                false,
+                8,
+                &[
+                    ([121, 100, 160], [45232, 27499, 15934]),
+                    ([181, 150, 90], [32896, 54741, 61423]),
+                    ([235, 128, 128], [65535, 65535, 65535]),
+                ],
+            ),
+            (
+                9,
+                false,
+                10,
+                &[
+                    ([480, 400, 640], [44907, 27098, 15695]),
+                    ([720, 600, 360], [32671, 54389, 61179]),
+                    ([940, 512, 512], [65535, 65535, 65535]),
+                ],
+            ),
+            (
+                9,
+                false,
+                12,
+                &[
+                    ([1920, 1600, 2560], [44922, 27126, 15715]),
+                    ([2880, 2400, 1440], [32679, 54365, 61182]),
+                    ([3760, 2048, 2048], [65535, 65535, 65535]),
+                ],
+            ),
+        ];
+        for &(matrix, full, depth, samples) in cases {
+            let matrix_of = Matrix::from_code(matrix).unwrap();
+            let conversion = Conversion::<u16>::of(depth, full, matrix_of);
+            for &([y, cb, cr], rgb) in samples {
+                assert_eq!(
+                    conversion.rgb(y, cb, cr),
+                    rgb,
+                    "matrix {matrix}, full {full}, {depth}-bit: {y} {cb} {cr}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn alpha_widens_to_the_whole_16_bit_range() {
+        // Depth, full range or not, and samples with the alpha they stand for.
+        let cases: [(u8, bool, &[(i32, u16)]); 6] = [
+            (
+                8,
+                true,
+                &[(0, 0), (1, 0x0101), (0xA5, 0xA5A5), (255, 65_535)],
+            ),
+            (
+                8,
+                false,
+                &[(3, 0), (16, 0), (89, 0x5555), (235, 65_535), (255, 65_535)],
+            ),
+            (10, true, &[(0, 0), (0x2A5, 0xA96A), (1023, 65_535)]),
+            (10, false, &[(64, 0), (356, 0x5555), (940, 65_535)]),
+            (12, true, &[(0, 0), (0xA5C, 0xA5CA), (4095, 65_535)]),
+            (12, false, &[(256, 0), (1424, 0x5555), (3760, 65_535)]),
+        ];
+        for (depth, full, samples) in cases {
+            let scale = AlphaScale::new(depth, full);
+            for &(sample, alpha) in samples {
+                assert_eq!(
+                    scale.scaled::<u16>(sample),
+                    alpha,
+                    "{depth} {full} {sample}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn alpha_is_multiplied_in_and_out_of_16_bits() {
+        let mut pixels: [u16; 12] = [
+            65_535, 30_000, 1, 65_535, // opaque: left alone
+            65_535, 30_000, 1, 32_768, // 32768, 15000.2, 0.5
+            65_535, 30_000, 1, 0,
+        ];
+        premultiply(&mut pixels);
+        let multiplied = [
+            65_535, 30_000, 1, 65_535, 32_768, 15_000, 1, 32_768, 0, 0, 0, 0,
+        ];
+        assert_eq!(pixels, multiplied);
+        demultiply(&mut pixels);
+        let divided = [
+            65_535, 30_000, 1, 65_535, 65_535, 30_000, 2, 32_768, 0, 0, 0, 0,
+        ];
+        assert_eq!(pixels, divided);
+        // Colour above its alpha has no straight form: held to the largest.
+        let mut over: [u16; 4] = [50_000, 100, 0, 200];
+        demultiply(&mut over);
+        assert_eq!(over, [65_535, 32_768, 0, 200]);
     }
 
     #[test]

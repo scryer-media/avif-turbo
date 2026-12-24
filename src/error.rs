@@ -100,11 +100,12 @@ pub enum DecodeError {
     Av1(Av1Error),
     /// An allocation failed.
     OutOfMemory,
-    /// The output buffer is not the size the picture needs.
+    /// The output buffer is not the size the picture needs. Sizes are in
+    /// samples of the output: bytes for 8 bits, `u16`s for 16.
     BufferLength {
-        /// The bytes the picture needs.
+        /// The samples the picture needs.
         expected: usize,
-        /// The bytes the buffer holds.
+        /// The samples the buffer holds.
         actual: usize,
     },
 }
@@ -147,6 +148,9 @@ pub enum Malformed {
     GridCoverage,
     /// The tiles of one grid differ in size, bit depth, layout or colour.
     GridTiles,
+    /// The grid's tiles have an odd size that cuts through a chroma sample,
+    /// so their chroma does not join into planes.
+    GridChroma,
     /// The alpha picture is not the size of the colour picture.
     AlphaSize,
     /// The crop reaches outside the picture.
@@ -268,7 +272,7 @@ impl fmt::Display for DecodeError {
             Self::OutOfMemory => f.write_str("out of memory while decoding AVIF"),
             Self::BufferLength { expected, actual } => write!(
                 f,
-                "AVIF output buffer holds {actual} bytes, the picture needs {expected}"
+                "AVIF output buffer holds {actual} samples, the picture needs {expected}"
             ),
         }
     }
@@ -297,6 +301,7 @@ impl fmt::Display for Malformed {
             Self::GridCells => f.write_str("the grid's cells and images do not match"),
             Self::GridCoverage => f.write_str("the grid's tiles do not fit its picture"),
             Self::GridTiles => f.write_str("the grid's tiles differ from each other"),
+            Self::GridChroma => f.write_str("the grid's tiles cut through chroma samples"),
             Self::AlphaSize => f.write_str("the alpha plane does not match the image size"),
             Self::Crop => f.write_str("the crop reaches outside the picture"),
             Self::ImageSize => f.write_str("the picture is not the size declared"),

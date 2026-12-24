@@ -34,10 +34,12 @@ mod container;
 mod decode;
 mod encode;
 mod error;
+mod plane;
 #[cfg(test)]
 mod testing;
 
-pub use container::Cicp;
-pub use decode::{AlphaOutput, Picture, decode};
+pub use container::{Cicp, Transform};
+pub use decode::{AlphaOutput, CodedPlane, CodedPlanes, Picture, decode};
 pub use encode::{EncodeOptions, MAX_DIMENSION, MAX_PIXELS, encode_rgba8};
 pub use error::{Av1Error, DecodeError, EncodeError, FourCc, Limit, Malformed, Unsupported};
+pub use plane::{Channel, Layout, Samples};

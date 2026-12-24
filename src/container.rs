@@ -10,7 +10,8 @@ mod read;
 pub(crate) mod tests;
 mod write;
 
-pub(crate) use read::{CodedImage, Image, Transform, read};
+pub use read::Transform;
+pub(crate) use read::{CodedImage, Image, read};
 pub(crate) use write::write;
 #[cfg(test)]
 pub(crate) use write::{ALPHA_ID, COLOR_ID, EXIF_ID};

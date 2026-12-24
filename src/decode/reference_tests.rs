@@ -9,6 +9,7 @@ use crate::{
     EncodeOptions,
     container::{DIMG, GRID},
     encode_rgba8,
+    plane::Samples,
     testing::{Item, Still, TestFile, grid, ispe},
 };
 
@@ -276,6 +277,29 @@ fn decode_stream(name: &str) -> Vec<u8> {
     let (width, height) = (expected.width() as u32, expected.height() as u32);
     let file = TestFile::single(Item::av1(1, &av1, width, height)).build();
     let picture = decode_like_dav1d(&file, name);
+    let planes = picture.color_planes().expect(name);
+    assert_eq!(planes.planes().len(), expected.layout().planes(), "{name}");
+    for (index, plane) in planes.planes().iter().enumerate() {
+        let wanted = expected.plane(index).expect(name);
+        assert_eq!(
+            (plane.width(), plane.height()),
+            (wanted.width(), wanted.height()),
+            "{name}"
+        );
+        for y in 0..plane.height() {
+            let row: Vec<u8> = plane
+                .row(y)
+                .flat_map(|part| match part {
+                    Samples::U8(samples) => samples.to_vec(),
+                    Samples::U16(samples) => samples.iter().flat_map(|s| s.to_ne_bytes()).collect(),
+                })
+                .collect();
+            assert!(
+                wanted.row(y) == Some(&row[..]),
+                "{name}: plane {index}, row {y}"
+            );
+        }
+    }
     let mut pixels = vec![0; picture.rgba_len()];
     picture
         .write_rgba(&mut pixels, AlphaOutput::Straight)

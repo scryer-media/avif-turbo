@@ -3,8 +3,9 @@ use rav1e::prelude::{ChromaSampling, MatrixCoefficients, PixelRange};
 use super::*;
 use crate::{
     EncodeOptions,
-    container::{AUXL, AV1C, DIMG, GRID, IMIR, IROT, PREM},
+    container::{AUXL, AV1C, CLAP, DIMG, GRID, IMIR, IROT, PREM},
     encode_rgba8,
+    plane::{Channel, Layout, Samples},
     testing::{Item, Still, TestFile, alpha_type, boxed, grid, ispe, nclx, pixi},
 };
 
@@ -608,4 +609,195 @@ fn metadata_comes_back_with_the_picture() {
 fn the_decoder_dispatches_to_assembly() {
     let flags = rav1d::cpu::CpuFlags::run_time_detect();
     assert!(!flags.is_empty(), "rav1d was built without its assembly");
+}
+
+fn pixels16(picture: &Picture, alpha: AlphaOutput) -> Vec<u16> {
+    let mut out = vec![7; picture.rgba_len()];
+    picture.write_rgba16(&mut out, alpha).expect("conversion");
+    out
+}
+
+/// A plane's samples, row by row, as `u16`.
+fn plane_samples(plane: &CodedPlane<'_>) -> Vec<u16> {
+    let mut out = Vec::new();
+    for y in 0..plane.height() {
+        for part in plane.row(y) {
+            match part {
+                Samples::U8(samples) => out.extend(samples.iter().map(|&s| u16::from(s))),
+                Samples::U16(samples) => out.extend_from_slice(samples),
+            }
+        }
+        assert_eq!(out.len(), (y + 1) * plane.width());
+    }
+    assert_eq!(plane.row(plane.height()).count(), 0);
+    out
+}
+
+#[test]
+fn an_8_bit_file_gives_each_sample_twice_in_16_bits() {
+    let source = gradient(50, 40, |_, _| 255);
+    let opaque = encode_rgba8(&source, 50, 40, &EncodeOptions::new(8, 85)).unwrap();
+    let source = gradient(50, 40, |x, y| (x * 5 + y) as u8);
+    let translucent = encode_rgba8(&source, 50, 40, &EncodeOptions::new(8, 85)).unwrap();
+    for file in [opaque, translucent] {
+        let picture = decode(&file, u64::MAX).unwrap();
+        let wide: Vec<u16> = pixels(&picture, AlphaOutput::Straight)
+            .iter()
+            .map(|&v| u16::from(v) * 257)
+            .collect();
+        assert_eq!(pixels16(&picture, AlphaOutput::Straight), wide);
+    }
+}
+
+/// Green, blue and red planes, so each 16-bit sample is one plane's sample
+/// widened, in its place after the crop and the turn.
+#[test]
+fn planes_are_as_stored_and_pixels_as_shown() {
+    let (width, height) = (24, 16);
+    for (depth, widen) in [
+        (10, (|v| v << 6 | v >> 4) as fn(u16) -> u16),
+        (12, |v| v << 4 | v >> 8),
+    ] {
+        let still = Still {
+            width,
+            height,
+            depth,
+            layout: ChromaSampling::Cs444,
+            range: PixelRange::Full,
+            matrix: MatrixCoefficients::Identity,
+        };
+        let av1 = still.encode(|x, y| {
+            colour_at(x, y, width, height).map(|v| u16::from(v) << (depth - 8) | x as u16 % 4)
+        });
+        // 10x6 from the middle of 24x16, then a quarter turn anticlockwise.
+        let clap = [10u32, 1, 6, 1, 0, 1, 0, 1].map(u32::to_be_bytes).concat();
+        let item = Item::av1(1, &av1, 24, 16)
+            .with(boxed(CLAP, &clap), true)
+            .with(boxed(IROT, &[1]), true);
+        let picture = decode(&TestFile::single(item).build(), u64::MAX).unwrap();
+        assert_eq!((picture.width(), picture.height()), (6, 10));
+        let crop = Transform::Crop {
+            left: 7,
+            top: 5,
+            width: 10,
+            height: 6,
+        };
+        assert_eq!(picture.transforms(), [crop, Transform::Rotate(1)]);
+        assert!(picture.alpha_plane().unwrap().is_none());
+
+        let planes = picture.color_planes().unwrap();
+        assert_eq!((planes.width(), planes.height()), (24, 16));
+        assert_eq!(usize::from(planes.bit_depth()), depth);
+        assert_eq!(planes.layout(), Layout::I444);
+        assert!(planes.is_full_range());
+        assert!(planes.plane(Channel::Alpha).is_none());
+        let [green, blue, red] = [Channel::Luma, Channel::Cb, Channel::Cr]
+            .map(|channel| plane_samples(planes.plane(channel).unwrap()));
+        let shown = pixels16(&picture, AlphaOutput::Straight);
+        for (at, px) in shown.as_chunks::<4>().0.iter().enumerate() {
+            let (x, y) = (at % 6, at / 6);
+            // The top row is the right edge of the cropped part.
+            let from = (5 + x) * 24 + 7 + 9 - y;
+            let expected = [red[from], green[from], blue[from]].map(widen);
+            assert_eq!(
+                *px,
+                [expected[0], expected[1], expected[2], 65_535],
+                "{x},{y}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_planes_of_a_grid_come_in_pieces() {
+    let levels = [20u16, 90, 160, 230];
+    let mut items = vec![Item::new(1, GRID, &grid(2, 2, 101, 70)).with(ispe(101, 70), false)];
+    items.extend((2..).zip(levels).map(|(id, level)| flat(id, level)));
+    // An alpha picture of another depth and range than the colour.
+    let alpha = Still {
+        width: 101,
+        height: 70,
+        ..grey(10, PixelRange::Limited)
+    }
+    .encode(|x, _| [64 + x as u16 * 8; 3]);
+    items.push(Item::av1(6, &alpha, 101, 70).with(alpha_type(), true));
+    let references = Vec::new();
+    let file = TestFile { items, references }
+        .refer(DIMG, 1, &[2, 3, 4, 5])
+        .refer(AUXL, 6, &[1])
+        .refer(PREM, 1, &[6])
+        .build();
+    let picture = decode(&file, u64::MAX).unwrap();
+    assert!(picture.is_alpha_premultiplied());
+    let planes = picture.color_planes().unwrap();
+    assert_eq!(planes.layout(), Layout::I420);
+    let sizes: Vec<_> = planes
+        .planes()
+        .iter()
+        .map(|p| (p.width(), p.height()))
+        .collect();
+    assert_eq!(sizes, [(101, 70), (51, 35), (51, 35)]);
+    let luma = planes.plane(Channel::Luma).unwrap();
+    let cb = planes.plane(Channel::Cb).unwrap();
+    let pieces = |plane: &CodedPlane<'_>| plane.row(0).map(Samples::len).collect::<Vec<_>>();
+    assert_eq!((pieces(luma), pieces(cb)), (vec![64, 37], vec![32, 19]));
+    for (at, sample) in plane_samples(luma).into_iter().enumerate() {
+        let level = levels[at / 101 / 64 * 2 + at % 101 / 64];
+        assert!(sample.abs_diff(level) <= 2, "{at}: {sample}");
+    }
+    assert!(plane_samples(cb).iter().all(|s| s.abs_diff(128) <= 2));
+
+    let alpha = picture.alpha_plane().unwrap().unwrap();
+    assert_eq!((alpha.width(), alpha.height()), (101, 70));
+    assert_eq!((alpha.bit_depth(), alpha.is_full_range()), (10, false));
+    assert!(alpha.plane(Channel::Luma).is_none());
+    let samples = plane_samples(alpha.plane(Channel::Alpha).unwrap());
+    for (at, sample) in samples.into_iter().enumerate() {
+        assert!(sample.abs_diff(64 + (at % 101) as u16 * 8) <= 8, "{at}");
+    }
+}
+
+/// Tiles 65 pixels wide have 33 chroma samples each, which overlap.
+#[test]
+fn chroma_that_does_not_join_is_refused_as_planes_only() {
+    let tile = |id| {
+        let still = Still {
+            width: 65,
+            height: 64,
+            depth: 8,
+            layout: ChromaSampling::Cs420,
+            range: PixelRange::Full,
+            matrix: MatrixCoefficients::BT601,
+        };
+        Item::av1(id, &still.encode(|_, _| [90, 128, 128]), 65, 64)
+    };
+    let file = TestFile {
+        items: vec![
+            Item::new(1, GRID, &grid(1, 2, 130, 64)).with(ispe(130, 64), false),
+            tile(2),
+            tile(3),
+        ],
+        references: Vec::new(),
+    }
+    .refer(DIMG, 1, &[2, 3])
+    .build();
+    let picture = decode(&file, u64::MAX).unwrap();
+    assert_eq!(
+        picture.color_planes().err(),
+        Some(Malformed::GridChroma.into())
+    );
+    assert_eq!(pixels(&picture, AlphaOutput::Straight).len(), 130 * 64 * 4);
+}
+
+#[test]
+fn a_wrong_16_bit_buffer_is_refused() {
+    let file = encode_rgba8(&[9; 16], 2, 2, &EncodeOptions::new(10, 50)).unwrap();
+    let picture = decode(&file, 4).unwrap();
+    assert_eq!(
+        picture.write_rgba16(&mut [0; 15], AlphaOutput::Straight),
+        Err(DecodeError::BufferLength {
+            expected: 16,
+            actual: 15
+        })
+    );
 }
