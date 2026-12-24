@@ -12,7 +12,6 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Mutex;
 use std::thread;
-use std::time::Duration;
 
 use rav1d::{
     decode_picture, decode_rows, Decoder, Picture, PixelLayout, PlanarImageComponent, Rav1dError,
@@ -127,11 +126,12 @@ fn rows_are_those_of_the_picture() {
 
 /// Pictures of several tiles, by rows and as a whole, on more and on fewer threads
 /// than there are tiles, many times: threads meet in another order each time.
+#[cfg(not(target_family = "wasm"))]
 #[test]
 fn threads_give_the_samples_of_one_however_they_meet() {
     /// What holds the calling thread up now and then, so that the others have
     /// to wait for rows to be given away.
-    const PAUSE: Duration = Duration::from_micros(200);
+    const PAUSE: std::time::Duration = std::time::Duration::from_micros(200);
     const ROUNDS: u32 = 12;
     let one_thread = Settings::new();
     for (path, unit) in [
@@ -214,33 +214,36 @@ fn stills_of_all_sizes_are_the_same_on_threads() {
 
     let wrong = Mutex::new(Vec::new());
     let next = AtomicUsize::new(0);
-    thread::scope(|scope| {
-        for _ in 0..4 {
-            scope.spawn(|| {
-                while let Some(data) = stills.get(next.fetch_add(1, Relaxed)) {
-                    let picture = decode(data, &Settings::new());
-                    for n_threads in [1, 2, 3, 4, 8] {
-                        let mut settings = Settings::new();
-                        settings.set_n_threads(n_threads).unwrap();
-                        let (mut next, mut same) = (0, true);
-                        let result = decode_rows(data, &settings, &mut |rows| {
-                            same &= rows.rows().start == next && same_samples(rows, &picture);
-                            next = rows.rows().end;
-                            true
-                        });
-                        if result.is_err() || next != picture.height() || !same {
-                            wrong.lock().unwrap().push(format!(
-                                "{}x{}, {} bits, {:?}, {n_threads} threads",
-                                picture.width(),
-                                picture.height(),
-                                picture.bit_depth(),
-                                picture.pixel_layout(),
-                            ));
-                        }
-                    }
+    let work = || {
+        while let Some(data) = stills.get(next.fetch_add(1, Relaxed)) {
+            let picture = decode(data, &Settings::new());
+            for n_threads in [1, 2, 3, 4, 8] {
+                let mut settings = Settings::new();
+                settings.set_n_threads(n_threads).unwrap();
+                let (mut next, mut same) = (0, true);
+                let result = decode_rows(data, &settings, &mut |rows| {
+                    same &= rows.rows().start == next && same_samples(rows, &picture);
+                    next = rows.rows().end;
+                    true
+                });
+                if result.is_err() || next != picture.height() || !same {
+                    wrong.lock().unwrap().push(format!(
+                        "{}x{}, {} bits, {:?}, {n_threads} threads",
+                        picture.width(),
+                        picture.height(),
+                        picture.bit_depth(),
+                        picture.pixel_layout(),
+                    ));
                 }
-            });
+            }
         }
+    };
+    thread::scope(|scope| {
+        // WebAssembly has the calling thread only.
+        for _ in 1..if cfg!(target_family = "wasm") { 1 } else { 4 } {
+            scope.spawn(work);
+        }
+        work();
     });
     let wrong = wrong.into_inner().unwrap();
     assert!(

@@ -8,7 +8,7 @@ mod convert;
 mod limits;
 mod memory;
 mod planes;
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 mod reference_tests;
 mod still;
 #[cfg(test)]

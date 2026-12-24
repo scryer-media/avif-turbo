@@ -511,7 +511,7 @@ impl Rav1dLoopFilterDSPContext {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, panic = "unwind"))]
     use std::panic::{self, AssertUnwindSafe};
 
     use super::*;
@@ -544,7 +544,8 @@ mod tests {
 
     /// What is taken for assembly is what the portable filter takes: the rows next to
     /// those it changes can be read elsewhere, and the last of those it changes cannot.
-    #[cfg(debug_assertions)]
+    /// Finding that out takes a panic to be caught.
+    #[cfg(all(debug_assertions, panic = "unwind"))]
     #[test]
     fn assembly_is_held_to_the_same_rows() {
         const STRIDE: usize = 64;

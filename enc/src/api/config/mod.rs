@@ -157,13 +157,14 @@ impl Config {
     Ok(ContextInner::new(&config))
   }
 
-  /// Create a new threadpool with this configuration if set,
-  /// or return `None` if global threadpool should be used instead.
+  /// Create a new threadpool with this configuration if set, or return `None`
+  /// if the global one should be used instead. That is also the answer when no
+  /// thread can be started, as on WebAssembly without threads, where the global
+  /// pool is the calling thread.
   pub(crate) fn new_thread_pool(&self) -> Option<Arc<ThreadPool>> {
     if self.threads != 0 {
-      let pool =
-        ThreadPoolBuilder::new().num_threads(self.threads).build().unwrap();
-      Some(Arc::new(pool))
+      let pool = ThreadPoolBuilder::new().num_threads(self.threads).build();
+      pool.ok().map(Arc::new)
     } else {
       None
     }

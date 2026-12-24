@@ -23,7 +23,7 @@ mod direct;
 mod planar;
 #[cfg(test)]
 mod planar_tests;
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 mod reconstruction_tests;
 mod rgba;
 #[cfg(test)]
@@ -117,6 +117,8 @@ impl<'a> EncodeOptions<'a> {
     /// threads are started: that pool does the work, and its size is the limit
     /// in place of `threads`. So encodes that run side by side on one pool
     /// together use no more than its threads.
+    ///
+    /// On WebAssembly without threads any number is taken for 1.
     pub const fn with_threads(mut self, threads: u16) -> Self {
         self.threads = threads;
         self

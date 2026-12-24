@@ -71,6 +71,12 @@
 //! number of threads never changes a file or a picture. The types that hold a
 //! picture or lend one are `Send` and `Sync`.
 //!
+//! # WebAssembly
+//!
+//! The crate builds for `wasm32-unknown-unknown` and `wasm32-wasip1`. Without
+//! threads there is only the calling one, and
+//! any number that is asked for is taken for 1.
+//!
 //! # Files that are not trusted
 //!
 //! [`DecodeLimits`] bounds the size of the picture a file may ask for, and is
@@ -103,6 +109,10 @@ mod error;
 mod plane;
 #[cfg(test)]
 mod testing;
+
+/// Whether this target can start threads. Where it cannot, any number that is
+/// asked for is one.
+const HAS_THREADS: bool = cfg!(any(not(target_family = "wasm"), target_feature = "atomics"));
 
 /// The examples of the README, which are tested with those here.
 #[cfg(doctest)]

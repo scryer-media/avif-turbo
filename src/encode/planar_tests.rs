@@ -1,7 +1,5 @@
 //! Planes through the encoder and back, and what is refused.
 
-use dav1d_oracle::Options;
-
 use super::*;
 use crate::{
     Channel, Layout, Samples, container,
@@ -97,13 +95,18 @@ impl Source {
     }
 
     /// Holds decoded planes to the source, whose first of them is `first`,
-    /// and to dav1d's exactly.
+    /// and to dav1d's exactly, where there is a dav1d.
     fn compare(&self, decoded: &CodedPlanes<'_>, first: usize, av1: &[u8], case: &str) {
-        let dav1d = dav1d_oracle::decode(av1, &Options::default()).expect(case);
         assert_eq!(decoded.bit_depth(), self.depth, "{case}");
+        #[cfg(not(target_family = "wasm"))]
+        let dav1d = dav1d_oracle::decode(av1, &Default::default()).expect(case);
+        #[cfg(not(target_family = "wasm"))]
         assert_eq!(dav1d.bit_depth(), i32::from(self.depth), "{case}");
+        #[cfg(target_family = "wasm")]
+        assert!(!av1.is_empty(), "{case}");
         for (index, plane) in decoded.planes().iter().enumerate() {
             let (mut off, mut count) = (0u64, 0u64);
+            #[cfg(not(target_family = "wasm"))]
             let reference = dav1d.plane(index).expect(case);
             for y in 0..plane.height() {
                 let mut row = Vec::new();
@@ -120,6 +123,7 @@ impl Source {
                         }
                     }
                 }
+                #[cfg(not(target_family = "wasm"))]
                 assert!(
                     reference.row(y) == Some(&bytes[..]),
                     "{case}: plane {index}, row {y} is not dav1d's"

@@ -5,11 +5,12 @@ const OBU_TEMPORAL_DELIMITER: u8 = 2;
 
 /// Reads a LEB128 number and returns it with the bytes behind it.
 fn leb128(data: &[u8]) -> (usize, &[u8]) {
+    // Eight groups of 7 bits, which a `usize` of 32 bits does not hold.
     let mut value = 0;
     for (i, &byte) in data.iter().enumerate().take(8) {
-        value |= usize::from(byte & 0x7f) << (7 * i);
+        value |= u64::from(byte & 0x7f) << (7 * i);
         if byte & 0x80 == 0 {
-            return (value, &data[i + 1..]);
+            return (value.try_into().unwrap(), &data[i + 1..]);
         }
     }
     panic!("malformed LEB128 number in a test stream");
