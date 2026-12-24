@@ -270,9 +270,15 @@ pub struct Inspection {
     pub deblock: [u32; 2],
     /// The CDEF strengths that are not 0.
     pub cdef_strengths: u32,
+    /// Those with only the primary filter, only the secondary, and both.
+    pub cdef_kinds: [u32; 3],
     /// The restoration units of all planes, by filter.
     pub wiener_units: u32,
     pub self_guided_units: u32,
+    /// Those with only the 3x3 box, only the 5x5, and both.
+    pub self_guided_kinds: [u32; 3],
+    /// The size of a restoration unit of luma and of chroma, 0 without any.
+    pub restoration_unit_sizes: [u32; 2],
     pub film_grain: u32,
     pub grain_luma_points: u32,
     /// Of both chroma planes.
@@ -283,6 +289,9 @@ pub struct Inspection {
     pub palette_area: u32,
     pub chroma_palette_area: u32,
     pub intra_block_copy_area: u32,
+    /// The part of it whose chroma is copied from halfway between two columns,
+    /// two rows, and both.
+    pub halfway_block_copies: [u32; 3],
     pub filter_intra_area: u32,
     pub chroma_from_luma_area: u32,
     /// Different segments that blocks belong to.

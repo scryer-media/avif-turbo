@@ -31,6 +31,9 @@ what the stream is for is not written.
 | `lossless-444-12.obu` | Scene, 75x53 | I444 | 12 | `cpu-used=2 lossless=1` | lossless: 1 |
 | `lossless-rgb-8.obu` | Ramps, 61x43 | I444 | 8 | `cpu-used=2 lossless=1` | lossless: 1 |
 | `lossless-page-444-8.obu` | Page, 208x144 | I444 | 8 | `cpu-used=2 lossless=1 tune-content=screen enable-palette=1 enable-intrabc=1` | lossless: 1, palette luma blocks: 59%, block copy blocks: 42% |
+| `lossless-400-8.obu` | Scene, 75x53 | I400 | 8 | `cpu-used=2 lossless=1` | lossless: 1 |
+| `lossless-420-10.obu` | Scene, 75x53 | I420 | 10 | `cpu-used=2 lossless=1` | lossless: 1 |
+| `lossless-422-10.obu` | Scene, 75x53 | I422 | 10 | `cpu-used=2 lossless=1` | lossless: 1 |
 | `palette-400-8.obu` | Page, 208x144 | I400 | 8 | `cpu-used=2 cq-level=24 tune-content=screen enable-palette=1 enable-intrabc=0` | palette luma blocks: 100% |
 | `palette-420-10.obu` | Page, 208x144 | I420 | 10 | `cpu-used=2 cq-level=24 tune-content=screen enable-palette=1 enable-intrabc=0` | palette luma blocks: 100%, palette chroma blocks: 96% |
 | `palette-444-8.obu` | Page, 208x144 | I444 | 8 | `cpu-used=2 cq-level=24 tune-content=screen enable-palette=1 enable-intrabc=0` | palette luma blocks: 100%, palette chroma blocks: 100% |
@@ -45,6 +48,14 @@ what the stream is for is not written.
 | `block-copy-420-12.obu` | Page, 208x144 | I420 | 12 | `cpu-used=2 cq-level=24 tune-content=screen enable-palette=0 enable-intrabc=1` | block copy blocks: 42% |
 | `block-copy-422-12.obu` | Page, 208x144 | I422 | 12 | `cpu-used=2 cq-level=24 tune-content=screen enable-palette=0 enable-intrabc=1` | block copy blocks: 42% |
 | `block-copy-444-12.obu` | Page, 208x144 | I444 | 12 | `cpu-used=2 cq-level=24 tune-content=screen enable-palette=0 enable-intrabc=1` | block copy blocks: 42% |
+| `block-copy-400-8.obu` | Page, 208x144 | I400 | 8 | `cpu-used=2 cq-level=24 tune-content=screen enable-palette=0 enable-intrabc=1` | block copy blocks: 42% |
+| `block-copy-444-10.obu` | Page, 208x144 | I444 | 10 | `cpu-used=2 cq-level=24 tune-content=screen enable-palette=0 enable-intrabc=1` | block copy blocks: 42% |
+| `block-copy-odd-420-8.obu` | Print, 208x144 | I420 | 8 | `cpu-used=2 cq-level=24 tune-content=screen enable-palette=0 enable-intrabc=1` | block copies between chroma columns: 50, block copies between chroma rows: 116, block copies between both: 18 |
+| `block-copy-odd-420-10.obu` | Print, 208x144 | I420 | 10 | `cpu-used=2 cq-level=24 tune-content=screen enable-palette=0 enable-intrabc=1` | block copies between chroma columns: 47, block copies between chroma rows: 118, block copies between both: 24 |
+| `block-copy-odd-420-12.obu` | Print, 208x144 | I420 | 12 | `cpu-used=2 cq-level=24 tune-content=screen enable-palette=0 enable-intrabc=1` | block copies between chroma columns: 47, block copies between chroma rows: 126, block copies between both: 16 |
+| `block-copy-odd-422-8.obu` | Print, 208x144 | I422 | 8 | `cpu-used=2 cq-level=24 tune-content=screen enable-palette=0 enable-intrabc=1` | block copies between chroma columns: 16 |
+| `block-copy-odd-422-10.obu` | Print, 208x144 | I422 | 10 | `cpu-used=2 cq-level=24 tune-content=screen enable-palette=0 enable-intrabc=1` | block copies between chroma columns: 16 |
+| `block-copy-odd-422-12.obu` | Print, 208x144 | I422 | 12 | `cpu-used=2 cq-level=24 tune-content=screen enable-palette=0 enable-intrabc=1` | block copies between chroma columns: 16 |
 | `filter-intra-420-8.obu` | Scene, 203x141 | I420 | 8 | `cpu-used=2 cq-level=30 enable-intrabc=0 enable-filter-intra=1 enable-cfl-intra=0` | filter intra blocks: 8% |
 | `filter-intra-444-10.obu` | Scene, 203x141 | I444 | 10 | `cpu-used=2 cq-level=30 enable-intrabc=0 enable-filter-intra=1 enable-cfl-intra=0` | filter intra blocks: 7% |
 | `chroma-from-luma-420-8.obu` | Scene, 203x141 | I420 | 8 | `cpu-used=2 cq-level=30 enable-intrabc=0 enable-filter-intra=0 enable-cfl-intra=1` | chroma from luma blocks: 46% |
@@ -56,6 +67,13 @@ what the stream is for is not written.
 | `superres-420-8.obu` | Scene, 203x141 | I420 | 8 | `cpu-used=2 cq-level=30 superres-mode=1 superres-denominator=16 superres-kf-denominator=16` | superres denominator: 16, Wiener units: 3 |
 | `superres-444-10.obu` | Scene, 203x141 | I444 | 10 | `cpu-used=2 cq-level=30 enable-restoration=1 superres-mode=1 superres-denominator=11 superres-kf-denominator=11` | superres denominator: 11, Wiener units: 1 |
 | `superres-400-8.obu` | Scene, 203x141 | I400 | 8 | `cpu-used=2 cq-level=30 superres-mode=1 superres-denominator=9 superres-kf-denominator=9` | superres denominator: 9 |
+| `superres-422-8.obu` | Scene, 203x141 | I422 | 8 | `cpu-used=2 cq-level=30 enable-restoration=1 superres-mode=1 superres-denominator=13 superres-kf-denominator=13` | superres denominator: 13 |
+| `superres-444-8.obu` | Scene, 203x141 | I444 | 8 | `cpu-used=2 cq-level=30 enable-restoration=1 superres-mode=1 superres-denominator=15 superres-kf-denominator=15` | superres denominator: 15 |
+| `superres-422-10.obu` | Scene, 203x141 | I422 | 10 | `cpu-used=2 cq-level=30 enable-restoration=1 superres-mode=1 superres-denominator=12 superres-kf-denominator=12` | superres denominator: 12 |
+| `superres-400-12.obu` | Scene, 203x141 | I400 | 12 | `cpu-used=2 cq-level=30 enable-restoration=1 superres-mode=1 superres-denominator=10 superres-kf-denominator=10` | superres denominator: 10 |
+| `superres-420-12.obu` | Scene, 203x141 | I420 | 12 | `cpu-used=2 cq-level=30 enable-restoration=1 superres-mode=1 superres-denominator=14 superres-kf-denominator=14` | superres denominator: 14 |
+| `superres-422-12.obu` | Scene, 203x141 | I422 | 12 | `cpu-used=2 cq-level=30 enable-restoration=1 superres-mode=1 superres-denominator=9 superres-kf-denominator=9` | superres denominator: 9 |
+| `superres-444-12.obu` | Scene, 203x141 | I444 | 12 | `cpu-used=2 cq-level=30 enable-restoration=1 superres-mode=1 superres-denominator=16 superres-kf-denominator=16` | superres denominator: 16 |
 | `restoration-420-8.obu` | Scene, 331x269 | I420 | 8 | `cpu-used=2 cq-level=20 enable-intrabc=0 enable-cdef=0 enable-restoration=1` | self-guided units: 4 |
 | `restoration-420-10.obu` | Scene, 331x269 | I420 | 10 | `cpu-used=2 cq-level=20 enable-intrabc=0 enable-cdef=0 enable-restoration=1` | Wiener units: 2, self-guided units: 2 |
 | `restoration-444-8.obu` | Scene, 331x269 | I444 | 8 | `cpu-used=2 cq-level=20 enable-intrabc=0 enable-cdef=0 enable-restoration=1` | Wiener units: 5, self-guided units: 2 |
@@ -63,8 +81,20 @@ what the stream is for is not written.
 | `restoration-420-12.obu` | Scene, 331x269 | I420 | 12 | `cpu-used=2 cq-level=30 enable-intrabc=0 enable-cdef=0 enable-restoration=1` | self-guided units: 1 |
 | `restoration-422-12.obu` | Scene, 331x269 | I422 | 12 | `cpu-used=2 cq-level=30 enable-intrabc=0 enable-cdef=0 enable-restoration=1` | self-guided units: 1 |
 | `restoration-444-12.obu` | Scene, 331x269 | I444 | 12 | `cpu-used=2 cq-level=20 enable-intrabc=0 enable-cdef=0 enable-restoration=1` | Wiener units: 6 |
+| `restoration-400-10.obu` | Scene, 331x269 | I400 | 10 | `cpu-used=0 cq-level=28 enable-intrabc=0 enable-cdef=0 enable-restoration=1 sb-size=64` | Wiener units: 2, self-guided units with the 3x3 box: 1, self-guided units with the 5x5 box: 1, self-guided units with both boxes: 1 |
+| `restoration-64-400-8.obu` | Scene, 267x203 | I400 | 8 | `cpu-used=0 cq-level=24 enable-intrabc=0 enable-cdef=0 enable-restoration=1 sb-size=64` | restoration unit size: 64, Wiener units: 2, self-guided units with the 3x3 box: 1, self-guided units with both boxes: 5 |
+| `restoration-64-422-8.obu` | Scene, 267x203 | I422 | 8 | `cpu-used=0 cq-level=34 enable-intrabc=0 enable-cdef=0 enable-restoration=1 sb-size=64` | restoration unit size: 64, Wiener units: 3, self-guided units with the 3x3 box: 1, self-guided units with both boxes: 9 |
+| `restoration-64-444-8.obu` | Scene, 267x203 | I444 | 8 | `cpu-used=0 cq-level=28 enable-intrabc=0 enable-cdef=0 enable-restoration=1 sb-size=64` | restoration unit size: 64, Wiener units: 2, self-guided units with the 3x3 box: 1, self-guided units with both boxes: 13 |
+| `restoration-64-422-10.obu` | Scene, 331x269 | I422 | 10 | `cpu-used=0 cq-level=10 enable-intrabc=0 enable-cdef=0 enable-restoration=1 sb-size=64` | restoration unit size: 64, Wiener units: 14, self-guided units with the 3x3 box: 3, self-guided units with both boxes: 3 |
+| `restoration-64-444-10.obu` | Scene, 267x203 | I444 | 10 | `cpu-used=0 cq-level=20 enable-intrabc=0 enable-cdef=0 enable-restoration=1 sb-size=64` | restoration unit size: 64, Wiener units: 2, self-guided units with the 3x3 box: 2, self-guided units with both boxes: 9 |
+| `restoration-64-400-12.obu` | Scene, 267x203 | I400 | 12 | `cpu-used=0 cq-level=16 enable-intrabc=0 enable-cdef=0 enable-restoration=1 sb-size=64` | restoration unit size: 64, Wiener units: 2, self-guided units with the 5x5 box: 1, self-guided units with both boxes: 4 |
+| `restoration-64-420-12.obu` | Scene, 331x269 | I420 | 12 | `cpu-used=0 cq-level=10 enable-intrabc=0 enable-cdef=0 enable-restoration=1 sb-size=64` | restoration unit size: 64, Wiener units: 10, self-guided units with the 3x3 box: 1, self-guided units with both boxes: 1 |
+| `restoration-64-422-12.obu` | Scene, 267x203 | I422 | 12 | `cpu-used=0 cq-level=28 enable-intrabc=0 enable-cdef=0 enable-restoration=1 sb-size=64` | restoration unit size: 64, Wiener units: 1, self-guided units with the 5x5 box: 4, self-guided units with both boxes: 6 |
 | `cdef-420-8.obu` | Scene, 203x141 | I420 | 8 | `cpu-used=2 cq-level=30 enable-intrabc=0 enable-cdef=1 enable-restoration=0` | CDEF strengths above 0: 2 |
 | `cdef-422-10.obu` | Scene, 203x141 | I422 | 10 | `cpu-used=2 cq-level=30 enable-intrabc=0 enable-cdef=1 enable-restoration=0` | CDEF strengths above 0: 2 |
+| `cdef-422-8.obu` | Scene, 203x141 | I422 | 8 | `cpu-used=2 cq-level=30 enable-intrabc=0 enable-cdef=1 enable-restoration=0` | CDEF strengths above 0: 6 |
+| `cdef-400-10.obu` | Scene, 203x141 | I400 | 10 | `cpu-used=2 cq-level=30 enable-intrabc=0 enable-cdef=1 enable-restoration=0` | CDEF strengths above 0: 1 |
+| `cdef-400-12.obu` | Scene, 203x141 | I400 | 12 | `cpu-used=2 cq-level=30 enable-intrabc=0 enable-cdef=1 enable-restoration=0` | CDEF strengths above 0: 1 |
 | `grain-400-10.obu` | Scene, 203x141 | I400 | 10 | `cpu-used=2 cq-level=30 film-grain-test=2` | film grain: 1, luma grain points: 2 |
 | `grain-420-8.obu` | Scene, 203x141 | I420 | 8 | `cpu-used=2 cq-level=30 film-grain-test=1` | film grain: 1, chroma grain points: 17 |
 | `grain-420-10.obu` | Scene, 203x141 | I420 | 10 | `cpu-used=2 cq-level=30 film-grain-test=4` | film grain: 1, luma grain points: 9, chroma grain points: 18 |
@@ -74,12 +104,26 @@ what the stream is for is not written.
 | `grain-420-12.obu` | Scene, 203x141 | I420 | 12 | `cpu-used=2 cq-level=30 film-grain-test=11` | film grain: 1, luma grain points: 2, chroma grain points: 18 |
 | `grain-422-12.obu` | Scene, 203x141 | I422 | 12 | `cpu-used=2 cq-level=30 film-grain-test=4` | film grain: 1, luma grain points: 9, chroma grain points: 18 |
 | `grain-444-12.obu` | Scene, 203x141 | I444 | 12 | `cpu-used=2 cq-level=30 film-grain-test=12` | film grain: 1, luma grain points: 9, chroma grain points: 18 |
+| `grain-422-10.obu` | Scene, 203x141 | I422 | 10 | `cpu-used=2 cq-level=30 film-grain-test=11` | film grain: 1, luma grain points: 2, chroma grain points: 18 |
+| `grain-444-10.obu` | Scene, 203x141 | I444 | 10 | `cpu-used=2 cq-level=30 film-grain-test=11` | film grain: 1, luma grain points: 2, chroma grain points: 18 |
+| `grain-from-luma-422-8.obu` | Scene, 203x141 | I422 | 8 | `cpu-used=2 cq-level=30 film-grain-test=15` | chroma grain scaled by luma: 1 |
+| `grain-from-luma-444-8.obu` | Scene, 203x141 | I444 | 8 | `cpu-used=2 cq-level=30 film-grain-test=15` | chroma grain scaled by luma: 1 |
+| `grain-from-luma-422-10.obu` | Scene, 203x141 | I422 | 10 | `cpu-used=2 cq-level=30 film-grain-test=15` | chroma grain scaled by luma: 1 |
+| `grain-from-luma-444-10.obu` | Scene, 203x141 | I444 | 10 | `cpu-used=2 cq-level=30 film-grain-test=15` | chroma grain scaled by luma: 1 |
+| `grain-from-luma-420-12.obu` | Scene, 203x141 | I420 | 12 | `cpu-used=2 cq-level=30 film-grain-test=15` | chroma grain scaled by luma: 1 |
+| `grain-from-luma-422-12.obu` | Scene, 203x141 | I422 | 12 | `cpu-used=2 cq-level=30 film-grain-test=15` | chroma grain scaled by luma: 1 |
+| `grain-from-luma-444-12.obu` | Scene, 203x141 | I444 | 12 | `cpu-used=2 cq-level=30 film-grain-test=15` | chroma grain scaled by luma: 1 |
 | `delta-q-420-8.obu` | Scene, 203x141 | I420 | 8 | `cpu-used=2 cq-level=30 sb-size=64 deltaq-mode=6` | quantizers in use: 6 |
 | `delta-q-444-10.obu` | Scene, 203x141 | I444 | 10 | `cpu-used=2 cq-level=30 sb-size=64 deltaq-mode=6 delta-lf-mode=1` | quantizers in use: 6, deblocking deltas in use: 5 |
 | `segments-420-8.obu` | Scene, 203x141 | I420 | 8 | `cpu-used=2 cq-level=30 enable-intrabc=0 passes=2 aq-mode=1` | segments in use: 8 |
 | `segments-444-10.obu` | Scene, 203x141 | I444 | 10 | `cpu-used=2 cq-level=30 enable-intrabc=0 passes=2 aq-mode=1` | segments in use: 7 |
 | `matrices-420-8.obu` | Scene, 203x141 | I420 | 8 | `cpu-used=2 cq-level=30 enable-qm=1` | quantizer matrices: 1 |
 | `matrices-444-10.obu` | Scene, 203x141 | I444 | 10 | `cpu-used=2 cq-level=30 enable-chroma-deltaq=1 enable-qm=1` | quantizer matrices: 1, chroma quantizers: 1 |
+| `matrices-422-8.obu` | Scene, 203x141 | I422 | 8 | `cpu-used=2 cq-level=30 enable-qm=1` | quantizer matrices: 1 |
+| `matrices-444-8.obu` | Scene, 203x141 | I444 | 8 | `cpu-used=2 cq-level=30 enable-qm=1` | quantizer matrices: 1 |
+| `matrices-422-10.obu` | Scene, 203x141 | I422 | 10 | `cpu-used=2 cq-level=30 enable-qm=1` | quantizer matrices: 1 |
+| `matrices-420-12.obu` | Scene, 203x141 | I420 | 12 | `cpu-used=2 cq-level=30 enable-qm=1` | quantizer matrices: 1 |
+| `matrices-422-12.obu` | Scene, 203x141 | I422 | 12 | `cpu-used=2 cq-level=30 enable-qm=1` | quantizer matrices: 1 |
 | `superblock-128-420-10.obu` | Scene, 203x141 | I420 | 10 | `cpu-used=2 cq-level=30 sb-size=128` | superblock size: 128 |
 | `superblock-128-444-8.obu` | Scene, 331x269 | I444 | 8 | `cpu-used=2 cq-level=20 enable-restoration=1 sb-size=128` | superblock size: 128, Wiener units: 6 |
 | `tiles-420-8.obu` | Scene, 203x141 | I420 | 8 | `cpu-used=2 cq-level=30 sb-size=64 tile-width=1,2,1 tile-height=2,1` | tiles of uneven size: 6 |

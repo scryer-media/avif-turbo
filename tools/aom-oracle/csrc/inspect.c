@@ -5,6 +5,7 @@
 
 #include "aom/aom_decoder.h"
 #include "aom/aomdx.h"
+#include "av1/common/restoration.h"
 #include "av1/decoder/decoder.h"
 
 /* Mirrors `Inspection` in src/lib.rs. */
@@ -29,8 +30,11 @@ typedef struct {
     uint32_t segmentation;
     uint32_t deblock[2];
     uint32_t cdef_strengths;
+    uint32_t cdef_kinds[3];
     uint32_t wiener_units;
     uint32_t self_guided_units;
+    uint32_t self_guided_kinds[3];
+    uint32_t restoration_unit_sizes[2];
     uint32_t film_grain;
     uint32_t grain_luma_points;
     uint32_t grain_chroma_points;
@@ -40,6 +44,7 @@ typedef struct {
     uint32_t palette_area;
     uint32_t chroma_palette_area;
     uint32_t intra_block_copy_area;
+    uint32_t halfway_block_copies[3];
     uint32_t filter_intra_area;
     uint32_t chroma_from_luma_area;
     uint32_t segments;
@@ -59,6 +64,13 @@ static uint32_t count(const uint8_t *const seen, const int length) {
     uint32_t total = 0;
     for (int i = 0; i < length; i++) total += seen[i];
     return total;
+}
+
+/* Which of the two filters of CDEF a strength turns on. */
+static void count_cdef(uint32_t kinds[3], const int strength) {
+    const int primary = strength / CDEF_SEC_STRENGTHS;
+    const int secondary = strength % CDEF_SEC_STRENGTHS;
+    if (strength) kinds[!primary ? 1 : secondary ? 2 : 0]++;
 }
 
 /* libaom calls this once a frame has been read, on the thread that decodes. */
@@ -99,17 +111,27 @@ static void look(void *const decoder, void *const context) {
         !cm->features.allow_intrabc) {
         for (int i = 0; i < cm->cdef_info.nb_cdef_strengths; i++) {
             out->cdef_strengths += cm->cdef_info.cdef_strengths[i] != 0;
-            if (planes > 1)
+            count_cdef(out->cdef_kinds, cm->cdef_info.cdef_strengths[i]);
+            if (planes > 1) {
                 out->cdef_strengths += cm->cdef_info.cdef_uv_strengths[i] != 0;
+                count_cdef(out->cdef_kinds, cm->cdef_info.cdef_uv_strengths[i]);
+            }
         }
     }
     for (int plane = 0; plane < planes; plane++) {
         const RestorationInfo *const info = &cm->rst_info[plane];
         if (info->frame_restoration_type == RESTORE_NONE) continue;
+        out->restoration_unit_sizes[plane > 0] =
+            (uint32_t) info->restoration_unit_size;
         for (int i = 0; i < info->num_rest_units; i++) {
             const RestorationType type = info->unit_info[i].restoration_type;
             out->wiener_units += type == RESTORE_WIENER;
             out->self_guided_units += type == RESTORE_SGRPROJ;
+            if (type == RESTORE_SGRPROJ) {
+                const int *const radii =
+                    av1_sgr_params[info->unit_info[i].sgrproj_info.ep].r;
+                out->self_guided_kinds[!radii[0] ? 0 : !radii[1] ? 1 : 2]++;
+            }
         }
     }
 
@@ -136,6 +158,13 @@ static void look(void *const decoder, void *const context) {
             out->chroma_palette_area +=
                 block->palette_mode_info.palette_size[1] > 0;
             out->intra_block_copy_area += block->use_intrabc;
+            if (block->use_intrabc && planes > 1) {
+                /* An odd distance ends between two chroma samples. */
+                const int across = seq->subsampling_x && block->mv[0].as_mv.col & 8;
+                const int down = seq->subsampling_y && block->mv[0].as_mv.row & 8;
+                if (across || down)
+                    out->halfway_block_copies[across && down ? 2 : down ? 1 : 0]++;
+            }
             out->filter_intra_area +=
                 block->filter_intra_mode_info.use_filter_intra;
             out->chroma_from_luma_area +=

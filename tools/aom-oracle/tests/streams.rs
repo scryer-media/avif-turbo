@@ -26,6 +26,9 @@ enum Subject {
     /// A page of glyphs in a few flat colours, with the same ones again and
     /// again.
     Page,
+    /// The same glyphs in cells of odd sides, so that they repeat at odd
+    /// distances.
+    Print,
     /// Gradients of the red, green and blue samples that wrap around.
     Ramps,
 }
@@ -62,26 +65,30 @@ impl Subject {
                 .min(1023);
                 [luma, 900 - luma / 2 - y, 200 + luma / 2]
             }
-            Subject::Page => {
-                const INKS: [[u32; 3]; 5] = [
-                    [80, 512, 512],
-                    [320, 860, 400],
-                    [420, 300, 800],
-                    [640, 200, 300],
-                    [200, 640, 700],
-                ];
-                // One of three glyphs, each with an ink of its own a cell.
-                let (column, row) = (x / 16, y / 16);
-                let glyph = (column + 2 * row) % 3;
-                let (px, py) = (x % 16 / 2, y % 16 / 2);
-                if noise(px + 8 * glyph, py) & 1 == 1 && px != 7 && py != 7 {
-                    INKS[((noise(glyph, px / 3) >> 4) % 5) as usize]
-                } else {
-                    [940, 512, 512]
-                }
-            }
+            Subject::Page => page(x, y, 16, 16),
+            Subject::Print => page(x, y, 19, 13),
             Subject::Ramps => ramps(x, y).map(|sample| u32::from(sample) << 2),
         }
+    }
+}
+
+/// Glyphs in cells of `width` by `height` samples.
+fn page(x: u32, y: u32, width: u32, height: u32) -> [u32; 3] {
+    const INKS: [[u32; 3]; 5] = [
+        [80, 512, 512],
+        [320, 860, 400],
+        [420, 300, 800],
+        [640, 200, 300],
+        [200, 640, 700],
+    ];
+    // One of three glyphs, each with an ink of its own a cell.
+    let (column, row) = (x / width, y / height);
+    let glyph = (column + 2 * row) % 3;
+    let (px, py) = (x % width / 2, y % height / 2);
+    if noise(px + 8 * glyph, py) & 1 == 1 && px != 7 && py != 7 {
+        INKS[((noise(glyph, px / 3) >> 4) % 5) as usize]
+    } else {
+        [940, 512, 512]
     }
 }
 
@@ -131,6 +138,11 @@ const PAGE: Case = Case {
     size: (208, 144),
     cq_level: 24,
     ..SCENE
+};
+
+const PRINT: Case = Case {
+    subject: Subject::Print,
+    ..PAGE
 };
 
 const NONE: Tools<'static> = Tools {
@@ -190,6 +202,11 @@ const RESTORATION: Tools<'static> = Tools {
     loop_restoration: Some(true),
     ..NONE
 };
+/// Superblocks of 128 samples rule out restoration units of 64.
+const SMALL_UNITS: Tools<'static> = Tools {
+    superblock: Some(Superblock::Sixty4),
+    ..RESTORATION
+};
 const CDEF: Tools<'static> = Tools {
     intra_block_copy: Some(false),
     cdef: Some(true),
@@ -226,20 +243,55 @@ const fn superres(denominator: u8) -> Tools<'static> {
     }
 }
 
+const fn superres_restored(denominator: u8) -> Tools<'static> {
+    Tools {
+        loop_restoration: Some(true),
+        ..superres(denominator)
+    }
+}
+
 const IS_LOSSLESS: Fact = ("lossless", |found| found.lossless);
 const HAS_PALETTE: Fact = ("palette luma blocks", |found| found.palette_area);
 const HAS_CHROMA_PALETTE: Fact = ("palette chroma blocks", |found| found.chroma_palette_area);
 const HAS_BLOCK_COPY: Fact = ("block copy blocks", |found| found.intra_block_copy_area);
+const HAS_HALFWAY_COLUMNS: Fact = ("block copies between chroma columns", |found| {
+    found.halfway_block_copies[0]
+});
+const HAS_HALFWAY_ROWS: Fact = ("block copies between chroma rows", |found| {
+    found.halfway_block_copies[1]
+});
+const HAS_HALFWAY_BOTH: Fact = ("block copies between both", |found| {
+    found.halfway_block_copies[2]
+});
 const HAS_FILTER_INTRA: Fact = ("filter intra blocks", |found| found.filter_intra_area);
 const HAS_FROM_LUMA: Fact = ("chroma from luma blocks", |found| {
     found.chroma_from_luma_area
 });
 const HAS_WIENER: Fact = ("Wiener units", |found| found.wiener_units);
 const HAS_SELF_GUIDED: Fact = ("self-guided units", |found| found.self_guided_units);
+const HAS_3X3: Fact = ("self-guided units with the 3x3 box", |found| {
+    found.self_guided_kinds[0]
+});
+const HAS_5X5: Fact = ("self-guided units with the 5x5 box", |found| {
+    found.self_guided_kinds[1]
+});
+const HAS_BOTH_BOXES: Fact = ("self-guided units with both boxes", |found| {
+    found.self_guided_kinds[2]
+});
+const HAS_SMALL_UNITS: Fact = ("restoration unit size", |found| {
+    if found.restoration_unit_sizes[0] == 64 {
+        64
+    } else {
+        0
+    }
+});
 const HAS_CDEF: Fact = ("CDEF strengths above 0", |found| found.cdef_strengths);
 const HAS_GRAIN: Fact = ("film grain", |found| found.film_grain);
 const HAS_LUMA_GRAIN: Fact = ("luma grain points", |found| found.grain_luma_points);
 const HAS_CHROMA_GRAIN: Fact = ("chroma grain points", |found| found.grain_chroma_points);
+const HAS_GRAIN_FROM_LUMA: Fact = ("chroma grain scaled by luma", |found| {
+    found.grain_chroma_from_luma
+});
 const IS_NARROWED: Fact = ("superres denominator", |found| {
     if found.superres_denominator > 8 {
         found.superres_denominator
@@ -378,6 +430,31 @@ const CASES: &[Case] = &[
         shows: &[IS_LOSSLESS, HAS_PALETTE, HAS_BLOCK_COPY],
         ..PAGE
     },
+    Case {
+        name: "lossless-400-8",
+        layout: Layout::I400,
+        size: (75, 53),
+        tools: LOSSLESS,
+        shows: &[IS_LOSSLESS],
+        ..SCENE
+    },
+    Case {
+        name: "lossless-420-10",
+        bit_depth: 10,
+        size: (75, 53),
+        tools: LOSSLESS,
+        shows: &[IS_LOSSLESS],
+        ..SCENE
+    },
+    Case {
+        name: "lossless-422-10",
+        layout: Layout::I422,
+        bit_depth: 10,
+        size: (75, 53),
+        tools: LOSSLESS,
+        shows: &[IS_LOSSLESS],
+        ..SCENE
+    },
     // Palettes, with the loop filters that intra block copies turn off
     Case {
         name: "palette-400-8",
@@ -484,6 +561,64 @@ const CASES: &[Case] = &[
         shows: &[HAS_BLOCK_COPY],
         ..PAGE
     },
+    Case {
+        name: "block-copy-400-8",
+        layout: Layout::I400,
+        tools: BLOCK_COPY,
+        shows: &[HAS_BLOCK_COPY],
+        ..PAGE
+    },
+    Case {
+        name: "block-copy-444-10",
+        layout: Layout::I444,
+        bit_depth: 10,
+        tools: BLOCK_COPY,
+        shows: &[HAS_BLOCK_COPY],
+        ..PAGE
+    },
+    Case {
+        name: "block-copy-odd-420-8",
+        tools: BLOCK_COPY,
+        shows: &[HAS_HALFWAY_COLUMNS, HAS_HALFWAY_ROWS, HAS_HALFWAY_BOTH],
+        ..PRINT
+    },
+    Case {
+        name: "block-copy-odd-420-10",
+        bit_depth: 10,
+        tools: BLOCK_COPY,
+        shows: &[HAS_HALFWAY_COLUMNS, HAS_HALFWAY_ROWS, HAS_HALFWAY_BOTH],
+        ..PRINT
+    },
+    Case {
+        name: "block-copy-odd-420-12",
+        bit_depth: 12,
+        tools: BLOCK_COPY,
+        shows: &[HAS_HALFWAY_COLUMNS, HAS_HALFWAY_ROWS, HAS_HALFWAY_BOTH],
+        ..PRINT
+    },
+    Case {
+        name: "block-copy-odd-422-8",
+        layout: Layout::I422,
+        tools: BLOCK_COPY,
+        shows: &[HAS_HALFWAY_COLUMNS],
+        ..PRINT
+    },
+    Case {
+        name: "block-copy-odd-422-10",
+        layout: Layout::I422,
+        bit_depth: 10,
+        tools: BLOCK_COPY,
+        shows: &[HAS_HALFWAY_COLUMNS],
+        ..PRINT
+    },
+    Case {
+        name: "block-copy-odd-422-12",
+        layout: Layout::I422,
+        bit_depth: 12,
+        tools: BLOCK_COPY,
+        shows: &[HAS_HALFWAY_COLUMNS],
+        ..PRINT
+    },
     // Prediction
     Case {
         name: "filter-intra-420-8",
@@ -568,6 +703,59 @@ const CASES: &[Case] = &[
         shows: &[IS_NARROWED],
         ..SCENE
     },
+    Case {
+        name: "superres-422-8",
+        layout: Layout::I422,
+        tools: superres_restored(13),
+        shows: &[IS_NARROWED],
+        ..SCENE
+    },
+    Case {
+        name: "superres-444-8",
+        layout: Layout::I444,
+        tools: superres_restored(15),
+        shows: &[IS_NARROWED],
+        ..SCENE
+    },
+    Case {
+        name: "superres-422-10",
+        layout: Layout::I422,
+        bit_depth: 10,
+        tools: superres_restored(12),
+        shows: &[IS_NARROWED],
+        ..SCENE
+    },
+    Case {
+        name: "superres-400-12",
+        layout: Layout::I400,
+        bit_depth: 12,
+        tools: superres_restored(10),
+        shows: &[IS_NARROWED],
+        ..SCENE
+    },
+    Case {
+        name: "superres-420-12",
+        bit_depth: 12,
+        tools: superres_restored(14),
+        shows: &[IS_NARROWED],
+        ..SCENE
+    },
+    Case {
+        name: "superres-422-12",
+        layout: Layout::I422,
+        bit_depth: 12,
+        tools: superres_restored(9),
+        shows: &[IS_NARROWED],
+        ..SCENE
+    },
+    Case {
+        name: "superres-444-12",
+        layout: Layout::I444,
+        bit_depth: 12,
+        tools: superres_restored(16),
+        shows: &[IS_NARROWED],
+        ..SCENE
+    },
     // Loop filters
     Case {
         name: "restoration-420-8",
@@ -634,6 +822,102 @@ const CASES: &[Case] = &[
         shows: &[HAS_WIENER],
         ..SCENE
     },
+    // The rest of the filters, and units of 64 samples
+    Case {
+        name: "restoration-400-10",
+        layout: Layout::I400,
+        bit_depth: 10,
+        size: (331, 269),
+        cq_level: 28,
+        cpu_used: 0,
+        tools: SMALL_UNITS,
+        shows: &[HAS_WIENER, HAS_3X3, HAS_5X5, HAS_BOTH_BOXES],
+        ..SCENE
+    },
+    Case {
+        name: "restoration-64-400-8",
+        layout: Layout::I400,
+        size: (267, 203),
+        cq_level: 24,
+        cpu_used: 0,
+        tools: SMALL_UNITS,
+        shows: &[HAS_SMALL_UNITS, HAS_WIENER, HAS_3X3, HAS_BOTH_BOXES],
+        ..SCENE
+    },
+    Case {
+        name: "restoration-64-422-8",
+        layout: Layout::I422,
+        size: (267, 203),
+        cq_level: 34,
+        cpu_used: 0,
+        tools: SMALL_UNITS,
+        shows: &[HAS_SMALL_UNITS, HAS_WIENER, HAS_3X3, HAS_BOTH_BOXES],
+        ..SCENE
+    },
+    Case {
+        name: "restoration-64-444-8",
+        layout: Layout::I444,
+        size: (267, 203),
+        cq_level: 28,
+        cpu_used: 0,
+        tools: SMALL_UNITS,
+        shows: &[HAS_SMALL_UNITS, HAS_WIENER, HAS_3X3, HAS_BOTH_BOXES],
+        ..SCENE
+    },
+    Case {
+        name: "restoration-64-422-10",
+        layout: Layout::I422,
+        bit_depth: 10,
+        size: (331, 269),
+        cq_level: 10,
+        cpu_used: 0,
+        tools: SMALL_UNITS,
+        shows: &[HAS_SMALL_UNITS, HAS_WIENER, HAS_3X3, HAS_BOTH_BOXES],
+        ..SCENE
+    },
+    Case {
+        name: "restoration-64-444-10",
+        layout: Layout::I444,
+        bit_depth: 10,
+        size: (267, 203),
+        cq_level: 20,
+        cpu_used: 0,
+        tools: SMALL_UNITS,
+        shows: &[HAS_SMALL_UNITS, HAS_WIENER, HAS_3X3, HAS_BOTH_BOXES],
+        ..SCENE
+    },
+    Case {
+        name: "restoration-64-400-12",
+        layout: Layout::I400,
+        bit_depth: 12,
+        size: (267, 203),
+        cq_level: 16,
+        cpu_used: 0,
+        tools: SMALL_UNITS,
+        shows: &[HAS_SMALL_UNITS, HAS_WIENER, HAS_5X5, HAS_BOTH_BOXES],
+        ..SCENE
+    },
+    Case {
+        name: "restoration-64-420-12",
+        bit_depth: 12,
+        size: (331, 269),
+        cq_level: 10,
+        cpu_used: 0,
+        tools: SMALL_UNITS,
+        shows: &[HAS_SMALL_UNITS, HAS_WIENER, HAS_3X3, HAS_BOTH_BOXES],
+        ..SCENE
+    },
+    Case {
+        name: "restoration-64-422-12",
+        layout: Layout::I422,
+        bit_depth: 12,
+        size: (267, 203),
+        cq_level: 28,
+        cpu_used: 0,
+        tools: SMALL_UNITS,
+        shows: &[HAS_SMALL_UNITS, HAS_WIENER, HAS_5X5, HAS_BOTH_BOXES],
+        ..SCENE
+    },
     Case {
         name: "cdef-420-8",
         tools: CDEF,
@@ -644,6 +928,29 @@ const CASES: &[Case] = &[
         name: "cdef-422-10",
         layout: Layout::I422,
         bit_depth: 10,
+        tools: CDEF,
+        shows: &[HAS_CDEF],
+        ..SCENE
+    },
+    Case {
+        name: "cdef-422-8",
+        layout: Layout::I422,
+        tools: CDEF,
+        shows: &[HAS_CDEF],
+        ..SCENE
+    },
+    Case {
+        name: "cdef-400-10",
+        layout: Layout::I400,
+        bit_depth: 10,
+        tools: CDEF,
+        shows: &[HAS_CDEF],
+        ..SCENE
+    },
+    Case {
+        name: "cdef-400-12",
+        layout: Layout::I400,
+        bit_depth: 12,
         tools: CDEF,
         shows: &[HAS_CDEF],
         ..SCENE
@@ -715,6 +1022,75 @@ const CASES: &[Case] = &[
         shows: &[HAS_GRAIN, HAS_LUMA_GRAIN, HAS_CHROMA_GRAIN],
         ..SCENE
     },
+    Case {
+        name: "grain-422-10",
+        layout: Layout::I422,
+        bit_depth: 10,
+        tools: grain(11),
+        shows: &[HAS_GRAIN, HAS_LUMA_GRAIN, HAS_CHROMA_GRAIN],
+        ..SCENE
+    },
+    Case {
+        name: "grain-444-10",
+        layout: Layout::I444,
+        bit_depth: 10,
+        tools: grain(11),
+        shows: &[HAS_GRAIN, HAS_LUMA_GRAIN, HAS_CHROMA_GRAIN],
+        ..SCENE
+    },
+    Case {
+        name: "grain-from-luma-422-8",
+        layout: Layout::I422,
+        tools: grain(15),
+        shows: &[HAS_GRAIN_FROM_LUMA],
+        ..SCENE
+    },
+    Case {
+        name: "grain-from-luma-444-8",
+        layout: Layout::I444,
+        tools: grain(15),
+        shows: &[HAS_GRAIN_FROM_LUMA],
+        ..SCENE
+    },
+    Case {
+        name: "grain-from-luma-422-10",
+        layout: Layout::I422,
+        bit_depth: 10,
+        tools: grain(15),
+        shows: &[HAS_GRAIN_FROM_LUMA],
+        ..SCENE
+    },
+    Case {
+        name: "grain-from-luma-444-10",
+        layout: Layout::I444,
+        bit_depth: 10,
+        tools: grain(15),
+        shows: &[HAS_GRAIN_FROM_LUMA],
+        ..SCENE
+    },
+    Case {
+        name: "grain-from-luma-420-12",
+        bit_depth: 12,
+        tools: grain(15),
+        shows: &[HAS_GRAIN_FROM_LUMA],
+        ..SCENE
+    },
+    Case {
+        name: "grain-from-luma-422-12",
+        layout: Layout::I422,
+        bit_depth: 12,
+        tools: grain(15),
+        shows: &[HAS_GRAIN_FROM_LUMA],
+        ..SCENE
+    },
+    Case {
+        name: "grain-from-luma-444-12",
+        layout: Layout::I444,
+        bit_depth: 12,
+        tools: grain(15),
+        shows: &[HAS_GRAIN_FROM_LUMA],
+        ..SCENE
+    },
     // Quantizers
     Case {
         name: "delta-q-420-8",
@@ -773,6 +1149,43 @@ const CASES: &[Case] = &[
             HAS_MATRICES,
             ("chroma quantizers", |found| found.chroma_delta_q),
         ],
+        ..SCENE
+    },
+    Case {
+        name: "matrices-422-8",
+        layout: Layout::I422,
+        tools: MATRICES,
+        shows: &[HAS_MATRICES],
+        ..SCENE
+    },
+    Case {
+        name: "matrices-444-8",
+        layout: Layout::I444,
+        tools: MATRICES,
+        shows: &[HAS_MATRICES],
+        ..SCENE
+    },
+    Case {
+        name: "matrices-422-10",
+        layout: Layout::I422,
+        bit_depth: 10,
+        tools: MATRICES,
+        shows: &[HAS_MATRICES],
+        ..SCENE
+    },
+    Case {
+        name: "matrices-420-12",
+        bit_depth: 12,
+        tools: MATRICES,
+        shows: &[HAS_MATRICES],
+        ..SCENE
+    },
+    Case {
+        name: "matrices-422-12",
+        layout: Layout::I422,
+        bit_depth: 12,
+        tools: MATRICES,
+        shows: &[HAS_MATRICES],
         ..SCENE
     },
     // Structure
