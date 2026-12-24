@@ -288,6 +288,8 @@ impl TxLpfRightEdge {
 pub struct Rav1dFrameContextLf {
     /// The filter levels of each 4x4 block, luma and chroma: see [`Rav1dFrameData::level_row`].
     pub level: DisjointMut<AlignedVec2<u8>>,
+    /// [`Self::level`] is the same for all blocks, and is not written for each of them.
+    pub same_levels: bool,
     /// The first 4x4 row [`Self::level`] is for, not counting the row above it,
     /// which it starts with when [`Self::by_sbrow`] is set.
     pub level_start: c_int,
@@ -428,7 +430,7 @@ impl Rav1dFrameData<'_> {
         }
         if self.has_deblocking() {
             self.lf.level_start = by;
-            if sby != 0 {
+            if sby != 0 && !self.lf.same_levels {
                 self.keep_last_levels();
             }
         }

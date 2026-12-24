@@ -211,15 +211,21 @@ fn mask_edges_chroma(
     );
 }
 
+/// The filter level of a block and where it goes.
+pub(crate) struct BlockLevels<'a> {
+    pub cache: &'a DisjointMut<AlignedVec2<u8>>,
+    /// The rows of `cache` that are for the first row of the block, in luma and in chroma.
+    pub rows: [usize; 2],
+    pub b4_stride: usize,
+    pub level: [u8; 4],
+}
+
 // not inline in C, and inlining in Rust doesn't seem to improve performance
 #[inline(never)]
 pub(crate) fn rav1d_create_lf_mask_intra(
     lflvl: &Av1Filter,
-    level_cache: &DisjointMut<AlignedVec2<u8>>,
-    // The rows of `level_cache` that are for the first row of the block, in luma and in chroma.
-    [level_row, level_row_uv]: [usize; 2],
-    b4_stride: isize,
-    filter_level: &[u8; 4],
+    // `None` if the levels are there already.
+    levels: Option<BlockLevels>,
     b: Bxy,
     iw: c_int,
     ih: c_int,
@@ -231,7 +237,6 @@ pub(crate) fn rav1d_create_lf_mask_intra(
     ly: &mut [u8],
     aluv: Option<(&mut [u8], &mut [u8])>,
 ) {
-    let b4_stride = b4_stride as usize;
     let [bx, by, iw, ih] = [b.x, b.y, iw, ih].map(|it| it as usize);
 
     let b_dim = bs.dimensions();
@@ -241,11 +246,6 @@ pub(crate) fn rav1d_create_lf_mask_intra(
     let bx4 = bx & 31;
     let by4 = by & 31;
 
-    // `filter_level` need not be aligned for a `u16`, so it is copied out.
-    let [y0, y1, uv0, uv1] = *filter_level;
-    let filter_level_y = u16::from_ne_bytes([y0, y1]);
-    let filter_level_uv = u16::from_ne_bytes([uv0, uv1]);
-
     // Without subsampling, luma and chroma use the same entries of `level_cache`,
     // and these belong to this block alone, so they can be written a row at a time.
     // Otherwise the chroma levels are among the luma levels of other blocks,
@@ -253,20 +253,24 @@ pub(crate) fn rav1d_create_lf_mask_intra(
     let is_subsampled = matches!(layout, Rav1dPixelLayout::I420 | Rav1dPixelLayout::I422);
 
     if bw4 != 0 && bh4 != 0 {
-        let mut level_cache_off = level_row * b4_stride + bx;
-        for _y in 0..bh4 {
-            if is_subsampled {
-                for x in 0..bw4 {
-                    let idx = 4 * (level_cache_off + x);
-                    // `0.., ..2` is for Y
-                    let lvl = &mut *level_cache.index_mut((idx + 0.., ..2));
-                    *u16::mut_from(lvl).unwrap() = filter_level_y;
+        if let Some(levels) = &levels {
+            let [y0, y1, ..] = levels.level;
+            let level_y = u16::from_ne_bytes([y0, y1]);
+            let mut level_cache_off = levels.rows[0] * levels.b4_stride + bx;
+            for _y in 0..bh4 {
+                if is_subsampled {
+                    for x in 0..bw4 {
+                        let idx = 4 * (level_cache_off + x);
+                        // `0.., ..2` is for Y
+                        let lvl = &mut *levels.cache.index_mut((idx + 0.., ..2));
+                        *u16::mut_from(lvl).unwrap() = level_y;
+                    }
+                } else {
+                    let row = &mut *levels.cache.index_mut((4 * level_cache_off.., ..4 * bw4));
+                    <[u8; 4]>::mut_slice_from(row).unwrap().fill(levels.level);
                 }
-            } else {
-                let row = &mut *level_cache.index_mut((4 * level_cache_off.., ..4 * bw4));
-                <[u8; 4]>::mut_slice_from(row).unwrap().fill(*filter_level);
+                level_cache_off += levels.b4_stride;
             }
-            level_cache_off += b4_stride;
         }
 
         mask_edges_intra(&lflvl.filter_y, by4, bx4, bw4, bh4, ytx, ay, ly);
@@ -295,16 +299,18 @@ pub(crate) fn rav1d_create_lf_mask_intra(
     let cbx4 = bx4 >> ss_hor;
     let cby4 = by4 >> ss_ver;
 
-    if is_subsampled {
-        let mut level_cache_off = level_row_uv * b4_stride + (bx >> ss_hor);
+    if let Some(levels) = levels.filter(|_| is_subsampled) {
+        let [.., uv0, uv1] = levels.level;
+        let level_uv = u16::from_ne_bytes([uv0, uv1]);
+        let mut level_cache_off = levels.rows[1] * levels.b4_stride + (bx >> ss_hor);
         for _y in 0..cbh4 {
             for x in 0..cbw4 {
                 let idx = 4 * (level_cache_off + x);
                 // `2.., ..2` is for UV
-                let lvl = &mut *level_cache.index_mut((idx + 2.., ..2));
-                *u16::mut_from(lvl).unwrap() = filter_level_uv;
+                let lvl = &mut *levels.cache.index_mut((idx + 2.., ..2));
+                *u16::mut_from(lvl).unwrap() = level_uv;
             }
-            level_cache_off += b4_stride;
+            level_cache_off += levels.b4_stride;
         }
     }
 

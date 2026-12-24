@@ -35,6 +35,7 @@ use crate::levels::{
 };
 use crate::lf_mask::{
     rav1d_calc_eih, rav1d_calc_lf_values, rav1d_create_lf_mask_intra, Av1RestorationUnit,
+    BlockLevels,
 };
 use crate::lr_apply::LrRestorePlanes;
 use crate::msac::{
@@ -936,10 +937,12 @@ fn decode_b(
             let mut l_uv_guard;
             rav1d_create_lf_mask_intra(
                 &f.lf.mask[t.lf_mask.unwrap()],
-                &f.lf.level,
-                [f.level_row(t.b.y, 0), f.level_row(t.b.y, ss_ver)],
-                f.b4_stride,
-                &lflvl[b.seg_id.get()],
+                (!f.lf.same_levels).then(|| BlockLevels {
+                    cache: &f.lf.level,
+                    rows: [f.level_row(t.b.y, 0), f.level_row(t.b.y, ss_ver)],
+                    b4_stride: f.b4_stride as usize,
+                    level: lflvl[b.seg_id.get()],
+                }),
                 t.b,
                 f.w4,
                 f.h4,
@@ -1861,6 +1864,13 @@ fn rav1d_decode_frame_init(c: &Rav1dContext, f: &mut Rav1dFrameData) -> Rav1dRes
         rav1d_calc_eih(&mut f.lf.lim_lut.0, frame_hdr.loopfilter.sharpness);
     }
     rav1d_calc_lf_values(&mut f.lf.lvl, &frame_hdr, &[0, 0, 0, 0]);
+    // Without segments and changes from block to block there is one level for all blocks.
+    f.lf.same_levels = !frame_hdr.segmentation.enabled && frame_hdr.delta.lf.present == 0;
+    if f.lf.same_levels {
+        for level in f.lf.level.get_mut().as_mut_slice().chunks_exact_mut(4) {
+            level.copy_from_slice(&f.lf.lvl[0]);
+        }
+    }
 
     f.sr_sb128w = f.sr_cur.p.w + 127 >> 7;
     f.lf.restore_planes = LrRestorePlanes::from_bits_truncate(
