@@ -724,8 +724,8 @@ where
   fn tell(&mut self) -> u32 {
     // The 10 here counteracts the offset of -9 baked into cnt, and adds 1 extra
     // bit, which we reserve for terminating the stream.
+    // Added rate estimates count once, in `tell_frac`.
     (((self.stream_bits()) as i32) + (self.cnt as i32) + 10) as u32
-      + (self.fake_bits_frac >> 8)
   }
   /// Returns the number of bits "used" by the encoded symbols so far.
   /// This same number can be computed in either the encoder or the
