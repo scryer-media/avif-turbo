@@ -1791,7 +1791,7 @@ impl Rav1dRefmvsDSPContext {
         self
     }
 
-    #[cfg(all(feature = "asm", any(target_arch = "arm", target_arch = "aarch64")))]
+    #[cfg(all(feature = "asm", target_arch = "aarch64"))]
     #[inline(always)]
     const fn init_arm(mut self, flags: CpuFlags) -> Self {
         if !flags.contains(CpuFlags::NEON) {
@@ -1817,7 +1817,7 @@ impl Rav1dRefmvsDSPContext {
             {
                 return self.init_x86(flags);
             }
-            #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+            #[cfg(target_arch = "aarch64")]
             {
                 return self.init_arm(flags);
             }

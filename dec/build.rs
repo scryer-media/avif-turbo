@@ -11,19 +11,13 @@ mod asm {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Arch {
         X86(ArchX86),
-        Arm(ArchArm),
+        Aarch64,
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum ArchX86 {
         X86_32,
         X86_64,
-    }
-
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum ArchArm {
-        Arm32,
-        Arm64,
     }
 
     impl FromStr for Arch {
@@ -33,8 +27,7 @@ mod asm {
             Ok(match arch {
                 "x86" => Self::X86(ArchX86::X86_32),
                 "x86_64" => Self::X86(ArchX86::X86_64),
-                "arm" => Self::Arm(ArchArm::Arm32),
-                "aarch64" => Self::Arm(ArchArm::Arm64),
+                "aarch64" => Self::Aarch64,
                 _ => return Err(format!("unexpected arch: {arch}")),
             })
         }
@@ -64,7 +57,6 @@ mod asm {
         let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
         let os = env::var("CARGO_CFG_TARGET_OS").unwrap();
         let vendor = env::var("CARGO_CFG_TARGET_VENDOR").unwrap();
-        let pointer_width = env::var("CARGO_CFG_TARGET_POINTER_WIDTH").unwrap();
         let features = env::var("CARGO_CFG_TARGET_FEATURE").unwrap();
 
         // Nothing to do on unknown architectures
@@ -73,7 +65,6 @@ mod asm {
         };
         let os = os.as_str();
         let vendor = vendor.as_str();
-        let pointer_width = pointer_width.as_str();
         let features = features.split(',').collect::<HashSet<_>>();
 
         let mut defines = Vec::new();
@@ -91,7 +82,7 @@ mod asm {
         if matches!(arch, Arch::X86(..)) {
             define(Define::new("private_prefix", "dav1d"));
         }
-        if matches!(arch, Arch::Arm(..)) {
+        if matches!(arch, Arch::Aarch64) {
             define(Define::new("PRIVATE_PREFIX", "dav1d_"));
         }
 
@@ -99,18 +90,13 @@ mod asm {
             define(Define::bool("ARCH_X86_32", arch == ArchX86::X86_32));
             define(Define::bool("ARCH_X86_64", arch == ArchX86::X86_64));
         }
-        if let Arch::Arm(arch) = arch {
-            define(Define::bool("ARCH_ARM", arch == ArchArm::Arm32));
-            define(Define::bool("ARCH_AARCH64", arch == ArchArm::Arm64));
-
-            if arch == ArchArm::Arm64 {
-                define(Define::bool(
-                    "HAVE_DOTPROD",
-                    cfg!(feature = "asm_arm64_dotprod"),
-                ));
-                define(Define::bool("HAVE_I8MM", cfg!(feature = "asm_arm64_i8mm")));
-                define(Define::bool("HAVE_SVE2", cfg!(feature = "asm_arm64_sve2")));
-            }
+        if matches!(arch, Arch::Aarch64) {
+            define(Define::bool(
+                "HAVE_DOTPROD",
+                cfg!(feature = "asm_arm64_dotprod"),
+            ));
+            define(Define::bool("HAVE_I8MM", cfg!(feature = "asm_arm64_i8mm")));
+            define(Define::bool("HAVE_SVE2", cfg!(feature = "asm_arm64_sve2")));
         }
 
         if let Arch::X86(arch) = arch {
@@ -133,7 +119,7 @@ mod asm {
 
         let use_nasm = match arch {
             Arch::X86(..) => true,
-            Arch::Arm(..) => false,
+            Arch::Aarch64 => false,
         };
 
         let define_prefix = if use_nasm { "%" } else { " #" };
@@ -242,13 +228,6 @@ mod asm {
             #[cfg(feature = "bitdepth_16")]
             x86_64_bpc16,
         ][..];
-        let arm_all = &[
-            arm_generic,
-            #[cfg(feature = "bitdepth_8")]
-            arm_bpc8,
-            #[cfg(feature = "bitdepth_16")]
-            arm_bpc16,
-        ][..];
         let arm64_all = &[
             arm_generic,
             arm_dotprod,
@@ -263,13 +242,12 @@ mod asm {
         let asm_file_names = match arch {
             Arch::X86(ArchX86::X86_32) => x86_all,
             Arch::X86(ArchX86::X86_64) => x86_64_all,
-            Arch::Arm(ArchArm::Arm32) => arm_all,
-            Arch::Arm(ArchArm::Arm64) => arm64_all,
+            Arch::Aarch64 => arm64_all,
         };
 
         let asm_file_dir = match arch {
             Arch::X86(..) => ["x86", "."],
-            Arch::Arm(..) => ["arm", pointer_width],
+            Arch::Aarch64 => ["arm", "64"],
         };
         let asm_extension = if use_nasm { "asm" } else { "S" };
 
@@ -312,13 +290,11 @@ mod asm {
             cc.compile(rav1dasm);
         } else {
             let mut cc = cc::Build::new();
-            if arch == Arch::Arm(ArchArm::Arm64) {
-                if cfg!(feature = "asm_arm64_sve2") {
-                    cc.flag("-march=armv8.6-a+sve2")
-                } else {
-                    cc.flag("-march=armv8.6-a")
-                };
-            }
+            if cfg!(feature = "asm_arm64_sve2") {
+                cc.flag("-march=armv8.6-a+sve2")
+            } else {
+                cc.flag("-march=armv8.6-a")
+            };
             cc.files(asm_file_paths)
                 .include(".")
                 .include(&out_dir)

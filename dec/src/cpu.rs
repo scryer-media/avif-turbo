@@ -10,10 +10,7 @@ use crate::const_fn::const_for;
 #[cfg(not(any(
     target_arch = "x86",
     target_arch = "x86_64",
-    target_arch = "arm",
     target_arch = "aarch64",
-    target_arch = "riscv32",
-    target_arch = "riscv64",
 )))]
 bitflags! {
     #[derive(Clone, Copy)]
@@ -39,7 +36,7 @@ bitflags! {
     }
 }
 
-#[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+#[cfg(target_arch = "aarch64")]
 bitflags! {
     #[derive(Clone, Copy)]
     pub struct CpuFlags: c_uint {
@@ -48,14 +45,6 @@ bitflags! {
         const I8MM = 1 << 2;
         const SVE = 1 << 3;
         const SVE2 = 1 << 4;
-    }
-}
-
-#[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
-bitflags! {
-    #[derive(Clone, Copy)]
-    pub struct CpuFlags: c_uint {
-        const V = 1 << 0;
     }
 }
 
@@ -97,8 +86,6 @@ impl CpuFlags {
             CpuFlags::SVE,
             #[cfg(target_feature = "sve2")]
             CpuFlags::SVE2,
-            #[cfg(target_feature = "v")]
-            CpuFlags::V,
         ];
 
         let mut combined_flags = Self::empty();
@@ -171,19 +158,6 @@ impl CpuFlags {
             }
         }
 
-        #[cfg(target_arch = "arm")]
-        {
-            if std::arch::is_arm_feature_detected!("neon") {
-                flags |= Self::NEON;
-            }
-            if std::arch::is_arm_feature_detected!("dotprod") {
-                flags |= Self::DOTPROD;
-            }
-            if std::arch::is_arm_feature_detected!("i8mm") {
-                flags |= Self::I8MM;
-            }
-        }
-
         #[cfg(target_arch = "aarch64")]
         {
             if std::arch::is_aarch64_feature_detected!("neon") {
@@ -201,11 +175,6 @@ impl CpuFlags {
             if std::arch::is_aarch64_feature_detected!("sve2") {
                 flags |= Self::SVE2;
             }
-        }
-
-        #[cfg(any(target_arch = "riscv32", target_arch = "riscv64"))]
-        if std::arch::is_riscv_feature_detected!("v") {
-            flags |= Self::V;
         }
 
         flags

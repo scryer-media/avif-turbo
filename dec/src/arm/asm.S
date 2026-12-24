@@ -30,7 +30,6 @@
 
 #include "config.h"
 
-#if ARCH_AARCH64
 #define x18 do_not_use_x18
 #define w18 do_not_use_w18
 
@@ -207,34 +206,6 @@ DISABLE_SVE2
         .long 0
         .popsection
 #endif /* (GNU_PROPERTY_AARCH64_BTI != 0 || GNU_PROPERTY_AARCH64_PAC != 0) && defined(__ELF__) */
-#endif /* ARCH_AARCH64 */
-
-#if ARCH_ARM
-        .syntax unified
-#ifdef __ELF__
-        .arch armv7-a
-        .fpu neon
-        .eabi_attribute 10, 0           // suppress Tag_FP_arch
-        .eabi_attribute 12, 0           // suppress Tag_Advanced_SIMD_arch
-        .section .note.GNU-stack,"",%progbits // Mark stack as non-executable
-#endif /* __ELF__ */
-
-#ifdef _WIN32
-#define CONFIG_THUMB 1
-#else
-#define CONFIG_THUMB 0
-#endif
-
-#if CONFIG_THUMB
-        .thumb
-#define A @
-#define T
-#else
-#define A
-#define T @
-#endif /* CONFIG_THUMB */
-#endif /* ARCH_ARM */
-
 #if !defined(PIC)
 #if defined(__PIC__)
 #define PIC __PIC__
@@ -289,11 +260,9 @@ EXTERN\name:
 #endif
     .endif
 \name:
-#if ARCH_AARCH64
     .if \export
          AARCH64_VALID_CALL_TARGET
     .endif
-#endif
 .endm
 
 .macro  const   name, export=0, align=2

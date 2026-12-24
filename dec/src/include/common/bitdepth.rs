@@ -421,10 +421,7 @@ pub type LeftPixelRow2px<Pixel> = [Pixel; 2];
 /// [`avx2`]: crate::cpu::CpuFlags::AVX2
 /// [`avx512icl`]: crate::cpu::CpuFlags::AVX512ICL
 /// [`neon`]: crate::cpu::CpuFlags::NEON
-#[cfg(all(
-    feature = "asm",
-    not(any(target_arch = "riscv64", target_arch = "riscv32"))
-))]
+#[cfg(feature = "asm")]
 macro_rules! bd_fn {
     ($decl_fn:path, $BD:ty, $name:ident, $asm:ident) => {{
         use paste::paste;
@@ -476,10 +473,7 @@ macro_rules! fn_identity {
     };
 }
 
-#[cfg(all(
-    feature = "asm",
-    not(any(target_arch = "riscv64", target_arch = "riscv32"))
-))]
+#[cfg(feature = "asm")]
 pub(crate) use bd_fn;
 #[cfg(all(
     feature = "asm",

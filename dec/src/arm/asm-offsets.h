@@ -42,7 +42,6 @@
 #define FGD_UV_OFFSET                    204
 #define FGD_CLIP_TO_RESTRICTED_RANGE     216
 
-#if ARCH_AARCH64
 #define RMVSF_IW8                        16
 #define RMVSF_IH8                        20
 #define RMVSF_MFMV_REF                   53
@@ -53,6 +52,5 @@
 #define RMVSF_RP_PROJ                    176
 #define RMVSF_RP_STRIDE                  184
 #define RMVSF_N_TILE_THREADS             200
-#endif
 
 #endif /* ARM_ASM_OFFSETS_H */
