@@ -283,12 +283,12 @@ const LPF_ROWS: usize = 8;
 /// Tallest unit the kernels take: a whole 256 restoration unit in the
 /// encoder search. Stripes are 64 rows at most.
 const MAX_UNIT_H: usize = 256;
-const SCRATCH_ROWS: usize = LPF_ROWS + MAX_UNIT_H + 2;
+/// Rows of the scratch below the unit.
+const SCRATCH_ROWS_BELOW: usize = 2;
 
 /// Memory for the kernels: the call contract of one unit and the search's
-/// saved filter outputs. Each part is allocated on first use at the largest
-/// unit the kernels take and reused for every later unit, so its contents
-/// outside the current unit are whatever an earlier unit left there; the
+/// saved filter outputs. Each part grows to the largest unit it was used for
+/// and is reused for every later unit, so its contents outside the current unit are whatever an earlier unit left there; the
 /// kernels read only what `Contract::load` copies in, as they read dav1d's
 /// frame buffers.
 pub(crate) struct LrScratch<T: Pixel> {
@@ -333,6 +333,14 @@ impl<T: Pixel> LrScratch<T> {
   }
 }
 
+/// Makes `buf` at least `len` long. What it held is lost if it has to grow.
+fn fit<P: Copy>(buf: &mut Vec<P>, len: usize, zero: P) {
+  if buf.len() < len {
+    *buf = Vec::new();
+    *buf = vec![zero; len];
+  }
+}
+
 /// One unit of one stripe in dav1d's call contract.
 struct Contract<T: Pixel> {
   buf: Vec<T>,
@@ -367,8 +375,9 @@ impl<T: Pixel> Contract<T> {
   /// `src` holds the unit's pixels (CDEF output), `lpf` the rows outside the
   /// stripe (deblocked). For the encoder search both are the same plane.
   fn load(&mut self, src: &Plane<T>, lpf: &Plane<T>, unit: &LrUnit) {
-    if self.buf.is_empty() {
-      self.buf = vec![T::cast_from(0); SCRATCH_ROWS * SCRATCH_STRIDE];
+    let rows = LPF_ROWS + unit.h + SCRATCH_ROWS_BELOW;
+    fit(&mut self.buf, rows * SCRATCH_STRIDE, T::cast_from(0));
+    if self.left.is_empty() {
       self.left = vec![[T::cast_from(0); 4]; MAX_UNIT_H];
     }
     let edges = Self::edges(unit);
@@ -563,10 +572,8 @@ pub(crate) fn sgr_search_rows<T: Pixel, F>(
 {
   let LrScratch { c, t5, t3 } = scratch;
   assert!(c.loaded, "sgr_search_rows needs a unit from sgr_search_load");
-  if t5.is_empty() {
-    *t5 = vec![0; MAX_UNIT_W * MAX_UNIT_H];
-    *t3 = vec![0; MAX_UNIT_W * MAX_UNIT_H];
-  }
+  fit(t5, c.w * c.h, 0);
+  fit(t3, c.w * c.h, 0);
   let mut sink = Collect {
     y: 0,
     tmp5: Aligned::new(),

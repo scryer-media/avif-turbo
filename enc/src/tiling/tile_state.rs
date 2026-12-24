@@ -159,7 +159,7 @@ impl<'a, T: Pixel> TileStateMut<'a, T> {
       ),
       // `encode_tile` allocates these for the tile it encodes.
       coded_block_info: MiTileState::new(0, 0),
-      integral_buffer: IntegralImageBuffer::zeroed(0),
+      integral_buffer: IntegralImageBuffer::default(),
       lr_scratch: LrScratch::default(),
     }
   }

@@ -107,30 +107,34 @@ pub const fn get_sgr_sets(complexity: SGRComplexityLevel) -> &'static [u8] {
 
 pub const SOLVE_IMAGE_MAX: usize = 1 << RESTORATION_TILESIZE_MAX_LOG2;
 pub const SOLVE_IMAGE_STRIDE: usize = SOLVE_IMAGE_MAX + 6 + 2;
-pub const SOLVE_IMAGE_HEIGHT: usize = SOLVE_IMAGE_STRIDE;
-pub const SOLVE_IMAGE_SIZE: usize = SOLVE_IMAGE_STRIDE * SOLVE_IMAGE_HEIGHT;
 
 pub const STRIPE_IMAGE_MAX: usize = (1 << RESTORATION_TILESIZE_MAX_LOG2)
   + (1 << (RESTORATION_TILESIZE_MAX_LOG2 - 1));
 pub const STRIPE_IMAGE_STRIDE: usize = STRIPE_IMAGE_MAX + 6 + 2;
-pub const STRIPE_IMAGE_HEIGHT: usize = 64 + 6 + 2;
-pub const STRIPE_IMAGE_SIZE: usize = STRIPE_IMAGE_STRIDE * STRIPE_IMAGE_HEIGHT;
 
 pub const IMAGE_WIDTH_MAX: usize = [STRIPE_IMAGE_MAX, SOLVE_IMAGE_MAX]
   [(STRIPE_IMAGE_MAX < SOLVE_IMAGE_MAX) as usize];
 
-/// The buffer used in `sgrproj_stripe_filter()` and `sgrproj_solve()`.
-#[derive(Debug)]
+/// The buffer used in `sgrproj_stripe_filter()` and `sgrproj_solve()`. It
+/// grows to the tallest area `setup_integral_image()` fills, and holds nothing
+/// where the kernels do without it.
+#[derive(Debug, Default)]
 pub struct IntegralImageBuffer {
   pub integral_image: Vec<u32>,
   pub sq_integral_image: Vec<u32>,
 }
 
 impl IntegralImageBuffer {
-  /// Creates a new buffer with the given size, filled with zeros.
-  #[inline]
-  pub fn zeroed(size: usize) -> Self {
-    Self { integral_image: vec![0; size], sq_integral_image: vec![0; size] }
+  /// Makes room for an area of `height` rows at `stride`: the rows, one more
+  /// if they are odd in number, and 6 + 2 rows around them.
+  fn fit(&mut self, stride: usize, height: usize) {
+    let size = stride * (height + (height & 1) + 6 + 2);
+    if self.integral_image.len() < size {
+      // The old contents are not needed, so they are not copied.
+      *self = Self::default();
+      self.integral_image = vec![0; size];
+      self.sq_integral_image = vec![0; size];
+    }
   }
 }
 
@@ -543,6 +547,7 @@ pub fn setup_integral_image<T: Pixel>(
   integral_image_stride: usize, crop_w: usize, crop_h: usize, stripe_w: usize,
   stripe_h: usize, cdeffed: &PlaneSlice<T>, deblocked: &PlaneSlice<T>,
 ) {
+  integral_image_buffer.fit(integral_image_stride, stripe_h);
   let integral_image = &mut integral_image_buffer.integral_image;
   let sq_integral_image = &mut integral_image_buffer.sq_integral_image;
 
@@ -1691,8 +1696,7 @@ impl RestorationState {
     let stripe_n = (fi.height + 7) / 64 + 1;
 
     // Buffers for the stripe filter.
-    let mut stripe_filter_buffer =
-      IntegralImageBuffer::zeroed(STRIPE_IMAGE_SIZE);
+    let mut stripe_filter_buffer = IntegralImageBuffer::default();
     let mut lr_scratch = LrScratch::default();
 
     for pli in 0..planes {
@@ -2044,7 +2048,7 @@ mod neon_test {
   fn sgr_filter<T: Pixel>(bit_depth: usize, seed: u64) {
     let fi = invariants::<T>(bit_depth);
     let mut rng = Rng(seed);
-    let mut buf = IntegralImageBuffer::zeroed(STRIPE_IMAGE_SIZE);
+    let mut buf = IntegralImageBuffer::default();
     let mut scratch = LrScratch::default();
     for set in 0..16u8 {
       for edges in 0..16 {
@@ -2161,12 +2165,12 @@ mod neon_test {
   fn sgr_search<T: Pixel>(bit_depth: usize, seed: u64) {
     let fi = invariants::<T>(bit_depth);
     let mut rng = Rng(seed);
-    let mut buf = IntegralImageBuffer::zeroed(SOLVE_IMAGE_SIZE);
+    let mut buf = IntegralImageBuffer::default();
     let mut scratch = LrScratch::default();
     let mut filter_scratch = LrScratch::default();
     for edges in [0, 1, 4, 5] {
       for w in [1, 8, 31, 32, 64, 100, 128, 256] {
-        for h in [256, 128, 64, 37, 32, 2, 1] {
+        for h in [1, 2, 32, 37, 64, 128, 256] {
           let unit = unit(w, h, edges);
           assert!(sgrproj_unit_kernels(&fi, &unit));
           let cdef = plane::<T>(

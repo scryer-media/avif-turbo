@@ -1891,8 +1891,6 @@ fn encode_tile_group<T: Pixel>(
         .into_par_iter()
         .for_each(|((mut ctx, cdf), queue)| {
           let mut trial_cdf = *cdf;
-          ctx.ts.integral_buffer =
-            IntegralImageBuffer::zeroed(SOLVE_IMAGE_SIZE);
           replay_tile(
             fi,
             &mut ctx.ts,
@@ -2071,9 +2069,6 @@ fn encode_tile<'a, T: Pixel, W: Writer + StorageBackend>(
   // The tile's working buffers live only while it encodes, so tiles that
   // wait for a thread hold none.
   ts.coded_block_info = MiTileState::new(ts.mi_width, ts.mi_height);
-  if deferred.is_none() {
-    ts.integral_buffer = IntegralImageBuffer::zeroed(SOLVE_IMAGE_SIZE);
-  }
   let planes =
     if fi.sequence.chroma_sampling == ChromaSampling::Cs400 { 1 } else { 3 };
 
@@ -2162,6 +2157,8 @@ fn encode_tile<'a, T: Pixel, W: Writer + StorageBackend>(
 
   // The loop filters need the recordings only.
   drop((w_pre_cdef, w_post_cdef));
+  cw.fc_log.clear();
+  cw.coeff_costs = None;
   ts.coded_block_info = MiTileState::new(0, 0);
 
   if let Some(queue) = deferred {
@@ -2226,7 +2223,7 @@ fn encode_tile<'a, T: Pixel, W: Writer + StorageBackend>(
     code_recorded_superblocks(fi, ts, &mut cw, &mut w, sbs_q);
   }
 
-  ts.integral_buffer = IntegralImageBuffer::zeroed(0);
+  ts.integral_buffer = IntegralImageBuffer::default();
   ts.lr_scratch = LrScratch::default();
   (w, edges)
 }

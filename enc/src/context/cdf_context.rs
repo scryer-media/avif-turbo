@@ -333,6 +333,8 @@ impl<const CDF_LEN_MAX_PLUS_1: usize>
 
 const CDF_LEN_SMALL: usize = 4;
 
+/// The log of a superblock. It has room for a busy one at the slower speeds,
+/// grows if that is not enough and keeps its size for the superblocks after it.
 pub struct CDFContextLog {
   small: CDFContextLogPartition<{ CDF_LEN_SMALL + 1 }>,
   large: CDFContextLogPartition<{ CDF_LEN_MAX + 1 }>,
@@ -341,7 +343,7 @@ pub struct CDFContextLog {
 impl Default for CDFContextLog {
   fn default() -> Self {
     Self {
-      small: CDFContextLogPartition::new(1 << 16),
+      small: CDFContextLogPartition::new(1 << 14),
       large: CDFContextLogPartition::new(1 << 9),
     }
   }
