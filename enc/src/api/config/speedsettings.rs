@@ -271,7 +271,8 @@ pub struct ScreeningSettings {
   pub few_4x4_modes: bool,
   /// How much a bit counts against the error when each level is chosen
   /// between two, as a factor of lambda. At zero levels are only rounded.
-  /// Only with quantization matrices.
+  /// Only with quantization matrices. The modes and the transforms are
+  /// compared with rounded levels, and those of the best are then chosen.
   pub level_choice: f32,
   /// How many chroma modes are transformed and weighed.
   pub chroma_modes: usize,

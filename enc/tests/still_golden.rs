@@ -449,7 +449,7 @@ fn optional_tool_bytes() {
         ..Default::default()
       });
     },
-    (10584, 0xde57_d4b3_9edb_f617),
+    (10613, 0x5fbe_52c4_6dcc_27e7),
   );
   case(
     "screened search, 4:2:0 10-bit",

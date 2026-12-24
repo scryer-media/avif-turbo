@@ -55,6 +55,10 @@ const TURN_WINDOW: f32 = 1.25;
 
 const MAX_AREA: usize = 32 * 32;
 
+/// How much more a block may cost while its levels are only rounded than in
+/// the end.
+const ROUNDED_EXCESS: f64 = 1.06;
+
 /// Every luma mode, and four angles more for each of the eight that have one.
 const MAX_RANKED: usize = INTRA_MODES + 8 * 4;
 
@@ -331,7 +335,7 @@ fn weigh_unit<T: Pixel>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
   cw: &mut ContextWriter, w: &mut impl Writer, at: &Place,
   mode: PredictionMode, residual: &[i16; MAX_AREA], tx_type: TxType, qidx: u8,
-  scale: f32, unit: &mut Unit<T>,
+  scale: f32, choose_levels: bool, unit: &mut Unit<T>,
 ) -> f64 {
   let tx_size = at.tx_size;
   let area = tx_size.area();
@@ -357,7 +361,6 @@ fn weigh_unit<T: Pixel>(
   let qcoeffs = &mut unit.qcoeffs.data[..coded];
   qcoeffs.fill(T::Coeff::cast_from(0));
   let matrix = matrix_of(fi, at, tx_type);
-  let choose_levels = screening.level_choice > 0.;
   let cpu = fi.cpu_feature_level;
   let mut rate = None;
   let eob = match matrix {
@@ -578,6 +581,9 @@ fn decide_with<T: Pixel>(
   slot.bo = None;
   let mut best =
     PartitionParameters { rd_cost: budget, ..PartitionParameters::default() };
+  let choose = screening.level_choice > 0. && fi.config.quant_matrices;
+  // Choosing the levels takes something off the cost of rounded ones.
+  let loose = if choose { budget * ROUNDED_EXCESS } else { budget };
 
   let sidx = *select_segment(fi, ts, tile_bo, bsize, false).start();
   cw.bc.blocks.set_segmentation_idx(tile_bo, bsize, sidx);
@@ -687,7 +693,7 @@ fn decide_with<T: Pixel>(
     fi.ac_delta_q[0],
   );
   let mut luma: Option<(f64, u32, f64)> = None;
-  let mut limit = budget;
+  let mut limit = loose;
   let mut residual = Aligned::new([0i16; MAX_AREA]);
   // The mode whose prediction is in place, and whose residual is at hand.
   let mut in_place = None;
@@ -733,6 +739,7 @@ fn decide_with<T: Pixel>(
       tx_type,
       qidx,
       scale,
+      false,
       &mut spare[0],
     );
     rate += w.tell_frac() - none;
@@ -794,9 +801,51 @@ fn decide_with<T: Pixel>(
       }
     }
   }
-  let Some((_, luma_rate, luma_distortion)) = luma else {
+  let Some((_, mut luma_rate, mut luma_distortion)) = luma else {
     return best;
   };
+  if choose && slot.units[0].eob != 0 {
+    let (mode, delta) = (best.pred_mode_luma, best.angle_delta.y);
+    if in_place != Some((mode, delta)) {
+      predict_unit(
+        fi,
+        ts,
+        &mut edges,
+        &at,
+        mode,
+        IntraParam::AngleDelta(delta),
+        &[],
+      );
+      take_residual(ts, &at, &mut residual.data);
+      in_place = Some((mode, delta));
+    }
+    luma_rate = common + eighths(mode_cost[mode as usize]);
+    if mode.is_directional() {
+      luma_rate += eighths(angle_cost(cw, bsize, mode, delta));
+    }
+    let w = &mut WriterCounter::new();
+    let none = w.tell_frac();
+    luma_distortion = weigh_unit(
+      fi,
+      ts,
+      cw,
+      w,
+      &at,
+      mode,
+      &residual.data,
+      best.tx_type,
+      qidx,
+      scale,
+      true,
+      &mut slot.units[0],
+    );
+    luma_rate += w.tell_frac() - none;
+    cw.rollback(checkpoint);
+    limit = weighted_cost(fi, luma_rate, luma_distortion);
+  }
+  if limit >= budget {
+    return best;
+  }
   best.tx_size = tx_size;
   best.sidx = sidx;
   best.has_coeff = slot.units[0].eob != 0;
@@ -911,7 +960,7 @@ fn decide_with<T: Pixel>(
   chroma.sort_unstable_by(|a, b| a.cost.total_cmp(&b.cost));
 
   // Chroma: weigh.
-  let mut limit = budget;
+  let mut limit = loose;
   let luma_coeff = best.has_coeff;
   let mut in_place = None;
   let param_of = |c: &Candidate, p: usize| {
@@ -968,6 +1017,7 @@ fn decide_with<T: Pixel>(
         qidx,
         root(distortion_scale(fi, BlockSize::BLOCK_8X8))
           * root(fi.dist_scale[p]),
+        false,
         &mut spare[p - 1],
       );
     }
@@ -989,6 +1039,57 @@ fn decide_with<T: Pixel>(
   }
   if let Some(i) = chosen {
     let c = &chroma[i];
+    if choose && (slot.units[1].eob != 0 || slot.units[2].eob != 0) {
+      let mut bits = uv_cost(cw, c.mode);
+      if c.mode.is_directional() {
+        bits += angle_cost(cw, bsize, c.mode, c.delta);
+      }
+      if c.mode.is_cfl() {
+        bits += cfl_cost_of(cw, c.cfl);
+      }
+      let mut rate = luma_rate + eighths(bits);
+      let mut distortion = luma_distortion;
+      let w = &mut WriterCounter::new();
+      let none = w.tell_frac();
+      for p in 1..3 {
+        ts.qc.update(
+          qidx,
+          uv_tx_size,
+          fi.sequence.bit_depth,
+          fi.dc_delta_q[p],
+          fi.ac_delta_q[p],
+        );
+        if in_place != chosen {
+          let (param, ac) = param_of(c, p);
+          predict_unit(fi, ts, &mut edges, &place(p), c.mode, param, ac);
+        }
+        take_residual(ts, &place(p), &mut residual.data);
+        distortion += weigh_unit(
+          fi,
+          ts,
+          cw,
+          w,
+          &place(p),
+          c.mode,
+          &residual.data,
+          tx_type_of(c.mode),
+          qidx,
+          root(distortion_scale(fi, BlockSize::BLOCK_8X8))
+            * root(fi.dist_scale[p]),
+          true,
+          &mut slot.units[p],
+        );
+      }
+      rate += w.tell_frac() - none;
+      cw.rollback(checkpoint);
+      in_place = chosen;
+      limit = weighted_cost(fi, rate, distortion);
+      best.has_coeff =
+        luma_coeff || slot.units[1].eob != 0 || slot.units[2].eob != 0;
+    }
+    if limit >= budget {
+      return best;
+    }
     for p in 1..3 {
       let at = place(p);
       if in_place != chosen {
