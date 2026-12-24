@@ -35,11 +35,11 @@ jobs:
       - name: Reject committed images outside the test corpus
         run: |
           set -eu
-          # The images under tests/ are the decoding corpus and its reference
-          # output, and are tracked deliberately. tests/CREDITS.md says where
-          # each came from. enc/ and dec/ hold what their projects tracked.
-          if git ls-files | grep -Ei '\.(avif|webp|png|jpe?g|gif|bmp|tiff?|ppm|pgm|y4m|yuv)$' \
-              | grep -vE '^(tests|enc|dec)/' ; then
+          # The images and AV1 streams under tests/ are the decoding corpus,
+          # and are tracked deliberately. tests/CREDITS.md says where each
+          # came from. dec/tests/ holds dav1d's conformance streams.
+          if git ls-files | grep -Ei '\.(avif|obu|ivf|webp|png|jpe?g|gif|bmp|tiff?|ppm|pgm|y4m|yuv)$' \
+              | grep -vE '^(dec/)?tests/' ; then
             echo "images belong under tests/, with their origin in tests/CREDITS.md" >&2
             exit 1
           fi
