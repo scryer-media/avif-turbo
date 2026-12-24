@@ -1,22 +1,25 @@
 //! The process that does an operation once, and the calls that start it.
 //!
 //! The input goes through the child's standard input: width, height and
-//! length as little-endian 64-bit numbers, then the bytes. What it measured
+//! length as little-endian 64-bit numbers, then the bytes. An encoder that gets
+//! a few rows at a time reads the same from a file. What it measured
 //! comes back on its standard output as a line of JSON, followed by what an
 //! encoder wrote.
 
 use std::{
     env,
+    fs::{self, File},
     hint::black_box,
-    io::{self, Read, Write},
-    process::{Command, ExitCode, Stdio},
+    io::{self, Read, Seek, SeekFrom, Write},
+    path::PathBuf,
+    process::{self, Command, ExitCode, Stdio},
     time::{Duration, Instant},
 };
 
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    codec::{self, Av1, Encoded, Implementation, Operation, Settings},
+    codec::{self, Av1, Done, Encoded, Implementation, Operation, Settings},
     source::Input,
     usage,
 };
@@ -68,11 +71,33 @@ enum Parts {
     Av1 { color: usize, alpha: Option<usize> },
 }
 
+/// Whether the child gets a file, to read rows from.
+fn by_rows(request: &Request) -> bool {
+    let Request {
+        operation,
+        implementation,
+        settings,
+    } = request;
+    *operation == Operation::Encode
+        && *implementation == Implementation::Dav1fe
+        && settings.feed.by_rows()
+}
+
 /// Measures one operation in a process of its own. Also gives what an encoder
 /// wrote.
 pub fn run(request: &Request, input: &Input) -> Result<(Sample, Option<Encoded>), String> {
-    let request = serde_json::to_string(request).map_err(|error| error.to_string())?;
-    read_reply(&spawn(&request, input)?)
+    let argument = serde_json::to_string(request).map_err(|error| error.to_string())?;
+    if !by_rows(request) {
+        return read_reply(&spawn(&argument, input, None)?);
+    }
+    let path = env::temp_dir().join(format!("avif-bench-{}.rgba", process::id()));
+    let written = File::create_new(&path).and_then(|mut file| write_input(&mut file, input));
+    let output = written
+        .map_err(|error| format!("{}: {error}", path.display()))
+        .and_then(|()| spawn(&argument, input, Some(&path)));
+    // Nothing of this run needs it, however the run went.
+    let _ = fs::remove_file(&path);
+    read_reply(&output?)
 }
 
 fn write_reply(
@@ -134,14 +159,16 @@ fn read_reply(output: &[u8]) -> Result<(Sample, Option<Encoded>), String> {
 /// Decodes a file with this repository's decoder and with dav1d, in a process
 /// of its own, and fails when they differ.
 pub fn verify(input: &Input) -> Result<(), String> {
-    spawn(VERIFY, input).map(drop)
+    spawn(VERIFY, input, None).map(drop)
 }
 
-/// Starts this program again and gives what it prints.
-fn spawn(argument: &str, input: &Input) -> Result<Vec<u8>, String> {
+/// Starts this program again and gives what it prints. The input is in `file`
+/// or goes through a pipe.
+fn spawn(argument: &str, input: &Input, file: Option<&PathBuf>) -> Result<Vec<u8>, String> {
     let program = env::current_exe().map_err(|error| error.to_string())?;
     let mut child = Command::new(program)
         .args([COMMAND, argument])
+        .args(file)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -153,6 +180,7 @@ fn spawn(argument: &str, input: &Input) -> Result<Vec<u8>, String> {
     let written = child
         .stdin
         .take()
+        .filter(|_| file.is_none())
         .map_or(Ok(()), |mut stdin| write_input(&mut stdin, input));
     let output = child
         .wait_with_output()
@@ -176,30 +204,36 @@ fn write_input(stdin: &mut impl Write, input: &Input) -> io::Result<()> {
     stdin.write_all(&input.bytes)
 }
 
-fn read_input(stdin: &mut impl Read) -> Result<Input, String> {
+/// The width, height and length that the input starts with.
+fn read_sizes(input: &mut impl Read) -> Result<(u32, u32, usize), String> {
     let mut number = || {
         let mut bytes = [0; 8];
-        stdin
+        input
             .read_exact(&mut bytes)
             .map_err(|error| error.to_string())?;
         Ok::<_, String>(u64::from_le_bytes(bytes))
     };
     let size = [number()?, number()?].map(u32::try_from);
     let length = usize::try_from(number()?).map_err(|error| error.to_string())?;
+    match size {
+        [Ok(width), Ok(height)] => Ok((width, height, length)),
+        _ => Err("size out of range".into()),
+    }
+}
+
+fn read_input(stdin: &mut impl Read) -> Result<Input, String> {
+    let (width, height, length) = read_sizes(stdin)?;
     // Allocated once and exactly, so that reading leaves nothing behind that
     // would count as memory of the operation.
     let mut bytes = vec![0; length];
     stdin
         .read_exact(&mut bytes)
         .map_err(|error| error.to_string())?;
-    match size {
-        [Ok(width), Ok(height)] => Ok(Input {
-            width,
-            height,
-            bytes,
-        }),
-        _ => Err("size out of range".into()),
-    }
+    Ok(Input {
+        width,
+        height,
+        bytes,
+    })
 }
 
 /// What the process does when it is a child.
@@ -207,13 +241,16 @@ pub fn main(args: &[String]) -> ExitCode {
     let result = match args {
         [argument] if argument == VERIFY => read_input(&mut io::stdin().lock())
             .and_then(|input| codec::verify(&input.bytes).map_err(|error| error.to_string())),
-        [argument] => serde_json::from_str(argument)
+        [argument, file @ ..] if file.len() <= 1 => serde_json::from_str(argument)
             .map_err(|error| error.to_string())
-            .and_then(|request| measure(&request))
+            .and_then(|request| match file {
+                [path] => measure_rows(&request, path),
+                _ => measure(&request),
+            })
             .and_then(|(sample, encoded)| {
                 write_reply(&mut io::stdout().lock(), sample, encoded.as_ref())
             }),
-        _ => Err("a child process takes one argument".into()),
+        _ => Err("a child process takes one argument, and maybe a file".into()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -228,22 +265,113 @@ fn nanoseconds(duration: Duration) -> u64 {
     u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
 }
 
+/// What the process has used so far.
+#[derive(Clone, Copy)]
+struct Used {
+    wall: Instant,
+    cpu: Option<Duration>,
+    counters: Option<usage::Counters>,
+}
+
+impl Used {
+    fn now() -> Self {
+        let (cpu, counters) = (usage::cpu_time(), usage::counters());
+        // Last, as it is the one that asking for the others would disturb.
+        let wall = Instant::now();
+        Self {
+            wall,
+            cpu,
+            counters,
+        }
+    }
+
+    fn cost(self) -> Cost {
+        let wall = self.wall.elapsed();
+        let counters = usage::counters().zip(self.counters);
+        let cpu = usage::cpu_time().zip(self.cpu);
+        Cost {
+            wall_ns: nanoseconds(wall),
+            cpu_ns: cpu.map(|(after, before)| nanoseconds(after.saturating_sub(before))),
+            instructions: counters
+                .map(|(after, before)| after.instructions.saturating_sub(before.instructions)),
+            cycles: counters.map(|(after, before)| after.cycles.saturating_sub(before.cycles)),
+        }
+    }
+}
+
+/// What a part of the process used.
+#[derive(Clone, Copy)]
+struct Cost {
+    wall_ns: u64,
+    cpu_ns: Option<u64>,
+    instructions: Option<u64>,
+    cycles: Option<u64>,
+}
+
+impl Cost {
+    /// Both figures of each put together.
+    fn with(self, other: Self, both: impl Fn(u64, u64) -> u64) -> Self {
+        let known = |(a, b)| both(a, b);
+        Self {
+            wall_ns: both(self.wall_ns, other.wall_ns),
+            cpu_ns: self.cpu_ns.zip(other.cpu_ns).map(known),
+            instructions: self.instructions.zip(other.instructions).map(known),
+            cycles: self.cycles.zip(other.cycles).map(known),
+        }
+    }
+}
+
 fn measure(request: &Request) -> Result<(Sample, Option<Encoded>), String> {
     let input = read_input(&mut io::stdin().lock())?;
     let resident = usage::resident_memory();
-    let cpu_before = usage::cpu_time();
-    let counters_before = usage::counters();
-    let start = Instant::now();
+    let start = Used::now();
     let done = black_box(codec::run(
         request.implementation,
         request.operation,
         black_box(input),
         &request.settings,
     ));
-    let wall = start.elapsed();
-    let counters = usage::counters().zip(counters_before);
-    let cpu_after = usage::cpu_time();
+    let cost = start.cost();
     let peak = usage::peak_memory();
+    sample(done, cost, peak, resident)
+}
+
+/// Measures the encoder on rows that are read from a file as it asks for them.
+fn measure_rows(request: &Request, path: &str) -> Result<(Sample, Option<Encoded>), String> {
+    let mut file = File::open(path).map_err(|error| error.to_string())?;
+    let (width, height, _) = read_sizes(&mut file)?;
+    let first = file.stream_position().map_err(|error| error.to_string())?;
+    // Only on one thread is nothing else going on while the rows are read.
+    let alone = request.settings.threads == 1;
+    let mut reading = Used::now().cost().with(Used::now().cost(), |_, _| 0);
+    let resident = usage::resident_memory();
+    let start = Used::now();
+    let done = black_box(codec::encode_rows(
+        (width, height),
+        &request.settings,
+        |rows, out| {
+            let before = alone.then(Used::now);
+            let at = first + u64::from(rows.start) * u64::from(width) * 4;
+            file.seek(SeekFrom::Start(at))
+                .and_then(|_| file.read_exact(out))
+                .map_err(|_| codec::Error::Input)?;
+            if let Some(before) = before {
+                reading = reading.with(before.cost(), u64::saturating_add);
+            }
+            Ok(())
+        },
+    ));
+    let cost = start.cost().with(reading, u64::saturating_sub);
+    let peak = usage::peak_memory();
+    sample(done, cost, peak, resident)
+}
+
+fn sample(
+    done: Result<Done, codec::Error>,
+    cost: Cost,
+    peak: Option<u64>,
+    resident: Option<u64>,
+) -> Result<(Sample, Option<Encoded>), String> {
     let done = done.map_err(|error| error.to_string())?;
     let (width, height) = done.size();
     let encoded = done.into_encoded();
@@ -254,13 +382,10 @@ fn measure(request: &Request) -> Result<(Sample, Option<Encoded>), String> {
         height,
         av1_bytes: lengths.map(|lengths| lengths.av1 as u64),
         file_bytes: lengths.and_then(|lengths| Some(lengths.file? as u64)),
-        wall_ns: nanoseconds(wall),
-        cpu_ns: cpu_after
-            .zip(cpu_before)
-            .map(|(after, before)| nanoseconds(after.saturating_sub(before))),
-        instructions: counters
-            .map(|(after, before)| after.instructions.saturating_sub(before.instructions)),
-        cycles: counters.map(|(after, before)| after.cycles.saturating_sub(before.cycles)),
+        wall_ns: cost.wall_ns,
+        cpu_ns: cost.cpu_ns,
+        instructions: cost.instructions,
+        cycles: cost.cycles,
         peak_bytes: peak,
         added_bytes: peak
             .zip(resident)

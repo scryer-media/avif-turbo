@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use crate::{
-    codec::{self, Operation, Settings, Tune},
+    codec::{self, Feed, Operation, Settings, Tune},
     score,
 };
 
@@ -26,6 +26,9 @@ encode; decoding takes one thread:
                gives a table of its own
   --speed S    encoder speed, 1 (slowest) to 10 (default 6)
   --quality Q  encoder quality, 1 to 100 (default 80)
+  --feed NAME  how this repository's encoder gets the picture: owned (default),
+               borrowed, rows (a few at a time, once) or reread (a few at a
+               time, more than once)
   --save DIR   also write each AVIF file of this repository's encoder to DIR,
                which has to exist and be outside this repository; a file that
                exists is an error
@@ -124,6 +127,12 @@ impl Options {
                 }
                 "--speed" if encode => options.settings.speed = number(1, 10)? as u8,
                 "--quality" if encode => options.settings.quality = number(1, 100)? as u8,
+                "--feed" if encode => {
+                    options.settings.feed = args
+                        .next()
+                        .and_then(|name| Feed::from_name(&name))
+                        .ok_or("--feed takes owned, borrowed, rows or reread")?;
+                }
                 "--cpu-used" if compare_encode => options.settings.cpu_used = number(0, 9)? as u8,
                 "--cq-level" if compare_encode => cq_level = Some(number(0, 63)? as u8),
                 "--match-quality" if compare_encode => options.match_quality = true,

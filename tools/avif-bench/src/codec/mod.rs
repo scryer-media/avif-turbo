@@ -9,7 +9,7 @@ mod avif;
 mod bt601;
 mod color;
 
-use std::{borrow::Cow, fmt};
+use std::{borrow::Cow, fmt, ops::Range};
 
 use dav1d_oracle::Tiles;
 
@@ -99,6 +99,40 @@ impl Tune {
     }
 }
 
+/// How this repository's encoder gets its picture.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Feed {
+    /// All of it, given away.
+    #[default]
+    Owned,
+    /// All of it, lent.
+    Borrowed,
+    /// A few rows at a time, once.
+    Rows,
+    /// A few rows at a time, as often as it asks for them.
+    Reread,
+}
+
+impl Feed {
+    const ALL: [(&'static str, Self); 4] = [
+        ("owned", Feed::Owned),
+        ("borrowed", Feed::Borrowed),
+        ("rows", Feed::Rows),
+        ("reread", Feed::Reread),
+    ];
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        let named = Self::ALL.into_iter().find(|(its, _)| *its == name);
+        named.map(|(_, feed)| feed)
+    }
+
+    /// Whether the picture is never there as a whole.
+    pub fn by_rows(self) -> bool {
+        matches!(self, Feed::Rows | Feed::Reread)
+    }
+}
+
 /// How to encode. Decoding has no settings: `dav1fe` decodes on one thread, and
 /// so does its reference here.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -107,6 +141,7 @@ pub struct Settings {
     /// Speed and quality of this repository's encoder.
     pub speed: u8,
     pub quality: u8,
+    pub feed: Feed,
     /// Speed and quality of libaom.
     pub cpu_used: u8,
     pub cq_level: u8,
@@ -122,6 +157,7 @@ impl Default for Settings {
             threads: 1,
             speed: 6,
             quality: 80,
+            feed: Feed::default(),
             cpu_used: 6,
             cq_level: cq_level(80),
             tune: Tune::default(),
@@ -203,6 +239,8 @@ pub enum Error {
     Decode(DecodeError),
     /// The threads to encode with could not be started.
     Threads,
+    /// The rows to encode could not be read.
+    Input,
     /// dav1d refused the input.
     Dav1d(dav1d_oracle::Error),
     /// libaom refused the input.
@@ -226,6 +264,7 @@ impl fmt::Display for Error {
             Error::Encode(error) => write!(f, "dav1fe: {error}"),
             Error::Decode(error) => write!(f, "dav1fe: {error}"),
             Error::Threads => f.write_str("cannot start the threads"),
+            Error::Input => f.write_str("cannot read the rows to encode"),
             Error::Dav1d(error) => write!(f, "dav1d: {error}"),
             Error::Libaom(error) => write!(f, "libaom: {error}"),
             Error::NotConverted => f.write_str(
@@ -240,6 +279,12 @@ impl fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
+
+impl From<EncodeError> for Error {
+    fn from(error: EncodeError) -> Self {
+        Error::Encode(error)
+    }
+}
 
 /// The result of an operation. It is held until the measurement is over, so
 /// that the pixels or the file count as memory in use.
@@ -303,16 +348,41 @@ pub fn run(
     }
 }
 
-/// The crate encodes on the pool it is called from.
+/// Encodes a picture whose rows `fill` writes, given their numbers.
+pub fn encode_rows(
+    (width, height): (u32, u32),
+    settings: &Settings,
+    fill: impl FnMut(Range<u32>, &mut [u8]) -> Result<(), Error> + Send,
+) -> Result<Done, Error> {
+    let options = EncodeOptions::new(settings.speed, settings.quality);
+    let file = pool(settings)?.install(|| match settings.feed {
+        Feed::Reread => dav1fe::encode_rgba8_reread(width, height, &options, fill),
+        _ => dav1fe::encode_rgba8_rows(width, height, &options, fill),
+    })?;
+    Ok(Done::Encoded {
+        width,
+        height,
+        encoded: Encoded::File(file),
+    })
+}
+
 fn encode(input: Input, settings: &Settings) -> Result<Vec<u8>, Error> {
-    let pool = rayon::ThreadPoolBuilder::new()
+    let options = EncodeOptions::new(settings.speed, settings.quality);
+    let (width, height) = (input.width, input.height);
+    let file = pool(settings)?.install(|| match settings.feed {
+        Feed::Borrowed => dav1fe::encode_rgba8(&input.bytes[..], width, height, &options),
+        // The pixels are given away, so that the crate can free them early.
+        _ => dav1fe::encode_rgba8(input.bytes, width, height, &options),
+    })?;
+    Ok(file)
+}
+
+/// The crate encodes on the pool it is called from.
+fn pool(settings: &Settings) -> Result<rayon::ThreadPool, Error> {
+    rayon::ThreadPoolBuilder::new()
         .num_threads(settings.threads.into())
         .build()
-        .map_err(|_| Error::Threads)?;
-    let options = EncodeOptions::new(settings.speed, settings.quality);
-    // The pixels are given away, so that the crate can free them early.
-    pool.install(|| dav1fe::encode_rgba8(input.bytes, input.width, input.height, &options))
-        .map_err(Error::Encode)
+        .map_err(|_| Error::Threads)
 }
 
 fn decode(file: &[u8]) -> Result<Input, Error> {

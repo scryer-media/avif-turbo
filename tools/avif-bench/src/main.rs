@@ -31,6 +31,12 @@
 //! an AVIF file and ends with 8-bit RGBA in memory. "AV1 kB" is the AV1 data of
 //! the picture and its alpha; "file kB" is that and the container.
 //!
+//! `--feed rows` and `--feed reread` measure `encode_rgba8_rows` and
+//! `encode_rgba8_reread`. The child then reads the rows from a temporary file as
+//! the encoder asks for them and never holds the picture. With one thread the
+//! reading is left out of the figures; with more it is in them, because it goes
+//! on beside the encoding.
+//!
 //! # Comparing
 //!
 //! `compare` also runs the reference implementation for the operation. Every
