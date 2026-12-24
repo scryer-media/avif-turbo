@@ -108,7 +108,7 @@ impl Decoder {
     pub fn with_settings(settings: &Settings) -> Result<Self, Rav1dError> {
         Ok(Self {
             ctx: rav1d_open(&settings.inner),
-            state: Rav1dState::new()?,
+            state: Rav1dState::default(),
             pending_data: None,
         })
     }

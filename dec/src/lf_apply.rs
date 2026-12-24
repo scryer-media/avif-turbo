@@ -8,7 +8,6 @@ use crate::bitdepth::BitDepth;
 use crate::disjoint_mut::DisjointMut;
 use crate::headers::{Rav1dFrameHeader, Rav1dPixelLayout};
 use crate::internal::{Rav1dBitDepthDSPContext, Rav1dFrameData};
-use crate::lr_apply::LrRestorePlanes;
 use crate::picture::Rav1dPictureDataComponentOffset;
 use crate::relaxed_atomic::RelaxedAtomic;
 use crate::strided::{Strided as _, WithStride};
@@ -145,7 +144,6 @@ pub(crate) fn rav1d_copy_lpf<BD: BitDepth>(
     let bd = BD::from_c(f.bitdepth_max);
 
     let frame_hdr = &**f.frame_hdr.as_ref().unwrap();
-    let resize = (frame_hdr.size.width[0] != frame_hdr.size.width[1]) as c_int;
     let offset_y = 8 * (sby != 0) as c_int;
     let seq_hdr = &**f.seq_hdr.as_ref().unwrap();
     let sr_cur_data = &f.sr_cur.data.as_ref().unwrap().data;
@@ -156,100 +154,40 @@ pub(crate) fn rav1d_copy_lpf<BD: BitDepth>(
     });
 
     // TODO Also check block level restore type to reduce copying.
-    let restore_planes = f.lf.restore_planes;
-
-    if seq_hdr.cdef != 0 || restore_planes.contains(LrRestorePlanes::Y) {
-        let h = f.cur.p.h;
-        let w = f.bw << 2;
-        let row_h = cmp::min((sby + 1) << 6 + seq_hdr.sb128, h - 1);
-        let y_stripe = (sby << 6 + seq_hdr.sb128) - offset_y;
-        if restore_planes.contains(LrRestorePlanes::Y) || resize == 0 {
-            backup_lpf::<BD>(
-                WithOffset {
-                    data: WithStride {
-                        buf: &f.lf.lr_line_buf,
-                        stride: dst[0].stride(),
-                    },
-                    offset: dst[0].offset,
+    for pl in 0..3 {
+        if f.lf.restore_planes.bits() >> pl & 1 == 0 {
+            continue;
+        }
+        let ss_ver = (pl != 0 && f.sr_cur.p.layout == Rav1dPixelLayout::I420) as c_int;
+        let ss_hor = (pl != 0 && f.sr_cur.p.layout != Rav1dPixelLayout::I444) as c_int;
+        let h = f.cur.p.h + ss_ver >> ss_ver;
+        let w = f.bw << 2 - ss_hor;
+        let sb_log2 = 6 - ss_ver + seq_hdr.sb128 as c_int;
+        let row_h = cmp::min((sby + 1) << sb_log2, h - 1);
+        let offset = offset_y >> ss_ver;
+        let stripe = (sby << sb_log2) - offset;
+        backup_lpf::<BD>(
+            WithOffset {
+                data: WithStride {
+                    buf: &f.lf.lr_line_buf,
+                    stride: dst[pl].stride(),
                 },
-                src[0] - (offset_y as isize * src[0].pixel_stride::<BD>()),
-                0,
-                seq_hdr.sb128,
-                y_stripe,
-                row_h,
-                w,
-                h,
-                0,
-                frame_hdr,
-                f.dsp,
-                f.resize_step,
-                f.resize_start,
-                bd,
-            );
-        }
-    }
-    if (seq_hdr.cdef != 0 || restore_planes.intersects(LrRestorePlanes::UV))
-        && f.cur.p.layout != Rav1dPixelLayout::I400
-    {
-        let ss_ver = (f.sr_cur.p.layout == Rav1dPixelLayout::I420) as c_int;
-        let ss_hor = (f.sr_cur.p.layout != Rav1dPixelLayout::I444) as c_int;
-        let h_0 = f.cur.p.h + ss_ver >> ss_ver;
-        let w_0 = f.bw << 2 - ss_hor;
-        let row_h_0 = cmp::min((sby + 1) << 6 - ss_ver + seq_hdr.sb128 as c_int, h_0 - 1);
-        let offset_uv = offset_y >> ss_ver;
-        let y_stripe_0 = (sby << 6 - ss_ver + seq_hdr.sb128 as c_int) - offset_uv;
-        if seq_hdr.cdef != 0 || restore_planes.contains(LrRestorePlanes::U) {
-            if restore_planes.contains(LrRestorePlanes::U) || resize == 0 {
-                backup_lpf::<BD>(
-                    WithOffset {
-                        data: WithStride {
-                            buf: &f.lf.lr_line_buf,
-                            stride: dst[1].stride(),
-                        },
-                        offset: dst[1].offset,
-                    },
-                    src[1] - (offset_uv as isize * src[1].pixel_stride::<BD>()),
-                    ss_ver,
-                    seq_hdr.sb128,
-                    y_stripe_0,
-                    row_h_0,
-                    w_0,
-                    h_0,
-                    ss_hor,
-                    frame_hdr,
-                    f.dsp,
-                    f.resize_step,
-                    f.resize_start,
-                    bd,
-                );
-            }
-        }
-        if seq_hdr.cdef != 0 || restore_planes.contains(LrRestorePlanes::V) {
-            if restore_planes.contains(LrRestorePlanes::V) || resize == 0 {
-                backup_lpf::<BD>(
-                    WithOffset {
-                        data: WithStride {
-                            buf: &f.lf.lr_line_buf,
-                            stride: dst[2].stride(),
-                        },
-                        offset: dst[2].offset,
-                    },
-                    src[2] - (offset_uv as isize * src[2].pixel_stride::<BD>()),
-                    ss_ver,
-                    seq_hdr.sb128,
-                    y_stripe_0,
-                    row_h_0,
-                    w_0,
-                    h_0,
-                    ss_hor,
-                    frame_hdr,
-                    f.dsp,
-                    f.resize_step,
-                    f.resize_start,
-                    bd,
-                );
-            }
-        }
+                offset: dst[pl].offset,
+            },
+            src[pl] - (offset as isize * src[pl].pixel_stride::<BD>()),
+            ss_ver,
+            seq_hdr.sb128,
+            stripe,
+            row_h,
+            w,
+            h,
+            ss_hor,
+            frame_hdr,
+            f.dsp,
+            f.resize_step,
+            f.resize_start,
+            bd,
+        );
     }
 }
 

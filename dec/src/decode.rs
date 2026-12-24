@@ -925,7 +925,7 @@ fn decode_b(
         // reconstruction
         (bd_fn.recon_b_intra)(f, t, ts_c, bs, intra_edge_flags, b, &intra);
 
-        if f.frame_hdr().loopfilter.level_y != [0, 0] {
+        if f.has_deblocking() {
             let lflvl = match ts.lflvl.get() {
                 TileStateRef::Frame => &f.lf.lvl,
                 TileStateRef::Local => &*ts.lflvlmem.try_read().unwrap(),
@@ -1750,23 +1750,25 @@ fn rav1d_decode_tile_sbrow(
 
     // backup t->a/l.tx_lpf_y/uv at tile boundaries to use them to "fix"
     // up the initial value in neighbour tiles when running the loopfilter
-    let mut align_h = f.bh + 31 & !31;
-    let start_y = (align_h * tile_col + t.b.y) as usize;
-    let len_y = sb_step as usize;
-    let start_lpf_y = (t.b.y & 16) as usize;
-    f.lf.tx_lpf_right_edge.copy_from_slice_y(
-        start_y..start_y + len_y,
-        &t.l.tx_lpf_y.index(start_lpf_y..start_lpf_y + len_y),
-    );
-    let ss_ver = (f.cur.p.layout == Rav1dPixelLayout::I420) as c_int;
-    align_h >>= ss_ver;
-    let start_uv = (align_h * tile_col + (t.b.y >> ss_ver)) as usize;
-    let len_uv = (sb_step >> ss_ver) as usize;
-    let lpf_uv_start = ((t.b.y & 16) >> ss_ver) as usize;
-    f.lf.tx_lpf_right_edge.copy_from_slice_uv(
-        start_uv..start_uv + len_uv,
-        &t.l.tx_lpf_uv.index(lpf_uv_start..lpf_uv_start + len_uv),
-    );
+    if f.has_deblocking() && tile_col + 1 < frame_hdr.tiling.cols.into() {
+        let mut align_h = f.bh + 31 & !31;
+        let start_y = (align_h * tile_col + t.b.y) as usize;
+        let len_y = sb_step as usize;
+        let start_lpf_y = (t.b.y & 16) as usize;
+        f.lf.tx_lpf_right_edge.copy_from_slice_y(
+            start_y..start_y + len_y,
+            &t.l.tx_lpf_y.index(start_lpf_y..start_lpf_y + len_y),
+        );
+        let ss_ver = (f.cur.p.layout == Rav1dPixelLayout::I420) as c_int;
+        align_h >>= ss_ver;
+        let start_uv = (align_h * tile_col + (t.b.y >> ss_ver)) as usize;
+        let len_uv = (sb_step >> ss_ver) as usize;
+        let lpf_uv_start = ((t.b.y & 16) >> ss_ver) as usize;
+        f.lf.tx_lpf_right_edge.copy_from_slice_uv(
+            start_uv..start_uv + len_uv,
+            &t.l.tx_lpf_uv.index(lpf_uv_start..lpf_uv_start + len_uv),
+        );
+    }
 
     // error out on symbol decoder overread
     if ts.context.try_lock().unwrap().msac.cnt <= -15 {
@@ -1804,45 +1806,38 @@ fn rav1d_decode_frame_init(c: &Rav1dContext, f: &mut Rav1dFrameData) -> Rav1dRes
 
     let num_sb128 = f.sb128w * f.sb128h;
     let seq_hdr = &**f.seq_hdr.as_ref().unwrap();
-    let hbd = (seq_hdr.hbd != 0) as c_int;
 
     let bpc = BPC::from_bitdepth_max(f.bitdepth_max);
+    let has_chroma = f.cur.p.layout != Rav1dPixelLayout::I400;
 
-    // Pre-CDEF rows: two sets, which take turns, of two rows for each plane.
-    let [y_stride, uv_stride] = f.cur.stride.map(|stride| stride.unsigned_abs());
-    f.lf.cdef_line_buf
-        .try_resize(64 + y_stride * 4 + uv_stride * 8, 0)?;
-    let [y_stride, uv_stride] = [y_stride, uv_stride].map(|stride| bpc.pxstride(stride));
-    let y = bpc.pxstride(32usize);
-    let uv = y + y_stride * 4;
-    f.lf.cdef_line = [
-        [y, uv, uv + uv_stride * 2],
-        [y + y_stride * 2, uv + uv_stride * 4, uv + uv_stride * 6],
-    ];
+    if f.has_cdef() {
+        // Pre-CDEF rows: two sets, which take turns, of two rows for each plane.
+        let [y_stride, uv_stride] = f.cur.stride.map(|stride| stride.unsigned_abs());
+        f.lf.cdef_line_buf
+            .try_resize(64 + y_stride * 4 + uv_stride * 8, 0)?;
+        let [y_stride, uv_stride] = [y_stride, uv_stride].map(|stride| bpc.pxstride(stride));
+        let y = bpc.pxstride(32usize);
+        let uv = y + y_stride * 4;
+        f.lf.cdef_line = [
+            [y, uv, uv + uv_stride * 2],
+            [y + y_stride * 2, uv + uv_stride * 4, uv + uv_stride * 6],
+        ];
+    }
 
-    // Rows before restoration: see `backup_lpf`.
-    let num_lines = 12;
-    let [y_stride, uv_stride] = f.sr_cur.stride.map(|stride| stride.unsigned_abs());
-    // lr simd may overread the input, so slightly over-allocate the lpf buffer
-    f.lf.lr_line_buf
-        .try_resize(128 + (y_stride + uv_stride * 2) * num_lines, 0)?;
-    let [y_stride, uv_stride] = [y_stride, uv_stride].map(|stride| bpc.pxstride(stride));
-    let y = bpc.pxstride(64usize);
-    let uv = y + y_stride * num_lines;
-    f.lf.lr_lpf_line = [y, uv, uv + uv_stride * num_lines];
-
-    // update allocation for loopfilter masks
-
-    f.lf.mask.clear();
     try_resize_with(&mut f.lf.mask, num_sb128 as usize, Default::default)?;
-    // over-allocate by 3 bytes since some of the SIMD implementations
-    // index this from the level type and can thus over-read by up to 3 bytes.
-    f.lf.level
-        .try_resize(4 * num_sb128 as usize * 32 * 32 + 3, 0)?;
+    if f.has_deblocking() {
+        // over-allocate by 3 bytes since some of the SIMD implementations
+        // index this from the level type and can thus over-read by up to 3 bytes.
+        f.lf.level
+            .try_resize(4 * num_sb128 as usize * 32 * 32 + 3, 0)?;
+        // Right edges of all tile columns but the last one.
+        let n_edges = f.sb128h as usize * (frame_hdr.tiling.cols as usize - 1);
+        f.lf.tx_lpf_right_edge.try_resize(n_edges, 0)?;
+        rav1d_calc_eih(&mut f.lf.lim_lut.0, frame_hdr.loopfilter.sharpness);
+    }
+    rav1d_calc_lf_values(&mut f.lf.lvl, &frame_hdr, &[0, 0, 0, 0]);
 
     f.sr_sb128w = f.sr_cur.p.w + 127 >> 7;
-    let lr_mask_sz = f.sr_sb128w * f.sb128h;
-    try_resize_with(&mut f.lf.lr_mask, lr_mask_sz as usize, Default::default)?;
     f.lf.restore_planes = LrRestorePlanes::from_bits_truncate(
         frame_hdr
             .restoration
@@ -1852,28 +1847,37 @@ fn rav1d_decode_frame_init(c: &Rav1dContext, f: &mut Rav1dFrameData) -> Rav1dRes
             .map(|(i, &r#type)| ((r#type != Rav1dRestorationType::None) as u8) << i)
             .sum::<u8>(),
     );
-    if frame_hdr.loopfilter.sharpness != f.lf.last_sharpness {
-        rav1d_calc_eih(&mut f.lf.lim_lut.0, frame_hdr.loopfilter.sharpness);
-        f.lf.last_sharpness = frame_hdr.loopfilter.sharpness;
+    if !f.lf.restore_planes.is_empty() {
+        let lr_mask_sz = f.sr_sb128w * f.sb128h;
+        try_resize_with(&mut f.lf.lr_mask, lr_mask_sz as usize, Default::default)?;
+
+        // Rows before restoration, for each plane that has it: see `backup_lpf`.
+        // lr simd may overread the input, so slightly over-allocate the lpf buffer
+        let mut len = 64;
+        for pl in 0..3 {
+            f.lf.lr_lpf_line[pl] = bpc.pxstride(len);
+            if f.lf.restore_planes.bits() >> pl & 1 != 0 {
+                len += f.sr_cur.stride[(pl != 0) as usize].unsigned_abs() * 12;
+            }
+        }
+        f.lf.lr_line_buf.try_resize(len + 64, 0)?;
     }
-    rav1d_calc_lf_values(&mut f.lf.lvl, &frame_hdr, &[0, 0, 0, 0]);
 
-    let ipred_edge_sz = f.sbh * f.sb128w << hbd;
+    // One row of pixels for each tile row that may be decoded at the same time.
+    let n_threads = n_tile_threads(c, &frame_hdr.tiling);
+    f.ipred_edge_rows = if n_threads > 1 {
+        frame_hdr.tiling.rows.into()
+    } else {
+        1
+    };
+    let ipred_edge_sz = (f.sb128w as usize * 128 * f.ipred_edge_rows) << (seq_hdr.hbd != 0) as u8;
     f.ipred_edge
-        .try_resize(ipred_edge_sz as usize * 128 * 3, 0)?;
-    f.ipred_edge_off = bpc.pxstride(ipred_edge_sz as usize * 128);
-
-    let re_sz = f.sb128h as usize * frame_hdr.tiling.cols as usize;
-    f.lf.tx_lpf_right_edge.try_resize(re_sz, 0)?;
+        .try_resize(ipred_edge_sz * if has_chroma { 3 } else { 1 }, 0)?;
+    f.ipred_edge_off = bpc.pxstride(ipred_edge_sz);
 
     // init ref mvs
     if frame_hdr.allow_intrabc {
-        rav1d_refmvs_init_frame(
-            &mut f.rf,
-            seq_hdr,
-            frame_hdr,
-            n_tile_threads(c, &frame_hdr.tiling),
-        )?;
+        rav1d_refmvs_init_frame(&mut f.rf, seq_hdr, frame_hdr, n_threads)?;
     }
 
     // setup dequant tables
@@ -2087,24 +2091,10 @@ fn get_upscale_x0(in_w: c_int, out_w: c_int, step: c_int) -> c_int {
 
 /// Decodes the frame whose header and tiles are in `state` to [`Rav1dState::out`].
 pub fn rav1d_submit_frame(c: &Rav1dContext, state: &mut Rav1dState) -> Rav1dResult {
-    let res = submit_frame(c, state);
-
-    // Let go of everything but the buffers, which the next frame can use again.
-    let f = &mut state.f;
-    f.cur = Default::default();
-    f.sr_cur = Default::default();
-    f.cur_segmap = Default::default();
-    f.seq_hdr = None;
-    f.frame_hdr = None;
-    f.tiles.clear();
-
-    state.out = Some(res?);
-    Ok(())
-}
-
-fn submit_frame(c: &Rav1dContext, state: &mut Rav1dState) -> Rav1dResult<Rav1dPicture> {
-    let f = &mut state.f;
-    mem::swap(&mut f.tiles, &mut state.tiles);
+    let f = &mut Rav1dFrameData {
+        tiles: mem::take(&mut state.tiles),
+        ..Default::default()
+    };
     let seq_hdr = state.seq_hdr.clone().ok_or(Rav1dError::InvalidArgument)?;
     let frame_hdr = state.frame_hdr.take().ok_or(Rav1dError::InvalidArgument)?;
     f.seq_hdr = Some(seq_hdr.clone());
@@ -2160,7 +2150,8 @@ fn submit_frame(c: &Rav1dContext, state: &mut Rav1dState) -> Rav1dResult<Rav1dPi
         f.cur_segmap.try_resize(segmap_size, Default::default())?;
     }
 
-    rav1d_decode_frame(c, &mut state.t, f)?;
+    rav1d_decode_frame(c, &mut *Rav1dTaskContext::new()?, f)?;
 
-    Ok(f.sr_cur.clone())
+    state.out = Some(mem::take(&mut f.sr_cur));
+    Ok(())
 }
