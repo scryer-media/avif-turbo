@@ -88,7 +88,8 @@ the best.
 
 Encoding and decoding use one thread, the caller's, unless
 `EncodeOptions::with_threads` or `Still::with_threads` asks for more. The
-number of threads never changes a file or a picture.
+number of threads never changes a file or a picture. On WebAssembly without
+threads the number is always one, whatever is asked for.
 
 ## Untrusted files
 
@@ -109,6 +110,18 @@ The portable Rust code is complete on its own. On AArch64 there are NEON
 kernels, and on x86-64 kernels from SSE2 to AVX2, and AVX-512 where the
 processor has it. They are chosen at run time and give the same files and
 pictures as the portable code.
+
+On WebAssembly the crate builds for `wasm32-unknown-unknown` and
+`wasm32-wasip1`. A module cannot ask what its engine supports, so its vector
+kernels are chosen when it is built:
+
+```sh
+RUSTFLAGS="-C target-feature=+simd128" \
+    cargo build --release --target wasm32-unknown-unknown
+```
+
+Without the flag the portable code is built. Files and pictures are the same
+either way. [docs/webassembly.md](docs/webassembly.md) has timings.
 
 ## Benchmarks
 

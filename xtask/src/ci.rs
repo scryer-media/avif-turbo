@@ -19,6 +19,9 @@ cargo xtask ci <check>...
                each CPU level with assembly that this machine has, held to it
   tools        tests of the benchmark and the reference encoder, and of the
                reference decoder with its assembly
+  wasm         builds the crate for WebAssembly with and without its vector
+               kernels, and tests the crate, the encoder and the decoder with
+               them, for which wasmtime has to be installed
   fuzz         builds the fuzz targets, for which cargo-fuzz has to be
                installed
 
@@ -175,6 +178,33 @@ const TOOLS: &[Step] = &[step(&[
     "--no-fail-fast",
 ])];
 
+/// The target feature that the vector kernels of WebAssembly are chosen by.
+const SIMD128: (&str, &str) = ("RUSTFLAGS", "-C target-feature=+simd128");
+
+const BUILD_WASM: &[&str] = &[
+    "build",
+    "--locked",
+    "-p",
+    "dav1fe",
+    "--target",
+    "wasm32-unknown-unknown",
+];
+
+const TEST_WASM: &[&str] = &[
+    "nextest",
+    "run",
+    "--locked",
+    "-p",
+    "dav1fe",
+    "-p",
+    "rav1e",
+    "-p",
+    "rav1d",
+    "--target",
+    "wasm32-wasip1",
+    "--no-fail-fast",
+];
+
 pub fn ci(args: impl Iterator<Item = String>) -> ExitCode {
     env::set_current_dir(repo_root()).expect("enter the repository root");
     let checks: Vec<String> = args.collect();
@@ -199,6 +229,7 @@ pub fn ci(args: impl Iterator<Item = String>) -> ExitCode {
             "test-scalar" => all(TEST_SCALAR),
             "test-levels" => test_levels(),
             "tools" => all(TOOLS),
+            "wasm" => wasm(),
             "fuzz" => fuzz(),
             other => {
                 eprintln!("ci: unknown check '{other}'\n\n{USAGE}");
@@ -297,6 +328,31 @@ fn test_levels() -> bool {
     }
     println!("ci: test-levels: {}", results.join("; "));
     !results.iter().any(|result| result.ends_with("failed"))
+}
+
+/// Builds for WebAssembly, and runs the tests in wasmtime.
+fn wasm() -> bool {
+    let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let root = env::current_dir().expect("find the repository root");
+    // The tests read files of the repository by their paths on this machine.
+    let runner = format!("wasmtime run --dir={}", root.display());
+    let vectors: &[_] = &[SIMD128];
+    let testing = &[SIMD128, ("CARGO_TARGET_WASM32_WASIP1_RUNNER", &runner)];
+    let mut passed = true;
+    for (args, variables) in [
+        (BUILD_WASM, &[][..]),
+        (BUILD_WASM, vectors),
+        (TEST_WASM, testing),
+    ] {
+        let mut command = Command::new(&cargo);
+        command.args(args);
+        for (name, value) in variables {
+            println!("ci: {name}='{value}'");
+            command.env(name, value);
+        }
+        passed &= run(&mut command, args);
+    }
+    passed
 }
 
 /// Builds the fuzz targets with the compiler `fuzz/rust-toolchain.toml` pins.
