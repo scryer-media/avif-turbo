@@ -1,4 +1,4 @@
-use rav1e::prelude::*;
+use crate::av1::enc::prelude::*;
 
 use super::{
     clean::{Background, Cleaner, Pixels, Samples, reference::reference_clean},
@@ -1451,17 +1451,20 @@ fn an_encode_uses_one_thread_unless_asked() {
     );
 }
 
-/// rav1e's assembly is built in: without its `asm` feature (or when the
+/// The encoder's assembly is built in: in a portable build (or when the
 /// assembler step is skipped) the CPU level type only has `RUST`, and on
 /// x86-64 and aarch64 every CPU has at least the SSE2 or NEON level.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    not(any(dav1fe_portable, miri))
+))]
 #[test]
 fn the_encoder_dispatches_to_assembly() {
     if std::env::var_os("RAV1E_CPU_TARGET").is_some() {
         return;
     }
-    let level = format!("{:?}", rav1e::config::CpuFeatureLevel::default());
-    assert_ne!(level, "RUST", "rav1e was built without its assembly");
+    let level = format!("{:?}", crate::av1::enc::config::CpuFeatureLevel::default());
+    assert_ne!(level, "RUST", "the encoder was built without its assembly");
 }
 
 /// An encode that takes its buffer over gives the bytes the borrowing one

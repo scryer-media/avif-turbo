@@ -3,7 +3,7 @@
 
 use std::ops::Range;
 
-use rav1e::prelude::{Context, Frame, Plane};
+use crate::av1::enc::prelude::{Context, Frame, Plane};
 
 use super::{
     EncodeOptions, bands,

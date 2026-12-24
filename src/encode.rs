@@ -44,7 +44,7 @@ mod workers;
 
 use std::{borrow::Cow, ops::Range};
 
-use rav1e::prelude::{ChromaSampling, Context};
+use crate::av1::enc::prelude::{ChromaSampling, Context};
 
 pub use self::planar::{InputPlane, InputPlaneRows, InputRows, PlanarFormat, PlanarImage};
 use self::{
@@ -647,11 +647,11 @@ fn picture_tiles(width: u32, height: u32, speed: u8, quality: u8, chroma: Chroma
 }
 
 /// The number of tiles rav1e encodes when asked for `requested`: its own
-/// selection loop over [`rav1e::tiling::TilingInfo`], for a still picture
+/// selection loop over [`crate::av1::enc::tiling::TilingInfo`], for a still picture
 /// (one frame per second) with 64x64 superblocks. 4:2:2 tiles are an even
 /// number of superblocks wide.
 fn rav1e_tiles(width: u32, height: u32, requested: usize, chroma: ChromaSampling) -> usize {
-    use rav1e::tiling::TilingInfo;
+    use crate::av1::enc::tiling::TilingInfo;
     const SB_SIZE_LOG2: usize = 6;
     const FRAME_RATE: f64 = 1.0;
     let layout = |cols_log2, rows_log2| {

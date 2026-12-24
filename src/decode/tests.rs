@@ -1,4 +1,4 @@
-use rav1e::prelude::{ChromaSampling, MatrixCoefficients, PixelRange};
+use crate::av1::enc::prelude::{ChromaSampling, MatrixCoefficients, PixelRange};
 
 use super::*;
 use crate::{

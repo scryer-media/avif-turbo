@@ -3,7 +3,7 @@
 
 use std::ops::Range;
 
-use rav1e::prelude::{Frame, StreamedEncoder};
+use crate::av1::enc::prelude::{Frame, StreamedEncoder};
 
 use super::{
     BAND_ROWS, EncodeOptions, bands,

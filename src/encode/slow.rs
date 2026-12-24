@@ -3,7 +3,7 @@
 //! Speed 3 screens as speed 4 does and then tries more. Speed 2 weighs every
 //! candidate in full, and speed 1 is the same.
 
-use rav1e::prelude::{ChromaSampling, ScreeningSettings};
+use crate::av1::enc::prelude::{ChromaSampling, ScreeningSettings};
 
 use super::{
     screening::{self, SPLIT_PIXELS},

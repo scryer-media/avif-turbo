@@ -1,7 +1,7 @@
 //! What the screened search tries at each speed, which stills have their
 //! quantizer weighted, and how that quantizer is fitted to the picture.
 
-use rav1e::prelude::{ChromaSampling, QuantizerFit, ScreeningSettings, Texture};
+use crate::av1::enc::prelude::{ChromaSampling, QuantizerFit, ScreeningSettings, Texture};
 
 use super::still::{Format, StillRole};
 
@@ -210,7 +210,7 @@ pub(super) fn base_quantizer(quantizer: u8, speed: u8, role: StillRole) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::{StillRole, base_quantizer, fitted_quantizer};
-    use rav1e::prelude::Texture;
+    use crate::av1::enc::prelude::Texture;
 
     #[test]
     fn a_fitted_quantizer_keeps_the_order_of_qualities() {

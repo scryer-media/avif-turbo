@@ -1,0 +1,769 @@
+// Copyright (c) 2026, The rav1e contributors. All rights reserved
+//
+// This source code is subject to the terms of the BSD 2 Clause License and
+// the Alliance for Open Media Patent License 1.0. If the BSD 2 Clause License
+// was not distributed with this source code in the LICENSE file, you can
+// obtain it at www.aomedia.org/license/software. If the Alliance for Open
+// Media Patent License 1.0 was not distributed with this source code in the
+// PATENTS file, you can obtain it at www.aomedia.org/license/patent.
+
+//! Blocks decided without coding any candidate.
+//!
+//! The blocks of a superblock are laid out from the source alone: each size
+//! is predicted from the source's own samples, and what the Hadamard
+//! transform leaves of the difference stands for the cost. The modes of each
+//! block are then picked the same way against the reconstruction, and the
+//! block is coded once.
+
+use crate::av1::enc::api::DirectSettings;
+use crate::av1::enc::context::*;
+use crate::av1::enc::cpu_features::CpuFeatureLevel;
+use crate::av1::enc::dist::satd_of_sides;
+use crate::av1::enc::ec::*;
+use crate::av1::enc::encoder::*;
+use crate::av1::enc::frame::*;
+use crate::av1::enc::kept::KeptBlock;
+use crate::av1::enc::partition::*;
+use crate::av1::enc::predict::{
+  pred_cfl_ac, AngleDelta, IntraEdgeFilterParameters, IntraParam,
+  PredictionMode, RAV1E_INTRA_MODES,
+};
+use crate::av1::enc::rdo::*;
+use crate::av1::enc::segmentation::pick_segment;
+use crate::av1::enc::tiling::*;
+use crate::av1::enc::transform::{TxSize, TxType};
+use crate::av1::enc::util::*;
+use arrayvec::ArrayVec;
+use std::mem::MaybeUninit;
+
+/// The modes that lay blocks out.
+const LAYOUT_MODES: [PredictionMode; 4] = [
+  PredictionMode::DC_PRED,
+  PredictionMode::V_PRED,
+  PredictionMode::H_PRED,
+  PredictionMode::SMOOTH_PRED,
+];
+
+/// What `get_intra_edges` is asked for where no mode reads past the ends of
+/// the two sides, nor the corner between them.
+const BOTH_SIDES: Option<PredictionMode> = Some(PredictionMode::SMOOTH_PRED);
+
+/// The bits a block takes for more than its coefficients, as far as the
+/// layout is concerned.
+const BLOCK_BITS: f32 = 10.0;
+
+/// Which blocks of a superblock are split, for each size from 8x8 up, with a
+/// bit for each 8x8 that a block starts at. A block says so whether or not
+/// the one around it is split.
+#[derive(Clone, Copy, Default)]
+struct Layout {
+  split: [u64; 4],
+  /// The blocks that would cost about the same the other way.
+  close: [u64; 4],
+}
+
+/// The size's place in a [`Layout`], and the block's bit.
+fn slot(bsize: BlockSize, bo: TileBlockOffset) -> (usize, u64) {
+  let bit = (bo.0.y % 16 / 2) * 8 + bo.0.x % 16 / 2;
+  (bsize.width_log2() - 3, 1 << bit)
+}
+
+fn child(bo: TileBlockOffset, bsize: BlockSize, i: usize) -> TileBlockOffset {
+  let half = bsize.width_mi() / 2;
+  TileBlockOffset(BlockOffset {
+    x: bo.0.x + (i & 1) * half,
+    y: bo.0.y + (i >> 1) * half,
+  })
+}
+
+/// What a bit costs in units of the transformed difference: distortion is
+/// its square, so the square root of the multiplier.
+fn bit_cost<T: Pixel>(
+  fi: &FrameInvariants<T>, ts: &TileStateMut<'_, T>, bo: TileBlockOffset,
+  bsize: BlockSize,
+) -> f32 {
+  let scale = spatiotemporal_scale(fi, ts.to_frame_block_offset(bo), bsize);
+  let scale = scale.0 as f64 / DistortionScale::default().0 as f64;
+  (fi.lambda / scale.max(1e-6)).sqrt() as f32
+}
+
+/// One plane of a block whose modes are compared.
+struct Trials<'a, T: Pixel> {
+  source: PlaneRegion<'a, T>,
+  rec: PlaneRegionMut<'a, T>,
+  tile_rect: TileRect,
+  tx_size: TxSize,
+  bit_depth: usize,
+  cpu: CpuFeatureLevel,
+}
+
+impl<'a, T: Pixel> Trials<'a, T> {
+  fn new(
+    fi: &FrameInvariants<T>, ts: &'a mut TileStateMut<'_, T>, plane: usize,
+    bo: TileBlockOffset, tx_size: TxSize,
+  ) -> Self {
+    let PlaneConfig { xdec, ydec, .. } = ts.input.planes[plane].cfg;
+    let tile_rect = ts.tile_rect().decimated(xdec, ydec);
+    let area = Area::BlockStartingAt { bo: bo.0 };
+    Trials {
+      source: ts.input_tile.planes[plane].subregion(area),
+      rec: ts.rec.planes[plane].subregion_mut(area),
+      tile_rect,
+      tx_size,
+      bit_depth: fi.sequence.bit_depth,
+      cpu: fi.cpu_feature_level,
+    }
+  }
+
+  /// The transformed differences that the DC, V and H predictions leave, where
+  /// they are to be had for less than one by one.
+  fn sides(&mut self, edge: &IntraEdge<'_, T>) -> Option<[u32; 3]> {
+    let (left, _, above) = edge.as_slices();
+    let (w, h) = (self.tx_size.width(), self.tx_size.height());
+    let dc = || {
+      let mode = PredictionMode::DC_PRED;
+      let (tile_rect, depth) = (self.tile_rect, self.bit_depth);
+      let (param, rec) = (IntraParam::None, &mut self.rec);
+      mode.predict_intra(
+        tile_rect,
+        rec,
+        self.tx_size,
+        depth,
+        &[],
+        param,
+        None,
+        edge,
+        self.cpu,
+      );
+      rec[0][0]
+    };
+    satd_of_sides(&self.source, above, left, dc, w, h, self.cpu)
+  }
+
+  /// The transformed difference that `mode` leaves of the block.
+  fn difference(
+    &mut self, edge: &IntraEdge<'_, T>, mode: PredictionMode,
+    param: IntraParam, ac: &[i16], ief: IntraEdgeFilterParameters,
+  ) -> u32 {
+    mode.predict_intra(
+      self.tile_rect,
+      &mut self.rec,
+      self.tx_size,
+      self.bit_depth,
+      ac,
+      param,
+      mode.is_directional().then_some(ief),
+      edge,
+      self.cpu,
+    );
+    crate::av1::enc::dist::get_satd(
+      &self.source,
+      &self.rec.as_const(),
+      self.tx_size.width(),
+      self.tx_size.height(),
+      self.bit_depth,
+      self.cpu,
+    )
+  }
+}
+
+/// The sum of the products of `ac`, the luma part of a chroma block, with
+/// itself, and with what `source` differs from `mean` by, or 0 without one.
+fn products<T: Pixel>(
+  ac: &[i16], width: usize, bit_depth: usize,
+  source: Option<(&PlaneRegion<'_, T>, u16)>,
+) -> i64 {
+  // Up to 10 bits, a row of 32 products of 14 bit magnitudes is within the
+  // 32 bits that the vector instructions multiply and add in.
+  fn row(ac: &[i16], other: impl Iterator<Item = i16>, narrow: bool) -> i64 {
+    let pairs =
+      ac.iter().zip(other).map(|(&a, b)| i32::from(a) * i32::from(b));
+    if narrow {
+      i64::from(pairs.sum::<i32>())
+    } else {
+      pairs.map(i64::from).sum()
+    }
+  }
+  debug_assert!(width <= 32);
+  let narrow = bit_depth <= 10;
+  let rows = ac.chunks_exact(width);
+  match source {
+    None => rows.map(|ac| row(ac, ac.iter().copied(), narrow)).sum(),
+    Some((source, mean)) => rows
+      .zip(source.rows_iter())
+      .map(|(ac, source)| {
+        let mean = mean as i16;
+        let source = source[..width].iter();
+        row(ac, source.map(|&s| i16::cast_from(s) - mean), narrow)
+      })
+      .sum(),
+  }
+}
+
+/// Lays out the block at `bo` and returns its cost.
+fn lay_out<T: Pixel>(
+  fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
+  settings: DirectSettings, bsize: BlockSize, bo: TileBlockOffset,
+  layout: &mut Layout,
+) -> f32 {
+  if bo.0.x >= ts.mi_width || bo.0.y >= ts.mi_height {
+    return 0.0;
+  }
+  let inside = bo.0.x + bsize.width_mi() <= ts.mi_width
+    && bo.0.y + bsize.height_mi() <= ts.mi_height;
+  let bit = bit_cost(fi, ts, bo, bsize);
+  let mut whole = f32::INFINITY;
+  let smallest = bsize == BlockSize::BLOCK_8X8
+    || (inside && bsize <= fi.partition_range.min);
+  let (level, here) = slot(bsize, bo);
+  if smallest || (inside && bsize <= fi.partition_range.max) {
+    let tx_size = max_txsize_rect_lookup[bsize as usize];
+    let mut edge_buf = Aligned::uninit_array();
+    let source = &ts.input_tile.planes[0];
+    let edge = get_intra_edges(
+      &mut edge_buf,
+      source,
+      bo,
+      0,
+      0,
+      bsize,
+      bo.plane_offset(source.plane_cfg),
+      tx_size,
+      fi.sequence.bit_depth,
+      BOTH_SIDES,
+      IntraParam::None,
+    );
+    let ief = IntraEdgeFilterParameters::new(0, None, None);
+    let mut trials = Trials::new(fi, ts, 0, bo, tx_size);
+    let sides = trials.sides(&edge);
+    let mut best = u32::MAX;
+    for &mode in &LAYOUT_MODES {
+      let known = sides.and_then(|s| s.get(mode as usize).copied());
+      best = best.min(known.unwrap_or_else(|| {
+        trials.difference(&edge, mode, IntraParam::None, &[], ief)
+      }));
+    }
+    let area = (bsize.width() * bsize.height()) as f32;
+    whole = best as f32 + bit * BLOCK_BITS;
+    // So little is left that no layout does better.
+    if smallest
+      || (best as f32) < area * bit * f32::from(settings.flat) / 1000.0
+    {
+      return whole;
+    }
+  }
+  let mut split = 0.0;
+  let half = bsize.subsize(PartitionType::PARTITION_SPLIT).unwrap();
+  let near = if bsize <= BlockSize::BLOCK_16X16 {
+    1.0 + f32::from(settings.close_layouts) / 100.0
+  } else {
+    1.0
+  };
+  for i in 0..4 {
+    split += lay_out(fi, ts, settings, half, child(bo, bsize, i), layout);
+    if split >= whole * near {
+      return whole;
+    }
+  }
+  if whole.is_finite() && whole < split * near {
+    layout.close[level] |= here;
+  }
+  if split < whole {
+    layout.split[level] |= here;
+    split
+  } else {
+    whole
+  }
+}
+
+/// What is settled of a superblock while it is coded.
+struct Plan {
+  layout: Layout,
+  /// How the blocks of 8x8 and of 16x16 were coded, in the places of
+  /// [`Layout`]. A block is only ever coded after the same blocks, so one that
+  /// is coded again is coded the same.
+  coded: [[Option<Coded>; 64]; 2],
+}
+
+/// Codes the superblock at `bo`.
+pub(crate) fn encode_superblock<T: Pixel, W: Writer>(
+  fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
+  cw: &mut ContextWriter, w: &mut W, settings: DirectSettings,
+  bo: TileBlockOffset,
+) {
+  let mut layout = Layout::default();
+  let bsize = BlockSize::BLOCK_64X64;
+  lay_out(fi, ts, settings, bsize, bo, &mut layout);
+  let mut plan = Plan { layout, coded: [[None; 64]; 2] };
+  // Most blocks are coded once, and their symbols need not be kept.
+  let held = cw.fc_log.hold(false);
+  encode_partition(fi, ts, cw, w, bsize, bo, &mut plan, false);
+  cw.fc_log.hold(held);
+}
+
+/// The cost of what was coded at `bo` since `tell`.
+fn coded_cost<T: Pixel, W: Writer>(
+  fi: &FrameInvariants<T>, ts: &TileStateMut<'_, T>, w: &mut W,
+  bsize: BlockSize, bo: TileBlockOffset, tell: u32,
+) -> f64 {
+  let mut distortion = compute_luma_distortion(fi, ts, bsize, bo);
+  if fi.sequence.chroma_sampling != ChromaSampling::Cs400 {
+    distortion += compute_chroma_distortion(fi, ts, bsize, bo, 1);
+    distortion += compute_chroma_distortion(fi, ts, bsize, bo, 2);
+  }
+  compute_rd_cost(fi, w.tell_frac() - tell, distortion)
+}
+
+/// Codes what `code` writes for one of two choices: `likely`, unless the
+/// other costs less, which it returns.
+///
+/// `code` is told whether what it codes may have to be coded again.
+fn code_cheaper<T: Pixel, W: Writer, C: Copy>(
+  fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
+  cw: &mut ContextWriter, w: &mut W, bsize: BlockSize, bo: TileBlockOffset,
+  [likely, other]: [C; 2],
+  mut code: impl FnMut(
+    &mut TileStateMut<'_, T>,
+    &mut ContextWriter,
+    &mut W,
+    C,
+    bool,
+  ),
+) -> bool {
+  let held = cw.fc_log.hold(true);
+  let start =
+    (cw.checkpoint(&bo, fi.sequence.chroma_sampling), w.checkpoint());
+  let tell = w.tell_frac();
+  code(ts, cw, w, other, true);
+  let cost = coded_cost(fi, ts, w, bsize, bo, tell);
+  cw.rollback(&start.0);
+  w.rollback(&start.1);
+  code(ts, cw, w, likely, false);
+  let other_is_cheaper = cost < coded_cost(fi, ts, w, bsize, bo, tell);
+  if other_is_cheaper {
+    cw.rollback(&start.0);
+    w.rollback(&start.1);
+  }
+  cw.fc_log.hold(held);
+  if other_is_cheaper {
+    code(ts, cw, w, other, false);
+  }
+  other_is_cheaper
+}
+
+/// Codes the block at `bo` as it is laid out. `again` says that it may be
+/// coded again.
+#[allow(clippy::too_many_arguments)]
+fn encode_partition<T: Pixel, W: Writer>(
+  fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
+  cw: &mut ContextWriter, w: &mut W, bsize: BlockSize, bo: TileBlockOffset,
+  plan: &mut Plan, again: bool,
+) {
+  if bo.0.x >= ts.mi_width || bo.0.y >= ts.mi_height {
+    return;
+  }
+  let (level, here) = slot(bsize, bo);
+  let split = plan.layout.split[level] & here != 0;
+  if plan.layout.close[level] & here != 0 {
+    let choices = [split, !split];
+    code_cheaper(
+      fi,
+      ts,
+      cw,
+      w,
+      bsize,
+      bo,
+      choices,
+      |ts, cw, w, split, more| {
+        encode_partition_as(
+          fi,
+          ts,
+          cw,
+          w,
+          bsize,
+          bo,
+          plan,
+          split,
+          again || more,
+        )
+      },
+    );
+  } else {
+    encode_partition_as(fi, ts, cw, w, bsize, bo, plan, split, again);
+  }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_partition_as<T: Pixel, W: Writer>(
+  fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
+  cw: &mut ContextWriter, w: &mut W, bsize: BlockSize, bo: TileBlockOffset,
+  plan: &mut Plan, split: bool, again: bool,
+) {
+  let partition = if split {
+    PartitionType::PARTITION_SPLIT
+  } else {
+    PartitionType::PARTITION_NONE
+  };
+  cw.write_partition(w, bo, partition, bsize);
+  let subsize = bsize.subsize(partition).unwrap();
+  if split {
+    for i in 0..4 {
+      let child = child(bo, bsize, i);
+      encode_partition(fi, ts, cw, w, subsize, child, plan, again);
+    }
+  } else {
+    encode_block(fi, ts, cw, w, bsize, bo, plan, again);
+    cw.bc.update_partition_context(bo, subsize, bsize);
+  }
+}
+
+/// The modes of luma and of chroma, each with its angle delta.
+#[derive(Clone, Copy)]
+struct Modes {
+  luma: (PredictionMode, i8),
+  chroma: (PredictionMode, i8),
+  cfl: CFLParams,
+}
+
+/// How a block was coded.
+#[derive(Clone, Copy)]
+struct Coded {
+  modes: Modes,
+  skip: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_block<T: Pixel, W: Writer>(
+  fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
+  cw: &mut ContextWriter, w: &mut W, bsize: BlockSize, bo: TileBlockOffset,
+  plan: &mut Plan, again: bool,
+) {
+  let (level, here) = slot(bsize, bo);
+  let mut known =
+    plan.coded.get_mut(level).map(|c| &mut c[here.trailing_zeros() as usize]);
+  if let Some(Some(coded)) = known {
+    code_block_again(fi, ts, cw, w, bsize, bo, *coded);
+    return;
+  }
+
+  let bit = bit_cost(fi, ts, bo, bsize);
+  let PlaneConfig { xdec, ydec, .. } = ts.input.planes[1].cfg;
+  let mut edges = BlockEdges::default();
+  let luma = pick_luma(fi, ts, cw, bsize, bo, bit, &mut edges);
+  let (chroma, cfl) = if fi.sequence.chroma_sampling == ChromaSampling::Cs400 {
+    (luma, CFLParams::default())
+  } else {
+    pick_chroma(fi, ts, bsize, bo, xdec, ydec, luma, bit, &mut edges)
+  };
+  let modes = Modes { luma, chroma, cfl };
+  let coded = code_block(fi, ts, cw, w, bsize, bo, modes, again, &mut edges);
+  if again {
+    ts.kept.keep_recorded(bo, bsize);
+  }
+  if let Some(known) = &mut known {
+    **known = Some(coded);
+  }
+}
+
+/// Codes a block, and records it if it may be coded again.
+#[allow(clippy::too_many_arguments)]
+fn code_block<T: Pixel, W: Writer>(
+  fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
+  cw: &mut ContextWriter, w: &mut W, bsize: BlockSize, bo: TileBlockOffset,
+  modes: Modes, again: bool, edges: &mut BlockEdges<T>,
+) -> Coded {
+  cw.fc_log.keep();
+  let start =
+    (cw.checkpoint(&bo, fi.sequence.chroma_sampling), w.checkpoint());
+  let mut record = again.then(|| ts.kept.spare());
+  let has_coeff = code_block_as(
+    fi,
+    ts,
+    cw,
+    w,
+    bsize,
+    bo,
+    modes,
+    false,
+    None,
+    record.as_deref_mut(),
+    Some(edges),
+  );
+  if let Some(record) = record {
+    ts.kept.recorded(record);
+  }
+  if !has_coeff {
+    // Nothing was left to code, which has a shorter way to say.
+    cw.rollback(&start.0);
+    w.rollback(&start.1);
+    cw.fc_log.settle();
+    code_block_as(
+      fi,
+      ts,
+      cw,
+      w,
+      bsize,
+      bo,
+      modes,
+      true,
+      None,
+      None,
+      Some(edges),
+    );
+  }
+  Coded { modes, skip: !has_coeff }
+}
+
+/// Codes a block as before, from what was kept of it.
+fn code_block_again<T: Pixel, W: Writer>(
+  fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
+  cw: &mut ContextWriter, w: &mut W, bsize: BlockSize, bo: TileBlockOffset,
+  coded: Coded,
+) {
+  let Coded { modes, skip } = coded;
+  let kept = ts.kept.take(bo, bsize);
+  let kept_block = kept.as_deref();
+  code_block_as(fi, ts, cw, w, bsize, bo, modes, skip, kept_block, None, None);
+  ts.kept.put(bo, bsize, kept);
+}
+
+/// Returns whether the block has coefficients.
+#[allow(clippy::too_many_arguments)]
+fn code_block_as<T: Pixel, W: Writer>(
+  fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
+  cw: &mut ContextWriter, w: &mut W, bsize: BlockSize, bo: TileBlockOffset,
+  modes: Modes, skip: bool, kept: Option<&KeptBlock<T>>,
+  record: Option<&mut KeptBlock<T>>, edges: Option<&mut BlockEdges<T>>,
+) -> bool {
+  let sidx = pick_segment(fi, ts, cw, bo, bsize);
+  cw.bc.blocks.set_segmentation_idx(bo, bsize, sidx);
+  encode_block_pre_cdef(&fi.sequence, ts, cw, w, bsize, bo, skip);
+  let decision = PartitionParameters {
+    bo,
+    bsize,
+    pred_mode_luma: modes.luma.0,
+    pred_mode_chroma: modes.chroma.0,
+    pred_cfl_params: modes.cfl,
+    angle_delta: AngleDelta { y: modes.luma.1, uv: modes.chroma.1 },
+    sidx,
+    ..Default::default()
+  };
+  encode_block_post_cdef(
+    fi,
+    ts,
+    cw,
+    w,
+    &decision,
+    bsize,
+    bo,
+    skip,
+    max_txsize_rect_lookup[bsize as usize],
+    TxType::DCT_DCT,
+    kept,
+    record,
+    edges,
+  )
+}
+
+fn pick_luma<T: Pixel>(
+  fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>, cw: &ContextWriter,
+  bsize: BlockSize, bo: TileBlockOffset, bit: f32, edges: &mut BlockEdges<T>,
+) -> (PredictionMode, i8) {
+  let probs = cdf_to_pdf(cw.get_cdf_intra_mode_kf(bo));
+  let total: f32 = probs.iter().map(|&p| f32::from(p)).sum();
+  let tx_size = max_txsize_rect_lookup[bsize as usize];
+  let rec = ts.rec.planes[0].as_const();
+  let edge = edges.get(
+    0,
+    &rec,
+    bo,
+    bsize,
+    bo.plane_offset(rec.plane_cfg),
+    tx_size,
+    fi.sequence.bit_depth,
+    None,
+    IntraParam::None,
+  );
+  let ief = IntraEdgeFilterParameters::new(
+    0,
+    ts.above_block_info(bo, 0, 0),
+    ts.left_block_info(bo, 0, 0),
+  );
+  let mut trials = Trials::new(fi, ts, 0, bo, tx_size);
+  // Those of DC, V and H, which are the first modes
+  let sides = trials.sides(&edge);
+  let mut best = (f32::INFINITY, (PredictionMode::DC_PRED, 0_i8));
+  let mut consider = |mode: PredictionMode, delta: i8, best: &mut (f32, _)| {
+    let odds = total / f32::from(probs[mode as usize].max(1));
+    // The exponent is at most the logarithm, and saves it for a mode that
+    // costs too much whatever it leaves.
+    let least = (odds.to_bits() >> 23) as f32 - 127.0;
+    if bit * least >= best.0 {
+      return;
+    }
+    let rate = bit * odds.log2();
+    if rate >= best.0 {
+      return;
+    }
+    let known = sides.filter(|_| delta == 0);
+    let known = known.and_then(|s| s.get(mode as usize).copied());
+    let left = known.unwrap_or_else(|| {
+      let param = IntraParam::AngleDelta(delta);
+      trials.difference(&edge, mode, param, &[], ief)
+    });
+    let cost = left as f32 + rate;
+    if cost < best.0 {
+      *best = (cost, (mode, delta));
+    }
+  };
+  for &mode in RAV1E_INTRA_MODES {
+    consider(mode, 0, &mut best);
+  }
+  if best.1 .0.is_directional() {
+    for at in [2, 1] {
+      let (mode, center) = best.1;
+      for delta in [center - at, center + at] {
+        consider(mode, delta, &mut best);
+      }
+    }
+  }
+  best.1
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pick_chroma<T: Pixel>(
+  fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>, bsize: BlockSize,
+  bo: TileBlockOffset, xdec: usize, ydec: usize, luma: (PredictionMode, i8),
+  bit: f32, edges: &mut BlockEdges<T>,
+) -> ((PredictionMode, i8), CFLParams) {
+  let tx_size = bsize.largest_chroma_tx_size(xdec, ydec);
+  let uv_bsize = bsize.subsampled_size(xdec, ydec).unwrap();
+  let area = Area::BlockStartingAt { bo: bo.0 };
+  let bit_depth = fi.sequence.bit_depth;
+
+  let mut ac = Aligned::<[MaybeUninit<i16>; 32 * 32]>::uninit_array();
+  let use_cfl = bsize.cfl_allowed() && uv_bsize == tx_size.block_size();
+  let ac: &[i16] = if use_cfl {
+    let ac = &mut ac.data[..uv_bsize.area()];
+    let source = ts.input_tile.planes[0].subregion(area);
+    (match (xdec, ydec) {
+      (0, 0) => pred_cfl_ac::<T, 0, 0>,
+      (1, 0) => pred_cfl_ac::<T, 1, 0>,
+      (_, _) => pred_cfl_ac::<T, 1, 1>,
+    })(ac, &source, uv_bsize, 0, 0, fi.cpu_feature_level);
+    // SAFETY: `pred_cfl_ac` fills as many values as the block has.
+    unsafe { slice_assume_init_mut(ac) }
+  } else {
+    &[]
+  };
+  let energy = products::<T>(ac, uv_bsize.width(), bit_depth, None);
+
+  let mut alphas = [0_i16; 2];
+  // Luma's mode, no mode, and luma itself.
+  let mut costs = [bit * 1.0, bit * 3.0, bit * 6.0];
+  for p in 1..3 {
+    let rec = ts.rec.planes[p].as_const();
+    let edge = edges.get(
+      p,
+      &rec,
+      bo,
+      bsize,
+      bo.plane_offset(rec.plane_cfg),
+      tx_size,
+      bit_depth,
+      None,
+      IntraParam::None,
+    );
+    let ief = IntraEdgeFilterParameters::new(
+      p,
+      ts.above_block_info(bo, xdec, ydec),
+      ts.left_block_info(bo, xdec, ydec),
+    );
+    let mut trials = Trials::new(fi, ts, p, bo, tx_size);
+    if luma.0 != PredictionMode::DC_PRED {
+      let param = IntraParam::AngleDelta(luma.1);
+      costs[0] += trials.difference(&edge, luma.0, param, &[], ief) as f32;
+    }
+    let dc = PredictionMode::DC_PRED;
+    let param = IntraParam::None;
+    costs[1] += trials.difference(&edge, dc, param, &[], ief) as f32;
+    if energy > 0 {
+      // The least squares fit of what DC leaves to the shape of luma.
+      let mean = u16::cast_from(trials.rec[0][0]);
+      let source = Some((&trials.source, mean));
+      let fit = products(ac, uv_bsize.width(), bit_depth, source);
+      let alpha = (fit as f64 * 64.0 / energy as f64).round();
+      alphas[p - 1] = alpha.clamp(-16.0, 16.0) as i16;
+      let param = IntraParam::Alpha(alphas[p - 1]);
+      let mode = PredictionMode::UV_CFL_PRED;
+      costs[2] += trials.difference(&edge, mode, param, ac, ief) as f32;
+    }
+  }
+  if luma.0 == PredictionMode::DC_PRED {
+    costs[0] = f32::INFINITY;
+  }
+  let mut picks = ArrayVec::<_, 3>::new();
+  picks.push((costs[1], (PredictionMode::DC_PRED, 0)));
+  picks.push((costs[0], luma));
+  if alphas != [0; 2] {
+    picks.push((costs[2], (PredictionMode::UV_CFL_PRED, 0)));
+  }
+  let best = picks
+    .into_iter()
+    .min_by(|a, b| a.0.total_cmp(&b.0))
+    .map_or((PredictionMode::DC_PRED, 0), |best| best.1);
+  let cfl = if best.0.is_cfl() {
+    CFLParams::from_alpha(alphas[0], alphas[1])
+  } else {
+    CFLParams::default()
+  };
+  (best, cfl)
+}
+
+#[cfg(test)]
+mod test {
+  use super::*;
+  use crate::av1::enc::frame::{AsRegion, Plane};
+
+  /// The sums are those of 64 bit products, at the ends of the range too.
+  fn sums_are_exact<T: Pixel>(bit_depth: usize) {
+    let top = (1_i32 << bit_depth) - 1;
+    for width in [4, 8, 16, 32] {
+      for case in 0..3 {
+        let sample = |x: usize, y: usize| match case {
+          0 => (x + y) as i32 % 2 * top,
+          1 => (x * 37 + y * 101) as i32 & top,
+          _ => top,
+        };
+        let mut plane = Plane::<T>::new(width, 32, 0, 0, 0, 0);
+        for (y, row) in plane.as_region_mut().rows_iter_mut().enumerate() {
+          for (x, s) in row.iter_mut().enumerate() {
+            *s = T::cast_from(sample(x, y));
+          }
+        }
+        let ac: Vec<i16> = (0..width * 32)
+          .map(|i| 8 * sample(i % width, i / width) - 8 * (top * (case % 2)))
+          .map(|ac| ac as i16)
+          .collect();
+        for mean in [0, top / 2, top] {
+          let fit: i64 = (0..ac.len())
+            .map(|i| (i64::from(ac[i]), sample(i % width, i / width) - mean))
+            .map(|(ac, d)| ac * i64::from(d))
+            .sum();
+          let source = plane.as_region();
+          let source = Some((&source, mean as u16));
+          assert_eq!(fit, products(&ac, width, bit_depth, source));
+        }
+        let energy: i64 = ac.iter().map(|&a| i64::from(a).pow(2)).sum();
+        assert_eq!(energy, products::<T>(&ac, width, bit_depth, None));
+      }
+    }
+  }
+
+  #[test]
+  fn chroma_sums_are_exact() {
+    sums_are_exact::<u8>(8);
+    sums_are_exact::<u16>(10);
+    sums_are_exact::<u16>(12);
+  }
+}

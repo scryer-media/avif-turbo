@@ -8,14 +8,13 @@ These rules apply to every automated agent and every human contributor.
 
 - [rav1e](https://github.com/xiph/rav1e), the AV1 encoder, BSD 2-Clause, taken
   at `d37e52a0` (0.8.1 plus the changes that lower its memory use on still
-  pictures). It is in `enc/`.
+  pictures). It is in `src/av1/enc/`.
 - [rav1d](https://github.com/memorysafety/rav1d), the Rust port of the dav1d
   AV1 decoder, BSD 2-Clause, taken at `570ea3be` (1.1.1). It is in
   `src/av1/dec/`.
 
 It is a hard fork: it is not rebased onto either project, nothing is sent
-back, and the code diverges for good. Both histories are kept, merged under
-their directories, so `git log` and `git blame` still name the original
+back, and the code diverges for good. Both histories are kept, so `git log` and `git blame` still name the original
 authors.
 
 The fork was made for one reason: **a small AVIF codec.** An AVIF still is one
@@ -27,11 +26,12 @@ still pictures: file size, speed and peak memory.
 
 ## Layout
 
-- `src/` is the `dav1fe` crate: the AVIF container and the public API.
-- `src/av1/dec/` is the decoder, imported from rav1d and reduced. It keeps its
-  own formatting (`rustfmt.toml` in that folder) and lint list.
-- `enc/` is the imported encoder, built as a path dependency until its code is
-  folded into `src/` too.
+- `src/` is the `dav1fe` crate: the AVIF container, the public API and the
+  codec.
+- `src/av1/enc/` is the encoder, imported from rav1e, and `src/av1/dec/` the
+  decoder, imported from rav1d, both reduced. They are private modules that
+  share no code. Each keeps the formatting (`rustfmt.toml` in its folder) and
+  the lint list (`mod.rs`) it came with.
 - `build.rs` assembles the kernels: NASM on x86-64, the C compiler on AArch64.
 - `xtask/` holds the repository tasks. `docs/` holds written summaries.
 
@@ -152,8 +152,7 @@ not suppress a failure in one of those lanes.
   where each came from and that it may be redistributed.
 - `cargo xtask ci fmt clippy docs test` must pass before a commit is
   proposed; `cargo xtask ci` lists every check CI runs, and CI runs them
-  through the same command. Formatting and tests cover `enc/` too; Clippy
-  does not yet.
+  through the same command.
 - Any change to the `dav1fe` crate's code bumps its version, `Cargo.lock` and
   `CHANGELOG.md` in the same change.
 - Use `cargo nextest run --no-fail-fast` for test sweeps. Install

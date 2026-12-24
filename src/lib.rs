@@ -97,9 +97,8 @@
 //!
 //! This crate is a fork of two projects, cut down to what a still picture
 //! needs: the [rav1e](https://github.com/xiph/rav1e) AV1 encoder and the
-//! [rav1d](https://github.com/memorysafety/rav1d) AV1 decoder. The
-//! decoder is a module of this crate; the encoder is in this repository under
-//! `enc/`, and is built as a dependency until its code is folded in too.
+//! [rav1d](https://github.com/memorysafety/rav1d) AV1 decoder. Both are
+//! private modules of this crate.
 
 #![deny(missing_docs)]
 
@@ -112,11 +111,11 @@ mod plane;
 #[cfg(test)]
 mod testing;
 
-/// The decoder by itself, for the tests, the tools and the fuzz targets of the
-/// repository. It is not there in the published crate.
+/// The encoder and the decoder by themselves, for the tests, the tools and the
+/// fuzz targets of the repository. They are not there in the published crate.
 #[cfg(repository)]
 #[doc(hidden)]
-pub use av1::dec;
+pub use av1::{dec, enc};
 
 /// Whether this target can start threads. Where it cannot, any number that is
 /// asked for is one.
@@ -148,7 +147,7 @@ pub use plane::{Channel, Layout, Samples, SamplesMut};
 /// `RAV1E_CPU_TARGET` turns the encoder's kernels off.
 /// Files and pictures are the same either way; only the time differs.
 pub fn uses_assembly() -> bool {
-    use rav1e::config::CpuFeatureLevel;
+    use av1::enc::config::CpuFeatureLevel;
     CpuFeatureLevel::default() != CpuFeatureLevel::RUST && av1::dec::uses_assembly()
 }
 

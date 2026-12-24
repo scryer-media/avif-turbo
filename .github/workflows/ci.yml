@@ -54,8 +54,8 @@ jobs:
         run: |
           docker run --rm -v "$PWD:/repo:ro" zricethezav/gitleaks:v8.30.1 git /repo --redact --config=/repo/.gitleaks.toml
 
-  # `enc/` has its own rustfmt.toml, and is not linted until its code is
-  # folded into the crate. The decoder's folder has its own rustfmt.toml too.
+  # The folders of the encoder and of the decoder have a rustfmt.toml of their
+  # own.
   fmt:
     name: fmt
     runs-on: ubuntu-24.04
@@ -101,8 +101,8 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y nasm
       - run: cargo run --locked --quiet -p xtask -- ci docs
 
-  # The tests of the crate, the encoder and the reference decoder, on every
-  # platform with its assembly. The encoder's bytes and the decoder's
+  # The tests of the crate and the reference decoder, on every platform with its
+  # assembly. The encoder's bytes and the decoder's
   # samples are compared with the same recorded values everywhere.
   test:
     name: test (${{ matrix.os }})

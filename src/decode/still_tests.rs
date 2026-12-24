@@ -1,7 +1,7 @@
 //! What is converted while it is decoded, against the picture that is decoded
 //! first and converted after.
 
-use rav1e::prelude::{ChromaSampling, MatrixCoefficients, PixelRange};
+use crate::av1::enc::prelude::{ChromaSampling, MatrixCoefficients, PixelRange};
 
 use super::*;
 use crate::{

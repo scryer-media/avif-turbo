@@ -3,7 +3,7 @@
 
 use std::ops::Range;
 
-use rav1e::prelude::{
+use crate::av1::enc::prelude::{
     ChromaSampling, ColorPrimaries, Context, Frame, MatrixCoefficients, Pixel, PixelRange,
     StreamedEncoder, TransferCharacteristics,
 };

@@ -186,16 +186,28 @@ dependencies = [
 name = "dav1fe"
 version = "0.1.0"
 dependencies = [
+ "arg_enum_proc_macro",
+ "arrayvec",
  "atomig",
  "av-data",
+ "av1-grain",
  "bitflags",
+ "bitstream-io",
  "cc",
+ "cfg-if",
+ "itertools",
+ "libc",
  "nasm-rs",
+ "new_debug_unreachable",
+ "num-derive",
+ "num-traits",
  "paste",
- "rav1e",
  "raw-cpuid",
  "rayon",
+ "simd_helpers",
  "strum",
+ "thiserror",
+ "v_frame",
  "zerocopy",
 ]
 
@@ -417,29 +429,6 @@ name = "r-efi"
 version = "7.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
-
-[[package]]
-name = "rav1e"
-version = "0.8.1+scryer.1"
-dependencies = [
- "arg_enum_proc_macro",
- "arrayvec",
- "av1-grain",
- "bitstream-io",
- "cc",
- "cfg-if",
- "itertools",
- "libc",
- "nasm-rs",
- "new_debug_unreachable",
- "num-derive",
- "num-traits",
- "paste",
- "rayon",
- "simd_helpers",
- "thiserror",
- "v_frame",
-]
 
 [[package]]
 name = "raw-cpuid"

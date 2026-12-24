@@ -1,6 +1,6 @@
 //! Settings that depend on the size of the picture.
 
-use rav1e::prelude::SpeedSettings;
+use crate::av1::enc::prelude::SpeedSettings;
 
 use super::{
     screening::screening,
@@ -39,7 +39,7 @@ fn segment_slack(speed: u8, format: Format) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use rav1e::prelude::ChromaSampling;
+    use crate::av1::enc::prelude::ChromaSampling;
 
     use super::{
         super::tuning::{quality_to_quantizer, speed_settings},

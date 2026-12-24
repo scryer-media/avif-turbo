@@ -1,7 +1,7 @@
 //! Builds the inputs the encoder does not write itself: AV1 stills of any
 //! depth, layout and colour description, and AVIF files box by box.
 
-use rav1e::prelude::*;
+use crate::av1::enc::prelude::*;
 
 use crate::{container::*, error::FourCc};
 

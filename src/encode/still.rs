@@ -28,7 +28,7 @@
 
 //! One AV1 still through the encoder.
 
-use rav1e::prelude::*;
+use crate::av1::enc::prelude::*;
 
 use super::{
     color::color_row,

@@ -1,6 +1,6 @@
 //! The speeds that decide blocks without coding candidates.
 
-use rav1e::prelude::*;
+use crate::av1::enc::prelude::*;
 
 use super::{
     screening::{SPLIT_PIXELS, screening},

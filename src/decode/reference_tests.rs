@@ -1,8 +1,8 @@
 //! The decoded planes against dav1d's, sample for sample.
 
 use crate::av1::dec::{PixelLayout, PlanarImageComponent};
+use crate::av1::enc::prelude::{ChromaSampling, MatrixCoefficients, PixelRange};
 use dav1d_oracle::{Layout, Options};
-use rav1e::prelude::{ChromaSampling, MatrixCoefficients, PixelRange};
 
 use super::*;
 use crate::{

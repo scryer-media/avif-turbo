@@ -6,8 +6,9 @@ people, and their copyright and licences carry over unchanged.
 ## rav1e
 
 <https://github.com/xiph/rav1e>, by **the rav1e contributors**, BSD 2-Clause.
-The commit history under `enc/` up to `d37e52a0` is theirs and names each
-author.
+The commit history up to `d37e52a0`, which is that of the code now in
+`src/av1/enc/`, is theirs and names each author. That folder keeps their
+licence (`LICENSE`); their patent licence is the one in `PATENTS`.
 
 ## rav1d and dav1d
 

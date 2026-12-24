@@ -4,19 +4,20 @@
 
 How this crate differs from the two projects it was taken from:
 [rav1e](https://github.com/xiph/rav1e) at `d37e52a0` (0.8.1, plus the
-changes that lower its memory use on still pictures), under `enc/`, and
+changes that lower its memory use on still pictures), under `src/av1/enc/`, and
 [rav1d](https://github.com/memorysafety/rav1d) at `570ea3be` (1.1.1), under
 `src/av1/dec/`.
 
-- The decoder is a private module of this crate, and the encoder a member of
-  its Cargo workspace. Their own workspace and profile sections, lock files,
-  continuous integration files and toolchain pins are removed; the repository
-  root has one of each.
-- The decoder's features are gone: it always decodes 8, 10 and 12 bits, and
-  is built with its assembly wherever there is some. `--cfg dav1fe_portable`
-  and `--cfg dav1fe_cpu_target` in `RUSTFLAGS` do for tests what the features
-  `asm` and `cpu-target` did.
-- The encoder in `enc/` codes one still picture and nothing else: a single
+- Both are private modules of this crate. Their manifests, build scripts, lock
+  files, continuous integration files and toolchain pins are removed; the
+  repository has one of each. `build.rs` assembles the kernels of both.
+- Their features are gone. The crate always codes 8, 10 and 12 bits, and is
+  built with its assembly wherever there is some. For tests, `RUSTFLAGS` takes
+  `--cfg dav1fe_portable`, `--cfg dav1fe_cpu_target` and
+  `--cfg dav1fe_check_asm` where there were the features `asm`, `cpu-target`
+  and `check_asm`.
+- The encoder's benchmarks and its `version` module are removed.
+- The encoder in `src/av1/enc/` codes one still picture and nothing else: a single
   key frame. Rate control, two-pass, scene detection, lookahead, motion
   search and compensation, the command-line program and the C interface are
   removed, with the assembly only they used. `still_picture` defaults to
@@ -96,8 +97,8 @@ changes that lower its memory use on still pictures), under `enc/`, and
   a picture of 16 columns or fewer that asks for super-resolution was treated
   as scaled; the portable loop filter borrowed a row it only reads; intra
   predictors reached before a pointer made from part of the edge.
-- The `rav1d/cpu-target` feature and `cargo xtask ci test-levels` run the
-  tests at each x86-64 level the CPU has. Reference streams made with libaom
+- `cargo xtask ci test-levels` runs the tests at each x86-64 level the CPU
+  has. Reference streams made with libaom
   cover every coding tool of an intra frame, and damaged streams and files
   are decoded through every entry point at one and four threads.
 - On x86-64 the encoder's quantizer, dequantizer, forward transforms, SATD,
@@ -106,7 +107,7 @@ changes that lower its memory use on still pictures), under `enc/`, and
   kernels where they had none, and AVX2 kernels for the quantizer, the
   high-bit-depth dequantizer, weighted squared error and box statistics, and
   the deblocking edges. They write the same bytes as the portable code.
-- `StreamedEncoder` in `enc/` codes a picture a row of tiles at a time, from
+- `StreamedEncoder` in `src/av1/enc/` codes a picture a row of tiles at a time, from
   rows its caller gives it twice: once for the quantizer, then for the tiles.
   Finished tiles go straight into the buffer the file is made in, the borders
   between tiles are freed once both sides are there, and the activity of each

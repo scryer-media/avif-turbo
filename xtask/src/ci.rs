@@ -15,17 +15,17 @@ cargo xtask ci <check>...
   fmt          formatting of every crate
   clippy       lints of the crate, its tools and the fuzz targets
   docs         the crate's documentation, without warnings
-  test         tests of the crate, the encoder and the reference decoder, with
-               the assembly of this machine
+  test         tests of the crate and the reference decoder, with the assembly
+               of this machine
   test-scalar  the same tests with the encoder kept to its portable code, and
                those of the crate built without assembly or vector kernels
-  test-levels  the tests of the crate and the encoder once for each CPU level
-               with assembly that this machine has, held to it
+  test-levels  the tests of the crate once for each CPU level with assembly
+               that this machine has, held to it
   tools        tests of the benchmark and the reference encoder, and of the
                reference decoder with its assembly
   wasm         builds the crate for WebAssembly with and without its vector
-               kernels, and tests the crate and the encoder with them, for
-               which wasmtime has to be installed
+               kernels, and tests it with them, for which wasmtime has to
+               be installed
   fuzz         builds the fuzz targets, for which cargo-fuzz has to be
                installed
 
@@ -51,9 +51,8 @@ const FMT: &[Step] = &[
 
 /// The imported code, whose folders have a `rustfmt.toml` of their own.
 /// `cargo fmt` formats a crate by one file, so it leaves them out.
-const FORMATTED_APART: &[&str] = &["src/av1/dec"];
+const FORMATTED_APART: &[&str] = &["src/av1/enc", "src/av1/dec"];
 
-// `enc/` is not linted until its code is folded into the crate.
 // The features add code that is linted nowhere else; neither needs libaom.
 const CLIPPY: &[Step] = &[
     step(&[
@@ -103,8 +102,6 @@ const TEST: &[Step] = &[
         "-p",
         "dav1fe",
         "-p",
-        "rav1e",
-        "-p",
         "dav1d-oracle",
         "--no-fail-fast",
     ]),
@@ -130,8 +127,6 @@ const TEST_SCALAR: &[Step] = &[
             "--locked",
             "-p",
             "dav1fe",
-            "-p",
-            "rav1e",
             "-p",
             "dav1d-oracle",
             "--no-fail-fast",
@@ -162,8 +157,6 @@ const TEST_AT_LEVEL: &[&str] = &[
     "--locked",
     "-p",
     "dav1fe",
-    "-p",
-    "rav1e",
     "--no-fail-fast",
 ];
 
@@ -200,8 +193,6 @@ const TEST_WASM: &[&str] = &[
     "--locked",
     "-p",
     "dav1fe",
-    "-p",
-    "rav1e",
     "--target",
     "wasm32-wasip1",
     "--no-fail-fast",

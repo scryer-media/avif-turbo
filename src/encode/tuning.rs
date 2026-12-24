@@ -23,7 +23,7 @@
 
 //! Maps speed and quality to encoder settings.
 
-use rav1e::prelude::*;
+use crate::av1::enc::prelude::*;
 
 use super::{screening::screening, slow, still::Format};
 

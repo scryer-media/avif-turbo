@@ -13,22 +13,32 @@ categories = ["multimedia::images", "multimedia::encoding", "encoding"]
 
 include = ["/src", "LICENSE", "LICENSE-BSD-3-Clause", "PATENTS", "README.md", "CHANGELOG.md", "CONTRIBUTORS.md"]
 
-# `enc` is rav1e, imported with its history. It is a workspace member until its
-# code is folded into this crate.
 [workspace]
-members = ["enc", "tools/aom-oracle", "tools/avif-bench", "tools/dav1d-oracle", "xtask"]
+members = ["tools/aom-oracle", "tools/avif-bench", "tools/dav1d-oracle", "xtask"]
 exclude = ["fuzz"]
 resolver = "3"
 
 [dependencies]
+arg_enum_proc_macro = "0.3.4"
+arrayvec = "0.7"
 atomig = { version = "0.4.0", features = ["derive"] }
 av-data = "0.4.2"
+av1-grain = "0.2.3"
 bitflags = "2.4.0"
+bitstream-io = "4.1.0"
+cfg-if = "1.0"
+itertools = "0.14"
+libc = "0.2"
+new_debug_unreachable = "1.0.4"
+num-derive = "0.4"
+num-traits = "0.2"
 paste = "1.0.14"
-rav1e = { path = "enc", default-features = false, features = ["asm"] }
 # The threads that tiles, colour and alpha are encoded on.
 rayon = "1.12"
+simd_helpers = "0.1"
 strum = { version = "0.26", features = ["derive"] }
+thiserror = "2.0"
+v_frame = "0.3.7"
 zerocopy = { version = "0.7.32", features = ["derive"] }
 
 [target.'cfg(target_arch = "x86_64")'.dependencies]
@@ -41,6 +51,10 @@ nasm-rs = { version = "0.3", features = ["parallel"] }
 [dev-dependencies]
 # Fingerprints encoded files in tests; `pure` builds no C.
 blake3 = { version = "1.8", default-features = false, features = ["pure", "std"] }
+interpolate_name = "0.2.4"
+quickcheck = "1.0"
+rand = "0.9"
+rand_chacha = "0.9"
 
 # The reference decoder that decoded planes are compared with. It has no
 # version because it is not published. It is C, for which WebAssembly has no
@@ -52,13 +66,19 @@ dav1d-oracle = { path = "tools/dav1d-oracle" }
 # checkout and off in the published crate. `--cfg dav1fe_portable` in RUSTFLAGS
 # leaves out all assembly and vector kernels, and `--cfg dav1fe_cpu_target` has
 # the decoder read RAV1D_CPU_TARGET; both are for `cargo xtask ci`.
+# `--cfg dav1fe_check_asm` compares the encoder's kernels with the portable code
+# wherever they run.
 [lints.rust.unexpected_cfgs]
 level = "warn"
 check-cfg = [
     'cfg(asm)',
+    'cfg(asm_neon)',
+    'cfg(dav1fe_check_asm)',
     'cfg(dav1fe_cpu_target)',
     'cfg(dav1fe_portable)',
+    'cfg(nasm_x86_64)',
     'cfg(repository)',
+    'cfg(wasm_simd128)',
 ]
 
 # No debug information: it made a build folder several times larger, and a
@@ -70,9 +90,6 @@ strip = "debuginfo"
 # An unoptimized AV1 codec is too slow to test with, and so are the crates
 # its inner loops call into. The workspace's own crates keep the default.
 [profile.dev.package."*"]
-opt-level = 3
-
-[profile.dev.package.rav1e]
 opt-level = 3
 
 [profile.dev.package.dav1fe]

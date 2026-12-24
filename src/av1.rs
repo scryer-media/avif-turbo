@@ -1,6 +1,7 @@
 //! AV1: the codec, and its sequence header.
 //!
-//! [`dec`] decodes a still, and is rav1d reduced to that.
+//! [`enc`] encodes a still and [`dec`] decodes one. They are rav1e and rav1d
+//! reduced to that, and share no code.
 //!
 //! The sequence header is read here from the AV1 specification's syntax
 //! (sections 5.3 and 5.5) without starting a decoder: the size is checked
@@ -16,6 +17,10 @@ use crate::{container::Cicp, error::Av1Error};
 #[allow(missing_docs)]
 #[cfg_attr(not(repository), allow(dead_code, unused_imports))]
 pub mod dec;
+#[rustfmt::skip]
+#[allow(missing_docs)]
+#[cfg_attr(not(repository), allow(dead_code, unused_imports))]
+pub mod enc;
 
 /// The parts of a sequence header a still picture needs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

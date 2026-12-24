@@ -163,7 +163,7 @@ comparison with libaom's default tuning.
 `dav1fe` is a hard fork of two projects:
 
 - **[rav1e](https://github.com/xiph/rav1e)**, the AV1 encoder (BSD 2-Clause),
-  taken at `d37e52a0`, in [`enc/`](enc).
+  taken at `d37e52a0`, in [`src/av1/enc/`](src/av1/enc).
 - **[rav1d](https://github.com/memorysafety/rav1d)**, the Rust port of the
   dav1d AV1 decoder (BSD 2-Clause), taken at `570ea3be`, in
   [`src/av1/dec/`](src/av1/dec).
