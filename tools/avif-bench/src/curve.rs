@@ -215,6 +215,12 @@ pub struct Point {
     pub bits_per_pixel: f64,
     /// SSIMULACRA 2 against the source.
     pub score: f64,
+    /// PSNR of red, green and blue, and the mean SSIM of luma. An encoder tuned
+    /// for one measure is better judged by several.
+    #[serde(default)]
+    pub psnr: Option<f64>,
+    #[serde(default)]
+    pub ssim: Option<f64>,
     pub cpu_ms: Option<f64>,
     pub peak_mb: Option<f64>,
     /// Columns and rows of tiles, as powers of two.
@@ -322,6 +328,8 @@ fn sweep(
             file_bytes: sample.file_bytes,
             bits_per_pixel: av1_bytes as f64 * 8.0 / pixels,
             score: source.score(&rendered.image)?,
+            psnr: Some(score::psnr(&input, &rendered.image)),
+            ssim: Some(score::ssim(&input, &rendered.image)),
             cpu_ms: millionths(sample.cpu_ns),
             peak_mb: millionths(sample.peak_bytes),
             tiles_log2: [rendered.tiles.columns_log2, rendered.tiles.rows_log2],
@@ -421,6 +429,8 @@ mod tests {
             file_bytes: None,
             bits_per_pixel: 1.0,
             score,
+            psnr: None,
+            ssim: None,
             cpu_ms: None,
             peak_mb: None,
             tiles_log2,

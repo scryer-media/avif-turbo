@@ -110,6 +110,69 @@ impl Source<'_> {
     }
 }
 
+/// The peak signal to noise ratio of red, green and blue together, in dB.
+/// 100 for the very same image.
+pub fn psnr(source: &Input, decoded: &Input) -> f64 {
+    let (a, b) = (
+        source.bytes.as_chunks::<4>().0,
+        decoded.bytes.as_chunks::<4>().0,
+    );
+    let total: u64 = a
+        .iter()
+        .zip(b)
+        .flat_map(|(a, b)| (0..3).map(|i| u64::from(a[i].abs_diff(b[i])).pow(2)))
+        .sum();
+    if total == 0 {
+        return 100.0;
+    }
+    let mean = total as f64 / (a.len() * 3) as f64;
+    10.0 * (255.0 * 255.0 / mean).log10()
+}
+
+/// The mean structural similarity of luma, from 8x8 windows every 4 samples.
+///
+/// Z. Wang, A. C. Bovik, H. R. Sheikh and E. P. Simoncelli, "Image quality
+/// assessment: from error visibility to structural similarity", 2004.
+pub fn ssim(source: &Input, decoded: &Input) -> f64 {
+    const SIDE: usize = 8;
+    const C1: f64 = (0.01 * 255.0) * (0.01 * 255.0);
+    const C2: f64 = (0.03 * 255.0) * (0.03 * 255.0);
+    let luma = |image: &Input| -> Vec<f64> {
+        let (pixels, _) = image.bytes.as_chunks::<4>();
+        pixels
+            .iter()
+            .map(|&[r, g, b, _]| 0.299 * f64::from(r) + 0.587 * f64::from(g) + 0.114 * f64::from(b))
+            .collect()
+    };
+    let (a, b) = (luma(source), luma(decoded));
+    let (width, height) = (source.width as usize, source.height as usize);
+    let (w, h) = (width.min(SIDE), height.min(SIDE));
+    let count = (w * h) as f64;
+    let (mut total, mut windows) = (0.0, 0_u64);
+    for y in (0..=height - h).step_by(4) {
+        for x in (0..=width - w).step_by(4) {
+            let [mut sa, mut sb, mut aa, mut bb, mut ab] = [0.0; 5];
+            for row in y..y + h {
+                let row = row * width + x;
+                for (&a, &b) in a[row..row + w].iter().zip(&b[row..row + w]) {
+                    sa += a;
+                    sb += b;
+                    aa += a * a;
+                    bb += b * b;
+                    ab += a * b;
+                }
+            }
+            let (ma, mb) = (sa / count, sb / count);
+            let (va, vb) = (aa / count - ma * ma, bb / count - mb * mb);
+            let covariance = ab / count - ma * mb;
+            total += (2.0 * ma * mb + C1) * (2.0 * covariance + C2)
+                / ((ma * ma + mb * mb + C1) * (va + vb + C2));
+            windows += 1;
+        }
+    }
+    total / windows as f64
+}
+
 fn failed(path: &Path, error: &dyn std::fmt::Display) -> String {
     format!("{}: {error}", path.display())
 }
@@ -163,6 +226,25 @@ fn write_png(path: &Path, image: &Input, alpha: bool) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn measures_a_known_error() {
+        let image = |offset: u8| Input {
+            width: 16,
+            height: 12,
+            bytes: (0..16 * 12)
+                .flat_map(|i| [100 + i as u8 % 50 + offset, 90, 80, 255])
+                .collect(),
+        };
+        let source = image(0);
+        assert_eq!(psnr(&source, &source), 100.0);
+        assert!((ssim(&source, &source) - 1.0).abs() < 1e-9);
+        // An error of 3 in one of three channels: a mean square of 3.
+        let expected = 10.0 * (255.0 * 255.0 / 3.0_f64).log10();
+        assert!((psnr(&source, &image(3)) - expected).abs() < 1e-9);
+        let similarity = ssim(&source, &image(3));
+        assert!(similarity < 1.0 && similarity > 0.99);
+    }
 
     #[test]
     fn finds_a_program_by_path_and_by_name() {

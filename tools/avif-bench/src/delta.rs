@@ -404,6 +404,8 @@ mod tests {
             file_bytes: None,
             bits_per_pixel: 1.0,
             score,
+            psnr: None,
+            ssim: None,
             cpu_ms: Some(size(score) * scale * scale),
             peak_mb: None,
             tiles_log2: [0, 0],
