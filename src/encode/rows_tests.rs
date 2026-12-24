@@ -1,0 +1,285 @@
+//! Pictures that come a few rows at a time give the files of whole ones.
+
+use super::*;
+use crate::{Channel, Layout, Samples, SamplesMut};
+
+#[derive(Clone, Copy, Debug)]
+enum Alpha {
+    Opaque,
+    /// Partly transparent beside fully transparent, below some opaque rows.
+    From(u32),
+    /// Partly transparent only, which leaves the colour as it is.
+    Veil(u32),
+    /// One pixel of the last row.
+    Last,
+}
+
+fn card(width: u32, height: u32, alpha: Alpha) -> Vec<u8> {
+    let mut state = 77u32;
+    let mut out = Vec::new();
+    for y in 0..height {
+        for x in 0..width {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let noise = state >> 24;
+            let a = match alpha {
+                Alpha::From(row) if y >= row => match (x / 5 + y / 7) % 4 {
+                    0 => 0,
+                    1 => noise,
+                    _ => 255,
+                },
+                Alpha::Veil(row) if y >= row => 100 + noise % 100,
+                Alpha::Last if (x, y) == (width - 1, height - 1) => 0,
+                _ => 255,
+            };
+            out.extend([x + noise / 9, y * 2 + noise / 5, x ^ y, a].map(|v| v as u8));
+        }
+    }
+    out
+}
+
+/// Encodes `rgba` from its rows, and holds what is asked for to what the
+/// documentation says of it.
+fn by_rows(rgba: &[u8], width: u32, height: u32, options: &EncodeOptions<'_>) -> Vec<u8> {
+    let row = width as usize * 4;
+    let mut next = 0;
+    let file = encode_rgba8_rows(width, height, options, |rows, out| {
+        assert_eq!(rows.start, next);
+        assert!(!rows.is_empty() && rows.len() <= 64);
+        assert_eq!(out.len(), rows.len() * row);
+        next = rows.end;
+        out.copy_from_slice(&rgba[rows.start as usize * row..rows.end as usize * row]);
+        Ok::<_, EncodeError>(())
+    });
+    assert_eq!(next, height);
+    file.expect("encodes")
+}
+
+#[test]
+fn rows_give_the_file_of_the_whole_picture() {
+    let sizes = [
+        (1, 1),
+        (1, 65),
+        (67, 1),
+        (63, 64),
+        (75, 129),
+        (250, 375),
+        (641, 363),
+    ];
+    // First transparent rows on, before and after the edges of the bands.
+    let shapes = [
+        Alpha::Opaque,
+        Alpha::From(0),
+        Alpha::From(1),
+        Alpha::From(63),
+        Alpha::From(64),
+        Alpha::From(65),
+        Alpha::From(100),
+        Alpha::Veil(0),
+        Alpha::Veil(64),
+        Alpha::Last,
+    ];
+    for (width, height) in sizes {
+        for (index, alpha) in shapes.into_iter().enumerate() {
+            let rgba = card(width, height, alpha);
+            // Every speed on some pictures, and the fastest on all of them.
+            let slow = [Some(4), Some(7), None][index % 3];
+            for speed in slow.into_iter().chain([10]) {
+                let case = format!("{width}x{height} {alpha:?}, speed {speed}");
+                let options = EncodeOptions::new(speed, 80);
+                let rows = by_rows(&rgba, width, height, &options);
+                let borrowed = encode_rgba8(&rgba, width, height, &options).expect(&case);
+                assert!(rows == borrowed, "{case}");
+                let owned = encode_rgba8(rgba.clone(), width, height, &options).expect(&case);
+                assert!(owned == borrowed, "{case}, owned");
+            }
+        }
+    }
+}
+
+/// The planes of a banded picture are those the conversion and the clean-up
+/// of the whole picture give.
+#[test]
+fn planes_are_those_of_the_whole_picture() {
+    use super::{clean::reference::reference_clean, still::ycbcr};
+    for (width, height) in [(9, 1), (31, 64), (40, 65), (33, 200)] {
+        for alpha in [
+            Alpha::Opaque,
+            Alpha::From(0),
+            Alpha::From(1),
+            Alpha::From(63),
+            Alpha::From(64),
+            Alpha::From(65),
+            Alpha::Veil(64),
+            Alpha::Last,
+        ] {
+            let rgba = card(width, height, alpha);
+            let (w, h) = (width as usize, height as usize);
+            let raw = rgba.as_chunks::<4>().0;
+            let colors: Vec<[u8; 3]> = reference_clean(&rgba, w, h)
+                .unwrap_or_else(|| raw.iter().map(|px| [px[0], px[1], px[2]]).collect());
+            let mut source = Whole {
+                rgba: &rgba,
+                width: w,
+            };
+            let picture =
+                rgba::gather(&mut source, (w, h), 1, &EncodeOptions::new(10, 80)).unwrap();
+            for (at, &[r, g, b]) in colors.iter().enumerate() {
+                let (x, y) = (at % w, at / w);
+                let got = picture
+                    .color
+                    .planes
+                    .each_ref()
+                    .map(|p| p.data[y * p.cfg.stride + x]);
+                assert_eq!(got, ycbcr(r, g, b), "{width}x{height} {alpha:?} {x},{y}");
+            }
+            assert_eq!(picture.alpha().is_some(), !rgba::is_opaque(&rgba));
+            if let Some(alpha) = picture.alpha() {
+                let plane = &alpha.planes[0];
+                for (at, px) in raw.iter().enumerate() {
+                    assert_eq!(plane.data[at / w * plane.cfg.stride + at % w], px[3]);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn rows_of_planes_give_the_file_of_the_planes() {
+    let (width, height) = (75, 131);
+    let cicp = Cicp::new(1, 13, 6, true);
+    for depth in [8, 10, 12] {
+        for layout in [Layout::I400, Layout::I420, Layout::I422, Layout::I444] {
+            for with_alpha in [false, true] {
+                let case = format!("{depth}-bit {layout:?}, alpha {with_alpha}");
+                let sample = |channel: Channel, x: usize, y: usize| {
+                    let level = 30 + (x * 2 + y + 50 * channel as usize) % 190;
+                    ((level << (depth - 8)) + x % (1 << (depth - 8))) as u16
+                };
+                let channels: Vec<_> = (layout.channels().iter().copied())
+                    .chain([Channel::Alpha])
+                    .collect();
+                let wide: Vec<Vec<u16>> = (channels.iter())
+                    .map(|&channel| {
+                        let (w, h) = layout.plane_size(channel, width, height).unwrap();
+                        (0..h as usize)
+                            .flat_map(|y| (0..w as usize).map(move |x| sample(channel, x, y)))
+                            .collect()
+                    })
+                    .collect();
+                let narrow: Vec<Vec<u8>> = (wide.iter())
+                    .map(|plane| plane.iter().map(|&v| v as u8).collect())
+                    .collect();
+                let planes: Vec<_> = (channels.iter().enumerate())
+                    .map(|(at, &channel)| {
+                        let (w, _) = layout.plane_size(channel, width, height).unwrap();
+                        let samples = match depth {
+                            8 => Samples::U8(&narrow[at]),
+                            _ => Samples::U16(&wide[at]),
+                        };
+                        InputPlane::new(samples, w as usize)
+                    })
+                    .collect();
+                let (alpha, color) = planes.split_last().unwrap();
+                let mut image = PlanarImage::new(width, height, layout, depth, cicp, color);
+                let mut format = PlanarFormat::new(width, height, layout, depth, cicp);
+                if with_alpha {
+                    image = image.with_alpha(*alpha);
+                    format = format.with_alpha();
+                }
+                let options = EncodeOptions::new(10, 80);
+                let whole = encode_planes(&image, &options).expect(&case);
+                let mut next = 0;
+                let rows = encode_planes_rows(&format, &options, |rows| {
+                    assert_eq!(rows.rows().start, next);
+                    next = rows.rows().end;
+                    assert_eq!(rows.plane_mut(Channel::Alpha).is_some(), with_alpha);
+                    for plane in rows.planes_mut() {
+                        let channel = plane.channel();
+                        assert!(plane.row_mut(plane.rows().end).is_none());
+                        for y in plane.rows() {
+                            match plane.row_mut(y).unwrap() {
+                                SamplesMut::U8(row) => (row.iter_mut().enumerate())
+                                    .for_each(|(x, out)| *out = sample(channel, x, y) as u8),
+                                SamplesMut::U16(row) => (row.iter_mut().enumerate())
+                                    .for_each(|(x, out)| *out = sample(channel, x, y)),
+                            }
+                        }
+                    }
+                    Ok::<_, EncodeError>(())
+                });
+                assert!(rows.expect(&case) == whole, "{case}");
+            }
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Failure {
+    Encode(EncodeError),
+    Source,
+}
+
+impl From<EncodeError> for Failure {
+    fn from(error: EncodeError) -> Self {
+        Self::Encode(error)
+    }
+}
+
+#[test]
+fn a_source_that_fails_is_not_asked_again() {
+    let options = EncodeOptions::new(10, 80);
+    let mut calls = 0;
+    let stopped = encode_rgba8_rows(20, 200, &options, |rows, _| {
+        calls += 1;
+        if rows.start < 64 {
+            Ok(())
+        } else {
+            Err(Failure::Source)
+        }
+    });
+    assert_eq!((stopped, calls), (Err(Failure::Source), 2));
+
+    let format = PlanarFormat::new(20, 200, Layout::I400, 10, Cicp::new(1, 13, 6, true));
+    let mut calls = 0;
+    let stopped = encode_planes_rows(&format, &options, |_| {
+        calls += 1;
+        Err(Failure::Source)
+    });
+    assert_eq!((stopped, calls), (Err(Failure::Source), 1));
+
+    // A sample that is too large is found with the rows it is in.
+    let mut calls = 0;
+    let refused = encode_planes_rows(&format, &options, |rows| {
+        calls += 1;
+        if let SamplesMut::U16(samples) = rows.planes_mut()[0].samples_mut() {
+            samples.fill(1023 + u16::from(calls == 2));
+        }
+        Ok::<_, Failure>(())
+    });
+    let plane = Channel::Luma;
+    let error = Failure::Encode(EncodeError::SampleValue { plane });
+    assert_eq!((refused, calls), (Err(error), 2));
+}
+
+#[test]
+fn what_is_refused_is_refused_before_a_row_is_asked_for() {
+    let refusal = |width, height, options: EncodeOptions<'_>| {
+        encode_rgba8_rows(width, height, &options, |_, _| -> Result<(), EncodeError> {
+            panic!("asked for a row")
+        })
+    };
+    let good = EncodeOptions::new(6, 80);
+    for (width, height) in [(0, 5), (5, 0), (65_536, 1), (20_000, 20_000)] {
+        let error = EncodeError::Dimensions { width, height };
+        assert_eq!(refusal(width, height, good), Err(error));
+    }
+    let error = EncodeError::Speed(0);
+    assert_eq!(refusal(5, 5, EncodeOptions::new(0, 80)), Err(error));
+    let error = EncodeError::Quality(0);
+    assert_eq!(refusal(5, 5, EncodeOptions::new(6, 0)), Err(error));
+    let format = PlanarFormat::new(5, 5, Layout::I420, 9, Cicp::new(1, 13, 6, true));
+    let refused = encode_planes_rows(&format, &good, |_| -> Result<(), EncodeError> {
+        panic!("asked for a row")
+    });
+    assert_eq!(refused, Err(EncodeError::BitDepth(9)));
+}

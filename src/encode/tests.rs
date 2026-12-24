@@ -1,7 +1,7 @@
 use rav1e::prelude::*;
 
 use super::{
-    clean::{Cleaner, reference::reference_clean},
+    clean::{Cleaner, Pixels, reference::reference_clean},
     tuning::{quality_to_quantizer, speed_settings},
     *,
 };
@@ -1021,10 +1021,21 @@ fn streamed_clean_up_matches_the_whole_image_passes() {
             let rgba = translucent_card(w, h, 9, shape);
             let (w, h) = (w as usize, h as usize);
             let expected = reference_clean(&rgba, w, h);
-            let got = Cleaner::new(&rgba, w, h).map(|mut cleaner| {
-                (0..h)
-                    .flat_map(|y| cleaner.row(y).to_vec())
-                    .collect::<Vec<_>>()
+            let mut planes: [Vec<u8>; 4] =
+                std::array::from_fn(|c| rgba.iter().skip(c).step_by(4).copied().collect());
+            fn pixels(planes: &[Vec<u8>; 4], width: usize) -> Pixels<'_> {
+                Pixels(planes.each_ref().map(|plane| (&plane[..], width)))
+            }
+            // Each row is overwritten as soon as the clean-up gave it.
+            let got = Cleaner::new(&pixels(&planes, w), w, h).map(|mut cleaner| {
+                let mut got = Vec::new();
+                for y in 0..h {
+                    got.extend_from_slice(cleaner.row(&pixels(&planes, w), y));
+                    for plane in &mut planes[..3] {
+                        plane[y * w..][..w].fill(0x55);
+                    }
+                }
+                got
             });
             assert_eq!(got, expected, "{shape:?} {w}x{h}");
             if (w, h) == (31, 17) {

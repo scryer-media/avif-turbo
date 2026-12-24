@@ -56,7 +56,9 @@ fn check<T: Sample>(size: (usize, usize), tiles: usize, speed: u8, quality: u8, 
     );
     let paint = |frame: &mut Frame<T>| fill(frame, size, format.bit_depth);
     let ctx = encoder::<T>(width, height, speed, quality, tiles, format).expect(&case);
-    let written = finish_av1(prepare_av1(ctx, &paint).expect(&case)).expect(&case);
+    let mut frame = ctx.new_frame();
+    paint(&mut frame);
+    let written = finish_av1(prepare_av1(ctx, frame).expect(&case)).expect(&case);
 
     let quantizer = quality_to_quantizer(f32::from(quality));
     let colour = !matches!(format.role, StillRole::AlphaPlane);

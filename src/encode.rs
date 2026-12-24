@@ -23,6 +23,9 @@ mod planar;
 mod planar_tests;
 #[cfg(test)]
 mod reconstruction_tests;
+mod rgba;
+#[cfg(test)]
+mod rows_tests;
 mod screening;
 mod small;
 mod still;
@@ -30,17 +33,15 @@ mod still;
 mod tests;
 mod tuning;
 
-use std::borrow::Cow;
+use std::{borrow::Cow, ops::Range};
 
-use rav1e::prelude::{ChromaSampling, Frame};
+use rav1e::prelude::ChromaSampling;
 
-pub use self::planar::{InputPlane, PlanarImage};
+pub use self::planar::{InputPlane, InputPlaneRows, InputRows, PlanarFormat, PlanarImage};
 use self::{
-    planar::{Sample, fill_planes},
-    still::{
-        Format, encoder, fill_alpha, fill_color, finish_av1, interleave, prepare_av1,
-        prepare_interleaved,
-    },
+    planar::{Sample, View},
+    rgba::{Pulled, Whole, is_opaque},
+    still::{Format, encoder, finish_av1, interleave, prepare_av1, prepare_interleaved},
     tuning::area_tiles,
 };
 use crate::{
@@ -53,6 +54,9 @@ use crate::{
 pub const MAX_DIMENSION: u32 = 65_535;
 /// The largest picture that is encoded, in pixels.
 pub const MAX_PIXELS: u64 = 100_000_000;
+/// The most rows that are asked for at a time. An even number, so that they
+/// have whole rows of chroma.
+const BAND_ROWS: usize = 64;
 
 /// How to encode a picture.
 #[derive(Clone, Copy, Debug)]
@@ -137,6 +141,68 @@ pub fn encode_rgba8<'a>(
     encode_source(rgba.into(), width, height, options)
 }
 
+/// Encodes a picture whose RGBA8 rows are asked for a few at a time, so that it
+/// need not be in memory as a whole. The file is the one [`encode_rgba8`]
+/// writes of the same pixels.
+///
+/// `fill` gets the numbers of some rows and a buffer for their pixels: row by
+/// row, no padding, colour not multiplied by alpha. It writes all of the
+/// buffer, which may hold anything before. The rows are asked for from the top
+/// down, each once, at most 64 at a time.
+///
+/// What is held is the encoder's planes, three bytes a pixel, and a fourth for
+/// alpha from the first pixel on that is not opaque. Encoding starts once the
+/// last row is there, because the quantizer depends on all of the picture.
+///
+/// ```
+/// use dav1fe::{EncodeError, EncodeOptions, encode_rgba8, encode_rgba8_rows};
+///
+/// let options = EncodeOptions::new(8, 80);
+/// let file = encode_rgba8_rows(40, 100, &options, |rows, pixels| {
+///     for (y, row) in rows.zip(pixels.chunks_exact_mut(40 * 4)) {
+///         row.as_chunks_mut::<4>().0.fill([y as u8, 80, 80, 255]);
+///     }
+///     Ok::<_, EncodeError>(())
+/// })?;
+///
+/// let whole: Vec<u8> = (0..100).flat_map(|y| [y, 80, 80, 255].repeat(40)).collect();
+/// assert_eq!(file, encode_rgba8(whole, 40, 100, &options)?);
+/// # Ok::<(), EncodeError>(())
+/// ```
+///
+/// # Errors
+///
+/// Refuses what [`encode_rgba8`] refuses, before it asks for any row. When
+/// `fill` fails it is not called again, and its error comes back.
+pub fn encode_rgba8_rows<E: From<EncodeError>>(
+    width: u32,
+    height: u32,
+    options: &EncodeOptions<'_>,
+    fill: impl FnMut(Range<u32>, &mut [u8]) -> Result<(), E>,
+) -> Result<Vec<u8>, E> {
+    check_size(width, height)?;
+    options.check()?;
+    let &EncodeOptions { speed, quality, .. } = options;
+    let tiles = picture_tiles(width, height, speed, quality, ChromaSampling::Cs444);
+    let size = (width as usize, height as usize);
+    let mut source = Pulled {
+        fill,
+        width: size.0,
+        band: Vec::new(),
+    };
+    let picture = rgba::gather(&mut source, size, tiles, options)?;
+    drop(source);
+    let (color, alpha) = picture.encode()?;
+    Ok(wrap(
+        width,
+        height,
+        &color,
+        alpha.as_deref(),
+        None,
+        options,
+    )?)
+}
+
 /// Encodes planes of 8, 10 or 12 bits, in 4:4:4, 4:2:2, 4:2:0 or luma alone,
 /// as an AVIF file. The samples go to the encoder as they are, and the file
 /// says of them what the image's [`Cicp`] says.
@@ -156,48 +222,119 @@ pub fn encode_planes(
     image: &PlanarImage<'_>,
     options: &EncodeOptions<'_>,
 ) -> Result<Vec<u8>, EncodeError> {
-    let (width, height) = image.size();
-    check_size(width, height)?;
-    options.check()?;
-    let format = image.color_format()?;
-    if format.bit_depth == 8 {
-        encode_views::<u8>(image, format, options)
+    let format = image.format();
+    let coded = format.checked(options)?;
+    if coded.bit_depth == 8 {
+        encode_views::<u8>(image, coded, options)
     } else {
-        encode_views::<u16>(image, format, options)
+        encode_views::<u16>(image, coded, options)
+    }
+}
+
+/// Encodes planes whose rows are asked for a few at a time, so that the picture
+/// need not be in memory a second time. The file is the one [`encode_planes`]
+/// writes of the same samples.
+///
+/// `fill` writes the samples of the rows it gets, straight into the encoder's
+/// planes: every row of every plane, and of the alpha when the format has it.
+/// The rows come from the top down, each once, at most 64 rows of luma at a
+/// time. They match what [`Still::decode_rows`](crate::Still::decode_rows)
+/// gives, but for the alpha, which comes together with the colour here.
+///
+/// ```
+/// use dav1fe::{
+///     Channel, Cicp, EncodeError, EncodeOptions, Layout, PlanarFormat, SamplesMut,
+///     encode_planes_rows,
+/// };
+///
+/// let format = PlanarFormat::new(40, 100, Layout::I420, 10, Cicp::new(1, 13, 6, false));
+/// let file = encode_planes_rows(&format, &EncodeOptions::new(8, 80), |rows| {
+///     for plane in rows.planes_mut() {
+///         let luma = plane.channel() == Channel::Luma;
+///         for y in plane.rows() {
+///             if let Some(SamplesMut::U16(row)) = plane.row_mut(y) {
+///                 row.fill(if luma { 64 + y as u16 } else { 512 });
+///             }
+///         }
+///     }
+///     Ok::<_, EncodeError>(())
+/// })?;
+/// assert_eq!(dav1fe::read(&file, 4000).unwrap().height(), 100);
+/// # Ok::<(), EncodeError>(())
+/// ```
+///
+/// # Errors
+///
+/// Refuses what [`encode_planes`] refuses: a size, options or a format before
+/// it asks for any row, a sample that is too large when it gets it. When
+/// `fill` fails it is not called again, and its error comes back.
+pub fn encode_planes_rows<E: From<EncodeError>>(
+    format: &PlanarFormat,
+    options: &EncodeOptions<'_>,
+    mut fill: impl FnMut(&mut InputRows<'_>) -> Result<(), E>,
+) -> Result<Vec<u8>, E> {
+    let coded = format.checked(options)?;
+    if coded.bit_depth == 8 {
+        encode_filled::<u8, E>(format, coded, options, &mut fill)
+    } else {
+        encode_filled::<u16, E>(format, coded, options, &mut fill)
     }
 }
 
 fn encode_views<T: Sample>(
     image: &PlanarImage<'_>,
-    format: Format,
+    coded: Format,
     options: &EncodeOptions<'_>,
 ) -> Result<Vec<u8>, EncodeError> {
-    let (width, height) = image.size();
+    let mut views = image.color_views::<T>()?;
+    views.extend(image.alpha_view::<T>()?);
+    encode_filled::<T, EncodeError>(image.format(), coded, options, &mut |rows| {
+        rows.planes_mut()
+            .iter_mut()
+            .zip(&views)
+            .for_each(|(rows, view)| View::copy_to(view, rows));
+        Ok(())
+    })
+}
+
+fn encode_filled<T: Sample, E: From<EncodeError>>(
+    format: &PlanarFormat,
+    coded: Format,
+    options: &EncodeOptions<'_>,
+    fill: &mut planar::Fill<'_, E>,
+) -> Result<Vec<u8>, E> {
+    let (width, height) = format.size();
     let &EncodeOptions { speed, quality, .. } = options;
-    let color = image.color_views::<T>()?;
-    let alpha = image.alpha_view::<T>()?;
-    let encode = |format: Format, views: &[_]| {
+    let encoder = |format: Format| {
         let tiles = picture_tiles(width, height, speed, quality, format.chroma_sampling);
         let (w, h) = (width as usize, height as usize);
-        let encoder = encoder(w, h, speed, quality, tiles, format)?;
-        finish_av1(prepare_av1(encoder, &|frame| fill_planes(frame, views))?)
+        encoder::<T>(w, h, speed, quality, tiles, format)
     };
+    let color = encoder(coded)?;
+    let alpha = format
+        .has_alpha()
+        .then(|| encoder(coded.alpha()))
+        .transpose()?;
+    let mut frame = color.new_frame();
+    let mut alpha_frame = alpha.as_ref().map(|encoder| encoder.new_frame());
+    planar::gather(format, &mut frame, alpha_frame.as_mut(), fill)?;
     let (color, alpha) = rayon::join(
-        || encode(format, &color),
+        || finish_av1(prepare_av1(color, frame)?),
         || {
             alpha
-                .map(|alpha| encode(format.alpha(), &[alpha]))
+                .zip(alpha_frame)
+                .map(|(encoder, frame)| finish_av1(prepare_av1(encoder, frame)?))
                 .transpose()
         },
     );
-    wrap(
+    Ok(wrap(
         width,
         height,
         &color?,
         alpha?.as_deref(),
-        Some(image.cicp()),
+        Some(format.cicp()),
         options,
-    )
+    )?)
 }
 
 /// The file around encoded pictures.
@@ -326,42 +463,24 @@ fn encode_source(
     options.check()?;
     let tiles = picture_tiles(width, height, speed, quality, ChromaSampling::Cs444);
     let (w, h) = (width as usize, height as usize);
-    let prepare = |format, fill: &dyn Fn(&mut Frame<u8>)| {
-        prepare_av1(encoder(w, h, speed, quality, tiles, format)?, fill)
-    };
-    // Every plane is filled before any encode starts, so the source is
-    // released first and never held beside the encoder's working memory.
-    if rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 255) {
-        // An owned buffer becomes the planes. Where they do not fit in it, and
-        // for a borrowed one, the encoder has planes of its own.
-        let source = match source {
-            Cow::Owned(rgba) => interleave(rgba, w, h).map_err(Cow::Owned),
-            borrowed => Err(borrowed),
-        };
-        let color = match source {
+    // The planes of an owned opaque picture are made in its own buffer, where
+    // they fit in it.
+    let source = match source {
+        Cow::Owned(rgba) if is_opaque(&rgba) => match interleave(rgba, w, h) {
             Ok(planes) => {
                 let encoder = encoder(w, h, speed, quality, tiles, Format::RGBA8)?;
-                prepare_interleaved(encoder, planes)?
+                let color = finish_av1(prepare_interleaved(encoder, planes)?)?;
+                return wrap(width, height, &color, None, None, options);
             }
-            Err(rgba) => prepare(Format::RGBA8, &|frame| {
-                fill_color(frame, &rgba, w, h, false);
-            })?,
-        };
-        let color = finish_av1(color)?;
-        return wrap(width, height, &color, None, None, options);
-    }
-    let (color, alpha) = rayon::join(
-        || prepare(Format::RGBA8, &|frame| fill_color(frame, rgba, w, h, true)),
-        || {
-            prepare(Format::RGBA8.alpha(), &|frame| {
-                fill_alpha(frame, rgba, w, h)
-            })
+            Err(rgba) => Cow::Owned(rgba),
         },
-    );
-    let (color, alpha) = (color?, alpha?);
+        other => other,
+    };
+    let rgba = &source[..];
+    let picture = rgba::gather(&mut Whole { rgba, width: w }, (w, h), tiles, options)?;
+    // The source is released before the encode starts, and so is never held
+    // beside the encoder's working memory.
     drop(source);
-    // Colour and alpha encode side by side; both stay on this pool and each
-    // takes the same tile count.
-    let (color, alpha) = rayon::join(|| finish_av1(color), || finish_av1(alpha));
-    wrap(width, height, &color?, Some(&alpha?), None, options)
+    let (color, alpha) = picture.encode()?;
+    wrap(width, height, &color, alpha.as_deref(), None, options)
 }

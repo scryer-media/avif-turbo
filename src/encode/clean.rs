@@ -6,8 +6,10 @@
 // Copyright (c) 2020, Kornel
 //
 // Changes made here:
-// - The clean-up runs row by row over a borrowed RGBA8 slice, holding three
-//   rows, instead of building two whole-image copies.
+// - The clean-up runs row by row, holding three rows, instead of building two
+//   whole-image copies.
+// - The pixels are borrowed planes, handed over with each call, so that a row
+//   may be overwritten once the clean-up has given it.
 // - The `imgref`, `rgb` and `loop9` crates are not used.
 
 //! Smooths the colour under transparent pixels before a translucent picture
@@ -25,8 +27,7 @@ pub(super) mod reference;
 /// built three at a time instead of as whole-image copies. Neighbourhoods are
 /// 3x3 with edge pixels repeated. Alpha is never changed, so it is always read
 /// from the source.
-pub(super) struct Cleaner<'a> {
-    rgba: &'a [u8],
+pub(super) struct Cleaner {
     width: usize,
     height: usize,
     background: [u8; 3],
@@ -35,12 +36,21 @@ pub(super) struct Cleaner<'a> {
     out: Vec<[u8; 3]>,
 }
 
-impl<'a> Cleaner<'a> {
+/// Red, green, blue and alpha as planes, with the distance between the rows
+/// of each. They start with the first row to clean.
+pub(super) struct Pixels<'a>(pub [(&'a [u8], usize); 4]);
+
+impl Pixels<'_> {
+    fn at(&self, x: usize, y: usize) -> [u8; 4] {
+        self.0.map(|(plane, stride)| plane[y * stride + x])
+    }
+}
+
+impl Cleaner {
     /// `None` when the colour is left as it is: no partly transparent pixel
     /// touches a fully transparent one.
-    pub fn new(rgba: &'a [u8], width: usize, height: usize) -> Option<Self> {
+    pub fn new(pixels: &Pixels<'_>, width: usize, height: usize) -> Option<Self> {
         let mut cleaner = Self {
-            rgba,
             width,
             height,
             background: [0; 3],
@@ -51,11 +61,11 @@ impl<'a> Cleaner<'a> {
         let mut weights = 0u64;
         for y in 0..height {
             for x in 0..width {
-                let px = cleaner.px(x, y);
+                let px = pixels.at(x, y);
                 if px[3] == 0 || px[3] == 255 {
                     continue;
                 }
-                if cleaner.around(x, y).any(|n| n[3] == 0) {
+                if cleaner.around(pixels, x, y).any(|n| n[3] == 0) {
                     let weight = 256 - u64::from(px[3]);
                     weights += weight;
                     for c in 0..3 {
@@ -68,20 +78,10 @@ impl<'a> Cleaner<'a> {
             return None;
         }
         cleaner.background = sum.map(|c| (c / weights) as u8);
-        let first = cleaner.bleed_row(0);
-        let second = cleaner.bleed_row(1.min(height - 1));
+        let first = cleaner.bleed_row(pixels, 0);
+        let second = cleaner.bleed_row(pixels, 1.min(height - 1));
         cleaner.bled = [first.clone(), first, second];
         Some(cleaner)
-    }
-
-    fn px(&self, x: usize, y: usize) -> [u8; 4] {
-        let at = (y * self.width + x) * 4;
-        [
-            self.rgba[at],
-            self.rgba[at + 1],
-            self.rgba[at + 2],
-            self.rgba[at + 3],
-        ]
     }
 
     /// The 3x3 neighbourhood's coordinates, edges repeated.
@@ -92,22 +92,22 @@ impl<'a> Cleaner<'a> {
             .flat_map(move |row| cols.into_iter().map(move |col| (col, row)))
     }
 
-    fn around(&self, x: usize, y: usize) -> impl Iterator<Item = [u8; 4]> + '_ {
-        self.neighbours(x, y).map(|(col, row)| self.px(col, row))
+    fn around(&self, pixels: &Pixels<'_>, x: usize, y: usize) -> impl Iterator<Item = [u8; 4]> {
+        self.neighbours(x, y).map(|(col, row)| pixels.at(col, row))
     }
 
     /// One row with each transparent pixel's colour bled in from its
     /// visible neighbours.
-    fn bleed_row(&self, y: usize) -> Vec<[u8; 3]> {
+    fn bleed_row(&self, pixels: &Pixels<'_>, y: usize) -> Vec<[u8; 3]> {
         (0..self.width)
             .map(|x| {
-                let px = self.px(x, y);
+                let px = pixels.at(x, y);
                 if px[3] == 255 {
                     return [px[0], px[1], px[2]];
                 }
                 let mut sum = [0u32; 3];
                 let mut weights = 0u32;
-                for n in self.around(x, y).filter(|n| n[3] != 0) {
+                for n in self.around(pixels, x, y).filter(|n| n[3] != 0) {
                     let weight = 256 - u32::from(n[3]);
                     weights += weight;
                     for c in 0..3 {
@@ -127,14 +127,19 @@ impl<'a> Cleaner<'a> {
     }
 
     /// Row `y` of the bled image, box-blurred under transparent pixels.
-    /// Rows are asked for in order, starting at 0.
-    pub fn row(&mut self, y: usize) -> &[[u8; 3]] {
+    /// Rows are asked for in order, starting at 0. No row above `y` is read
+    /// from `pixels`.
+    pub fn row(&mut self, pixels: &Pixels<'_>, y: usize) -> &[[u8; 3]] {
         if y > 0 {
             self.bled.rotate_left(1);
-            self.bled[2] = self.bleed_row((y + 1).min(self.height - 1));
+            self.bled[2] = if y + 1 < self.height {
+                self.bleed_row(pixels, y + 1)
+            } else {
+                self.bled[1].clone()
+            };
         }
         for x in 0..self.width {
-            let alpha = self.rgba[(y * self.width + x) * 4 + 3];
+            let [.., alpha] = pixels.at(x, y);
             let mid = self.bled[1][x];
             let blurred = if alpha == 255 {
                 mid

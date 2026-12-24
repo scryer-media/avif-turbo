@@ -102,3 +102,29 @@ impl<'a> Samples<'a> {
         }
     }
 }
+
+/// Samples of one plane to write, held as those of [`Samples`] are.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SamplesMut<'a> {
+    /// 8 bits a sample.
+    U8(&'a mut [u8]),
+    /// 10 or 12 bits a sample.
+    U16(&'a mut [u16]),
+}
+
+impl<'a> SamplesMut<'a> {
+    pub(crate) fn reborrow(&mut self) -> SamplesMut<'_> {
+        match self {
+            Self::U8(samples) => SamplesMut::U8(samples),
+            Self::U16(samples) => SamplesMut::U16(samples),
+        }
+    }
+
+    /// Part of the samples; `None` when it reaches past them.
+    pub(crate) fn get(self, range: Range<usize>) -> Option<SamplesMut<'a>> {
+        match self {
+            Self::U8(samples) => samples.get_mut(range).map(Self::U8),
+            Self::U16(samples) => samples.get_mut(range).map(Self::U16),
+        }
+    }
+}

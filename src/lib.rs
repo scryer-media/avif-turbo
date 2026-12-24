@@ -24,6 +24,10 @@
 //! container, and [`Still::write_rgba`] and [`Still::decode_rows`] then give
 //! the pixels or the planes while they are decoded, in much less memory.
 //!
+//! [`encode_rgba8_rows`] and [`encode_planes_rows`] ask for a picture a few
+//! rows at a time, so that a caller which makes the rows as it goes never holds
+//! all of them.
+//!
 //! Only stills are read and written: one AV1 intra frame for the colour, one
 //! for the alpha, and grids of them. An image sequence is read for its
 //! primary still; one without a still, and a layered picture, are refused
@@ -51,10 +55,11 @@ pub use decode::{
     AlphaOutput, CodedPlane, CodedPlanes, CodedRows, Picture, PlaneRows, Still, decode, read,
 };
 pub use encode::{
-    EncodeOptions, InputPlane, MAX_DIMENSION, MAX_PIXELS, PlanarImage, encode_planes, encode_rgba8,
+    EncodeOptions, InputPlane, InputPlaneRows, InputRows, MAX_DIMENSION, MAX_PIXELS, PlanarFormat,
+    PlanarImage, encode_planes, encode_planes_rows, encode_rgba8, encode_rgba8_rows,
 };
 pub use error::{Av1Error, DecodeError, EncodeError, FourCc, Limit, Malformed, Stop, Unsupported};
-pub use plane::{Channel, Layout, Samples};
+pub use plane::{Channel, Layout, Samples, SamplesMut};
 
 /// Whether this build encodes and decodes with assembly kernels on this
 /// processor.

@@ -101,6 +101,9 @@ changes that lower its memory use on still pictures), under `enc/`, and
 - `encode_planes`: encode planes of 8, 10 or 12 bits in 4:4:4, 4:2:2, 4:2:0
   or 4:0:0, with an optional alpha plane, a colour description and optional
   ICC, Exif and XMP data.
+- `encode_rgba8_rows` and `encode_planes_rows`: encode a picture whose rows
+  are asked for up to 64 at a time, so that the caller need not hold all of
+  it. The files are those of `encode_rgba8` and `encode_planes`.
 - `Picture::color_planes` and `Picture::alpha_plane`: the decoded planes as
   the file stores them, with `Picture::transforms` listing the crop, turn
   and mirror to apply.
