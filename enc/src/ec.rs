@@ -28,7 +28,11 @@ pub const OD_BITRES: u8 = 3;
 
 const EC_PROB_SHIFT: u32 = 6;
 const EC_MIN_PROB: u32 = 4;
-type ec_window = u32;
+type ec_window = u64;
+
+/// The bits waiting in the encoder's window, less 9, at which they are moved
+/// to the stream.
+const DRAIN_AT: i16 = 23;
 
 /// Public trait interface to a bitstream `Writer`: a `Counter` can be
 /// used to count bits for cost analysis without actually storing
@@ -193,7 +197,7 @@ pub struct WriterCheckpoint {
   /// that a Writer will only ever restore its own Checkpoint.
   stream_size: usize,
   /// To be defined by backend
-  backend_var: usize,
+  backend_var: u64,
   /// Saved number of values in the current range.
   rng: u16,
   /// Saved number of bits of data in the current value.
@@ -289,7 +293,7 @@ impl StorageBackend for WriterBase<WriterRecorder> {
   fn checkpoint(&mut self) -> WriterCheckpoint {
     WriterCheckpoint {
       stream_size: self.s.bits,
-      backend_var: self.s.storage.len(),
+      backend_var: self.s.storage.len() as u64,
       rng: self.rng,
       cnt: self.cnt,
     }
@@ -299,7 +303,7 @@ impl StorageBackend for WriterBase<WriterRecorder> {
     self.rng = checkpoint.rng;
     self.cnt = checkpoint.cnt;
     self.s.bits = checkpoint.stream_size;
-    self.s.storage.truncate(checkpoint.backend_var);
+    self.s.storage.truncate(checkpoint.backend_var as usize);
   }
 }
 
@@ -311,27 +315,15 @@ impl StorageBackend for WriterBase<WriterEncoder> {
   #[inline]
   fn store(&mut self, fl: u16, fh: u16, nms: u16) {
     let (l, r) = self.lr_compute(fl, fh, nms);
-    let mut low = l + self.s.low;
-    let mut c = self.cnt;
-    let d = r.leading_zeros() as usize;
-    let mut s = c + (d as i16);
-
-    if s >= 0 {
-      c += 16;
-      let mut m = (1 << c) - 1;
-      if s >= 8 {
-        self.s.precarry.push((low >> c) as u16);
-        low &= m;
-        c -= 8;
-        m >>= 8;
-      }
-      self.s.precarry.push((low >> c) as u16);
-      s = c + (d as i16) - 24;
-      low &= m;
-    }
-    self.s.low = low << d;
+    let d = r.leading_zeros();
+    // `low` holds `cnt + 26` bits, the carry included, so it has room for the
+    // shift by at most 15 bits as long as `cnt` is below `DRAIN_AT`.
+    self.s.low = (self.s.low + ec_window::from(l)) << d;
     self.rng = r << d;
-    self.cnt = s;
+    self.cnt += d as i16;
+    if self.cnt >= DRAIN_AT {
+      self.drain();
+    }
   }
   #[inline]
   fn stream_bits(&mut self) -> usize {
@@ -341,7 +333,7 @@ impl StorageBackend for WriterBase<WriterEncoder> {
   fn checkpoint(&mut self) -> WriterCheckpoint {
     WriterCheckpoint {
       stream_size: self.s.precarry.len(),
-      backend_var: self.s.low as usize,
+      backend_var: self.s.low,
       rng: self.rng,
       cnt: self.cnt,
     }
@@ -349,7 +341,7 @@ impl StorageBackend for WriterBase<WriterEncoder> {
   fn rollback(&mut self, checkpoint: &WriterCheckpoint) {
     self.rng = checkpoint.rng;
     self.cnt = checkpoint.cnt;
-    self.s.low = checkpoint.backend_var as ec_window;
+    self.s.low = checkpoint.backend_var;
     self.s.precarry.truncate(checkpoint.stream_size);
   }
 }
@@ -367,7 +359,7 @@ impl<S> WriterBase<S> {
   #[inline]
 
   /// Compute low and range values from token cdf values and local state
-  const fn lr_compute(&self, fl: u16, fh: u16, nms: u16) -> (ec_window, u16) {
+  const fn lr_compute(&self, fl: u16, fh: u16, nms: u16) -> (u32, u16) {
     let r = self.rng as u32;
     debug_assert!(32768 <= r);
     let mut u = (((r >> 8) * (fl as u32 >> EC_PROB_SHIFT))
@@ -449,12 +441,25 @@ impl WriterBase<WriterRecorder> {
 
 /// Done implementation specific to the Encoder
 impl WriterBase<WriterEncoder> {
+  /// Move the whole bytes of `low` to the stream. Each may hold a carry for
+  /// the one before it.
+  #[inline]
+  fn drain(&mut self) {
+    while self.cnt >= 0 {
+      let below = self.cnt + 16;
+      self.s.precarry.push((self.s.low >> below) as u16);
+      self.s.low &= (1 << below) - 1;
+      self.cnt -= 8;
+    }
+  }
+
   /// Indicates that there are no more symbols to encode.  Flushes
   /// remaining state into coding and returns a vector containing the
   /// final bitstream.
   pub fn done(&mut self) -> Vec<u8> {
     // We output the minimum number of bits that ensures that the symbols encoded
     // thus far will be decoded correctly regardless of the bits that follow.
+    self.drain();
     let l = self.s.low;
     let mut c = self.cnt;
     let mut s = 10;
@@ -891,7 +896,7 @@ mod test {
   struct Reader<'a> {
     buf: &'a [u8],
     bptr: usize,
-    dif: ec_window,
+    dif: u32,
     rng: u16,
     cnt: i16,
   }
@@ -913,7 +918,7 @@ mod test {
       let mut s = WINDOW_SIZE - 9 - (self.cnt + 15);
       while s >= 0 && self.bptr < self.buf.len() {
         assert!(s <= WINDOW_SIZE - 8);
-        self.dif ^= (self.buf[self.bptr] as ec_window) << s;
+        self.dif ^= (self.buf[self.bptr] as u32) << s;
         self.cnt += 8;
         s -= 8;
         self.bptr += 1;
@@ -923,7 +928,7 @@ mod test {
       }
     }
 
-    fn normalize(&mut self, dif: ec_window, rng: u32) {
+    fn normalize(&mut self, dif: u32, rng: u32) {
       assert!(rng <= 65536);
       let d = rng.leading_zeros() - 16;
       //let d = 16 - (32-rng.leading_zeros());
