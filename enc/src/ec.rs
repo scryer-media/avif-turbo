@@ -458,10 +458,15 @@ impl WriterBase<WriterRecorder> {
   /// grow a buffer again.
   pub(crate) fn take(&mut self) -> Self {
     let recording = self.clone();
+    self.clear();
+    recording
+  }
+
+  /// Leaves the recorder as new, but with its memory.
+  pub(crate) fn clear(&mut self) {
     let mut storage = std::mem::take(&mut self.s.storage);
     storage.clear();
     *self = WriterBase::new(WriterRecorder { storage, bits: 0 });
-    recording
   }
 
   /// Replay without consuming the tokens, e.g. to count a deferred tile.

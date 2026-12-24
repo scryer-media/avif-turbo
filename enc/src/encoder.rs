@@ -2646,8 +2646,12 @@ fn encode_tile<'a, T: Pixel, W: Writer + StorageBackend>(
   }
   let mut cw = ContextWriter::new(fc, bc);
   cw.coeff_costs = buffers.coeff_costs.take();
-  let mut sbs_q: VecDeque<SBSQueueEntry> =
-    VecDeque::with_capacity(ts.sb_width * ts.sb_height);
+  // Without loop restoration and with a single CDEF strength there is nothing
+  // to decide after the tile is reconstructed, so that a superblock is written
+  // when it is coded.
+  let at_once =
+    deferred.is_none() && !fi.sequence.enable_restoration && fi.cdef_bits == 0;
+  let mut sbs_q: VecDeque<SBSQueueEntry> = VecDeque::new();
 
   // main loop
   for sby in 0..ts.sb_height {
@@ -2670,8 +2674,7 @@ fn encode_tile<'a, T: Pixel, W: Writer + StorageBackend>(
 
       // Encode SuperBlock
       if let Some(settings) = fi.config.speed_settings.direct {
-        // A single CDEF strength has no index to leave a place for.
-        if deferred.is_none() && !fi.sequence.enable_restoration {
+        if at_once {
           let mut out = Output { before: &mut w, after: None };
           encode_superblock(fi, ts, &mut cw, &mut out, settings, tile_bo);
           continue;
@@ -2704,6 +2707,14 @@ fn encode_tile<'a, T: Pixel, W: Writer + StorageBackend>(
           &None,
           true,
         );
+      }
+
+      if at_once {
+        w_pre_cdef.replay_to(&mut w);
+        w_post_cdef.replay_to(&mut w);
+        w_pre_cdef.clear();
+        w_post_cdef.clear();
+        continue;
       }
 
       let mut sbs_qe = SBSQueueEntry {
