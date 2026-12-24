@@ -2,7 +2,7 @@
 
 use std::marker::PhantomData;
 
-use rav1d::{Picture as Planar, PixelLayout, PlanarImageComponent};
+use rav1d::{Picture as Planar, PixelLayout, PlanarImageComponent, Rows};
 
 use crate::error::{Av1Error, DecodeError, Unsupported};
 
@@ -341,7 +341,7 @@ fn each_pixel(
     }
 }
 
-/// The picture's planes, borrowed from the decoder.
+/// The planes of a picture or of some of its rows, borrowed from the decoder.
 pub(super) struct Planes<'a> {
     luma: &'a [u8],
     cb: &'a [u8],
@@ -356,43 +356,62 @@ pub(super) struct Planes<'a> {
 
 impl<'a> Planes<'a> {
     pub fn of(picture: &'a Planar) -> Result<Self, DecodeError> {
-        let (width, height) = (picture.width() as usize, picture.height() as usize);
-        let high_bit_depth = picture.bit_depth() > 8;
+        Self::new(
+            (picture.width() as usize, picture.height() as usize),
+            picture.bit_depth(),
+            picture.pixel_layout(),
+            |component| (picture.plane(component), picture.stride(component)),
+        )
+    }
+
+    /// Row 0 is the first of `rows`.
+    pub fn of_rows(rows: &'a Rows<'_>) -> Result<Self, DecodeError> {
+        Self::new(
+            (rows.width() as usize, rows.rows().len()),
+            rows.bit_depth(),
+            rows.pixel_layout(),
+            |component| (rows.plane(component), rows.stride(component)),
+        )
+    }
+
+    fn new(
+        (width, height): (usize, usize),
+        bit_depth: usize,
+        layout: PixelLayout,
+        plane: impl Fn(PlanarImageComponent) -> (&'a [u8], u32),
+    ) -> Result<Self, DecodeError> {
+        let high_bit_depth = bit_depth > 8;
         let bytes_per_sample = if high_bit_depth { 2 } else { 1 };
-        let chroma_shift = match picture.pixel_layout() {
+        let chroma_shift = match layout {
             PixelLayout::I400 => None,
             PixelLayout::I420 => Some((1, 1)),
             PixelLayout::I422 => Some((1, 0)),
             PixelLayout::I444 => Some((0, 0)),
         };
-        let luma = plane_slice(
-            picture,
-            PlanarImageComponent::Y,
-            width * bytes_per_sample,
-            height,
-        )?;
-        let luma_stride = picture.stride(PlanarImageComponent::Y) as usize;
-        let (cb, cr, chroma_stride) = match chroma_shift {
+        // A plane, checked to cover its samples on each of its rows.
+        let checked = |component, width: usize, height: usize| {
+            let (samples, stride) = plane(component);
+            let (stride, row) = (stride as usize, width * bytes_per_sample);
+            let len = match height {
+                0 => 0,
+                height => stride * (height - 1) + row,
+            };
+            samples
+                .get(..len)
+                .filter(|_| stride >= row)
+                .map(|samples| (samples, stride))
+                .ok_or(DecodeError::from(Av1Error::Planes))
+        };
+        let (luma, luma_stride) = checked(PlanarImageComponent::Y, width, height)?;
+        let ((cb, chroma_stride), (cr, _)) = match chroma_shift {
             Some((shift_x, shift_y)) => {
-                let chroma_width = width.div_ceil(1 << shift_x) * bytes_per_sample;
-                let chroma_height = height.div_ceil(1 << shift_y);
+                let (width, height) = (width.div_ceil(1 << shift_x), height.div_ceil(1 << shift_y));
                 (
-                    plane_slice(
-                        picture,
-                        PlanarImageComponent::U,
-                        chroma_width,
-                        chroma_height,
-                    )?,
-                    plane_slice(
-                        picture,
-                        PlanarImageComponent::V,
-                        chroma_width,
-                        chroma_height,
-                    )?,
-                    picture.stride(PlanarImageComponent::U) as usize,
+                    checked(PlanarImageComponent::U, width, height)?,
+                    checked(PlanarImageComponent::V, width, height)?,
                 )
             }
-            None => (&[][..], &[][..], 0),
+            None => ((&[][..], 0), (&[][..], 0)),
         };
         Ok(Self {
             luma,
@@ -516,26 +535,6 @@ impl AlphaScale {
         let most = (1 << bits) - 1;
         T::pack(((value * most + self.span / 2) / self.span) as i32, bits)
     }
-}
-
-/// The bytes of one plane as the decoder holds them, checked to cover
-/// `row_bytes` on each of `rows` rows.
-fn plane_slice(
-    picture: &Planar,
-    component: PlanarImageComponent,
-    row_bytes: usize,
-    rows: usize,
-) -> Result<&[u8], DecodeError> {
-    let stride = picture.stride(component) as usize;
-    let len = match rows {
-        0 => 0,
-        rows => stride * (rows - 1) + row_bytes,
-    };
-    picture
-        .plane(component)
-        .get(..len)
-        .filter(|_| stride >= row_bytes)
-        .ok_or(Av1Error::Planes.into())
 }
 
 /// Multiplies each RGBA pixel's colour by its alpha, in place.

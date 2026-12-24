@@ -11,7 +11,7 @@ pub(crate) mod tests;
 mod write;
 
 pub use read::Transform;
-pub(crate) use read::{CodedImage, Image, read};
+pub(crate) use read::{CodedImage, Container, Image, read};
 #[cfg(test)]
 pub(crate) use write::{ALPHA_ID, COLOR_ID, EXIF_ID};
 pub(crate) use write::{Coded, Still, write};

@@ -43,7 +43,7 @@ mod plane;
 mod testing;
 
 pub use container::{Cicp, Transform};
-pub use decode::{AlphaOutput, CodedPlane, CodedPlanes, Picture, decode};
+pub use decode::{AlphaOutput, CodedPlane, CodedPlanes, Picture, Still, decode, read};
 pub use encode::{
     EncodeOptions, InputPlane, MAX_DIMENSION, MAX_PIXELS, PlanarImage, encode_planes, encode_rgba8,
 };
