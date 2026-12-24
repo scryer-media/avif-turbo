@@ -188,9 +188,18 @@ impl<'a> LevelSums<'a> {
     SUMS_PAD * stride + SUMS_PAD + pos + (pos >> self.bhl) * SUMS_PAD
   }
 
+  /// The sums of a coefficient.
+  ///
+  /// # Safety
+  ///
+  /// `pos` is less than the area of the coded block.
   #[inline(always)]
-  fn at(&self, pos: usize) -> (usize, usize) {
-    let sums = self.sums[self.index(pos)];
+  unsafe fn at(&self, pos: usize) -> (usize, usize) {
+    let at = self.index(pos);
+    debug_assert!(at < self.sums.len());
+    // SAFETY: `new` made room for the pads and every coefficient of the block,
+    // and `pos` is one of them.
+    let sums = unsafe { *self.sums.get_unchecked(at) };
     (usize::from(sums & 0xff), usize::from(sums >> 8))
   }
 
@@ -397,6 +406,7 @@ impl CoeffCosts {
   }
 
   /// libaom: get_eob_cost
+  #[inline]
   fn eob_cost(
     &self, eob: u16, tx_size: TxSize, tx_class: TxClass, txs_ctx: usize,
     plane_type: usize,
@@ -506,9 +516,31 @@ impl ContextWriter<'_> {
       tx_size.width(),
       tx_size.height(),
     );
+    // The loop over the coefficients is compiled for each class.
+    macro_rules! choose {
+      ($class:expr) => {
+        Self::choose_levels(
+          costs, qcoeffs, magnitudes, eob, plane, tx_size, tx_type, $class,
+          &txb_ctx, bit, dc_weight,
+        )
+      };
+    }
+    match tx_type_to_class[tx_type as usize] {
+      TX_CLASS_2D => choose!(TX_CLASS_2D),
+      TX_CLASS_HORIZ => choose!(TX_CLASS_HORIZ),
+      TX_CLASS_VERT => choose!(TX_CLASS_VERT),
+    }
+  }
+
+  /// `optimize_levels` for a transform type of the class `tx_class`.
+  #[inline(always)]
+  fn choose_levels<T: Coefficient>(
+    costs: &CoeffCosts, qcoeffs: &mut [T], magnitudes: &[f32], eob: u16,
+    plane: usize, tx_size: TxSize, tx_type: TxType, tx_class: TxClass,
+    txb_ctx: &TXB_CTX, bit: f32, dc_weight: f32,
+  ) -> u16 {
     let plane_type = usize::from(plane != 0);
     let txs_ctx = Self::get_txsize_entropy_ctx(tx_size);
-    let tx_class = tx_type_to_class[tx_type as usize];
     let scan = &av1_scan_orders[tx_size as usize][tx_type as usize].scan
       [..usize::from(eob)];
     let coded = av1_get_coded_tx_size(tx_size);
@@ -518,9 +550,8 @@ impl ContextWriter<'_> {
     let mut sums_buf = [MaybeUninit::uninit(); MAX_LEVEL_SUMS];
     let mut sums = LevelSums::new(&mut sums_buf, coded, tx_class);
     let nz_offsets = &av1_nz_map_ctx_offset[tx_size as usize];
-    let base = &costs.base[txs_ctx][plane_type];
-    let base_cost =
-      |ctx: usize, level: usize| level_cost(&base[ctx], level.min(3));
+    // Contexts are below 64.
+    let base = |ctx: usize| &costs.base[txs_ctx][plane_type][ctx % 64];
     let base_eob = &costs.base_eob[txs_ctx][plane_type];
     let lps = &costs.lps[txs_ctx][plane_type];
 
@@ -531,19 +562,24 @@ impl ContextWriter<'_> {
     let mut total = f32::MAX;
     for (si, &pos) in scan.iter().enumerate().rev() {
       let pos = usize::from(pos);
+      // Scan orders hold no other position, but `at` depends on it.
+      assert!(pos < area);
       let (col, row) = (pos >> bhl, pos & (height - 1));
-      let (nz, br) = sums.at(pos);
+      // SAFETY: `pos` was checked, and `sums` was made for the coded block,
+      // whose area it is below.
+      let (nz, br) = unsafe { sums.at(pos) };
       let nz = ((nz + 1) >> 1).min(4);
       // As in `get_nz_map_ctx_from_stats`.
       let ctx = match tx_class {
         TX_CLASS_2D if pos == 0 => 0,
         TX_CLASS_2D => nz + nz_offsets[row.min(4)][col.min(4)] as usize,
-        TX_CLASS_HORIZ => nz + nz_map_ctx_offset_1d[col],
-        TX_CLASS_VERT => nz + nz_map_ctx_offset_1d[row],
+        TX_CLASS_HORIZ => nz + nz_map_ctx_offset_1d[col % 32],
+        TX_CLASS_VERT => nz + nz_map_ctx_offset_1d[row % 32],
       };
       let coeff = i32::cast_from(qcoeffs[pos]);
       if coeff == 0 {
-        total += bit * base_cost(ctx, 0) as f32;
+        // As `level_cost` for zero
+        total += bit * base(ctx)[0] as f32;
         continue;
       }
       let level = coeff.unsigned_abs() as usize;
@@ -583,7 +619,7 @@ impl ContextWriter<'_> {
           0
         };
         for l in [level, level - 1] {
-          let rate = base_cost(ctx, l)
+          let rate = level_cost(base(ctx), l.min(3))
             + if l == 0 { 0 } else { sign + tail(l, br_ctx) };
           let cost = total + bit * rate as f32 + error(l);
           if cost < best.0 {
