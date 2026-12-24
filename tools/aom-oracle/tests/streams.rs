@@ -1441,6 +1441,12 @@ libaom's default. The last column is what libaom's decoder found in the
 stream; shares are of the picture's area. A stream in which it does not find
 what the stream is for is not written.
 
+`sizes.obus` holds 256 more, each behind its length, which
+`tools/aom-oracle/tests/sizes.rs` computes, encodes and checks in the same
+way. Their sides end at every place in a superblock of 64 or 128 samples that
+the filters treat differently, with CDEF, loop restoration, super-resolution
+or all three of them on.
+
 | File | Picture | Layout | Bits | Settings | Found in the stream |
 | --- | --- | --- | --- | --- | --- |
 "

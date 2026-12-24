@@ -382,6 +382,25 @@ fn decode_stream(name: &str) -> Vec<u8> {
     pixels
 }
 
+/// The stills that `rav1d`'s tests decode on several threads.
+#[test]
+fn stills_of_all_sizes_decode_to_the_samples_dav1d_gives() {
+    let file = streams_dir().with_file_name("sizes.obus");
+    let file = std::fs::read(file).unwrap();
+    let mut rest = &file[..];
+    let mut count = 0;
+    while let Some((len, more)) = rest.split_first_chunk() {
+        let (av1, more) = more.split_at(u32::from_le_bytes(*len) as usize);
+        let case = format!("still {count}");
+        let expected = dav1d_oracle::decode(av1, &Options::default()).expect(&case);
+        let (width, height) = (expected.width() as u32, expected.height() as u32);
+        decode_like_dav1d(&written(av1, width, height, &case), &case);
+        count += 1;
+        rest = more;
+    }
+    assert_eq!(count, 256);
+}
+
 #[test]
 fn every_stream_has_a_test() {
     let mut found: Vec<String> = std::fs::read_dir(streams_dir())

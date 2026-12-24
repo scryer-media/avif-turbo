@@ -9,6 +9,8 @@ mod vectors;
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
 
@@ -191,6 +193,62 @@ fn threads_give_the_samples_of_one_however_they_meet() {
             }
         });
     }
+}
+
+/// Small stills whose sides end at every place in a superblock that the filters treat
+/// differently, with CDEF, loop restoration, super-resolution or all of them on.
+/// The first of them have few superblock rows, which are all held,
+/// and the others more than that.
+#[test]
+fn stills_of_all_sizes_are_the_same_on_threads() {
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/sizes.obus");
+    let file = std::fs::read(file).unwrap();
+    let mut rest = &file[..];
+    let mut stills = Vec::new();
+    while let Some((len, more)) = rest.split_first_chunk() {
+        let (still, more) = more.split_at(u32::from_le_bytes(*len) as usize);
+        stills.push(still);
+        rest = more;
+    }
+    assert_eq!(stills.len(), 256);
+
+    let wrong = Mutex::new(Vec::new());
+    let next = AtomicUsize::new(0);
+    thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                while let Some(data) = stills.get(next.fetch_add(1, Relaxed)) {
+                    let picture = decode(data, &Settings::new());
+                    for n_threads in [1, 2, 3, 4, 8] {
+                        let mut settings = Settings::new();
+                        settings.set_n_threads(n_threads).unwrap();
+                        let (mut next, mut same) = (0, true);
+                        let result = decode_rows(data, &settings, &mut |rows| {
+                            same &= rows.rows().start == next && same_samples(rows, &picture);
+                            next = rows.rows().end;
+                            true
+                        });
+                        if result.is_err() || next != picture.height() || !same {
+                            wrong.lock().unwrap().push(format!(
+                                "{}x{}, {} bits, {:?}, {n_threads} threads",
+                                picture.width(),
+                                picture.height(),
+                                picture.bit_depth(),
+                                picture.pixel_layout(),
+                            ));
+                        }
+                    }
+                }
+            });
+        }
+    });
+    let wrong = wrong.into_inner().unwrap();
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
 }
 
 #[test]
