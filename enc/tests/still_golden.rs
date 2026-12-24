@@ -432,3 +432,19 @@ fn tiled_bytes_do_not_depend_on_threads() {
   }
   check(&cases);
 }
+
+/// Views of the picture never reach past the tile they are cut from, whatever
+/// part of the last block or superblock the picture fills.
+#[test]
+fn every_edge_position_encodes() {
+  const SIDES: [usize; 10] = [1, 3, 8, 9, 16, 57, 63, 64, 65, 73];
+  for (i, width) in SIDES.into_iter().enumerate() {
+    for (j, height) in SIDES.into_iter().enumerate() {
+      let chroma = [Cs420, Cs422, Cs444, Cs400][(i + j) % 4];
+      let depth = [8, 10][j % 2];
+      let speed = [2, 4, 6, 7, 10][(i + 2 * j) % 5];
+      let cfg = config(width, height, chroma, depth, speed, 60, 1 + i % 3);
+      assert!(!encode(&cfg, 2).is_empty(), "{cfg:?}");
+    }
+  }
+}
