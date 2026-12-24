@@ -239,10 +239,28 @@ const MIRI: &[(&str, &[&str])] = &[
             "av1::enc::tiling::tiler::test::test_tile_write",
         ],
     ),
+    // The one test on threads, which is there to look for data races. Rayon's
+    // `crossbeam-epoch` does not keep to Stacked Borrows, and it holds on to
+    // memory until the program ends, which Miri would report as leaked.
+    (
+        THREADS,
+        &[
+            "miri",
+            "test",
+            "--locked",
+            "-p",
+            "avif-turbo",
+            "--test",
+            "round_trip",
+            "--",
+            "a_small_picture_is_the_same_on_two_threads",
+        ],
+    ),
 ];
 /// The tests read files, and the time to seed a hash map with.
 const STACKED_BORROWS: &str = "-Zmiri-disable-isolation";
 const TREE_BORROWS: &str = "-Zmiri-disable-isolation -Zmiri-tree-borrows";
+const THREADS: &str = "-Zmiri-disable-isolation -Zmiri-tree-borrows -Zmiri-ignore-leaks";
 
 /// What AddressSanitizer runs. It does not see what assembly reads and writes,
 /// so the first run has none. `memory` counts allocations, which the sanitizer

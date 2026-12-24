@@ -93,14 +93,14 @@ decoder's `intra_edge.rs`.
 and symbol decoder, and in the encoder the views above, `CodedPlanes` and
 `Unit`.
 
-- Tests compare the result on several threads with that on one. No lane looks
-  for data races.
+- Tests compare the result on several threads with that on one, and Miri
+  runs one of them, a small picture on two threads, to look for data races.
 
 ## The lanes
 
 | Command | What runs | What it does not see |
 | --- | --- | --- |
-| `cargo xtask ci miri` | tests of the sequence header, the entropy coder, the tiles, the allocations and `DisjointMut`, and a small picture through the encoder and the decoder on one thread | assembly and vector kernels; a picture of several tiles; several threads |
+| `cargo xtask ci miri` | tests of the sequence header, the entropy coder, the tiles, the allocations and `DisjointMut`, and a small picture through the encoder and the decoder, on one thread and on two | assembly and vector kernels; a picture of several tiles; leaks in the test on threads |
 | `cargo xtask ci asan` | all tests but those that count allocations, once with portable code only and once with the kernels | what assembly reads and writes |
 | `cargo xtask ci fuzz` | builds the fuzz targets, which run with AddressSanitizer | |
 
@@ -111,6 +111,7 @@ writes to several tiles of a frame. The planes of a tile are made from a borrow
 of the whole frame while other tiles are in use, which Stacked Borrows forbids
 and Tree Borrows, the model used there, allows.
 
-Miri does not run a test that starts threads. Rayon's `crossbeam-epoch` breaks
-Stacked Borrows, and under Tree Borrows Miri reports what it still holds when
-the program ends as leaked.
+The test on two threads also runs under Tree Borrows, and without Miri's check
+for leaks. Rayon's `crossbeam-epoch` breaks Stacked Borrows, and Miri reports
+what it still holds when the program ends as leaked. Every other test keeps
+the check for leaks.
