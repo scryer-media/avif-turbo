@@ -14,6 +14,7 @@
 //   count it was combined with.
 // - The settings for reference frames, lookahead, scene detection and motion
 //   search are gone from the encoder, and from here with them.
+// - The transform search is pruned.
 
 //! Maps speed and quality to encoder settings.
 
@@ -46,6 +47,7 @@ pub(super) fn speed_settings(speed: u8, quantizer: u8) -> (SpeedSettings, usize)
     s.transform.tx_domain_rate = speed >= 10;
     s.partition.encode_bottomup = speed <= 2;
     s.transform.rdo_tx_decision = speed <= 4 && !quality_below_80;
+    s.transform.prune_tx_search = speed == 4;
     s.cdef = quality_above_55 && speed <= 9;
     s.lrf = quality_above_55 && speed <= 8;
     s.sgr_complexity = if speed <= 2 {

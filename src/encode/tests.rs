@@ -679,6 +679,10 @@ fn settings_fields(s: &SpeedSettings) -> Vec<(&'static str, String)> {
             format!("{:?}", s.transform.rdo_tx_decision),
         ),
         (
+            "prune_tx_search",
+            format!("{:?}", s.transform.prune_tx_search),
+        ),
+        (
             "prediction_modes",
             format!("{:?}", s.prediction.prediction_modes),
         ),
@@ -693,7 +697,7 @@ fn settings_fields(s: &SpeedSettings) -> Vec<(&'static str, String)> {
 /// per-speed setting changes the output, so it must change this table too.
 #[test]
 fn speeds_use_these_settings() {
-    let cases: [(u8, u8, usize, [&str; 15]); 3] = [
+    let cases: [(u8, u8, usize, [&str; 16]); 3] = [
         (
             4,
             85,
@@ -711,6 +715,7 @@ fn speeds_use_these_settings() {
                 "true",
                 "true",
                 "false",
+                "true",
                 "true",
                 "Simple",
                 "true",
@@ -734,6 +739,7 @@ fn speeds_use_these_settings() {
                 "true",
                 "false",
                 "false",
+                "false",
                 "Simple",
                 "true",
             ],
@@ -754,6 +760,7 @@ fn speeds_use_these_settings() {
                 "PartitionRange { min: BLOCK_8X8, max: BLOCK_16X16 }",
                 "false",
                 "true",
+                "false",
                 "false",
                 "false",
                 "Simple",
