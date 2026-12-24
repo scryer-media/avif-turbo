@@ -1,5 +1,5 @@
 use std::num::NonZeroUsize;
-use std::{cmp, slice};
+use std::{array, cmp, slice};
 
 use strum::EnumCount;
 
@@ -11,7 +11,6 @@ use crate::bitdepth::{AsPrimitive, BitDepth, DynCoef, DynPixel};
 use crate::cpu::CpuFlags;
 use crate::enum_map::DefaultValue;
 use crate::ffi_safe::FFISafe;
-use crate::intops::iclip;
 #[cfg(not(all(feature = "asm", target_feature = "neon")))]
 use crate::itx_1d::rav1d_inv_wht4_1d_c;
 use crate::itx_1d::{
@@ -19,7 +18,7 @@ use crate::itx_1d::{
     rav1d_inv_dct32_1d_c, rav1d_inv_dct4_1d_c, rav1d_inv_dct64_1d_c, rav1d_inv_dct8_1d_c,
     rav1d_inv_flipadst16_1d_c, rav1d_inv_flipadst4_1d_c, rav1d_inv_flipadst8_1d_c,
     rav1d_inv_identity16_1d_c, rav1d_inv_identity32_1d_c, rav1d_inv_identity4_1d_c,
-    rav1d_inv_identity8_1d_c,
+    rav1d_inv_identity8_1d_c, Lanes,
 };
 use crate::levels::{
     TxfmSize, TxfmType, ADST_ADST, ADST_DCT, ADST_FLIPADST, DCT_ADST, DCT_DCT, DCT_FLIPADST,
@@ -30,7 +29,7 @@ use crate::picture::{FFISafeRav1dPictureDataComponentOffset, Rav1dPictureDataCom
 use crate::strided::Strided as _;
 use crate::wrap_fn_ptr::wrap_fn_ptr;
 
-pub type Itx1dFn = fn(c: &mut [i32], stride: NonZeroUsize, min: i32, max: i32);
+pub type Itx1dFn = fn(c: &mut [Lanes], stride: NonZeroUsize, min: i32, max: i32);
 
 #[inline(never)]
 fn inv_txfm_add<BD: BitDepth>(
@@ -43,6 +42,7 @@ fn inv_txfm_add<BD: BitDepth>(
     first_1d_fn: Itx1dFn,
     second_1d_fn: Itx1dFn,
     has_dc_only: bool,
+    tmp: &mut [Lanes],
     bd: BD,
 ) {
     let bitdepth_max = bd.bitdepth_max().as_::<i32>();
@@ -52,6 +52,7 @@ fn inv_txfm_add<BD: BitDepth>(
     assert!(eob >= 0);
 
     let is_rect2 = w * 2 == h || h * 2 == w;
+    let shift = shift as i32;
     let rnd = 1 << shift >> 1;
 
     if eob < has_dc_only as i32 {
@@ -90,41 +91,54 @@ fn inv_txfm_add<BD: BitDepth>(
     let row_clip_max = !row_clip_min;
     let col_clip_max = !col_clip_min;
 
-    let mut tmp = [0; 64 * 64];
-    let mut c = &mut tmp[..];
-    for y in 0..sh {
+    let one = NonZeroUsize::MIN;
+
+    // Every four columns of the block one after the other, a vector for each row.
+    let tmp = &mut tmp[..w / Lanes::LEN * h];
+    // Four rows at a time.
+    for y in (0..sh).step_by(Lanes::LEN) {
+        let mut c = [Lanes::ZERO; 64];
+        let mut any = 0;
+        for (c, column) in c.iter_mut().zip(coeff.chunks_exact(sh)) {
+            let column: &[BD::Coef; Lanes::LEN] = column[y..][..Lanes::LEN].try_into().unwrap();
+            *c = Lanes(column.map(|v| v.as_::<i32>()));
+            any |= c.0.iter().fold(0, |any, v| any | v);
+        }
+        // What is 0 stays 0 in each of the transforms, and most rows are in most blocks.
+        if any == 0 {
+            continue;
+        }
         if is_rect2 {
-            for x in 0..sw {
-                c[x] = coeff[y + x * sh].as_::<i32>() * 181 + 128 >> 8;
-            }
-        } else {
-            for x in 0..sw {
-                c[x] = coeff[y + x * sh].as_();
+            for c in &mut c[..sw] {
+                *c = *c * 181 + 128 >> 8;
             }
         }
-        first_1d_fn(c, 1.try_into().unwrap(), row_clip_min, row_clip_max);
-        c = &mut c[w..];
+        first_1d_fn(&mut c[..w], one, row_clip_min, row_clip_max);
+        for (columns, c) in tmp.chunks_exact_mut(h).zip(c[..w].chunks_exact(Lanes::LEN)) {
+            let c: [Lanes; Lanes::LEN] =
+                array::from_fn(|x| (c[x] + rnd >> shift).clip(col_clip_min, col_clip_max));
+            for (i, row) in columns[y..][..Lanes::LEN].iter_mut().enumerate() {
+                *row = Lanes::from_fn(|x| c[x].0[i]);
+            }
+        }
     }
-
     coeff.fill(0.into());
-    for i in 0..w * sh {
-        tmp[i] = iclip(tmp[i] + rnd >> shift, col_clip_min, col_clip_max);
-    }
 
-    for x in 0..w {
-        second_1d_fn(
-            &mut tmp[x..],
-            w.try_into().unwrap(),
-            col_clip_min,
-            col_clip_max,
-        );
+    for columns in tmp.chunks_exact_mut(h) {
+        second_1d_fn(columns, one, col_clip_min, col_clip_max);
     }
 
     for y in 0..h {
         let dst = dst + (y as isize * dst.pixel_stride::<BD>());
         let dst = &mut *dst.slice_mut::<BD>(w);
-        for x in 0..w {
-            dst[x] = bd.iclip_pixel(dst[x].as_::<i32>() + (tmp[y * w + x] + 8 >> 4));
+        for (dst, columns) in dst
+            .as_chunks_mut::<{ Lanes::LEN }>()
+            .0
+            .iter_mut()
+            .zip(tmp.chunks_exact(h))
+        {
+            let residual = columns[y] + 8 >> 4;
+            *dst = array::from_fn(|x| bd.iclip_pixel(dst[x].as_::<i32>() + residual.0[x]));
         }
     }
 }
@@ -215,18 +229,29 @@ fn inv_txfm_add_rust<const W: usize, const H: usize, const TYPE: TxfmType, BD: B
     let first_1d_fn = resolve_1d_fn(first, W);
     let second_1d_fn = resolve_1d_fn(second, H);
 
-    inv_txfm_add(
-        dst,
-        coeff,
-        eob,
-        W,
-        H,
-        shift,
-        first_1d_fn,
-        second_1d_fn,
-        has_dc_only,
-        bd,
-    )
+    let mut add = |tmp: &mut [Lanes]| {
+        inv_txfm_add(
+            dst,
+            coeff,
+            eob,
+            W,
+            H,
+            shift,
+            first_1d_fn,
+            second_1d_fn,
+            has_dc_only,
+            tmp,
+            bd,
+        )
+    };
+    // Most blocks are small, and to clear what the largest needs
+    // for each of them would take longer than their transforms.
+    match W * H {
+        ..=64 => add(&mut [Lanes::ZERO; 64 / Lanes::LEN]),
+        ..=256 => add(&mut [Lanes::ZERO; 256 / Lanes::LEN]),
+        ..=1024 => add(&mut [Lanes::ZERO; 1024 / Lanes::LEN]),
+        _ => add(&mut [Lanes::ZERO; 4096 / Lanes::LEN]),
+    }
 }
 
 /// # Safety
