@@ -6,7 +6,8 @@
 // Copyright (c) 2020, Kornel
 //
 // Changes made here:
-// - RGB input is 8-bit and goes through the BT.601 matrix. Other depths,
+// - RGB input is 8-bit and goes through the BT.601 matrix, a row at a time in
+//   `convert.rs`, which was written here. Other depths,
 //   layouts and matrices come as planes, with their description.
 // - The planes are filled by the caller, which has the pixels a few rows at a
 //   time and cleans up transparent colour in the planes.
@@ -29,6 +30,7 @@
 use rav1e::prelude::*;
 
 use super::{
+    convert::color_row,
     screening::{fitted_quantizer, weighted_quantizer},
     small::for_size,
     tuning::{quality_to_quantizer, speed_settings},
@@ -71,7 +73,7 @@ pub(super) struct Format {
 }
 
 impl Format {
-    /// What [`convert_row`] fills.
+    /// What [`color_row`] fills.
     pub const RGBA8: Self = Self {
         bit_depth: 8,
         chroma_sampling: ChromaSampling::Cs444,
@@ -160,7 +162,7 @@ pub(super) fn interleave(
     height: usize,
 ) -> Result<InterleavedFrame<u8>, Vec<u8>> {
     InterleavedFrame::convert(rgba, width, height, width * 4, |source, [y, u, v]| {
-        convert_row(source, y, u, v);
+        color_row(source, y, u, v);
     })
 }
 
@@ -171,11 +173,4 @@ pub(super) fn finish_av1<T: Pixel>(prepared: Prepared<T>) -> Result<Vec<u8>, Enc
     // The one frame is one packet.
     let packet = ctx.receive_packet().map_err(|_| EncodeError::Encoder)?;
     Ok(packet.data)
-}
-
-/// Writes a row of RGBA8 pixels to a row of each plane.
-pub(super) fn convert_row(rgba: &[u8], y: &mut [u8], u: &mut [u8], v: &mut [u8]) {
-    for (x, px) in rgba.as_chunks::<4>().0.iter().enumerate() {
-        [y[x], u[x], v[x]] = ycbcr(px[0], px[1], px[2]);
-    }
 }

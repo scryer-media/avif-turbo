@@ -104,6 +104,8 @@ changes that lower its memory use on still pictures), under `enc/`, and
 - `encode_rgba8_rows` and `encode_planes_rows`: encode a picture whose rows
   are asked for up to 64 at a time, so that the caller need not hold all of
   it. The files are those of `encode_rgba8` and `encode_planes`.
+- RGBA8 is turned into planes by NEON code, and by SSE4.1 and AVX2 code on
+  x86-64. The bytes written are the same.
 - `Picture::color_planes` and `Picture::alpha_plane`: the decoded planes as
   the file stores them, with `Picture::transforms` listing the crop, turn
   and mirror to apply.

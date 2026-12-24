@@ -8,7 +8,8 @@ use rav1e::prelude::{Context, Frame, Plane};
 use super::{
     BAND_ROWS, EncodeOptions,
     clean::{Cleaner, Pixels},
-    still::{Format, convert_row, encoder, finish_av1, prepare_av1, ycbcr},
+    convert::color_row,
+    still::{Format, encoder, finish_av1, prepare_av1, ycbcr},
 };
 use crate::error::EncodeError;
 
@@ -171,7 +172,7 @@ impl Planes {
         for (at, source) in rgba.chunks_exact(self.width * 4).enumerate() {
             let [y, u, v] = color_rows(&mut self.color, first + at, self.width);
             if at < raw {
-                convert_row(source, y, u, v);
+                color_row(source, y, u, v);
             } else {
                 split_row(source, y, u, v);
             }
@@ -226,7 +227,9 @@ fn pixels<'a>(color: &'a Frame<u8>, alpha: &'a Plane<u8>, from: usize) -> Pixels
 }
 
 pub(super) fn is_opaque(rgba: &[u8]) -> bool {
-    rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 255)
+    // All of a group are looked at, so that they can be at the same time.
+    let mut groups = rgba.as_chunks::<4>().0.chunks(256);
+    groups.all(|group| group.iter().fold(255, |all, px| all & px[3]) == 255)
 }
 
 /// Writes red, green and blue to a row each.
