@@ -258,9 +258,16 @@ pub struct ScreeningSettings {
   /// An 8x8 block is tried as four of 4x4 when more luma coefficients than
   /// this are coded, counted in the same way. `None` never tries it.
   pub split_8x8: Option<u16>,
+  /// An 8x8 block is tried as two halves, above each other and beside each
+  /// other, when more luma coefficients than this are coded, counted in the
+  /// same way. `None` never tries it, and nor does a picture whose chroma is
+  /// subsampled.
+  pub halve_8x8: Option<u16>,
+  /// The same for a 16x16 block, which may also be tried as four of 8x8.
+  pub halve_16x16: Option<u16>,
   /// An 8x8 block whose luma was tried in smaller transform blocks is tried
-  /// as four of 4x4 only when that cost at most this many times what the whole
-  /// did: where the one is far off, the other is too.
+  /// in halves and quarters only when that cost at most this many times what
+  /// the whole did: where the one is far off, the others are too.
   pub divide_within: f32,
   /// The luma of a block of up to 16x16 is tried in transform blocks of the
   /// next smaller size, in the mode chosen for the whole, when more of its
@@ -310,6 +317,8 @@ impl Default for ScreeningSettings {
       transform_window: None,
       min_coefficients: 0.4,
       split_8x8: None,
+      halve_8x8: None,
+      halve_16x16: None,
       divide_within: f32::INFINITY,
       split_transforms: None,
       few_4x4_modes: false,

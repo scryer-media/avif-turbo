@@ -33,7 +33,7 @@ fn round_trip(rgba: &[u8], width: u32, height: u32, options: &EncodeOptions<'_>)
     assert_eq!(picture.bit_depth(), 8);
     let mut out = vec![0; picture.rgba_len()];
     picture
-        .write_rgba(&mut out, AlphaOutput::Straight)
+        .write_rgba8(&mut out, AlphaOutput::Straight)
         .expect("conversion");
     out
 }
@@ -130,16 +130,16 @@ fn the_encoded_bytes_are_these() {
             300,
             EncodeOptions::new(9, 40),
             true,
-            4963,
-            "44938dbc29fc5ff4862ae8834bce2a5f9db507b964bb187f6005c2eea6582d97",
+            5524,
+            "2548dd4d2152b28169f66094904801b04d82e873ca792a52dec97d9a4d9a320f",
         ),
         (
             520,
             780,
             EncodeOptions::new(10, 60).with_exif(tiff),
             true,
-            40965,
-            "a993afa2302ee8ae856e36161728cbfc1d2864be3c9bdf50a1c6c1ee45e6a4a6",
+            42209,
+            "eead97e9fdab3cf21c4d99b100c98e95e3d92bb90c98954139197e092df5aa49",
         ),
     ];
     let mut wrong = Vec::new();

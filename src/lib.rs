@@ -11,7 +11,7 @@
 //!
 //! let still = read(&file, DecodeLimits::default())?;
 //! assert_eq!((still.width(), still.height()), (16, 16));
-//! let rgba = still.to_rgba(AlphaOutput::Straight)?;
+//! let rgba = still.to_rgba8(AlphaOutput::Straight)?;
 //! assert_eq!(rgba.len(), pixels.len());
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
@@ -22,8 +22,8 @@
 //! [`Still`] it returns has the size, the [`Layout`], the colour description
 //! ([`Cicp`]), the ICC profile, Exif and XMP. Its methods then decode:
 //!
-//! - [`Still::to_rgba`] and [`Still::to_rgba16`] into a new buffer, and
-//!   [`Still::write_rgba`] and [`Still::write_rgba16`] into the caller's. The
+//! - [`Still::to_rgba8`] and [`Still::to_rgba16`] into a new buffer, and
+//!   [`Still::write_rgba8`] and [`Still::write_rgba16`] into the caller's. The
 //!   crop, rotation and mirroring that the file asks for are applied. The
 //!   planes are converted while they are decoded, and are not held whole
 //!   beside the pixels unless the picture is coded with intra block copy.

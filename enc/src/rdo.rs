@@ -1356,7 +1356,7 @@ pub fn rdo_mode_decision<T: Pixel>(
   }
   if best.palette.size != [0; 2] {
     if let Some(quick) = &mut ts.quick {
-      quick.forget(bsize);
+      quick.forget(bsize, tile_bo);
     }
   }
 

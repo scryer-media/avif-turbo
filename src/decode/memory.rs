@@ -32,12 +32,12 @@ const BAND: u64 = 512;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum DecodeOutput {
-    /// [`Still::write_rgba`]: RGBA8 in the caller's buffer.
-    WriteRgba,
+    /// [`Still::write_rgba8`]: RGBA8 in the caller's buffer.
+    WriteRgba8,
     /// [`Still::write_rgba16`]: RGBA of 16 bits in the caller's buffer.
     WriteRgba16,
-    /// [`Still::to_rgba`]: RGBA8 in a new buffer.
-    ToRgba,
+    /// [`Still::to_rgba8`]: RGBA8 in a new buffer.
+    ToRgba8,
     /// [`Still::to_rgba16`]: RGBA of 16 bits in a new buffer.
     ToRgba16,
     /// [`Still::decode`]: a [`Picture`](crate::Picture), which keeps all
@@ -73,9 +73,9 @@ pub(super) fn estimate(
         Ok::<_, DecodeError>(sum([decode, (row + out).saturating_mul(sample)]))
     };
     let needed = match output {
-        DecodeOutput::WriteRgba => write(1, 0)?,
+        DecodeOutput::WriteRgba8 => write(1, 0)?,
         DecodeOutput::WriteRgba16 => write(2, 0)?,
-        DecodeOutput::ToRgba => write(1, 1)?,
+        DecodeOutput::ToRgba8 => write(1, 1)?,
         DecodeOutput::ToRgba16 => write(2, 1)?,
         DecodeOutput::Planes => {
             let metadata = [still.icc_profile(), still.exif(), still.xmp()];

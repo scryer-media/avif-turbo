@@ -121,7 +121,7 @@ changes that lower its memory use on still pictures), under `enc/`, and
 ## 0.1.0 (unreleased)
 
 - `read` opens an AVIF still without decoding it and returns a `Still`.
-  `Still::write_rgba` and `Still::write_rgba16` decode straight into the
+  `Still::write_rgba8` and `Still::write_rgba16` decode straight into the
   caller's buffer a few rows at a time, so the full-size planes never exist
   beside the RGBA. `Still::decode` gives the planes as before, and
   `Still::decode_rows` hands them out in bands (`CodedRows`, `PlaneRows`,
@@ -131,12 +131,15 @@ changes that lower its memory use on still pictures), under `enc/`, and
   and AVX2 kernels on x86-64.
 - The speeds are set anew and every file changes. Speeds 3 to 7 use the
   screened search, speeds 8 to 10 the direct one; speed 2 weighs every mode
-  and transform, and speed 1 is the same as speed 2. Speed 3 searches as
-  speed 4 does up to 512x768 pixels.
+  and transform, and speed 1 is the same as speed 2. Speed 3 divides
+  blocks further than speed 4 (smaller transforms, and halves of 8x8 and
+  16x16 blocks): files are 1% to 5% smaller at the same score.
 - Every speed weights the quantizer with quantization matrices and fits it to
   the texture of the picture, so that a quality number gives about the same
   SSIMULACRA 2 score as before in a smaller file. Alpha is not weighted.
-- `Still::with_threads`: decode on several threads. `Still::write_rgba` and
+- A mask has a finer quantizer than its picture at speeds 3 to 10, which
+  bounds the error at the edges of a logo.
+- `Still::with_threads`: decode on several threads. `Still::write_rgba8` and
   `Still::write_rgba16` decode the stills of a grid at the same time.
 - Fixed: 10 and 12-bit pictures that use intra block copy with subsampled
   chroma decoded with wrong chroma on x86-64 CPUs without AVX2, and pictures
@@ -175,7 +178,7 @@ changes that lower its memory use on still pictures), under `enc/`, and
 - `Transform::Rotate` holds a `Rotation` in place of a number, and `Transform`
   may gain variants.
 - `Av1Error::Decoder`, which nothing returned, is removed.
-- `to_rgba` and `to_rgba16` on `Still` and `Picture` return the pixels in a
+- `to_rgba8` and `to_rgba16` on `Still` and `Picture` return the pixels in a
   buffer of their own. `layout` on both gives the chroma layout.
 - `Cicp::SRGB`, `Cicp::DISPLAY_P3`, `Cicp::BT2100_PQ` and `Cicp::BT2100_HLG`.
 - `DecodeLimits::with_max_memory` bounds the memory of a decode, and

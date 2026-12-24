@@ -155,8 +155,9 @@ const FINER_AT: [[f32; 3]; 9] = [
     [0., 0., 0.],
 ];
 
-/// How much finer the quantizer of a mask is, whose blocks are screened but
-/// whose steps are even.
+/// How much finer the quantizer of a mask is at the speeds that do not try
+/// every way to code a block. Its steps are even, and at quality 85 no sample
+/// of it may be off by more than 24.
 const FINER_MASK: f32 = 10.;
 
 /// The quantizer of a weighted still of this texture whose quality number
@@ -199,7 +200,7 @@ pub(super) fn quantizer_fit(speed: u8, role: StillRole) -> Option<QuantizerFit> 
 
 /// The quantizer to encode with, before it is fitted to the picture.
 pub(super) fn base_quantizer(quantizer: u8, speed: u8, role: StillRole) -> u8 {
-    if (3..=7).contains(&speed) && matches!(role, StillRole::AlphaPlane) {
+    if speed >= 3 && matches!(role, StillRole::AlphaPlane) {
         let q = f32::from(quantizer);
         return (q - FINER_MASK.min(q / 2.)).round() as u8;
     }
@@ -231,6 +232,8 @@ mod tests {
             let fitted = (0..=255).map(|q| base_quantizer(q, speed, StillRole::AlphaPlane));
             assert!(fitted.clone().is_sorted(), "speed {speed}");
             assert!(fitted.zip(0..=255).all(|(f, q)| f <= q && q - f <= 10));
+            let finer = base_quantizer(99, speed, StillRole::AlphaPlane) < 99;
+            assert_eq!(finer, speed >= 3, "speed {speed}");
             assert_eq!(base_quantizer(0, speed, StillRole::AlphaPlane), 0);
         }
     }

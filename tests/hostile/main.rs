@@ -152,12 +152,12 @@ fn check_file(file: &[u8]) -> Result<(), DecodeError> {
                     add_rows(&mut planes, index, true, &alpha);
                 }
                 let mut pixels = vec![1; picture.rgba_len()];
-                picture.write_rgba(&mut pixels, AlphaOutput::Straight)?;
+                picture.write_rgba8(&mut pixels, AlphaOutput::Straight)?;
                 Ok((planes, pixels))
             });
         let direct = still(threads).and_then(|still| {
             let mut pixels = vec![2; still.rgba_len()];
-            still.write_rgba(&mut pixels, AlphaOutput::Straight)?;
+            still.write_rgba8(&mut pixels, AlphaOutput::Straight)?;
             Ok(pixels)
         });
         let rows = still(threads).and_then(|still| {
