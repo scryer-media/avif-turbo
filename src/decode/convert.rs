@@ -192,8 +192,7 @@ impl Kernel {
     /// not every processor of its architecture can run comes from here only.
     fn on_this_host() -> impl Iterator<Item = Self> {
         #[cfg(target_arch = "aarch64")]
-        // Miri does not run all of the instructions used.
-        let special = [(!cfg!(miri)).then_some(Self::Neon)];
+        let special = [Some(Self::Neon)];
         #[cfg(target_arch = "x86_64")]
         let special = [
             std::arch::is_x86_feature_detected!("avx2").then_some(Self::Avx2),
@@ -207,7 +206,12 @@ impl Kernel {
             all(target_arch = "wasm32", target_feature = "simd128")
         )))]
         let special: [Option<Self>; 1] = [None];
-        special.into_iter().flatten().chain([Self::Portable])
+        // Miri does not run all of the instructions used.
+        special
+            .into_iter()
+            .flatten()
+            .filter(|_| !cfg!(any(dav1fe_portable, miri)))
+            .chain([Self::Portable])
     }
 
     fn best() -> Self {

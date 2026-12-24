@@ -28,6 +28,10 @@ cargo xtask ci <check>...
                be installed
   fuzz         builds the fuzz targets, for which cargo-fuzz has to be
                installed
+  miri         runs tests of the portable code in Miri, which has to be
+               installed for the compiler of the fuzz targets
+  asan         runs the tests with AddressSanitizer, with the same compiler:
+               those of the portable code, then those of the assembly
 
 x86-64 needs NASM. Nothing here needs libaom.";
 
@@ -175,6 +179,90 @@ const TOOLS: &[Step] = &[step(&[
     "--no-fail-fast",
 ])];
 
+/// What Miri runs, and the model of borrows it holds that to: the code that
+/// keeps `unsafe` behind an interface, and small pictures all the way through
+/// both halves. It is a hundred times slower than a build without
+/// optimization, so whatever loops over large inputs is left to
+/// AddressSanitizer. `docs/unsafe.md` says what each lane is there for.
+const MIRI: &[(&str, &[&str])] = &[
+    (
+        STACKED_BORROWS,
+        &[
+            "miri",
+            "test",
+            "--locked",
+            "-p",
+            "dav1fe",
+            "--lib",
+            "--",
+            "av1::dec::align",
+            "av1::dec::disjoint_mut",
+            "av1::dec::fallible",
+            "av1::dec::getbits",
+            "av1::enc::ec::test::booleans",
+            "av1::enc::ec::test::cdf",
+            "av1::enc::ec::test::mixed",
+            "av1::enc::ec::test::recordings",
+            "av1::enc::tiling::plane_region",
+            "av1::enc::tiling::tile_blocks",
+            "av1::enc::tiling::tiler::test::test_tile_blocks",
+            "av1::enc::util::align",
+            "av1::tests",
+        ],
+    ),
+    (
+        STACKED_BORROWS,
+        &[
+            "miri",
+            "test",
+            "--locked",
+            "-p",
+            "dav1fe",
+            "--test",
+            "round_trip",
+            "--",
+            "a_small_picture_comes_back",
+        ],
+    ),
+    // The planes of the tiles of a frame do not keep to Stacked Borrows: each
+    // is made from a borrow of the whole frame while the others are in use.
+    (
+        TREE_BORROWS,
+        &[
+            "miri",
+            "test",
+            "--locked",
+            "-p",
+            "dav1fe",
+            "--lib",
+            "--",
+            "av1::enc::tiling::tiler::test::test_tile_write",
+        ],
+    ),
+];
+/// The tests read files, and the time to seed a hash map with.
+const STACKED_BORROWS: &str = "-Zmiri-disable-isolation";
+const TREE_BORROWS: &str = "-Zmiri-disable-isolation -Zmiri-tree-borrows";
+
+/// What AddressSanitizer runs. It does not see what assembly reads and writes,
+/// so the first run has none. `memory` counts allocations, which the sanitizer
+/// pads.
+const ASAN: &[&str] = &[
+    "nextest",
+    "run",
+    "--locked",
+    "-p",
+    "dav1fe",
+    "--no-fail-fast",
+    "-E",
+    "not binary(memory)",
+    "--target",
+];
+const ASAN_FLAGS: &[&str] = &[
+    "-Zsanitizer=address --cfg dav1fe_portable",
+    "-Zsanitizer=address",
+];
+
 /// The target feature that the vector kernels of WebAssembly are chosen by.
 const SIMD128: (&str, &str) = ("RUSTFLAGS", "-C target-feature=+simd128");
 
@@ -224,6 +312,8 @@ pub fn ci(args: impl Iterator<Item = String>) -> ExitCode {
             "tools" => all(TOOLS),
             "wasm" => wasm(),
             "fuzz" => fuzz(),
+            "miri" => miri(),
+            "asan" => asan(),
             other => {
                 eprintln!("ci: unknown check '{other}'\n\n{USAGE}");
                 return ExitCode::from(2);
@@ -379,6 +469,52 @@ fn fuzz() -> bool {
     // `cargo fuzz` has no `--locked`, so what that would refuse is looked for
     // first.
     in_fuzz(&["tree", "--locked", "--quiet", "--depth", "0"]) && in_fuzz(&["fuzz", "build"])
+}
+
+/// The compiler `fuzz/rust-toolchain.toml` pins, which Miri and the sanitizers
+/// need too.
+fn nightly() -> String {
+    let file = include_str!("../../fuzz/rust-toolchain.toml");
+    let channel = file
+        .lines()
+        .find_map(|line| line.strip_prefix("channel = "))
+        .expect("a channel in fuzz/rust-toolchain.toml");
+    channel.trim_matches('"').to_owned()
+}
+
+/// Runs a few tests in Miri.
+fn miri() -> bool {
+    let mut passed = true;
+    for (flags, args) in MIRI {
+        let mut command = Command::new("cargo");
+        command.args(*args).env("RUSTUP_TOOLCHAIN", nightly());
+        println!("ci: MIRIFLAGS='{flags}'");
+        command.env("MIRIFLAGS", flags);
+        passed &= run(&mut command, args);
+    }
+    passed
+}
+
+/// Runs the tests with AddressSanitizer. A target has to be named, or build
+/// scripts and procedural macros would be built with it too.
+fn asan() -> bool {
+    let version = Command::new("rustc").arg("-vV").output();
+    let version = String::from_utf8(version.expect("run rustc").stdout).expect("text");
+    let host = version
+        .lines()
+        .find_map(|line| line.strip_prefix("host: "))
+        .expect("a host in what rustc says");
+    let mut args = ASAN.to_vec();
+    args.push(host);
+    let mut passed = true;
+    for flags in ASAN_FLAGS {
+        let mut command = Command::new("cargo");
+        command.args(&args).env("RUSTUP_TOOLCHAIN", nightly());
+        println!("ci: RUSTFLAGS='{flags}'");
+        command.env("RUSTFLAGS", flags);
+        passed &= run(&mut command, &args);
+    }
+    passed
 }
 
 fn run(command: &mut Command, args: &[&str]) -> bool {

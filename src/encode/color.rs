@@ -43,7 +43,12 @@ impl Kernel {
             all(target_arch = "wasm32", target_feature = "simd128")
         )))]
         let vector = [None];
-        vector.into_iter().flatten().chain([Self::Portable])
+        // Miri does not run all of the instructions used.
+        vector
+            .into_iter()
+            .flatten()
+            .filter(|_| !cfg!(any(dav1fe_portable, miri)))
+            .chain([Self::Portable])
     }
 
     fn best() -> Self {

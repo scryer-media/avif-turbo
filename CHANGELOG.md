@@ -17,6 +17,8 @@ changes that lower its memory use on still pictures), under `src/av1/enc/`, and
   `--cfg dav1fe_check_asm` where there were the features `asm`, `cpu-target`
   and `check_asm`.
 - The encoder's benchmarks and its `version` module are removed.
+- `docs/unsafe.md` lists the `unsafe` code and what checks it, and tests run
+  in Miri and with AddressSanitizer.
 - The view of a tile's blocks takes its pointer from the blocks of the frame,
   not from the first of the tile.
 - The encoder in `src/av1/enc/` codes one still picture and nothing else: a single

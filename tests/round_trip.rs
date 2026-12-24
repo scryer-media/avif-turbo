@@ -68,6 +68,28 @@ fn flat_alpha_comes_back_exactly() {
     }
 }
 
+/// These two are small enough for Miri, which looks with them into the
+/// `unsafe` code of the encoder and of the decoder.
+#[test]
+fn a_small_picture_comes_back() {
+    let rgba = card(20, 12, |x, _| (x * 12) as u8);
+    let decoded = round_trip(&rgba, 20, 12, &EncodeOptions::new(10, 80));
+    let alpha = |rgba: &[u8]| -> Vec<u8> { rgba.iter().skip(3).step_by(4).copied().collect() };
+    for (source, decoded) in alpha(&rgba).into_iter().zip(alpha(&decoded)) {
+        assert!(source.abs_diff(decoded) < 32, "{source} became {decoded}");
+    }
+}
+
+#[test]
+fn a_small_picture_is_the_same_on_two_threads() {
+    let rgba = card(12, 9, |_, y| 255 - y as u8);
+    let [one, two] = [1, 2].map(|threads| {
+        let options = EncodeOptions::new(10, 80).with_threads(threads);
+        round_trip(&rgba, 12, 9, &options)
+    });
+    assert_eq!(one, two);
+}
+
 /// The encoder's bytes for fixed pictures, by BLAKE3 hash. A change to these
 /// is a change to every file the crate writes: it must be intended.
 #[test]
