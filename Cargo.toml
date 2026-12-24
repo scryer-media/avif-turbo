@@ -37,6 +37,12 @@ blake3 = { version = "1.8", default-features = false, features = ["pure", "std"]
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 dav1d-oracle = { path = "tools/dav1d-oracle" }
 
+# No debug information: it made a build folder several times larger, and a
+# backtrace names its functions without it.
+[profile.dev]
+debug = false
+strip = "debuginfo"
+
 # An unoptimized AV1 codec is too slow to test with, and so are the crates
 # its inner loops call into. The workspace's own crates keep the default.
 [profile.dev.package."*"]
