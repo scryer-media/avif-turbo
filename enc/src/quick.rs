@@ -41,7 +41,7 @@ use crate::transform::{
   forward_transform, inverse_transform_add, TxSize, TxType,
 };
 use crate::util::{
-  slice_assume_init_mut, Aligned, CastFromPrimitive, Coefficient, Pixel,
+  init_slice_repeat_mut, slice_assume_init_mut, Aligned, CastFromPrimitive, Coefficient, Pixel,
 };
 
 /// How much of its SATD a bit is worth when candidates are ranked, against
@@ -272,8 +272,8 @@ fn round_weighted<T: Pixel>(
     .iscan;
   let n = qcoeffs.len();
   let (coeffs, matrix, iscan) = (&coeffs[..n], &matrix[..n], &iscan[..n]);
-  let mut levels = [0i32; MAX_AREA];
-  let levels = &mut levels[..n];
+  let mut levels = [MaybeUninit::uninit(); MAX_AREA];
+  let levels = init_slice_repeat_mut(&mut levels[..n], 0i32);
   let mut last = 0u16;
   for ((((l, xs), &c), &m), &i) in levels
     .iter_mut()
@@ -311,8 +311,9 @@ fn weigh_levels<T: Pixel>(
   scale: f32, matrix: &[u8],
 ) -> u16 {
   let tx_size = at.tx_size;
-  let mut magnitudes = [0f32; MAX_AREA];
-  let magnitudes = &mut magnitudes[..qcoeffs.len()];
+  let mut magnitudes = [MaybeUninit::uninit(); MAX_AREA];
+  let magnitudes =
+    init_slice_repeat_mut(&mut magnitudes[..qcoeffs.len()], 0f32);
   let eob = round_weighted(
     fi, qidx, at.plane, coeffs, qcoeffs, tx_size, tx_type, matrix, magnitudes,
   );
