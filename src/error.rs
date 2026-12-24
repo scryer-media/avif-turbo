@@ -1,0 +1,343 @@
+//! Why a picture was not encoded or decoded.
+
+use std::fmt;
+
+/// A four-character code: a box, item or property type.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FourCc(pub [u8; 4]);
+
+impl fmt::Display for FourCc {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0.escape_ascii())
+    }
+}
+
+impl fmt::Debug for FourCc {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "\"{self}\"")
+    }
+}
+
+/// Why a picture was not encoded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EncodeError {
+    /// A side is zero or exceeds [`MAX_DIMENSION`](crate::MAX_DIMENSION), or
+    /// the area exceeds [`MAX_PIXELS`](crate::MAX_PIXELS).
+    Dimensions {
+        /// The width asked for.
+        width: u32,
+        /// The height asked for.
+        height: u32,
+    },
+    /// The buffer is not `width * height * 4` bytes.
+    BufferLength {
+        /// The bytes the dimensions call for.
+        expected: usize,
+        /// The bytes the buffer holds.
+        actual: usize,
+    },
+    /// The speed is outside 1 to 10.
+    Speed(u8),
+    /// The quality is outside 1 to 100.
+    Quality(u8),
+    /// The encoded file would not fit the container's 32-bit offsets.
+    TooLarge,
+    /// The AV1 encoder refused the configuration it was given.
+    Configuration,
+    /// The AV1 encoder failed while encoding.
+    Encoder,
+}
+
+impl fmt::Display for EncodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Dimensions { width, height } => {
+                write!(f, "AVIF dimensions {width}x{height} are out of range")
+            }
+            Self::BufferLength { expected, actual } => {
+                write!(f, "RGBA buffer holds {actual} bytes, expected {expected}")
+            }
+            Self::Speed(speed) => write!(f, "AVIF speed {speed} is outside 1 to 10"),
+            Self::Quality(quality) => write!(f, "AVIF quality {quality} is outside 1 to 100"),
+            Self::TooLarge => f.write_str("encoded AVIF exceeds 4 GiB"),
+            Self::Configuration => f.write_str("AV1 encoder refused its configuration"),
+            Self::Encoder => f.write_str("AV1 encoder failed"),
+        }
+    }
+}
+
+impl std::error::Error for EncodeError {}
+
+/// Why a file was not decoded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DecodeError {
+    /// The bytes do not begin with a file type box that names AVIF.
+    NotAvif,
+    /// A box, or a field in one, runs past the bytes that hold it.
+    Truncated {
+        /// The box that ends too early; `None` when it is the file itself.
+        within: Option<FourCc>,
+    },
+    /// The container breaks a rule of its format.
+    Malformed(Malformed),
+    /// The file is outside what this crate reads.
+    Unsupported(Unsupported),
+    /// The file holds more of something than this crate reads.
+    TooMany(Limit),
+    /// The picture, or one tile of it, has more pixels than the caller
+    /// allows. Nothing was decoded.
+    TooLarge {
+        /// The declared width.
+        width: u32,
+        /// The declared height.
+        height: u32,
+        /// The caller's limit.
+        max_pixels: u64,
+    },
+    /// The AV1 data was not decoded.
+    Av1(Av1Error),
+    /// An allocation failed.
+    OutOfMemory,
+    /// The output buffer is not the size the picture needs.
+    BufferLength {
+        /// The bytes the picture needs.
+        expected: usize,
+        /// The bytes the buffer holds.
+        actual: usize,
+    },
+}
+
+/// The rule a malformed container breaks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Malformed {
+    /// A box's size is smaller than its own header.
+    BoxSize(FourCc),
+    /// A box that must be there is missing.
+    MissingBox(FourCc),
+    /// A box that may appear once appears again.
+    DuplicateBox(FourCc),
+    /// The item location box uses a field width other than 0, 4 or 8 bytes.
+    FieldWidth(u8),
+    /// An item the file refers to is not described.
+    MissingItem(u32),
+    /// Two entries describe one item.
+    DuplicateItem(u32),
+    /// An item has no data.
+    EmptyItem(u32),
+    /// An item's data lies outside the file, or adds up to more than the
+    /// file holds.
+    ItemData(u32),
+    /// An item is associated with a property that does not exist.
+    PropertyIndex(u16),
+    /// An item lacks a property it must have.
+    MissingProperty(FourCc),
+    /// An item has two of a property it may have once.
+    DuplicateProperty(FourCc),
+    /// A property holds a value its format does not allow.
+    PropertyValue(FourCc),
+    /// The grid description is not valid.
+    Grid,
+    /// The grid does not refer to exactly one image for each of its cells.
+    GridCells,
+    /// The grid's tiles do not cover its picture, or a whole row or column
+    /// of them lies outside it.
+    GridCoverage,
+    /// The tiles of one grid differ in size, bit depth, layout or colour.
+    GridTiles,
+    /// The alpha picture is not the size of the colour picture.
+    AlphaSize,
+    /// The crop reaches outside the picture.
+    Crop,
+    /// The decoded picture is not the size the container declares.
+    ImageSize,
+    /// The AV1 bit depth is not the one the container declares.
+    BitDepth,
+    /// The identity matrix is used with subsampled chroma.
+    IdentityMatrix,
+}
+
+/// What a file needs that this crate does not read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Unsupported {
+    /// An image sequence with no still picture beside it.
+    ImageSequence,
+    /// A layered (progressive) picture.
+    Layered,
+    /// An operating point other than the first.
+    OperatingPoint(u8),
+    /// A property marked essential that this crate does not know.
+    EssentialProperty(FourCc),
+    /// An image item that is neither AV1 nor a grid of AV1 images.
+    ItemType(FourCc),
+    /// Item data built in a way other than from the file or the `idat` box.
+    ConstructionMethod(u8),
+    /// Item data in another file.
+    ExternalData,
+    /// An encrypted or otherwise protected item.
+    ProtectedItem,
+    /// A box version this crate does not know.
+    BoxVersion {
+        /// The box.
+        kind: FourCc,
+        /// Its version.
+        version: u8,
+    },
+    /// A crop that does not fall on whole pixels.
+    FractionalCrop,
+    /// An AV1 feature the decoder does not implement.
+    Av1,
+}
+
+/// What a file holds too many of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Limit {
+    /// Items.
+    Items,
+    /// Item data extents, over all items.
+    Extents,
+    /// Item properties.
+    Properties,
+    /// Item references, over all items.
+    References,
+}
+
+/// Why AV1 data was not decoded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Av1Error {
+    /// The data has no sequence header, or not a valid one.
+    SequenceHeader,
+    /// The decoder refused the data.
+    Bitstream,
+    /// The data ended without a picture.
+    NoPicture,
+    /// The decoder failed to start.
+    Decoder,
+    /// The decoded planes do not cover the picture.
+    Planes,
+}
+
+impl From<Malformed> for DecodeError {
+    fn from(error: Malformed) -> Self {
+        Self::Malformed(error)
+    }
+}
+
+impl From<Unsupported> for DecodeError {
+    fn from(error: Unsupported) -> Self {
+        Self::Unsupported(error)
+    }
+}
+
+impl From<Av1Error> for DecodeError {
+    fn from(error: Av1Error) -> Self {
+        Self::Av1(error)
+    }
+}
+
+impl fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotAvif => f.write_str("not an AVIF file"),
+            Self::Truncated { within: None } => f.write_str("AVIF file is cut short"),
+            Self::Truncated { within: Some(kind) } => {
+                write!(f, "AVIF box '{kind}' is cut short")
+            }
+            Self::Malformed(error) => write!(f, "malformed AVIF: {error}"),
+            Self::Unsupported(error) => write!(f, "unsupported AVIF: {error}"),
+            Self::TooMany(limit) => write!(f, "AVIF file holds too many {limit}"),
+            Self::TooLarge {
+                width,
+                height,
+                max_pixels,
+            } => write!(
+                f,
+                "AVIF picture of {width}x{height} exceeds the limit of {max_pixels} pixels"
+            ),
+            Self::Av1(error) => write!(f, "AV1 data not decoded: {error}"),
+            Self::OutOfMemory => f.write_str("out of memory while decoding AVIF"),
+            Self::BufferLength { expected, actual } => write!(
+                f,
+                "AVIF output buffer holds {actual} bytes, the picture needs {expected}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for DecodeError {}
+
+impl fmt::Display for Malformed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BoxSize(kind) => write!(f, "box '{kind}' is smaller than its header"),
+            Self::MissingBox(kind) => write!(f, "no '{kind}' box"),
+            Self::DuplicateBox(kind) => write!(f, "more than one '{kind}' box"),
+            Self::FieldWidth(width) => write!(f, "item location field of {width} bytes"),
+            Self::MissingItem(id) => write!(f, "item {id} is not described"),
+            Self::DuplicateItem(id) => write!(f, "item {id} is described twice"),
+            Self::EmptyItem(id) => write!(f, "item {id} has no data"),
+            Self::ItemData(id) => write!(f, "the data of item {id} is out of bounds"),
+            Self::PropertyIndex(index) => write!(f, "no property {index}"),
+            Self::MissingProperty(kind) => write!(f, "an image has no '{kind}' property"),
+            Self::DuplicateProperty(kind) => {
+                write!(f, "an image has more than one '{kind}' property")
+            }
+            Self::PropertyValue(kind) => write!(f, "property '{kind}' is not valid"),
+            Self::Grid => f.write_str("the grid description is not valid"),
+            Self::GridCells => f.write_str("the grid's cells and images do not match"),
+            Self::GridCoverage => f.write_str("the grid's tiles do not fit its picture"),
+            Self::GridTiles => f.write_str("the grid's tiles differ from each other"),
+            Self::AlphaSize => f.write_str("the alpha plane does not match the image size"),
+            Self::Crop => f.write_str("the crop reaches outside the picture"),
+            Self::ImageSize => f.write_str("the picture is not the size declared"),
+            Self::BitDepth => f.write_str("the bit depth is not the one declared"),
+            Self::IdentityMatrix => f.write_str("identity matrix with subsampled chroma"),
+        }
+    }
+}
+
+impl fmt::Display for Unsupported {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ImageSequence => f.write_str("image sequence without a still picture"),
+            Self::Layered => f.write_str("layered picture"),
+            Self::OperatingPoint(index) => write!(f, "operating point {index}"),
+            Self::EssentialProperty(kind) => write!(f, "essential property '{kind}'"),
+            Self::ItemType(kind) => write!(f, "image item of type '{kind}'"),
+            Self::ConstructionMethod(method) => write!(f, "item construction method {method}"),
+            Self::ExternalData => f.write_str("item data in another file"),
+            Self::ProtectedItem => f.write_str("protected item"),
+            Self::BoxVersion { kind, version } => write!(f, "version {version} of box '{kind}'"),
+            Self::FractionalCrop => f.write_str("crop that is not on whole pixels"),
+            Self::Av1 => f.write_str("AV1 feature"),
+        }
+    }
+}
+
+impl fmt::Display for Limit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Items => "items",
+            Self::Extents => "extents",
+            Self::Properties => "properties",
+            Self::References => "references",
+        })
+    }
+}
+
+impl fmt::Display for Av1Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::SequenceHeader => "no valid sequence header",
+            Self::Bitstream => "the bitstream is not valid",
+            Self::NoPicture => "no picture",
+            Self::Decoder => "the decoder did not start",
+            Self::Planes => "the planes do not cover the picture",
+        })
+    }
+}
