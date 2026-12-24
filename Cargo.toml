@@ -25,6 +25,12 @@ resolver = "3"
 [dependencies]
 rav1d = { path = "dec" }
 rav1e = { path = "enc", default-features = false, features = ["asm", "threading"] }
+# Colour and alpha encode side by side on the caller's pool.
+rayon = "1.12"
+
+[dev-dependencies]
+# Fingerprints encoded files in tests; `pure` builds no C.
+blake3 = { version = "1.8", default-features = false, features = ["pure", "std"] }
 
 # An unoptimized AV1 codec is too slow to test with.
 [profile.dev.package.rav1e]

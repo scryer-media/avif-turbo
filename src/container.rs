@@ -1,0 +1,105 @@
+//! The AVIF container: an ISO base media file (ISO/IEC 14496-12) whose
+//! `meta` box describes image items (ISO/IEC 23008-12) holding AV1 stills.
+//!
+//! The reader and the writer share the box, item and property types below.
+//! Both are written from the specifications.
+
+mod bytes;
+mod read;
+#[cfg(test)]
+pub(crate) mod tests;
+mod write;
+
+pub(crate) use read::{CodedImage, Image, Transform, read};
+pub(crate) use write::write;
+#[cfg(test)]
+pub(crate) use write::{ALPHA_ID, COLOR_ID, EXIF_ID};
+
+use crate::error::FourCc;
+
+/// How a picture's samples map to colour: the code points of ITU-T H.273.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Cicp {
+    /// `ColourPrimaries`; 1 is BT.709 and sRGB, 2 is unspecified.
+    pub primaries: u16,
+    /// `TransferCharacteristics`; 13 is sRGB, 2 is unspecified.
+    pub transfer: u16,
+    /// `MatrixCoefficients`; 6 is BT.601, 2 is unspecified.
+    pub matrix: u16,
+    /// Samples use the full range of their bit depth.
+    pub full_range: bool,
+}
+
+macro_rules! codes {
+    ($($name:ident = $code:literal;)*) => {
+        $(pub(crate) const $name: FourCc = FourCc(*$code);)*
+    };
+}
+
+// Boxes.
+codes! {
+    FTYP = b"ftyp";
+    META = b"meta";
+    MDAT = b"mdat";
+    MOOV = b"moov";
+    HDLR = b"hdlr";
+    PITM = b"pitm";
+    ILOC = b"iloc";
+    IINF = b"iinf";
+    INFE = b"infe";
+    IREF = b"iref";
+    IPRP = b"iprp";
+    IPCO = b"ipco";
+    IPMA = b"ipma";
+    IDAT = b"idat";
+}
+
+// Brands.
+codes! {
+    BRAND_AVIF = b"avif";
+    BRAND_AVIS = b"avis";
+}
+
+// Item types and references.
+codes! {
+    AV01 = b"av01";
+    GRID = b"grid";
+    EXIF = b"Exif";
+    MIME = b"mime";
+    AUXL = b"auxl";
+    CDSC = b"cdsc";
+    DIMG = b"dimg";
+    PREM = b"prem";
+}
+
+// Item properties.
+codes! {
+    ISPE = b"ispe";
+    AV1C = b"av1C";
+    PIXI = b"pixi";
+    COLR = b"colr";
+    AUXC = b"auxC";
+    IROT = b"irot";
+    IMIR = b"imir";
+    CLAP = b"clap";
+    A1OP = b"a1op";
+    A1LX = b"a1lx";
+    LSEL = b"lsel";
+}
+
+/// The `auxC` type that marks an alpha picture, as AVIF writes it.
+pub(crate) const ALPHA_URN: &[u8] = b"urn:mpeg:mpegB:cicp:systems:auxiliary:alpha";
+/// The same, as HEIF files written for HEVC tools name it.
+const ALPHA_URN_HEVC: &[u8] = b"urn:mpeg:hevc:2015:auxid:1";
+/// The content type of an XMP item.
+const XMP_CONTENT_TYPE: &[u8] = b"application/rdf+xml";
+
+/// The TIFF block of an Exif item. Its first four bytes are the offset from
+/// the byte after them to the TIFF header. `None` when no TIFF header is
+/// there.
+pub(crate) fn exif_tiff(item: &[u8]) -> Option<&[u8]> {
+    let (offset, rest) = item.split_first_chunk::<4>()?;
+    let tiff = rest.get(usize::try_from(u32::from_be_bytes(*offset)).ok()?..)?;
+    (tiff.starts_with(b"II\x2A\0") || tiff.starts_with(b"MM\0\x2A")).then_some(tiff)
+}

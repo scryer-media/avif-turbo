@@ -1,0 +1,89 @@
+// SPDX-License-Identifier: BSD-3-Clause
+//
+// Derived from the `ravif` crate, version 0.13.0
+// (https://github.com/kornelski/cavif-rs), `src/av1encoder.rs`.
+//
+// Copyright (c) 2020, Kornel
+//
+// Changes made here:
+// - `quality_to_quantizer` is unchanged.
+// - `SpeedTweaks` is folded into one function that sets the encoder's fields
+//   directly and returns the smallest tile side beside them.
+// - The two quality flags are named for the quality they stand for.
+
+//! Maps speed and quality to encoder settings.
+
+use rav1e::prelude::*;
+
+/// The quantizer for a quality from 1 to 100.
+pub(super) fn quality_to_quantizer(quality: f32) -> u8 {
+    let q = quality / 100.;
+    let x = if q >= 0.82 {
+        (1. - q) * 2.6
+    } else if q > 0.25 {
+        q.mul_add(-0.5, 1. - 0.125)
+    } else {
+        1. - q
+    };
+    (x * 255.).round() as u8
+}
+
+/// rav1e's preset for `speed`, adjusted for a single still picture, and the
+/// smallest tile side that speed allows. Each threshold compares
+/// quantizers, which fall as quality rises: a quantizer below quality 55's
+/// is a quality above 55, and one above quality 80's a quality below 80.
+pub(super) fn speed_settings(speed: u8, quantizer: u8) -> (SpeedSettings, usize) {
+    let quality_above_55 = quantizer < quality_to_quantizer(55.);
+    let quality_below_80 = quantizer > quality_to_quantizer(80.);
+    let max_block = if quality_below_80 { 16 } else { 64 };
+    let mut s = SpeedSettings::from_preset(speed);
+    s.multiref = false;
+    s.rdo_lookahead_frames = 1;
+    s.scene_detection_mode = SceneDetectionSpeed::None;
+    s.motion.include_near_mvs = false;
+    s.fast_deblock = speed >= 7 && !quality_below_80;
+    s.transform.reduced_tx_set = speed == 4 || speed >= 9;
+    s.transform.tx_domain_rate = speed >= 10;
+    s.partition.encode_bottomup = speed <= 2;
+    s.transform.rdo_tx_decision = speed <= 4 && !quality_below_80;
+    s.cdef = quality_above_55 && speed <= 9;
+    s.lrf = quality_above_55 && speed <= 8;
+    s.transform.enable_inter_tx_split = speed >= 9;
+    s.sgr_complexity = if speed <= 2 {
+        SGRComplexityLevel::Full
+    } else {
+        SGRComplexityLevel::Reduced
+    };
+    s.motion.use_satd_subpel = false;
+    s.prediction.fine_directional_intra = speed <= 6;
+    s.prediction.prediction_modes = if speed <= 1 {
+        PredictionModesSetting::ComplexAll
+    } else {
+        PredictionModesSetting::Simple
+    };
+    let (min, max) = match speed {
+        0 => (4, 64.min(max_block)),
+        1 if quality_above_55 => (4, 64.min(max_block)),
+        2 if quality_above_55 => (4, 32.min(max_block)),
+        1..=4 => (4, 16),
+        5..=8 => (8, 16),
+        _ => (16, 16),
+    };
+    let block = |side: u8| match side {
+        4 => BlockSize::BLOCK_4X4,
+        8 => BlockSize::BLOCK_8X8,
+        16 => BlockSize::BLOCK_16X16,
+        32 => BlockSize::BLOCK_32X32,
+        _ => BlockSize::BLOCK_64X64,
+    };
+    s.partition.partition_range = PartitionRange::new(block(min), block(max));
+    let min_tile = match speed {
+        0 => 4096,
+        1 => 2048,
+        2 => 1024,
+        3 => 512,
+        4 => 256,
+        _ => 128,
+    } * if quality_below_80 { 2 } else { 1 };
+    (s, min_tile)
+}
