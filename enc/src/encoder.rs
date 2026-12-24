@@ -38,6 +38,7 @@ use crate::predict::{
 use crate::quantize::*;
 use crate::rate::{QuantizerParameters, QSCALE};
 use crate::rdo::*;
+use crate::scan_order::av1_scan_orders;
 use crate::segmentation::*;
 use crate::tiling::*;
 use crate::transform::*;
@@ -830,11 +831,18 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
 
   let frame_bo = ts.to_frame_block_offset(tx_bo);
   let coded_tx_area = av1_get_coded_tx_size(tx_size).area();
+  let scan = av1_scan_orders[tx_size as usize][tx_type as usize].scan;
+  let mut qcoeffs =
+    Aligned::<[MaybeUninit<T::Coeff>; 32 * 32]>::uninit_array();
   if let Some(known) = &mut limit.known {
-    let (levels, eob) = known.next(coded_tx_area);
+    let qcoeffs = init_slice_repeat_mut(
+      &mut qcoeffs.data[..coded_tx_area],
+      T::Coeff::cast_from(0),
+    );
+    let eob = known.next(qcoeffs);
     let has_coeff = write_levels(
-      fi, cfg, frame_bo, cw, w, p, tx_bo, levels, eob, mode, tx_size, tx_type,
-      bsize,
+      fi, cfg, frame_bo, cw, w, p, tx_bo, qcoeffs, eob, mode, tx_size,
+      tx_type, bsize,
     );
     return (has_coeff, ScaledDistortion::zero());
   }
@@ -933,21 +941,16 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
   let rec = &mut ts.rec.planes[p];
   let mut residual = Aligned::<[MaybeUninit<i16>; 64 * 64]>::uninit_array();
   let mut coeffs = Aligned::<[MaybeUninit<T::Coeff>; 64 * 64]>::uninit_array();
-  let mut qcoeffs =
-    Aligned::<[MaybeUninit<T::Coeff>; 32 * 32]>::uninit_array();
   let mut rcoeffs =
     Aligned::<[MaybeUninit<T::Coeff>; 32 * 32]>::uninit_array();
   let residual = &mut residual.data[..tx_size.area()];
   let coeffs = &mut coeffs.data[..tx_size.area()];
   // A trial that is given up below has no more use for its record.
   let mut record = limit.record.take();
-  let qcoeffs = match &mut record {
-    Some(record) => record.next_levels(coded_tx_area),
-    None => init_slice_repeat_mut(
-      &mut qcoeffs.data[..coded_tx_area],
-      T::Coeff::cast_from(0),
-    ),
-  };
+  let qcoeffs = init_slice_repeat_mut(
+    &mut qcoeffs.data[..coded_tx_area],
+    T::Coeff::cast_from(0),
+  );
   let rcoeffs = &mut rcoeffs.data[..coded_tx_area];
 
   let (visible_tx_w, visible_tx_h) = clip_visible_bsize(
@@ -1123,7 +1126,7 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
     };
 
   if let Some(record) = &mut record {
-    record.end_levels(coded_tx_area, eob);
+    record.add_levels(qcoeffs, &scan[..usize::from(eob)]);
   }
   limit.record = record;
 

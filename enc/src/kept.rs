@@ -18,7 +18,7 @@ use crate::partition::{BlockEdges, BlockSize};
 use crate::predict::PredictionMode;
 use crate::tiling::{Area, TileMut};
 use crate::transform::{TxSize, TxType};
-use crate::util::{CastFromPrimitive, Pixel};
+use crate::util::Pixel;
 use std::mem;
 use std::ops::Range;
 
@@ -32,10 +32,15 @@ pub(crate) type PlaneKey = (PredictionMode, i8, u8);
 pub(crate) struct CodedPlanes<T: Pixel> {
   /// `None` while there is nothing whole in here.
   key: Option<PlaneKey>,
-  /// The end of every transform block, in coding order.
-  eobs: Vec<u16>,
+  /// The scan order of every transform block up to its end, in coding order.
+  scans: Vec<&'static [u16]>,
   /// The levels of the transform blocks that have some.
   levels: Vec<T::Coeff>,
+  /// Whether `levels` has only those that a scan order gets to, in that order.
+  /// Most blocks have few, where their transforms have room for thousands. A
+  /// trial has all of them as they are: most trials are not kept, and to pick
+  /// the levels takes time.
+  packed: bool,
   rec: Vec<T>,
 }
 
@@ -48,8 +53,9 @@ impl<T: Pixel> Default for CodedPlanes<T> {
   fn default() -> Self {
     CodedPlanes {
       key: None,
-      eobs: Vec::new(),
+      scans: Vec::new(),
       levels: Vec::new(),
+      packed: true,
       rec: Vec::new(),
     }
   }
@@ -91,27 +97,45 @@ fn copy_row<T: Copy>(to: &mut [T], from: &[T]) {
 }
 
 impl<T: Pixel> CodedPlanes<T> {
+  /// For a trial.
+  fn unpacked() -> Self {
+    CodedPlanes { packed: false, ..CodedPlanes::default() }
+  }
+
   /// Starts over.
   pub fn begin(&mut self) -> &mut Self {
     self.key = None;
-    self.eobs.clear();
+    self.scans.clear();
     self.levels.clear();
     self
   }
 
-  /// Zeroed room for the levels of the next transform block.
-  pub fn next_levels(&mut self, len: usize) -> &mut [T::Coeff] {
-    let start = self.levels.len();
-    self.levels.resize(start + len, T::Coeff::cast_from(0));
-    &mut self.levels[start..]
+  /// Adds a transform block, whose levels are zero but at the positions of
+  /// `scan`, the scan order up to its end.
+  pub fn add_levels(&mut self, levels: &[T::Coeff], scan: &'static [u16]) {
+    self.scans.push(scan);
+    if self.packed {
+      self.levels.extend(scan.iter().map(|&pos| levels[usize::from(pos)]));
+    } else if !scan.is_empty() {
+      self.levels.extend_from_slice(levels);
+    }
   }
 
-  /// Ends the transform block that `next_levels` gave `len` levels.
-  pub fn end_levels(&mut self, len: usize, eob: u16) {
-    self.eobs.push(eob);
-    if eob == 0 {
-      self.levels.truncate(self.levels.len() - len);
+  /// Takes over what a trial has, and packs it.
+  fn pack(&mut self, trial: &Self) {
+    debug_assert!(self.packed && !trial.packed);
+    self.begin();
+    // The transform blocks of a plane trial all have the same size.
+    let coded = trial.scans.iter().filter(|scan| !scan.is_empty()).count();
+    let area = trial.levels.len() / coded.max(1);
+    let mut blocks = trial.levels.chunks_exact(area.max(1));
+    self.levels.reserve(trial.scans.iter().map(|scan| scan.len()).sum());
+    for scan in &trial.scans {
+      let levels = if scan.is_empty() { None } else { blocks.next() };
+      self.add_levels(levels.unwrap_or_default(), scan);
     }
+    self.rec.clone_from(&trial.rec);
+    self.key = trial.key;
   }
 
   /// Takes the reconstruction out of `rec`, now that every transform block is
@@ -162,31 +186,46 @@ impl<T: Pixel> CodedPlanes<T> {
 
   /// The levels, one transform block after the other.
   pub fn levels(&self) -> KeptLevels<'_, T> {
-    KeptLevels { eobs: &self.eobs, levels: &self.levels }
+    KeptLevels {
+      scans: &self.scans,
+      levels: &self.levels,
+      packed: self.packed,
+    }
   }
 }
 
 pub(crate) struct KeptLevels<'a, T: Pixel> {
-  eobs: &'a [u16],
+  scans: &'a [&'static [u16]],
   levels: &'a [T::Coeff],
+  packed: bool,
 }
 
-impl<'a, T: Pixel> KeptLevels<'a, T> {
-  /// The levels of the next transform block, of which `len` are coded, and
-  /// their end. There are none if the end is zero.
-  pub fn next(&mut self, len: usize) -> (&'a [T::Coeff], u16) {
-    let (&eob, eobs) = self.eobs.split_first().expect("a transform block");
-    self.eobs = eobs;
-    let (levels, rest) = self.levels.split_at(if eob == 0 { 0 } else { len });
-    self.levels = rest;
-    (levels, eob)
+impl<T: Pixel> KeptLevels<'_, T> {
+  /// Puts the levels of the next transform block into zeroed `levels`, and
+  /// returns their end.
+  pub fn next(&mut self, levels: &mut [T::Coeff]) -> u16 {
+    let (&scan, scans) = self.scans.split_first().expect("a transform block");
+    self.scans = scans;
+    if self.packed {
+      let (kept, rest) = self.levels.split_at(scan.len());
+      self.levels = rest;
+      for (&level, &pos) in kept.iter().zip(scan) {
+        levels[usize::from(pos)] = level;
+      }
+    } else if !scan.is_empty() {
+      let (kept, rest) = self.levels.split_at(levels.len());
+      self.levels = rest;
+      levels.copy_from_slice(kept);
+    }
+    scan.len() as u16
   }
 }
 
 /// The ways to code luma, or chroma, that the search of a block still needs.
 #[derive(Debug)]
 pub(crate) struct PlaneTrials<T: Pixel> {
-  /// Written by the trial that is running.
+  /// Written by the trial that is running, which has no reconstruction in
+  /// here.
   pub trial: CodedPlanes<T>,
   /// The last trial that was accepted.
   last: CodedPlanes<T>,
@@ -197,9 +236,9 @@ pub(crate) struct PlaneTrials<T: Pixel> {
 impl<T: Pixel> Default for PlaneTrials<T> {
   fn default() -> Self {
     PlaneTrials {
-      trial: CodedPlanes::default(),
-      last: CodedPlanes::default(),
-      best: CodedPlanes::default(),
+      trial: CodedPlanes::unpacked(),
+      last: CodedPlanes::unpacked(),
+      best: CodedPlanes::unpacked(),
     }
   }
 }
@@ -215,8 +254,9 @@ impl<T: Pixel> PlaneTrials<T> {
     &mut self, key: PlaneKey, rec: &TileMut<'_, T>, planes: Range<usize>,
     bo: TileBlockOffset, bsize: BlockSize,
   ) {
-    self.trial.finish(key, rec, planes, bo, bsize);
-    mem::swap(&mut self.trial, &mut self.last);
+    mem::swap(&mut self.trial.scans, &mut self.last.scans);
+    mem::swap(&mut self.trial.levels, &mut self.last.levels);
+    self.last.finish(key, rec, planes, bo, bsize);
   }
 
   /// The best way to code the block now has `key`, or `None` for one that is
@@ -395,11 +435,9 @@ impl<T: Pixel> KeptBlocks<T> {
       (&mut block.luma, &trials.luma.best),
       (&mut block.chroma, &trials.chroma.best),
     ] {
-      to.key = from.key;
+      to.key = None;
       if from.key.is_some() {
-        to.eobs.clone_from(&from.eobs);
-        to.levels.clone_from(&from.levels);
-        to.rec.clone_from(&from.rec);
+        to.pack(from);
       }
     }
   }
@@ -417,6 +455,44 @@ impl<T: Pixel> KeptBlocks<T> {
   ) {
     if let Some(to) = self.blocks.get_mut(place(bo, bsize)) {
       *to = block;
+    }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::CodedPlanes;
+
+  #[test]
+  fn levels_come_back_where_they_were() {
+    static SCAN: [u16; 16] =
+      [0, 4, 1, 2, 5, 8, 12, 9, 6, 3, 7, 10, 13, 14, 11, 15];
+    let mut some = [0i16; 16];
+    (some[0], some[4], some[5]) = (-300, 1, 7);
+    let mut last = [0i16; 16];
+    last[15] = -1;
+    let blocks = [(some, 5), ([0; 16], 0), (last, 16)];
+
+    let mut kept = CodedPlanes::<u8>::default();
+    let mut trial = CodedPlanes::unpacked();
+    let mut from_trial = CodedPlanes::default();
+    for _ in 0..2 {
+      for planes in [&mut kept, &mut trial] {
+        planes.begin();
+        for (levels, eob) in &blocks {
+          planes.add_levels(levels, &SCAN[..*eob]);
+        }
+      }
+      from_trial.pack(&trial);
+      assert_eq!(from_trial, kept);
+      for planes in [&kept, &trial] {
+        let mut known = planes.levels();
+        for (levels, eob) in &blocks {
+          let mut back = [0i16; 16];
+          assert_eq!(usize::from(known.next(&mut back)), *eob);
+          assert_eq!(back, *levels);
+        }
+      }
     }
   }
 }
