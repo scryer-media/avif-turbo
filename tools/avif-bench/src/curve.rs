@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     child::{self, Request},
-    codec::{self, Implementation, Operation, Settings},
+    codec::{self, Implementation, Operation, Settings, Tune},
     delta, options, report,
     score::{self, Scorer},
     source,
@@ -39,6 +39,8 @@ pub struct Options {
     speed: u8,
     levels: Vec<u8>,
     tiles: Tiles,
+    /// Of libaom.
+    tune: Tune,
     /// The program that scores.
     ssimulacra2: PathBuf,
     json: PathBuf,
@@ -52,6 +54,7 @@ impl Options {
         // What they may be depends on the encoder, which can come later.
         let (mut speed, mut levels) = (String::from("6"), None);
         let (mut threads, mut tiles) = (1, Tiles::Own);
+        let mut tune = None;
         let mut ssimulacra2 = PathBuf::from(score::PROGRAM);
         let mut json = None;
         let mut paths = Vec::new();
@@ -73,6 +76,7 @@ impl Options {
                 "--speed" => speed = value()?,
                 "--levels" => levels = Some(value()?),
                 "--tiles" => tiles = Tiles::Fixed(options::tiles_log2(&value()?)?),
+                "--tune" => tune = Some(options::tune(&value()?)?),
                 "--tiles-of" => tiles = Tiles::Of(value()?.into()),
                 "--ssimulacra2" => ssimulacra2 = value()?.into(),
                 "--json" => json = Some(value()?.into()),
@@ -107,12 +111,16 @@ impl Options {
                 "--tiles and --tiles-of are for libaom; dav1fe chooses its own".into()
             });
         }
+        if tune.is_some() && !libaom {
+            return Err("--tune is for libaom".into());
+        }
         Ok(Self {
             encoder,
             threads,
             speed,
             levels,
             tiles,
+            tune: tune.unwrap_or_default(),
             ssimulacra2,
             json: json.ok_or("--json says where the curves go")?,
             paths,
@@ -130,6 +138,7 @@ impl Options {
             Settings {
                 cpu_used: self.speed,
                 cq_level: level,
+                tune: self.tune,
                 ..settings
             }
         } else {
@@ -161,6 +170,10 @@ pub struct Document {
     pub threads: u16,
     /// On the encoder's own scale.
     pub speed: u8,
+    /// What a reference encoder was tuned for. Files of before it could be
+    /// chosen lack it.
+    #[serde(default)]
+    pub tune: Option<Tune>,
     pub debug_build: bool,
     pub os: String,
     pub arch: String,
@@ -173,12 +186,14 @@ impl Document {
     /// What was measured, in a line.
     pub fn describe(&self) -> String {
         format!(
-            "{}{} at speed {}, threads: {}",
+            "{}{} at speed {}{}, threads: {}",
             self.encoder.name(),
             self.version
                 .as_ref()
                 .map_or(String::new(), |version| format!(" {version}")),
             self.speed,
+            self.tune
+                .map_or(String::new(), |tune| format!(" tuned for {}", tune.name())),
             self.threads
         )
     }
@@ -222,6 +237,13 @@ pub struct Point {
     #[serde(default)]
     pub ssim: Option<f64>,
     pub cpu_ms: Option<f64>,
+    #[serde(default)]
+    pub wall_ms: Option<f64>,
+    /// Millions of instructions retired and of cycles.
+    #[serde(default)]
+    pub instructions_m: Option<f64>,
+    #[serde(default)]
+    pub cycles_m: Option<f64>,
     pub peak_mb: Option<f64>,
     /// Columns and rows of tiles, as powers of two.
     pub tiles_log2: [i32; 2],
@@ -244,8 +266,8 @@ pub fn run(options: &Options) -> Result<bool, String> {
         .ok_or_else(|| format!("there is no program {}", options.ssimulacra2.display()))?;
 
     println!(
-        "{:>5} {:>9} {:>7} {:>8} {:>9} {:>8} {:>5}  image",
-        "level", "AV1 kB", "bpp", "SSIMU2", "CPU ms", "peak MB", "tiles"
+        "{:>5} {:>9} {:>7} {:>8} {:>9} {:>9} {:>8} {:>5}  image",
+        "level", "AV1 kB", "bpp", "SSIMU2", "CPU ms", "instr M", "peak MB", "tiles"
     );
     let mut images = Vec::new();
     let mut complete = true;
@@ -269,6 +291,7 @@ pub fn run(options: &Options) -> Result<bool, String> {
         version: libaom.then(|| format!("{} ({})", aom_oracle::VERSION, aom_oracle::COMMIT)),
         threads: options.threads,
         speed: options.speed,
+        tune: libaom.then_some(options.tune),
         debug_build: cfg!(debug_assertions),
         os: std::env::consts::OS.into(),
         arch: std::env::consts::ARCH.into(),
@@ -331,6 +354,9 @@ fn sweep(
             psnr: Some(score::psnr(&input, &rendered.image)),
             ssim: Some(score::ssim(&input, &rendered.image)),
             cpu_ms: millionths(sample.cpu_ns),
+            wall_ms: millionths(Some(sample.wall_ns)),
+            instructions_m: millionths(sample.instructions),
+            cycles_m: millionths(sample.cycles),
             peak_mb: millionths(sample.peak_bytes),
             tiles_log2: [rendered.tiles.columns_log2, rendered.tiles.rows_log2],
         };
@@ -349,12 +375,13 @@ fn print(point: &Point, file: &Path) {
     let cell = |value: Option<f64>| value.map_or("-".into(), |value| format!("{value:.1}"));
     let [columns, rows] = point.tiles_log2.map(|log2| 1_u64 << log2.clamp(0, 6));
     println!(
-        "{:>5} {:>9.2} {:>7.3} {:>8.2} {:>9} {:>8} {:>5}  {}",
+        "{:>5} {:>9.2} {:>7.3} {:>8.2} {:>9} {:>9} {:>8} {:>5}  {}",
         point.level,
         point.av1_bytes as f64 / 1e3,
         point.bits_per_pixel,
         point.score,
         cell(point.cpu_ms),
+        cell(point.instructions_m),
         cell(point.peak_mb),
         format!("{columns}x{rows}"),
         file.display()
@@ -416,6 +443,13 @@ mod tests {
         );
         assert!(tiles(&format!("--tiles 3x2 {libaom}")).is_err());
         assert!(tiles("--tiles 4x2 --json o a.png").is_err());
+        assert!(parse("--tune iq --json o a.png").is_err());
+        assert!(parse(&format!("--tiles 1x1 --tune fast {libaom}")).is_err());
+        let tuned = parse(&format!("--tiles 1x1 --tune iq {libaom}"));
+        assert_eq!(
+            tuned.map(|options| options.settings(20, [0; 2]).tune),
+            Ok(Tune::Iq)
+        );
         assert!(tiles("--encoder dav1d --json o a.png").is_err());
         assert!(tiles(&format!("--tiles 1x1 --levels 64 {libaom}")).is_err());
         assert!(tiles(&format!("--tiles 1x1 --speed 10 {libaom}")).is_err());
@@ -432,6 +466,9 @@ mod tests {
             psnr: None,
             ssim: None,
             cpu_ms: None,
+            wall_ms: None,
+            instructions_m: None,
+            cycles_m: None,
             peak_mb: None,
             tiles_log2,
         };
@@ -440,6 +477,7 @@ mod tests {
             version: None,
             threads: 1,
             speed: 4,
+            tune: None,
             debug_build: false,
             os: String::new(),
             arch: String::new(),

@@ -177,11 +177,26 @@ pub enum Superblock {
     OneTwentyEight,
 }
 
+/// What the encoder is tuned for. Without one, it is libaom's own default,
+/// `AOM_TUNE_PSNR`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tune {
+    /// `AOM_TUNE_SSIM`.
+    Ssim,
+    /// `AOM_TUNE_IQ`, for stills: with it come quantizer matrices, a quantizer
+    /// for each superblock and quantizers of their own for chroma, unless
+    /// [`Tools`] says otherwise.
+    Iq,
+    /// `AOM_TUNE_SSIMULACRA2`: as `Iq`, fitted to the SSIMULACRA 2 score.
+    Ssimulacra2,
+}
+
 /// Which coding tools to steer. `None` and `false` leave a tool to libaom.
 /// `Some(true)` only allows a tool: whether it is used depends on the picture
 /// and on `cpu_used`, and [`inspect`] tells.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Tools<'a> {
+    pub tune: Option<Tune>,
     /// Codes every sample exactly, whatever the `cq_level`.
     pub lossless: bool,
     /// Treats the picture as text and graphics, which is what palettes and
@@ -445,7 +460,7 @@ mod library {
         ptr, slice,
     };
 
-    use super::{Error, Inspection, Layout, Options, Picture, Samples, Superblock, Tools};
+    use super::{Error, Inspection, Layout, Options, Picture, Samples, Superblock, Tools, Tune};
 
     /// Mirrors `OracleInput` in `csrc/shim.c`.
     #[repr(C)]
@@ -464,6 +479,7 @@ mod library {
         cpu_used: i32,
         tile_columns_log2: u32,
         tile_rows_log2: u32,
+        tune: i32,
         lossless: i32,
         content: i32,
         palette: i32,
@@ -595,6 +611,12 @@ mod library {
             cpu_used: options.cpu_used.into(),
             tile_columns_log2: options.tile_columns_log2.into(),
             tile_rows_log2: options.tile_rows_log2.into(),
+            tune: match tools.tune {
+                None => KEEP,
+                Some(Tune::Ssim) => 1,
+                Some(Tune::Iq) => 10,
+                Some(Tune::Ssimulacra2) => 11,
+            },
             lossless: when(tools.lossless, 1),
             content: when(tools.screen_content, 1),
             palette: allowed(tools.palette),

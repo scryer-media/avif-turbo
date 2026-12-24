@@ -45,6 +45,10 @@ pub struct Sample {
     pub file_bytes: Option<u64>,
     pub wall_ns: u64,
     pub cpu_ns: Option<u64>,
+    /// Instructions retired and cycles taken by all threads, where the system
+    /// tells.
+    pub instructions: Option<u64>,
+    pub cycles: Option<u64>,
     pub peak_bytes: Option<u64>,
     /// The part of the peak above what was resident before the operation.
     pub added_bytes: Option<u64>,
@@ -228,6 +232,7 @@ fn measure(request: &Request) -> Result<(Sample, Option<Encoded>), String> {
     let input = read_input(&mut io::stdin().lock())?;
     let resident = usage::resident_memory();
     let cpu_before = usage::cpu_time();
+    let counters_before = usage::counters();
     let start = Instant::now();
     let done = black_box(codec::run(
         request.implementation,
@@ -236,6 +241,7 @@ fn measure(request: &Request) -> Result<(Sample, Option<Encoded>), String> {
         &request.settings,
     ));
     let wall = start.elapsed();
+    let counters = usage::counters().zip(counters_before);
     let cpu_after = usage::cpu_time();
     let peak = usage::peak_memory();
     let done = done.map_err(|error| error.to_string())?;
@@ -252,6 +258,9 @@ fn measure(request: &Request) -> Result<(Sample, Option<Encoded>), String> {
         cpu_ns: cpu_after
             .zip(cpu_before)
             .map(|(after, before)| nanoseconds(after.saturating_sub(before))),
+        instructions: counters
+            .map(|(after, before)| after.instructions.saturating_sub(before.instructions)),
+        cycles: counters.map(|(after, before)| after.cycles.saturating_sub(before.cycles)),
         peak_bytes: peak,
         added_bytes: peak
             .zip(resident)
@@ -273,6 +282,8 @@ mod tests {
             file_bytes: None,
             wall_ns: 6,
             cpu_ns: None,
+            instructions: Some(8),
+            cycles: None,
             peak_bytes: Some(7),
             added_bytes: None,
         };

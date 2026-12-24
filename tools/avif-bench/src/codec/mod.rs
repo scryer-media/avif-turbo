@@ -70,6 +70,35 @@ impl Implementation {
     }
 }
 
+/// What libaom is tuned for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Tune {
+    /// Its own default, which leaves its tools for stills off.
+    #[default]
+    Psnr,
+    Ssim,
+    Iq,
+    Ssimulacra2,
+}
+
+impl Tune {
+    pub fn name(self) -> &'static str {
+        match self {
+            Tune::Psnr => "psnr",
+            Tune::Ssim => "ssim",
+            Tune::Iq => "iq",
+            Tune::Ssimulacra2 => "ssimulacra2",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        [Tune::Psnr, Tune::Ssim, Tune::Iq, Tune::Ssimulacra2]
+            .into_iter()
+            .find(|tune| tune.name() == name)
+    }
+}
+
 /// How to encode. Decoding has no settings: `dav1fe` decodes on one thread, and
 /// so does its reference here.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -81,6 +110,7 @@ pub struct Settings {
     /// Speed and quality of libaom.
     pub cpu_used: u8,
     pub cq_level: u8,
+    pub tune: Tune,
     /// Columns and rows of libaom's tiles, as powers of two. This repository's
     /// encoder chooses its own.
     pub tiles_log2: [u8; 2],
@@ -94,6 +124,7 @@ impl Default for Settings {
             quality: 80,
             cpu_used: 6,
             cq_level: cq_level(80),
+            tune: Tune::default(),
             tiles_log2: [0; 2],
         }
     }

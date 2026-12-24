@@ -407,6 +407,9 @@ mod tests {
             psnr: None,
             ssim: None,
             cpu_ms: Some(size(score) * scale * scale),
+            wall_ms: None,
+            instructions_m: None,
+            cycles_m: None,
             peak_mb: None,
             tiles_log2: [0, 0],
         };
