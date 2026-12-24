@@ -708,7 +708,7 @@ fn headers_come_back_as_they_were() {
                 let bits = read.bits.len();
                 // What is left of the last byte is zero.
                 let padding = obu.payload[bits / 8] << (bits % 8);
-                assert!(bits % 8 == 0 || padding == 0, "{name}");
+                assert!(bits.is_multiple_of(8) || padding == 0, "{name}");
                 let data = &obu.payload[bits.div_ceil(8)..];
                 assert_eq!(tiles_in(tiles, data).len(), tiles.count, "{name}");
             }
