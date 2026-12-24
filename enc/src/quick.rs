@@ -112,7 +112,7 @@ struct Slot<T: Pixel> {
 
 /// What the search keeps between the choice for a block and its coding.
 pub(crate) struct QuickState<T: Pixel> {
-  slots: [Slot<T>; 4],
+  slots: [Slot<T>; SLOTS],
   spare: [Box<Unit<T>>; 2],
   /// What the luma of the last block costs in several transform blocks, as
   /// a share of what it costs in one. Zero where that was not tried.
@@ -142,8 +142,8 @@ impl<T: Pixel> QuickState<T> {
 
   /// How many luma coefficients, in scan order, the choice made last for a
   /// block of this size has.
-  pub fn luma_eob(&self, bsize: BlockSize) -> u16 {
-    slot_of(bsize).map_or(0, |i| self.slots[i].units[0].eob)
+  pub fn luma_eob(&self, bsize: BlockSize, bo: TileBlockOffset) -> u16 {
+    slot_of(bsize, bo).map_or(0, |i| self.slots[i].units[0].eob)
   }
 
   /// Whether the block that a choice was made for last may be worth dividing.
@@ -152,15 +152,24 @@ impl<T: Pixel> QuickState<T> {
   }
 
   /// Forgets the choice for a block.
-  pub fn forget(&mut self, bsize: BlockSize) {
-    if let Some(i) = slot_of(bsize) {
+  pub fn forget(&mut self, bsize: BlockSize, bo: TileBlockOffset) {
+    if let Some(i) = slot_of(bsize, bo) {
       self.slots[i].bo = None;
     }
   }
 }
 
-fn slot_of(bsize: BlockSize) -> Option<usize> {
+/// How many choices are kept.
+const SLOTS: usize = 12;
+
+/// Where the choice for a block is kept. Both halves of a block are chosen
+/// before either is coded, so each has its own place.
+fn slot_of(bsize: BlockSize, bo: TileBlockOffset) -> Option<usize> {
   match bsize {
+    BlockSize::BLOCK_8X4 => Some(4 + (bo.0.y & 1)),
+    BlockSize::BLOCK_4X8 => Some(6 + (bo.0.x & 1)),
+    BlockSize::BLOCK_16X8 => Some(8 + (bo.0.y >> 1 & 1)),
+    BlockSize::BLOCK_8X16 => Some(10 + (bo.0.x >> 1 & 1)),
     BlockSize::BLOCK_4X4 => Some(3),
     BlockSize::BLOCK_8X8 => Some(0),
     BlockSize::BLOCK_16X16 => Some(1),
@@ -175,7 +184,7 @@ pub(crate) fn applies<T: Pixel>(
 ) -> bool {
   let s = &fi.config.speed_settings;
   s.screening.is_some()
-    && slot_of(bsize).is_some()
+    && slot_of(bsize, TileBlockOffset::default()).is_some()
     && (bsize >= BlockSize::BLOCK_8X8
       || matches!(
         fi.sequence.chroma_sampling,
@@ -612,7 +621,7 @@ fn decide_with<T: Pixel>(
   let screening = fi.config.speed_settings.screening.unwrap_or_default();
   // The mode of the 8x8 block that a 4x4 block is part of.
   let parent = state.slots[0].mode;
-  let slot = &mut state.slots[slot_of(bsize).unwrap()];
+  let slot = &mut state.slots[slot_of(bsize, tile_bo).unwrap()];
   let spare = &mut state.spare;
   state.divided_cost = 0.;
   slot.bo = None;
@@ -1384,7 +1393,7 @@ pub(crate) fn code<T: Pixel, W: Writer>(
   cw: &mut ContextWriter, w_pre_cdef: &mut W, w_post_cdef: &mut W,
   bsize: BlockSize, tile_bo: TileBlockOffset, mode: &PartitionParameters,
 ) -> bool {
-  let Some(index) = slot_of(bsize) else {
+  let Some(index) = slot_of(bsize, tile_bo) else {
     return false;
   };
   let Some(state) = ts.quick.take() else {

@@ -93,8 +93,7 @@ impl<'a> EncodeOptions<'a> {
     /// `speed` runs from 1, the slowest and smallest, to 10; `quality` from
     /// 1 to 100, the best. Values outside those ranges are refused by the
     /// encode, with [`EncodeError::Speed`] and [`EncodeError::Quality`].
-    /// Speeds 1 and 2 are the same. Speed 3 searches a picture of 512x768
-    /// pixels or fewer as speed 4 does.
+    /// Speeds 1 and 2 are the same.
     pub const fn new(speed: u8, quality: u8) -> Self {
         Self {
             speed,

@@ -447,6 +447,24 @@ fn optional_tool_bytes() {
     (10535, 0x9013_7acd_5fbb_0e7f),
   );
   case(
+    "screened search with halves and smaller transforms",
+    &|c| {
+      screened(c);
+      c.quant_matrices = true;
+      c.speed_settings.segment_slack = 1.05;
+      c.speed_settings.screening = Some(ScreeningSettings {
+        split_8x8: Some(16),
+        halve_8x8: Some(8),
+        halve_16x16: Some(8),
+        divide_within: 1.1,
+        split_transforms: Some(4),
+        level_choice: 0.5,
+        ..Default::default()
+      });
+    },
+    (10684, 0x93fd_6abc_0a9d_7848),
+  );
+  case(
     "screened search, 4:2:0 10-bit",
     &|c| {
       screened(c);

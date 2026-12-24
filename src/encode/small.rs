@@ -68,6 +68,19 @@ mod tests {
     }
 
     #[test]
+    fn speed_3_divides_blocks_in_more_ways_than_speed_4() {
+        for (width, height) in [(70, 105), (250, 375), (500, 750), (2000, 3000)] {
+            let of = |speed| settings(speed, width, height).screening.unwrap();
+            let (slower, faster) = (of(3), of(4));
+            assert!(slower.split_transforms.is_some());
+            assert_eq!(slower.halve_8x8.is_some(), width < 2000);
+            assert_eq!(slower.halve_16x16.is_some(), width > 250);
+            assert!(faster.halve_8x8.is_none() && faster.halve_16x16.is_none());
+            assert!(faster.split_transforms.is_none());
+        }
+    }
+
+    #[test]
     fn subsampled_chroma_is_split_to_4x4_up_to_speed_4_only() {
         for chroma_sampling in [ChromaSampling::Cs420, ChromaSampling::Cs422] {
             let format = Format {

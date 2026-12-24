@@ -131,8 +131,9 @@ changes that lower its memory use on still pictures), under `enc/`, and
   and AVX2 kernels on x86-64.
 - The speeds are set anew and every file changes. Speeds 3 to 7 use the
   screened search, speeds 8 to 10 the direct one; speed 2 weighs every mode
-  and transform, and speed 1 is the same as speed 2. Speed 3 searches as
-  speed 4 does up to 512x768 pixels.
+  and transform, and speed 1 is the same as speed 2. Speed 3 divides
+  blocks further than speed 4 (smaller transforms, and halves of 8x8 and
+  16x16 blocks): files are 1% to 5% smaller at the same score.
 - Every speed weights the quantizer with quantization matrices and fits it to
   the texture of the picture, so that a quality number gives about the same
   SSIMULACRA 2 score as before in a smaller file. Alpha is not weighted.

@@ -1781,7 +1781,14 @@ fn encode_partition_bottomup<T: Pixel, W: Writer>(
 
   let screening = fi.config.speed_settings.screening;
   let split_8x8 = screening.and_then(|s| s.split_8x8);
-  let min = if split_8x8.is_some() {
+  let full_chroma = matches!(
+    fi.sequence.chroma_sampling,
+    ChromaSampling::Cs444 | ChromaSampling::Cs400
+  );
+  let halve_8x8 = screening.and_then(|s| s.halve_8x8).filter(|_| full_chroma);
+  let halve_16x16 =
+    screening.and_then(|s| s.halve_16x16).filter(|_| full_chroma);
+  let min = if split_8x8.is_some() || halve_8x8.is_some() {
     BlockSize::BLOCK_4X4
   } else {
     fi.partition_range.min
@@ -1799,6 +1806,7 @@ fn encode_partition_bottomup<T: Pixel, W: Writer>(
   };
   let must_split = must_split || shape == crate::quick::Shape::Split;
   let mut can_split = can_split && shape != crate::quick::Shape::Whole;
+  let (mut in_halves, mut in_quarters) = (false, true);
 
   assert!(bsize >= BlockSize::BLOCK_8X8 || !can_split);
 
@@ -1829,13 +1837,22 @@ fn encode_partition_bottomup<T: Pixel, W: Writer>(
     }
 
     if quick && bsize == BlockSize::BLOCK_8X8 && can_split {
-      can_split = match (&ts.quick, &screening) {
-        (Some(q), Some(screening)) => {
-          q.may_divide(screening)
-            && split_8x8.is_none_or(|most| q.luma_eob(bsize) > most)
-        }
-        _ => false,
-      };
+      if let (Some(q), Some(screening)) = (&ts.quick, &screening) {
+        let eob = q.luma_eob(bsize, tile_bo);
+        let divide = q.may_divide(screening);
+        in_halves = divide && halve_8x8.is_some_and(|most| eob > most);
+        in_quarters = divide
+          && match split_8x8 {
+            Some(most) => eob > most,
+            None => halve_8x8.is_none(),
+          };
+      }
+      can_split = in_halves || in_quarters;
+    }
+    if quick && bsize == BlockSize::BLOCK_16X16 && can_split {
+      in_halves = halve_16x16.is_some_and(|most| {
+        ts.quick.as_ref().is_some_and(|q| q.luma_eob(bsize, tile_bo) > most)
+      });
     }
 
     rd_cost = mode_decision.rd_cost + cost;
@@ -1891,7 +1908,13 @@ fn encode_partition_bottomup<T: Pixel, W: Writer>(
         partition_types.push(PartitionType::PARTITION_VERT);
       }
     }
-    partition_types.push(PartitionType::PARTITION_SPLIT);
+    if in_halves {
+      partition_types.push(PartitionType::PARTITION_HORZ);
+      partition_types.push(PartitionType::PARTITION_VERT);
+    }
+    if in_quarters {
+      partition_types.push(PartitionType::PARTITION_SPLIT);
+    }
 
     for partition in partition_types {
       // (!has_rows || !has_cols) --> must_split
