@@ -2,6 +2,7 @@ use rav1e::prelude::*;
 
 use super::{
     clean::{Cleaner, reference::reference_clean},
+    tuning::{quality_to_quantizer, speed_settings},
     *,
 };
 use crate::{
