@@ -689,7 +689,7 @@ impl ContextWriter<'_> {
         );
         let br_ctx = match () {
           _ if pos == 0 => 0,
-          _ if col < 2 && row < 2 => 7,
+          _ if near => 7,
           _ => 14,
         };
         for l in [level, level - 1] {
@@ -713,13 +713,6 @@ impl ContextWriter<'_> {
         new_eob = si as u16 + 1;
         ended = true;
         rate = LevelRate { cost: 0, sum: 0 };
-        if tx_class != TX_CLASS_2D && best.1 > NUM_BASE_LEVELS && pos != 0 {
-          // The choice above took the context of the class for two
-          // dimensions. The rate is that of the right one.
-          let guessed = if col < 2 && row < 2 { 7 } else { 14 };
-          let right = if near { 7 } else { 14 };
-          best.2 = best.2 - tail(best.1, guessed) + tail(best.1, right);
-        }
       }
       total = best.0;
       rate.cost += best.2;
@@ -1673,7 +1666,14 @@ mod test {
           );
           let br_ctx = match () {
             _ if pos == 0 => 0,
-            _ if (pos >> bhl) < 2 && pos & (height - 1) < 2 => 7,
+            _ if tx_class == TX_CLASS_HORIZ && pos >> bhl == 0 => 7,
+            _ if tx_class == TX_CLASS_VERT && pos & (height - 1) == 0 => 7,
+            _ if tx_class == TX_CLASS_2D
+              && pos >> bhl < 2
+              && pos & (height - 1) < 2 =>
+            {
+              7
+            }
             _ => 14,
           };
           for l in [level, level - 1] {
