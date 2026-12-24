@@ -549,11 +549,36 @@ fn diff<T: Pixel>(
     return;
   }
 
-  for ((l, s1), s2) in
-    dst.chunks_exact_mut(width).zip(src1.rows_iter()).zip(src2.rows_iter())
-  {
-    for ((r, v1), v2) in l.iter_mut().zip(s1).zip(s2) {
-      r.write(i16::cast_from(*v1) - i16::cast_from(*v2));
+  /// Rows of a width known in advance need no loop but over the rows.
+  #[inline(always)]
+  fn diff_rows<T: Pixel, const W: usize>(
+    dst: &mut [MaybeUninit<i16>], src1: &PlaneRegion<'_, T>,
+    src2: &PlaneRegion<'_, T>,
+  ) {
+    for ((l, s1), s2) in
+      dst.chunks_exact_mut(W).zip(src1.rows_iter()).zip(src2.rows_iter())
+    {
+      let (s1, s2) = (&s1[..W], &s2[..W]);
+      for i in 0..W {
+        l[i].write(i16::cast_from(s1[i]) - i16::cast_from(s2[i]));
+      }
+    }
+  }
+
+  match width {
+    4 => diff_rows::<T, 4>(dst, src1, src2),
+    8 => diff_rows::<T, 8>(dst, src1, src2),
+    16 => diff_rows::<T, 16>(dst, src1, src2),
+    32 => diff_rows::<T, 32>(dst, src1, src2),
+    64 => diff_rows::<T, 64>(dst, src1, src2),
+    _ => {
+      for ((l, s1), s2) in
+        dst.chunks_exact_mut(width).zip(src1.rows_iter()).zip(src2.rows_iter())
+      {
+        for ((r, v1), v2) in l.iter_mut().zip(s1).zip(s2) {
+          r.write(i16::cast_from(*v1) - i16::cast_from(*v2));
+        }
+      }
     }
   }
 }
