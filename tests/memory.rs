@@ -52,7 +52,7 @@ static ALONE: Mutex<()> = Mutex::new(());
 /// a power of two of entries of 88 or 112 bytes, and on macOS each has a mutex
 /// of 64.
 fn counted(size: usize, align: usize) -> usize {
-    let is_list = |entry: usize| size % entry == 0 && (size / entry).is_power_of_two();
+    let is_list = |entry: usize| size.is_multiple_of(entry) && (size / entry).is_power_of_two();
     if cfg!(debug_assertions) && align == 8 && (is_list(88) || is_list(112) || size == 64) {
         return 0;
     }
@@ -162,7 +162,7 @@ fn planar(layout: Layout, depth: u8, (width, height): (u32, u32), alpha: bool) -
         let samples = (0..width * height).map(|at| {
             let (x, y) = (at % width, at / width);
             let noise = at.wrapping_mul(0x9E37_79B9) >> 28;
-            let value = (x / 3 + y / 5 + noise + ((x / 40 ^ y / 40) & 1) * 60) & 255;
+            let value = (x / 3 + y / 5 + noise + (((x / 40) ^ (y / 40)) & 1) * 60) & 255;
             (value << (depth - 8)) as u16
         });
         Some((samples.collect(), width as usize))
