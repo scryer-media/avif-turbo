@@ -26,8 +26,6 @@
 %include "config.asm"
 %include "ext/x86/x86inc.asm"
 
-%if ARCH_X86_64
-
 SECTION_RODATA 64
 
 l_shuf_v:      times 2 db  0, 32
@@ -908,5 +906,3 @@ cglobal lpf_h_sb_uv_16bpc, 6, 11, 22, dst, stride, mask, l, l_stride, lut, \
     sub               hd, 8
     jg .loop
     RET
-
-%endif ; ARCH_X86_64

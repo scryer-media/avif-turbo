@@ -98,18 +98,10 @@ SECTION .text
 
 INIT_XMM ssse3
 
-%if ARCH_X86_32
- DECLARE_REG_TMP 1
- %define base t0-put_ssse3
-%else
  DECLARE_REG_TMP 7
- %define base 0
-%endif
+%define base 0
 
 %macro RESTORE_DSQ_32 1
- %if ARCH_X86_32
-   mov                  %1, dsm ; restore dsq
- %endif
 %endmacro
 
 cglobal put_bilin_8bpc, 1, 8, 0, dst, ds, src, ss, w, h, mxy
@@ -480,25 +472,14 @@ cglobal put_bilin_8bpc, 1, 8, 0, dst, ds, src, ss, w, h, mxy
     lea                 r6d, [hq+(1<<16)]
 .v_w16gt:
     mov                  r4, srcq
-%if ARCH_X86_64
     mov                  r7, dstq
-%endif
 .v_w16gt_loop:
     PUT_BILIN_V_W16
-%if ARCH_X86_64
     add                  r4, 16
     add                  r7, 16
     movzx                hd, r6b
     mov                srcq, r4
     mov                dstq, r7
-%else
-    mov                dstq, dstmp
-    add                  r4, 16
-    movzx                hd, r6w
-    add                dstq, 16
-    mov                srcq, r4
-    mov               dstmp, dstq
-%endif
     sub                 r6d, 1<<16
     jg .v_w16gt
     RET
@@ -536,12 +517,7 @@ cglobal put_bilin_8bpc, 1, 8, 0, dst, ds, src, ss, w, h, mxy
     paddw                m1, m2   ; src[x] + ((my * (src[x + src_stride] - src[x])) >> 4) + 8
     psrlw                m1, 4
     packuswb             m1, m1
-%if ARCH_X86_64
     movq                 r6, m1
-%else
-    pshuflw              m1, m1, q2020
-    movd                r6d, m1
-%endif
     mov        [dstq+dsq*0], r6w
     shr                  r6, gprsize*4
     mov        [dstq+dsq*1], r6w
@@ -616,11 +592,7 @@ cglobal put_bilin_8bpc, 1, 8, 0, dst, ds, src, ss, w, h, mxy
     lea                 r6d, [hq+(1<<16)]
 .hv_w16_start:
     mov                  r4, srcq
-%if ARCH_X86_32
-    %define m8 [dstq]
-%else
     mov                  r7, dstq
-%endif
 .hv_w16:
     movifnidn           dsq, dsmp
 %if WIN64
@@ -660,20 +632,11 @@ cglobal put_bilin_8bpc, 1, 8, 0, dst, ds, src, ss, w, h, mxy
     add                dstq, dsmp
     dec                  hd
     jg .hv_w16_loop
-%if ARCH_X86_32
-    mov                dstq, dstm
-    add                  r4, 16
-    movzx                hd, r6w
-    add                dstq, 16
-    mov                srcq, r4
-    mov                dstm, dstq
-%else
     add                  r4, 16
     add                  r7, 16
     movzx                hd, r6b
     mov                srcq, r4
     mov                dstq, r7
-%endif
     sub                 r6d, 1<<16
     jg .hv_w16_loop0
 %if WIN64
@@ -696,21 +659,12 @@ cglobal emu_edge_8bpc, 10, 13, 2, bw, bh, iw, ih, x, \
     ; safely overwrite by a few bytes
     pxor                 m1, m1
 
-%if ARCH_X86_64
- %define reg_zero       r12q
- %define reg_tmp        r10
- %define reg_src        srcq
- %define reg_bottomext  bottomextq
- %define reg_rightext   rightextq
- %define reg_blkm       r9m
-%else
- %define reg_zero       r6
- %define reg_tmp        r0
- %define reg_src        r1
- %define reg_bottomext  r0
- %define reg_rightext   r1
- %define reg_blkm       r2m
-%endif
+%define reg_zero       r12q
+%define reg_tmp        r10
+%define reg_src        srcq
+%define reg_bottomext  bottomextq
+%define reg_rightext   rightextq
+%define reg_blkm       r9m
     ;
     ; ref += iclip(y, 0, ih - 1) * PXSTRIDE(ref_stride)
     xor            reg_zero, reg_zero
@@ -719,14 +673,8 @@ cglobal emu_edge_8bpc, 10, 13, 2, bw, bh, iw, ih, x, \
     cmovs           reg_tmp, yq
     test                 yq, yq
     cmovs           reg_tmp, reg_zero
-%if ARCH_X86_64
     imul            reg_tmp, sstrideq
     add                srcq, reg_tmp
-%else
-    imul            reg_tmp, sstridem
-    mov             reg_src, srcm
-    add             reg_src, reg_tmp
-%endif
     ;
     ; ref += iclip(x, 0, iw - 1)
     lea             reg_tmp, [iwq-1]
@@ -735,14 +683,8 @@ cglobal emu_edge_8bpc, 10, 13, 2, bw, bh, iw, ih, x, \
     test                 xq, xq
     cmovs           reg_tmp, reg_zero
     add             reg_src, reg_tmp
-%if ARCH_X86_32
-    mov                srcm, reg_src
-%endif
     ;
     ; bottom_ext = iclip(y + bh - ih, 0, bh - 1)
-%if ARCH_X86_32
-    mov                  r1, r1m ; restore bh
-%endif
     lea       reg_bottomext, [yq+bhq]
     sub       reg_bottomext, ihq
     lea                  r3, [bhq-1]
@@ -760,12 +702,6 @@ cglobal emu_edge_8bpc, 10, 13, 2, bw, bh, iw, ih, x, \
     cmovns    reg_bottomext, r3
     cmp             topextq, bhq
     cmovg           topextq, r3
- %if ARCH_X86_32
-    mov                 r4m, reg_bottomext
-    ;
-    ; right_ext = iclip(x + bw - iw, 0, bw - 1)
-    mov                  r0, r0m ; restore bw
- %endif
     lea        reg_rightext, [xq+bwq]
     sub        reg_rightext, iwq
     lea                  r2, [bwq-1]
@@ -780,9 +716,6 @@ cglobal emu_edge_8bpc, 10, 13, 2, bw, bh, iw, ih, x, \
     cmovs          leftextq, reg_zero
     cmp        reg_rightext, bwq
     cmovns     reg_rightext, r2
- %if ARCH_X86_32
-    mov                 r3m, r1
- %endif
     cmp            leftextq, bwq
     cmovns         leftextq, r2
 
@@ -797,57 +730,27 @@ cglobal emu_edge_8bpc, 10, 13, 2, bw, bh, iw, ih, x, \
                 bottomext, rightext, blk
 
     ; center_h = bh - top_ext - bottom_ext
-%if ARCH_X86_64
     lea                  r3, [bottomextq+topextq]
     sub            centerhq, r3
-%else
-    mov                   r1, centerhm ; restore r1
-    sub             centerhq, topextq
-    sub             centerhq, r4m
-    mov                  r1m, centerhq
-%endif
     ;
     ; blk += top_ext * PXSTRIDE(dst_stride)
     mov                  r2, topextq
-%if ARCH_X86_64
     imul                 r2, dstrideq
-%else
-    mov                  r6, r6m ; restore dstq
-    imul                 r2, dstridem
-%endif
     add                dstq, r2
     mov            reg_blkm, dstq ; save pointer for ext
     ;
     ; center_w = bw - left_ext - right_ext
     mov            centerwq, bwq
-%if ARCH_X86_64
     lea                  r3, [rightextq+leftextq]
     sub            centerwq, r3
-%else
-    sub            centerwq, r3m
-    sub            centerwq, leftextq
-%endif
 
 ; vloop Macro
 %macro v_loop 3 ; need_left_ext, need_right_ext, suffix
-  %if ARCH_X86_64
     %define reg_tmp        r12
-  %else
-    %define reg_tmp        r0
-  %endif
 .v_loop_%3:
-  %if ARCH_X86_32
-    mov                  r0, r0m
-    mov                  r1, r1m
-  %endif
 %if %1
     ; left extension
-  %if ARCH_X86_64
     movd                 m0, [srcq]
-  %else
-    mov                  r3, srcm
-    movd                 m0, [r3]
-  %endif
     pshufb               m0, m1
     xor                  r3, r3
 .left_loop_%3:
@@ -860,12 +763,7 @@ cglobal emu_edge_8bpc, 10, 13, 2, bw, bh, iw, ih, x, \
 %endif
     xor                  r3, r3
 .body_loop_%3:
-  %if ARCH_X86_64
     movu                 m0, [srcq+r3]
-  %else
-    mov                  r1, srcm
-    movu                 m0, [r1+r3]
-  %endif
 %if %1
     movu       [reg_tmp+r3], m0
 %else
@@ -881,59 +779,31 @@ cglobal emu_edge_8bpc, 10, 13, 2, bw, bh, iw, ih, x, \
 %else
     lea             reg_tmp, [dstq+centerwq]
 %endif
-  %if ARCH_X86_64
     movd                 m0, [srcq+centerwq-1]
-  %else
-    mov                  r3, srcm
-    movd                 m0, [r3+centerwq-1]
-  %endif
     pshufb               m0, m1
     xor                  r3, r3
 .right_loop_%3:
     movu       [reg_tmp+r3], m0
     add                  r3, mmsize
-  %if ARCH_X86_64
     cmp                  r3, rightextq
-  %else
-    cmp                  r3, r3m
-  %endif
     jl .right_loop_%3
 %endif
-  %if ARCH_X86_64
     add                dstq, dstrideq
     add                srcq, sstrideq
     dec            centerhq
     jg .v_loop_%3
-  %else
-    add                dstq, dstridem
-    mov                  r0, sstridem
-    add                srcm, r0
-    sub       dword centerhm, 1
-    jg .v_loop_%3
-    mov                  r0, r0m ; restore r0
-  %endif
 %endmacro ; vloop MACRO
 
     test           leftextq, leftextq
     jnz .need_left_ext
- %if ARCH_X86_64
     test          rightextq, rightextq
     jnz .need_right_ext
- %else
-    cmp            leftextq, r3m ; leftextq == 0
-    jne .need_right_ext
- %endif
     v_loop                0, 0, 0
     jmp .body_done
 
     ;left right extensions
 .need_left_ext:
- %if ARCH_X86_64
     test          rightextq, rightextq
- %else
-    mov                  r3, r3m
-    test                 r3, r3
- %endif
     jnz .need_left_right_ext
     v_loop                1, 0, 1
     jmp .body_done
@@ -953,44 +823,20 @@ cglobal emu_edge_8bpc, 10, 13, 2, bw, bh, iw, ih, x, \
 ; r6 ;dstq
 ; r7 ;dstrideq
 ; r8 ; srcq
-%if ARCH_X86_64
- %define reg_dstride    dstrideq
-%else
- %define reg_dstride    r2
-%endif
+%define reg_dstride    dstrideq
     ;
     ; bottom edge extension
- %if ARCH_X86_64
     test         bottomextq, bottomextq
     jz .top
- %else
-    xor                  r1, r1
-    cmp                  r1, r4m
-    je .top
- %endif
     ;
- %if ARCH_X86_64
     mov                srcq, dstq
     sub                srcq, dstrideq
     xor                  r1, r1
- %else
-    mov                  r3, dstq
-    mov         reg_dstride, dstridem
-    sub                  r3, reg_dstride
-    mov                srcm, r3
- %endif
     ;
 .bottom_x_loop:
- %if ARCH_X86_64
     mova                 m0, [srcq+r1]
     lea                  r3, [dstq+r1]
     mov                  r4, bottomextq
- %else
-    mov                  r3, srcm
-    mova                 m0, [r3+r1]
-    lea                  r3, [dstq+r1]
-    mov                  r4, r4m
- %endif
     ;
 .bottom_y_loop:
     mova               [r3], m0
@@ -1005,22 +851,12 @@ cglobal emu_edge_8bpc, 10, 13, 2, bw, bh, iw, ih, x, \
     ; top edge extension
     test            topextq, topextq
     jz .end
-%if ARCH_X86_64
     mov                srcq, reg_blkm
-%else
-    mov                  r3, reg_blkm
-    mov         reg_dstride, dstridem
-%endif
     mov                dstq, dstm
     xor                  r1, r1
     ;
 .top_x_loop:
-%if ARCH_X86_64
     mova                 m0, [srcq+r1]
-%else
-    mov                  r3, reg_blkm
-    mova                 m0, [r3+r1]
-%endif
     lea                  r3, [dstq+r1]
     mov                  r4, topextq
     ;
@@ -1042,32 +878,15 @@ cglobal emu_edge_8bpc, 10, 13, 2, bw, bh, iw, ih, x, \
 
 
 %macro SCRATCH 3
-%if ARCH_X86_32
-    mova [rsp+%3*mmsize], m%1
-%define m%2 [rsp+%3*mmsize]
-%else
     SWAP             %1, %2
-%endif
 %endmacro
 
-%if ARCH_X86_64
 cglobal resize_8bpc, 0, 12, 14, dst, dst_stride, src, src_stride, \
                                 dst_w, h, src_w, dx, mx0
-%elif STACK_ALIGNMENT >= 16
-cglobal resize_8bpc, 0, 7, 8, 3 * 16, dst, dst_stride, src, src_stride, \
-                                      dst_w, h, src_w, dx, mx0
-%else
-cglobal resize_8bpc, 0, 6, 8, 3 * 16, dst, dst_stride, src, src_stride, \
-                                      dst_w, h, src_w, dx, mx0
-%endif
     movifnidn          dstq, dstmp
     movifnidn          srcq, srcmp
-%if STACK_ALIGNMENT >= 16
     movifnidn        dst_wd, dst_wm
-%endif
-%if ARCH_X86_64
     movifnidn            hd, hm
-%endif
     sub          dword mx0m, 4<<14
     sub        dword src_wm, 8
     movd                 m7, dxm
@@ -1077,31 +896,13 @@ cglobal resize_8bpc, 0, 6, 8, 3 * 16, dst, dst_stride, src, src_stride, \
     pshufd               m6, m6, q0000
     pshufd               m5, m5, q0000
 
-%if ARCH_X86_64
     DEFINE_ARGS dst, dst_stride, src, src_stride, dst_w, h, x
     LEA                  r7, $$
 %define base r7-$$
-%else
-    DEFINE_ARGS dst, dst_stride, src, src_stride, dst_w, x
-%define hd dword r5m
-%if STACK_ALIGNMENT >= 16
-    LEA                  r6, $$
-%define base r6-$$
-%else
-    LEA                  r4, $$
-%define base r4-$$
-%endif
-%endif
 
-%if ARCH_X86_64
     mova                m10, [base+pw_m256]
     mova                 m9, [base+pd_63]
     mova                 m8, [base+pb_8x0_8x8]
-%else
-%define m10 [base+pw_m256]
-%define m9  [base+pd_63]
-%define m8  [base+pb_8x0_8x8]
-%endif
     pmaddwd              m4, m7, [base+rescale_mul] ; dx*[0,1,2,3]
     pslld                m7, 2                      ; dx*4
     pslld                m5, 14
@@ -1132,7 +933,6 @@ cglobal resize_8bpc, 0, 6, 8, 3 * 16, dst, dst_stride, src, src_stride, \
     pand                 m2, m9                     ; filter offset (masked)
 
     ; load source pixels
-%if ARCH_X86_64
     movd                r8d, m1
     pshuflw              m1, m1, q3232
     movd                r9d, m1
@@ -1144,34 +944,15 @@ cglobal resize_8bpc, 0, 6, 8, 3 * 16, dst, dst_stride, src, src_stride, \
     movq                 m5, [srcq+r10]
     movhps               m4, [srcq+r9]
     movhps               m5, [srcq+r11]
-%else
-    movd                r3d,  m1
-    pshufd               m1,  m1, q3312
-    movd                r1d,  m1
-    pshuflw              m1,  m1, q3232
-    movq                 m4, [srcq+r3]
-    movq                 m5, [srcq+r1]
-    movd                r3d,  m1
-    punpckhqdq           m1,  m1
-    movd                r1d,  m1
-    movhps               m4, [srcq+r3]
-    movhps               m5, [srcq+r1]
-%endif
 
     ; if no emulation is required, we don't need to shuffle or emulate edges
     ; this also saves 2 quasi-vpgatherdqs
     pxor                 m6, m6
     pcmpeqb              m6, m3
-%if ARCH_X86_64
     pmovmskb            r8d, m6
     cmp                 r8d, 0xffff
-%else
-    pmovmskb            r3d, m6
-    cmp                 r3d, 0xffff
-%endif
     je .filter
 
-%if ARCH_X86_64
     movd                r8d, m3
     pshuflw              m3, m3, q3232
     movd                r9d, m3
@@ -1187,19 +968,6 @@ cglobal resize_8bpc, 0, 6, 8, 3 * 16, dst, dst_stride, src, src_stride, \
     movq                 m7, [base+resize_shuf+4+r10]
     movhps               m6, [base+resize_shuf+4+r9]
     movhps               m7, [base+resize_shuf+4+r11]
-%else
-    movd                r3d, m3
-    pshufd               m3, m3, q3312
-    movd                r1d, m3
-    pshuflw              m3, m3, q3232
-    movq                 m6, [base+resize_shuf+4+r3]
-    movq                 m7, [base+resize_shuf+4+r1]
-    movd                r3d, m3
-    punpckhqdq           m3, m3
-    movd                r1d, m3
-    movhps               m6, [base+resize_shuf+4+r3]
-    movhps               m7, [base+resize_shuf+4+r1]
-%endif
 
     paddb                m6, m8
     paddb                m7, m8
@@ -1207,7 +975,6 @@ cglobal resize_8bpc, 0, 6, 8, 3 * 16, dst, dst_stride, src, src_stride, \
     pshufb               m5, m7
 
 .filter:
-%if ARCH_X86_64
     movd                r8d, m2
     pshuflw              m2, m2, q3232
     movd                r9d, m2
@@ -1219,19 +986,6 @@ cglobal resize_8bpc, 0, 6, 8, 3 * 16, dst, dst_stride, src, src_stride, \
     movq                 m7, [base+resize_filter+r10*8]
     movhps               m6, [base+resize_filter+r9*8]
     movhps               m7, [base+resize_filter+r11*8]
-%else
-    movd                r3d, m2
-    pshufd               m2, m2, q3312
-    movd                r1d, m2
-    pshuflw              m2, m2, q3232
-    movq                 m6, [base+resize_filter+r3*8]
-    movq                 m7, [base+resize_filter+r1*8]
-    movd                r3d, m2
-    punpckhqdq           m2, m2
-    movd                r1d, m2
-    movhps               m6, [base+resize_filter+r3*8]
-    movhps               m7, [base+resize_filter+r1*8]
-%endif
 
     pmaddubsw            m4, m6
     pmaddubsw            m5, m7
@@ -1243,11 +997,7 @@ cglobal resize_8bpc, 0, 6, 8, 3 * 16, dst, dst_stride, src, src_stride, \
 
     paddd                m0, m13
     add                  xd, 4
-%if STACK_ALIGNMENT >= 16
     cmp                  xd, dst_wd
-%else
-    cmp                  xd, dst_wm
-%endif
     jl .loop_x
 
     add                dstq, dst_stridemp

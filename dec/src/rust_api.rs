@@ -42,7 +42,6 @@ use crate::in_range::InRange;
 use crate::internal::{Rav1dContext, Rav1dState};
 use crate::picture::Rav1dPicture;
 pub use crate::picture::RAV1D_PICTURE_ALIGNMENT as PICTURE_ALIGNMENT;
-pub use crate::settings::Rav1dInloopFilterType as InloopFilterType;
 use crate::settings::Rav1dSettings;
 use crate::{rav1d_flush, rav1d_get_picture, rav1d_open, rav1d_send_data};
 
@@ -66,8 +65,14 @@ impl Settings {
     ///
     /// The default is 1, 0 is one per logical processor, and 256 is the most.
     /// A frame never uses more threads than it has tiles.
-    pub fn set_n_threads(&mut self, n_threads: u32) {
-        self.inner.n_threads = InRange::new(n_threads.try_into().unwrap()).unwrap();
+    ///
+    /// Returns [`Rav1dError::InvalidArgument`], and changes nothing, for more than 256.
+    pub fn set_n_threads(&mut self, n_threads: u32) -> Result<(), Rav1dError> {
+        self.inner.n_threads = u16::try_from(n_threads)
+            .ok()
+            .and_then(InRange::new)
+            .ok_or(Rav1dError::InvalidArgument)?;
+        Ok(())
     }
 
     pub fn get_n_threads(&self) -> u32 {
@@ -82,44 +87,12 @@ impl Settings {
         self.inner.apply_grain
     }
 
-    pub fn set_operating_point(&mut self, operating_point: u8) {
-        self.inner.operating_point = InRange::new(operating_point).unwrap();
-    }
-
-    pub fn get_operating_point(&self) -> u8 {
-        self.inner.operating_point.get()
-    }
-
-    pub fn set_all_layers(&mut self, all_layers: bool) {
-        self.inner.all_layers = all_layers;
-    }
-
-    pub fn get_all_layers(&self) -> bool {
-        self.inner.all_layers
-    }
-
     pub fn set_frame_size_limit(&mut self, frame_size_limit: u32) {
         self.inner.frame_size_limit = frame_size_limit;
     }
 
     pub fn get_frame_size_limit(&self) -> u32 {
         self.inner.frame_size_limit
-    }
-
-    pub fn set_strict_std_compliance(&mut self, strict_std_compliance: bool) {
-        self.inner.strict_std_compliance = strict_std_compliance;
-    }
-
-    pub fn get_strict_std_compliance(&self) -> bool {
-        self.inner.strict_std_compliance
-    }
-
-    pub fn set_inloop_filters(&mut self, inloop_filters: InloopFilterType) {
-        self.inner.inloop_filters = inloop_filters;
-    }
-
-    pub fn get_inloop_filters(&self) -> InloopFilterType {
-        self.inner.inloop_filters
     }
 }
 
@@ -135,7 +108,7 @@ impl Decoder {
     pub fn with_settings(settings: &Settings) -> Result<Self, Rav1dError> {
         Ok(Self {
             ctx: rav1d_open(&settings.inner),
-            state: Rav1dState::new(),
+            state: Rav1dState::default(),
             pending_data: None,
         })
     }
@@ -158,15 +131,13 @@ impl Decoder {
     /// After this returned `Ok(())` or `Err(`[`Rav1dError::TryAgain`]`)` there might be decoded frames
     /// available via [`Decoder::get_picture`].
     ///
-    /// # Panics
-    ///
     /// If a previous call returned [`Rav1dError::TryAgain`] then this must not be called again until
-    /// [`Decoder::send_pending_data`] has returned `Ok(())`.
+    /// [`Decoder::send_pending_data`] has returned `Ok(())`. Until then it returns
+    /// [`Rav1dError::InvalidArgument`] and drops `buf`.
     pub fn send_data(&mut self, buf: Box<[u8]>) -> Result<(), Rav1dError> {
-        assert!(
-            self.pending_data.is_none(),
-            "Have pending data that needs to be handled first"
-        );
+        if self.pending_data.is_some() {
+            return Err(Rav1dError::InvalidArgument);
+        }
 
         self.pending_data = Some(buf.into());
         self.send_pending_data()
@@ -195,8 +166,7 @@ impl Decoder {
     /// If this returns `Err(`[`Rav1dError::TryAgain`]`)` then further data has to be sent to the decoder
     /// before further decoded frames become available.
     pub fn get_picture(&mut self) -> Result<Picture, Rav1dError> {
-        let mut pic = Rav1dPicture::default();
-        rav1d_get_picture(&self.ctx, &mut self.state, &mut pic)?;
+        let pic = rav1d_get_picture(&self.ctx, &mut self.state)?;
 
         Ok(Picture {
             inner: Arc::new(pic),
@@ -371,4 +341,17 @@ impl Debug for Picture {
             .field("chroma_location", &self.chroma_location())
             .finish()
     }
+}
+
+#[test]
+fn settings_out_of_range_are_refused() {
+    let mut settings = Settings::new();
+    settings.set_n_threads(256).unwrap();
+    for n_threads in [257, 1 << 16, u32::MAX] {
+        assert_eq!(
+            settings.set_n_threads(n_threads),
+            Err(Rav1dError::InvalidArgument)
+        );
+    }
+    assert_eq!(settings.get_n_threads(), 256);
 }

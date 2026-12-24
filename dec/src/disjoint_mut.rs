@@ -11,12 +11,13 @@ use std::ops::{
     Deref, DerefMut, Index, Range, RangeFrom, RangeFull, RangeInclusive, RangeTo, RangeToInclusive,
 };
 use std::ptr::addr_of_mut;
-use std::sync::Arc;
 use std::{fmt, mem, ptr};
 
 use zerocopy::{AsBytes, FromBytes};
 
 use crate::align::{AlignedByteChunk, AlignedVec};
+use crate::error::Rav1dResult;
+use crate::fallible::try_resize_with;
 
 /// Wraps an indexable collection to allow unchecked concurrent mutable borrows.
 ///
@@ -951,8 +952,8 @@ mod debug {
 }
 
 impl<V: Clone> DisjointMut<Vec<V>> {
-    pub fn resize(&mut self, new_len: usize, value: V) {
-        self.inner.get_mut().resize(new_len, value)
+    pub fn try_resize(&mut self, new_len: usize, value: V) -> Rav1dResult {
+        try_resize_with(self.inner.get_mut(), new_len, || value.clone())
     }
 }
 
@@ -1017,15 +1018,15 @@ unsafe impl<V> AsMutPtr for Box<[V]> {
 }
 
 impl<V: Copy, C: AlignedByteChunk> DisjointMut<AlignedVec<V, C>> {
-    pub fn resize(&mut self, new_len: usize, value: V) {
-        self.inner.get_mut().resize(new_len, value)
+    pub fn try_resize(&mut self, new_len: usize, value: V) -> Rav1dResult {
+        self.inner.get_mut().try_resize(new_len, value)
     }
 }
 
 #[test]
 fn test_overlapping_immut() {
     let mut v: DisjointMut<Vec<u8>> = Default::default();
-    v.resize(10, 0u8);
+    v.try_resize(10, 0u8).unwrap();
 
     let guard1 = v.index(0..5);
     let guard2 = v.index(2..);
@@ -1037,7 +1038,7 @@ fn test_overlapping_immut() {
 #[cfg_attr(debug_assertions, should_panic)]
 fn test_overlapping_mut() {
     let mut v: DisjointMut<Vec<u8>> = Default::default();
-    v.resize(10, 0u8);
+    v.try_resize(10, 0u8).unwrap();
 
     let guard1 = v.index(0..5);
     let mut guard2 = v.index_mut(2..);
@@ -1051,7 +1052,7 @@ fn test_overlapping_mut() {
 #[test]
 fn test_pointer_write_debug() {
     let mut v: DisjointMut<Vec<[u8; 4]>> = Default::default();
-    v.resize(10, [0u8; 4]);
+    v.try_resize(10, [0u8; 4]).unwrap();
 
     let guard = v.index(0..);
     let borrow = &guard[..];
@@ -1078,7 +1079,7 @@ fn test_pointer_write_debug() {
 #[test]
 fn test_pointer_write_release() {
     let mut v: DisjointMut<Vec<[u8; 4]>> = Default::default();
-    v.resize(10, [0u8; 4]);
+    v.try_resize(10, [0u8; 4]).unwrap();
 
     let borrow = v.index(0..);
     let ptr = v.as_mut_ptr().wrapping_offset(3) as *mut u8;
@@ -1144,61 +1145,4 @@ fn test_range_overlap() {
     // RangeToInclusive no overlap.
     assert!(!overlaps(..=7, 8..10));
     assert!(!overlaps(8..10, ..=7));
-}
-
-#[cfg(debug_assertions)]
-pub type DisjointMutSlice<T> = DisjointMut<Box<[T]>>;
-
-#[cfg(not(debug_assertions))]
-pub type DisjointMutSlice<T> = DisjointMut<[T]>;
-
-/// A wrapper around an [`Arc`] of a [`DisjointMut`] slice.
-/// An `Arc<[_]>` can be created, but adding a [`DisjointMut`] in between complicates it.
-/// When `#[cfg(not(debug_assertions))]`, [`DisjointMut`] is `#[repr(transparent)]`
-/// around an [`UnsafeCell`], which is also `#[repr(transparent)]`,
-/// so we can just [`std::mem::transmute`] things.
-/// But when `#[cfg(debug_assertions)]`, [`DisjointMut`] has other fields,
-/// so we can't do this, so we add a [`Box`] around the slice.
-/// Adding this extra allocation and indirection is not ideal,
-/// which is why it's useful to avoid it in release builds.
-/// In debug builds, the overhead is fine.
-/// And because `Box` implements `Deref`,
-/// we can treat them the same for the most part.
-#[derive(Clone)]
-pub struct DisjointMutArcSlice<T> {
-    pub inner: Arc<DisjointMutSlice<T>>,
-}
-
-impl<T> FromIterator<T> for DisjointMutArcSlice<T> {
-    fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
-        #[cfg(debug_assertions)]
-        let inner = {
-            let box_slice = iter.into_iter().collect::<Box<[_]>>();
-            Arc::new(DisjointMut::new(box_slice))
-        };
-        #[cfg(not(debug_assertions))]
-        let inner = {
-            use std::mem;
-
-            let arc_slice = iter.into_iter().collect::<Arc<[_]>>();
-
-            // Do our best to check that `DisjointMut` is in fact `#[repr(transparent)]`.
-            const {
-                type A = Vec<u8>; // Some concrete sized type.
-                assert!(mem::size_of::<DisjointMut<A>>() == mem::size_of::<A>());
-                assert!(mem::align_of::<DisjointMut<A>>() == mem::align_of::<A>());
-            }
-
-            // SAFETY: When `#[cfg(not(debug_assertions))]`, `DisjointMut` is `#[repr(transparent)]`,
-            // containing only an `UnsafeCell`, which is also `#[repr(transparent)]`.
-            unsafe { Arc::from_raw(Arc::into_raw(arc_slice) as *const DisjointMut<[_]>) }
-        };
-        Self { inner }
-    }
-}
-
-impl<T> Default for DisjointMutArcSlice<T> {
-    fn default() -> Self {
-        [].into_iter().collect()
-    }
 }

@@ -28,13 +28,6 @@
 
 SECTION_RODATA 16
 
-%if ARCH_X86_64
-%define PIC_sym(a) a
-%else
-%define PIC_base $$
-%define PIC_sym(a) pic_regq+a-PIC_base
-%endif
-
 pb_4x1_4x5_4x9_4x13: times 4 db 0, 1
                      times 4 db 8, 9
 
@@ -51,60 +44,6 @@ pw_4096: times 8 dw 4096
 pb_mask: dd 1, 1, 2, 2
 
 SECTION .text
-
-%if ARCH_X86_32
-%if STACK_ALIGNMENT < 16
-%define extra_stack 2
-%else
-%define extra_stack 0
-%endif
-%endif
-
-%macro RELOC_ARGS 2 ; h/v, off
-ASSERT ARCH_X86_32
-%if STACK_ALIGNMENT < 16
-    mov          r5d, [rstk + stack_offset + 4*4 + 4]
-%define lstridem [esp+%2+0*gprsize]
-    mov     lstridem, r5d
-    mov          r5d, [rstk + stack_offset + 4*5 + 4]
-%define lutm [esp+%2+1*gprsize]
-    mov         lutm, r5d
-    mov          r5d, [rstk + stack_offset + 4*6 + 4]
-%ifidn %1, v
-%define wm [esp+%2+2*gprsize]
-    mov           wm, r5d
-    mov          r5d, [rstk + stack_offset + 4*3 + 4]
-%define lm [esp+%2+3*gprsize]
-    mov           lm, r5d
-%else ; %1 == h
-%define hm [esp+%2+2*gprsize]
-    mov           hm, r5d
-%endif ; %1==v
-   mov           r5d, r7m
-%define bdmulm [esp+%2+4*gprsize]
-    mov       bdmulm, r5d
-%else
-%define lstridem r4m
-%define lutm r5m
-%ifidn %1, v
-%define wm r6m
-%define lm r3m
-%else
-%define hm r6m
-%endif
-%define bdmulm r7m
-%endif ; STACK_ALIGNMENT
-%endmacro
-
-%macro UNRELOC_ARGS 0
-%if ARCH_X86_32
-%undef lm
-%undef lstridem
-%undef wm
-%undef hm
-%undef lutm
-%endif
-%endmacro
 
 %macro SPLATD 2
     movd %1, %2
@@ -145,7 +84,6 @@ ASSERT ARCH_X86_32
 ; m%6   E F G H I J K L      f n v 3 B J R Z
 ; m%7   M N O P Q R S T      g o w 4 C K S +
 ; m%8   U V W X Y Z + =      h p x 5 D L T =
-%if ARCH_X86_64
 %macro TRANSPOSE8X8W 9
     ; m%1   a b c d e f g h      a i q y b j r z
     ; m%2   i j k l m n o p      c k s 0 d l t 1
@@ -178,39 +116,6 @@ ASSERT ARCH_X86_32
 
     SWAP %8, %7, %4, %5, %3, %2, %9
 %endmacro
-%else ; x86-32
-; input: 1-7 in registers, 8 in first memory [read-only]
-; second memory is scratch, and may overlap with first or third memory
-; output: 1-5,7-8 in registers, 6 in third memory [write-only]
-%macro TRANSPOSE8X8W 13 ; regs [8x], mem [3x], a/u [in/out alignment [2x]
-    TRANSPOSE4X4W     %1, %2, %3, %4, %8
-%ifnidn %9, ""
-    mov%12           m%8, %9
-%else
-    mova             m%8, %10
-%endif
-    mova             %10, m%4
-    TRANSPOSE4X4W     %5, %6, %7, %8, %4
-    punpckhqdq       m%4, m%1, m%5
-    punpcklqdq       m%1, m%5
-    punpckhqdq       m%5, m%2, m%6
-    punpcklqdq       m%2, m%6
-    punpckhqdq       m%6, m%3, m%7
-    punpcklqdq       m%3, m%7
-    mova             m%7, %10
-%ifnidn %11, ""
-    mov%13           %11, m%6
-%else
-    mova             %10, m%6
-%endif
-    punpckhqdq       m%6, m%7, m%8
-    punpcklqdq       m%7, m%8
-
-    ; 1,4,2,5,3,8,7,6 -> 1,2,3,4,5,6,7,8
-    SWAP              %2, %4, %5, %3
-    SWAP              %6, %8
-%endmacro
-%endif ; x86-32/64
 
 ; transpose and write m8-11, everything else is scratch
 %macro TRANSPOSE_8x4_AND_WRITE_4x8 5 ; p1, p0, q0, q1, tmp
@@ -241,7 +146,6 @@ ASSERT ARCH_X86_32
     ; load data
 %ifidn %2, v
 %if %1 == 4
-%if ARCH_X86_64
 %define P1 m8
 %define P0 m9
 %define Q0 m10
@@ -250,16 +154,9 @@ ASSERT ARCH_X86_32
     mova          P0, [dstq+mstrideq*1]         ; p0
     mova          Q0, [dstq+strideq*0]          ; q0
     mova          Q1, [dstq+strideq*1]          ; q1
-%else ; x86-32
-%define P1 [dstq+mstrideq*2]
-%define P0 [dstq+mstrideq*1]
-%define Q0 [dstq+strideq*0]
-%define Q1 [dstq+strideq*1]
-%endif ; x86-32/64
 %else ; %1 != 4
     ; load 6-8 pixels, remainder (for wd=16) will be read inline
     lea         tmpq, [dstq+mstrideq*4]
-%if ARCH_X86_64
     ; we load p3 later
 %define P2 m13
 %define P1 m8
@@ -278,18 +175,6 @@ ASSERT ARCH_X86_32
 %define Q3 m15
     mova          Q3, [dstq+stride3q]
 %endif ; %1 != 6
-%else ; x86-32
-%define P2 [tmpq+strideq*1]
-%define P1 [dstq+mstrideq*2]
-%define P0 [dstq+mstrideq*1]
-%define Q0 [dstq+strideq*0]
-%define Q1 [dstq+strideq*1]
-%define Q2 [dstq+strideq*2]
-%if %1 != 6
-%define P3 [dstq+mstrideq*4]
-%define Q3 [dstq+stride3q]
-%endif ; %1 != 6
-%endif ; x86-32/64
 %endif ; %1 ==/!= 4
 %else ; %2 != v
     ; load lines
@@ -337,7 +222,6 @@ ASSERT ARCH_X86_32
     ; m1: B0-7
     ; m2: C0-7
     ; m3: D0-7
-%if ARCH_X86_64
     SWAP           0, 8
     SWAP           1, 9
     SWAP           2, 10
@@ -346,16 +230,6 @@ ASSERT ARCH_X86_32
 %define P0 m9
 %define Q0 m10
 %define Q1 m11
-%else
-%define P1 [esp+3*mmsize]
-%define P0 [esp+4*mmsize]
-%define Q0 [esp+5*mmsize]
-%define Q1 [esp+6*mmsize]
-    mova          P1, m0
-    mova          P0, m1
-    mova          Q0, m2
-    mova          Q1, m3
-%endif
 %elif %1 == 6 || %1 == 8
     movu          m0, [dstq+strideq*0-8]
     movu          m1, [dstq+strideq*1-8]
@@ -365,9 +239,7 @@ ASSERT ARCH_X86_32
     movu          m4, [tmpq+strideq*0-8]
     movu          m5, [tmpq+strideq*1-8]
     movu          m6, [tmpq+strideq*2-8]
-%if ARCH_X86_64
     movu          m7, [tmpq+stride3q -8]
-%endif
 
     ; transpose 8x16
     ; m0: A-H0,A-H8
@@ -378,62 +250,38 @@ ASSERT ARCH_X86_32
     ; m5: A-H5,A-H13
     ; m6: A-H6,A-H14
     ; m7: A-H7,A-H15
-%if ARCH_X86_64
     punpcklwd     m8, m0, m1
-%else
-    punpcklwd     m7, m0, m1
-%endif
     punpckhwd     m0, m1
     punpcklwd     m1, m2, m3
     punpckhwd     m2, m3
     punpcklwd     m3, m4, m5
     punpckhwd     m4, m5
-%if ARCH_X86_64
     punpcklwd     m5, m6, m7
     punpckhwd     m6, m7
-%else
-    mova  [rsp+3*16], m4
-    movu          m4, [tmpq+stride3q -8]
-    punpcklwd     m5, m6, m4
-    punpckhwd     m6, m4
-%endif
-    ; m8: A0-1,B0-1,C0-1,D0-1 [m7 on x86-32]
+    ; m8: A0-1,B0-1,C0-1,D0-1
     ; m0: E0-1,F0-1,G0-1,H0-1
     ; m1: A2-3,B2-3,C2-3,D2-3
     ; m2: E2-3,F2-3,G2-3,H2-3
     ; m3: A4-5,B4-5,C4-5,D4-5
-    ; m4: E4-5,F4-5,G4-5,H4-5 [r3 on x86-32]
+    ; m4: E4-5,F4-5,G4-5,H4-5
     ; m5: A6-7,B6-7,C6-7,D6-7
     ; m6: E6-7,F6-7,G6-7,H6-7
-%if ARCH_X86_64
     punpckldq     m7, m8, m1
     punpckhdq     m8, m1
-%else
-    punpckldq     m4, m7, m1
-    punpckhdq     m7, m1
-%endif
     punpckldq     m1, m0, m2
     punpckhdq     m0, m2
     punpckldq     m2, m3, m5
     punpckhdq     m3, m5
-%if ARCH_X86_64
     punpckldq     m5, m4, m6
     punpckhdq     m4, m6
-%else
-    mova  [rsp+4*16], m3
-    mova          m3, [rsp+3*16]
-    punpckldq     m5, m3, m6
-    punpckhdq     m3, m6
-%endif
-    ; m7: A0-3,B0-3 [m4 on x86-32]
-    ; m8: C0-3,D0-3 [m7 on x86-32]
+    ; m7: A0-3,B0-3
+    ; m8: C0-3,D0-3
     ; m1: E0-3,F0-3
     ; m0: G0-3,H0-3
     ; m2: A4-7,B4-7
-    ; m3: C4-7,D4-7 [r4 on x86-32]
+    ; m3: C4-7,D4-7
     ; m5: E4-7,F4-7
-    ; m4: G4-7,H4-7 [m3 on x86-32]
-%if ARCH_X86_64
+    ; m4: G4-7,H4-7
 %if %1 != 6
     punpcklqdq    m6, m7, m2
 %endif
@@ -466,46 +314,6 @@ ASSERT ARCH_X86_32
 %if %1 == 8
 %define Q3 m15
 %endif
-%else ; x86-32
-%if %1 == 8
-%define P3 [rsp+ 6*16]
-    punpcklqdq    m6, m4, m2
-    mova          P3, m6
-%endif
-    mova          m6, [rsp+4*16]
-    punpckhqdq    m4, m2
-    punpcklqdq    m2, m7, m6
-    punpckhqdq    m7, m6
-    punpcklqdq    m6, m1, m5
-    punpckhqdq    m1, m5
-%if %1 == 8
-%define Q3 [rsp+24*16]
-    punpckhqdq    m5, m0, m3
-    mova          Q3, m5
-%endif
-    punpcklqdq    m0, m3
-%if %1 == 8
-%define P2 [rsp+18*16]
-%define P1 [rsp+19*16]
-%define P0 [rsp+20*16]
-%define Q0 [rsp+21*16]
-%define Q1 [rsp+22*16]
-%define Q2 [rsp+23*16]
-%else
-%define P2 [rsp+3*16]
-%define P1 [rsp+4*16]
-%define P0 [rsp+5*16]
-%define Q0 [rsp+6*16]
-%define Q1 [rsp+7*16]
-%define Q2 [rsp+8*16]
-%endif
-    mova          P2, m4
-    mova          P1, m2
-    mova          P0, m7
-    mova          Q0, m6
-    mova          Q1, m1
-    mova          Q2, m0
-%endif ; x86-32/64
 %else ; %1 == 16
     ; We only use 14 pixels but we'll need the remainder at the end for
     ; the second transpose
@@ -517,7 +325,6 @@ ASSERT ARCH_X86_32
     mova          m4, [tmpq+strideq*0-16]
     mova          m5, [tmpq+strideq*1-16]
     mova          m6, [tmpq+strideq*2-16]
-%if ARCH_X86_64
     mova          m7, [tmpq+stride3q -16]
 
     TRANSPOSE8X8W 0, 1, 2, 3, 4, 5, 6, 7, 8
@@ -527,15 +334,6 @@ ASSERT ARCH_X86_32
 %define P2 m13
 %define P1 m8
 %define P0 m9
-%else ; x86-32
-%define P2 [esp+18*16]
-%define P1 [esp+19*16]
-%define P0 [esp+20*16]
-    TRANSPOSE8X8W 0, 1, 2, 3, 4, 5, 6, 7, \
-                     [tmpq+stride3q -16], P2, "", a, a
-    mova          P1, m6
-    mova          P0, m7
-%endif ; x86-32/64
     mova [rsp+ 7*16], m0
     mova [rsp+ 8*16], m1
     mova [rsp+ 9*16], m2
@@ -551,7 +349,6 @@ ASSERT ARCH_X86_32
     mova          m4, [tmpq+strideq*0]
     mova          m5, [tmpq+strideq*1]
     mova          m6, [tmpq+strideq*2]
-%if ARCH_X86_64
     mova          m7, [tmpq+stride3q ]
 
     TRANSPOSE8X8W 0, 1, 2, 3, 4, 5, 6, 7, 10
@@ -563,37 +360,15 @@ ASSERT ARCH_X86_32
 %define Q1 m11
 %define Q2 m14
 %define Q3 m15
-%else ; x86-32
-    TRANSPOSE8X8W 0, 1, 2, 3, 4, 5, 6, 7, \
-                     [tmpq+stride3q ], [rsp+12*16], "", a, a
-%define Q0 [esp+21*16]
-%define Q1 [esp+22*16]
-%define Q2 [esp+23*16]
-%define Q3 [esp+24*16]
-    mova         Q0, m0
-    mova         Q1, m1
-    mova         Q2, m2
-    mova         Q3, m3
-%endif ; x86-32/64
 
     mova [rsp+11*16], m4
-%if ARCH_X86_64
     mova [rsp+12*16], m5
-%endif
     mova [rsp+13*16], m6
     mova [rsp+14*16], m7
 %endif ; %1 == 4/6/8/16
 %endif ; %2 ==/!= v
 
     ; load L/E/I/H
-%if ARCH_X86_32
-%define l_strideq r5
-    mov    l_strideq, dword lstridem
-%ifidn %2, v
-%define lq r3
-    mov           lq, dword lm
-%endif
-%endif
 %ifidn %2, v
 %if cpuflag(sse4)
     pmovzxbw      m1, [lq]
@@ -613,37 +388,21 @@ ASSERT ARCH_X86_32
     punpcklbw     m1, m0, m2                    ; l0, l2
     punpckhbw     m0, m2                        ; l1, l3
 %endif ; %2==/!=v
-%if ARCH_X86_32
-%ifidn %2, v
-%undef lq
-    mov     mstrideq, mstridem
-%endif
-%endif
     pcmpeqw       m5, m2, m0
     pand          m1, m5
     por           m0, m1                        ; l[x][] ? l[x][] : l[x-stride][]
-    pshufb        m0, [PIC_sym(pb_4x1_4x5_4x9_4x13)] ; l[x][1]
+    pshufb        m0, [pb_4x1_4x5_4x9_4x13] ; l[x][1]
     pcmpeqw       m5, m2, m0                    ; !L
     psrlw         m5, 1
-%if ARCH_X86_64
     psrlw         m2, m0, [lutq+128]
     SPLATW        m1, [lutq+136]
-%else ; x86-32
-    mov           r5, lutm
-    psrlw         m2, m0, [r5+128]
-    SPLATW        m1, [r5+136]
-%endif ; x86-32/64
     pminsw        m2, m1
-    pmaxsw        m2, [PIC_sym(pw_1)]           ; I
+    pmaxsw        m2, [pw_1]           ; I
     psrlw         m1, m0, 4                     ; H
-    paddw         m0, [PIC_sym(pw_2)]
+    paddw         m0, [pw_2]
     paddw         m0, m0
     paddw         m0, m2                        ; E
     REPX {pmullw x, [bdmulq]}, m0, m1, m2
-%if ARCH_X86_32
-%undef l_strideq
-    lea    stride3q, [strideq*3]
-%endif
 
     psubw         m3, P1, P0                    ; p1-p0
     psubw         m4, Q0, Q1                    ; q0-q1
@@ -789,11 +548,7 @@ ASSERT ARCH_X86_32
 %endif ; %1==/!=4
 
     ; short filter
-%if ARCH_X86_64
     SPLATW        m0, r7m
-%else
-    SPLATW        m0, bdmulm
-%endif
     pcmpeqw       m2, m2
     psrlw         m0, 1                         ; 511 or 2047
     pxor          m2, m0                        ; -512 or -2048
@@ -809,44 +564,24 @@ ASSERT ARCH_X86_32
     pminsw        m5, m0
     pmaxsw        m5, m2
     pand          m3, m5                        ; f&=fm
-    paddw         m5, m3, [PIC_sym(pw_3)]
-    paddw         m3, [PIC_sym(pw_4)]
+    paddw         m5, m3, [pw_3]
+    paddw         m3, [pw_4]
     REPX {pminsw x, m0}, m5, m3
     psraw         m5, 3                         ; f2
     psraw         m3, 3                         ; f1
     psubw         m0, m2                        ; 1023 or 4095
     pxor          m2, m2
-%if ARCH_X86_64
     paddw         P0, m5
     psubw         Q0, m3
-%else
-    paddw          m5, P0
-    psubw          m6, Q0, m3
-    REPX {pminsw x, m0}, m5, m6
-    REPX {pmaxsw x, m2}, m5, m6
-%endif
 
-    paddw         m3, [PIC_sym(pw_1)]
+    paddw         m3, [pw_1]
     psraw         m3, 1                         ; f=(f1+1)>>1
     pandn         m7, m3                        ; f&=!hev
     SWAP           7, 3
-%if ARCH_X86_64
     paddw         P1, m3
     psubw         Q1, m3
     REPX {pminsw x, m0}, P1, P0, Q0, Q1
     REPX {pmaxsw x, m2}, P1, P0, Q0, Q1
-%else
-    psubw         m7, Q1, m3
-    paddw         m3, P1
-    REPX {pminsw x, m0}, m7, m3
-    REPX {pmaxsw x, m2}, m7, m3
-%if %1 > 4
-    mova          P1, m3
-    mova          P0, m5
-    mova          Q0, m6
-    mova          Q1, m7
-%endif
-%endif
 
 %if %1 == 16
 
@@ -874,7 +609,7 @@ ASSERT ARCH_X86_32
 
     ; p6*7+p5*2+p4*2+p3+p2+p1+p0+q0
     psllw         m3, m0, 3                     ; p6*8
-    paddw         m3, [PIC_sym(pw_8)]
+    paddw         m3, [pw_8]
     paddw         m5, m2, m7                    ; p5+p4
     psubw         m3, m0
     paddw         m5, m5                        ; (p5+p4)*2
@@ -926,9 +661,7 @@ ASSERT ARCH_X86_32
 
 %define WRITE_IN_PLACE 0
 %ifidn %2, v
-%if ARCH_X86_64
 %define WRITE_IN_PLACE 1
-%endif
 %endif
 
     ; sub p6/p4, add p1/q3
@@ -969,9 +702,6 @@ ASSERT ARCH_X86_32
     paddw         m3, Q0
     paddw         m5, m0, P2
 %ifidn %2, v
-%if ARCH_X86_32
-    lea           r4, P2
-%endif
     lea         tmpq, [dstq+strideq*4]
     paddw         m3, [tmpq+strideq*1]
 %else ; %2 != v
@@ -1050,13 +780,7 @@ ASSERT ARCH_X86_32
     ; sub p2/q2, add q5/q6
 %ifidn %2, v
     paddw         m3, [tmpq+strideq*1]
-%if ARCH_X86_64
     paddw         m5, P2, Q2
-%else
-    ; because tmpq is clobbered, so we use a backup pointer for P2 instead
-    paddw         m5, [r4], Q2
-    mov     pic_regq, pic_regm
-%endif
 %else ; %2 != v
     paddw         m3, [rsp+12*16]
     paddw         m5, P2, Q2
@@ -1100,36 +824,20 @@ ASSERT ARCH_X86_32
 %ifidn %2, v
     lea         tmpq, [dstq+mstrideq*4]
 %endif
-%if ARCH_X86_64
     SWAP           2, 11
     SWAP           7, 14
     SWAP           6, 15
-%else ; x86-32
-    mova          Q1, m2
-    mova          Q2, m7
-%endif ; x86-32/64
 %if WRITE_IN_PLACE
     mova          P2, [tmpq+strideq*1]
     mova          P1, [tmpq+strideq*2]
     mova          P0, [tmpq+stride3q]
     mova          Q0, [dstq]
-%elif ARCH_X86_64
+%else
     mova          P2, [rsp+1*16]
     mova          P1, [rsp+2*16]
     mova          P0, [rsp+3*16]
     mova          Q0, [rsp+4*16]
-%else ; !WRITE_IN_PLACE & x86-32
-    mova          m0, [rsp+1*16]
-    mova          m1, [rsp+2*16]
-    mova          m2, [rsp+3*16]
-    mova          m3, [rsp+4*16]
-    mova          m7, [rsp+5*16]
-    mova          P2, m0
-    mova          P1, m1
-    mova          P0, m2
-    mova          Q0, m3
-    mova          Q3, m7
-%endif ; WRITE_IN_PLACE / x86-32/64
+%endif
 %undef WRITE_IN_PLACE
 %endif ; %1 == 16
 
@@ -1143,14 +851,14 @@ ASSERT ARCH_X86_32
     paddw         m2, m0                        ; p1+p0+p3
     paddw         m3, Q0                        ; 2*(p3+p2)+q0
     paddw         m2, m3                        ; 3*p3+2*p2+p1+p0+q0
-    pmulhrsw      m7, m2, [PIC_sym(pw_4096)]
+    pmulhrsw      m7, m2, [pw_4096]
     psubw         m7, P2
     pand          m7, m4
 
     paddw         m3, P1, Q1                    ; p1+q1
     psubw         m2, m1                        ; 2*p3+p2+p1+p0+q0
     paddw         m2, m3                        ; 2*p3+p2+2*p1+p0+q0+q1
-    pmulhrsw      m3, m2, [PIC_sym(pw_4096)]
+    pmulhrsw      m3, m2, [pw_4096]
     psubw         m3, P1
     pand          m3, m4
 
@@ -1158,7 +866,7 @@ ASSERT ARCH_X86_32
     paddw         m6, P0, Q2                    ; p0+q2
     psubw         m2, m5                        ; p3+p2+p1+p0+q0+q1
     paddw         m2, m6                        ; p3+p2+p1+2*p0+q0+q1+q2
-    pmulhrsw      m5, m2, [PIC_sym(pw_4096)]
+    pmulhrsw      m5, m2, [pw_4096]
     psubw         m5, P0
     pand          m5, m4
 
@@ -1166,7 +874,7 @@ ASSERT ARCH_X86_32
     paddw         m1, Q0, Q3                    ; q0+q3
     psubw         m2, m6                        ; p2+p1+p0+q0+q1+q2
     paddw         m2, m1                        ; p2+p1+p0+2*q0+q1+q2+q3
-    pmulhrsw      m6, m2, [PIC_sym(pw_4096)]
+    pmulhrsw      m6, m2, [pw_4096]
     psubw         m6, Q0
     pand          m6, m4
 
@@ -1174,7 +882,7 @@ ASSERT ARCH_X86_32
     paddw         m2, Q3                        ; p2+p1+p0+2*q0+2*q1+q2+2*q3
     paddw         m1, P2, Q0                    ; p2+q0
     psubw         m2, m1                        ; p1+p0+q0+2*q1+q2+2*q3
-    pmulhrsw      m1, m2, [PIC_sym(pw_4096)]
+    pmulhrsw      m1, m2, [pw_4096]
     psubw         m1, Q1
     pand          m1, m4
 
@@ -1182,7 +890,7 @@ ASSERT ARCH_X86_32
     psubw         m2, Q1                        ; p0+q0+q1+q2+2*q3
     paddw         m0, Q3, Q2                    ; q3+q2
     paddw         m2, m0                        ; p0+q0+q1+2*q2+3*q3
-    pmulhrsw      m2, [PIC_sym(pw_4096)]
+    pmulhrsw      m2, [pw_4096]
     psubw         m2, Q2
     pand          m2, m4
 
@@ -1205,13 +913,8 @@ ASSERT ARCH_X86_32
 
 %if %1 == 8
     lea         tmpq, [dstq+strideq*4]
-%if ARCH_X86_64
     SWAP           4, 15
     TRANSPOSE8X8W  0, 7, 3, 5, 6, 1, 2, 4, 8
-%else
-    TRANSPOSE8X8W  0, 7, 3, 5, 6, 1, 2, 4, "", \
-                      Q3, [tmpq+strideq*1-8], a, u
-%endif
 
     ; write 8x8
     movu   [dstq+strideq*0-8], m0
@@ -1219,76 +922,46 @@ ASSERT ARCH_X86_32
     movu   [dstq+strideq*2-8], m3
     movu   [dstq+stride3q -8], m5
     movu   [tmpq+strideq*0-8], m6
-%if ARCH_X86_64
     movu   [tmpq+strideq*1-8], m1
-%endif
     movu   [tmpq+strideq*2-8], m2
     movu   [tmpq+stride3q -8], m4
     lea         dstq, [dstq+strideq*8]
 %else ; %1 != 8
-%if ARCH_X86_64
     SWAP           6, 8
     SWAP           1, 9
     SWAP           2, 10
-%else
-    mova  [rsp+1*16], m6
-    mova  [rsp+2*16], m1
-    mova  [rsp+3*16], m2
-%endif
 
     mova          m1, [rsp+ 7*16]
     mova          m2, [rsp+ 8*16]
     mova          m4, [rsp+ 9*16]
     mova          m6, [rsp+10*16]
     lea         tmpq, [dstq+strideq*4]
-%if ARCH_X86_64
     TRANSPOSE8X8W  1, 2, 4, 6, 0, 7, 3, 5, 11
-%else
-    mova  [rsp+7*16],  m5
-    TRANSPOSE8X8W  1, 2, 4, 6, 0, 7, 3, 5, "", \
-                      [rsp+7*16], [tmpq+strideq*1-16], a, a
-%endif
 
     mova [dstq+strideq*0-16], m1
     mova [dstq+strideq*1-16], m2
     mova [dstq+strideq*2-16], m4
     mova [dstq+stride3q -16], m6
     mova [tmpq+strideq*0-16], m0
-%if ARCH_X86_64
     mova [tmpq+strideq*1-16], m7
-%endif
     mova [tmpq+strideq*2-16], m3
     mova [tmpq+stride3q -16], m5
 
-%if ARCH_X86_64
     SWAP           6, 8
     SWAP           1, 9
     SWAP           2, 10
     SWAP           4, 15
-%else
-    mova          m6, [rsp+1*16]
-    mova          m1, [rsp+2*16]
-    mova          m2, [rsp+3*16]
-    mova          m4, Q3
-%endif
     mova          m0, [rsp+11*16]
     mova          m3, [rsp+12*16]
     mova          m5, [rsp+13*16]
-%if ARCH_X86_64
     mova          m7, [rsp+14*16]
     TRANSPOSE8X8W  6, 1, 2, 4, 0, 3, 5, 7, 8
-%else
-    TRANSPOSE8X8W  6, 1, 2, 4, 0, 3, 5, 7, "", \
-                      [rsp+14*16], [tmpq+strideq*1], a, a
-%endif
     mova [dstq+strideq*0], m6
     mova [dstq+strideq*1], m1
     mova [dstq+strideq*2], m2
     mova [dstq+stride3q ], m4
     mova [tmpq+strideq*0], m0
-%if ARCH_X86_64
     mova [tmpq+strideq*1], m3
-%endif
     mova [tmpq+strideq*2], m5
     mova [tmpq+stride3q ], m7
     lea         dstq, [dstq+strideq*8]
@@ -1301,7 +974,7 @@ ASSERT ARCH_X86_32
     paddw         m6, P2, Q0                    ; p2+q0
     paddw         m3, m3                        ; 2*(p2+p1+p0)
     paddw         m3, m6                        ; p2+2*(p2+p1+p0)+q0
-    pmulhrsw      m2, m3, [PIC_sym(pw_4096)]
+    pmulhrsw      m2, m3, [pw_4096]
     psubw         m2, P1
     pand          m2, m4
 
@@ -1309,7 +982,7 @@ ASSERT ARCH_X86_32
     paddw         m6, P2, P2                    ; 2*p2
     paddw         m3, Q1                        ; p2+2*(p2+p1+p0+q0)+q1
     psubw         m3, m6                        ; p2+2*(p1+p0+q0)+q1
-    pmulhrsw      m5, m3, [PIC_sym(pw_4096)]
+    pmulhrsw      m5, m3, [pw_4096]
     psubw         m5, P0
     pand          m5, m4
 
@@ -1317,24 +990,15 @@ ASSERT ARCH_X86_32
     paddw         m6, P2, P1                    ; p2+p1
     paddw         m3, Q2                        ; p2+2*(p1+p0+q0+q1)+q2
     psubw         m3, m6                        ; p1+2*(p0+q0+q1)+q2
-    pmulhrsw      m6, m3, [PIC_sym(pw_4096)]
+    pmulhrsw      m6, m3, [pw_4096]
     psubw         m6, Q0
     pand          m6, m4
 
     psubw         m3, P1                        ; 2*(p0+q0+q1)+q2
-%if ARCH_X86_64
     paddw         Q2, Q2                        ; q2*2
-%else
-    mova          m0, Q2
-    paddw         m0, m0
-%endif
     psubw         m3, P0                        ; p0+2*(q0+q1)+q2
-%if ARCH_X86_64
     paddw         m3, Q2                        ; p0+q*(q0+q1+q2)+q2
-%else
-    paddw         m3, m0
-%endif
-    pmulhrsw      m3, [PIC_sym(pw_4096)]
+    pmulhrsw      m3, [pw_4096]
     psubw         m3, Q1
     pand          m3, m4
 
@@ -1352,7 +1016,6 @@ ASSERT ARCH_X86_32
     TRANSPOSE_8x4_AND_WRITE_4x8 m2, m5, m6, m3, m0
 %endif ; %2==/!=v
 %else ; %1 == 4
-%if ARCH_X86_64
 %ifidn %2, v
     mova [dstq+mstrideq*2], P1                   ; p1
     mova [dstq+mstrideq*1], P0                   ; p0
@@ -1361,16 +1024,6 @@ ASSERT ARCH_X86_32
 %else ; %2 != v
     TRANSPOSE_8x4_AND_WRITE_4x8 P1, P0, Q0, Q1, m0
 %endif ; %2==/!=v
-%else ; x86-32
-%ifidn %2, v
-    mova [dstq+mstrideq*2], m3
-    mova [dstq+mstrideq*1], m5
-    mova [dstq+strideq*0], m6
-    mova [dstq+strideq*1], m7
-%else ; %2 != v
-    TRANSPOSE_8x4_AND_WRITE_4x8 m3, m5, m6, m7, m0
-%endif ; %2==/!=v
-%endif ; x86-32/64
 %endif ; %1
 %undef P3
 %undef P2
@@ -1385,7 +1038,6 @@ ASSERT ARCH_X86_32
 INIT_XMM ssse3
 ; stack layout:
 ; r0 - flat8 backup inside flat16 code
-%if ARCH_X86_64
 cglobal lpf_v_sb_y_16bpc, 6, 12, 16, -16 * 1, \
                           dst, stride, mask, l, l_stride, lut, \
                           w, stride3, mstride, tmp, mask_bits, bdmul
@@ -1397,103 +1049,41 @@ cglobal lpf_v_sb_y_16bpc, 6, 12, 16, -16 * 1, \
     mov           wd, wm
     shl    l_strideq, 2
     sub           lq, l_strideq
-%else
-; stack layout [32bit only]:
-; r1-4 - p2-q0 post-filter16
-; r5 - p3
-; r6 - q3 post-filter16
-; r7 - GPRs [mask_bitsm, mstridem]
-; r8 - m12/pb_mask
-; r9 - bdmulq
-cglobal lpf_v_sb_y_16bpc, 4, 7, 8, -16 * (10 + extra_stack), \
-                          dst, stride, mask, mstride, pic_reg, stride3, tmp
-    RELOC_ARGS     v, 10*16
-%if STACK_ALIGNMENT >= 16
-    mov          r5d, r7m
-%endif
-    sar          r5d, 7
-    and          r5d, 16                      ; 0 for 10bpc, 16 for 12bpc
-    LEA     pic_regq, PIC_base
-%define pic_regm dword [esp+7*16+2*gprsize]
-    mov     pic_regm, pic_regq
-    mova          m0, [PIC_sym(pw_4)+r5]
-%define bdmulq esp+9*16
-    mova    [bdmulq], m0
-    shl dword lstridem, 2
-    sub           r3, dword lstridem
-    mov     dword lm, r3
-%endif
     mov     mstrideq, strideq
     neg     mstrideq
     lea     stride3q, [strideq*3]
-%if ARCH_X86_64
     mov   mask_bitsd, 0x3
     mova         m12, [pb_mask]
-%else
-%define mstridem dword [esp+7*16+1*gprsize]
-    mov     mstridem, mstrideq
-%define mask_bitsm dword [esp+7*16+0*gprsize]
-    mov   mask_bitsm, 0x3
-    mova          m0, [PIC_sym(pb_mask)]
-%define m12 [esp+8*16]
-    mova         m12, m0
-%endif
 
 .loop:
-%if ARCH_X86_64
     test   [maskq+8], mask_bitsd              ; vmask[2]
-%else
-    mov          r6d, mask_bitsm
-    test   [maskq+8], r6d
-%endif
     jz .no_flat16
 
     FILTER        16, v
     jmp .end
 
 .no_flat16:
-%if ARCH_X86_64
     test   [maskq+4], mask_bitsd              ; vmask[1]
-%else
-    test   [maskq+4], r6d
-%endif
     jz .no_flat
 
     FILTER         8, v
     jmp .end
 
 .no_flat:
-%if ARCH_X86_64
     test   [maskq+0], mask_bitsd              ; vmask[0]
-%else
-    test   [maskq+0], r6d
-%endif
     jz .end
 
     FILTER         4, v
 
 .end:
-%if ARCH_X86_64
     pslld        m12, 2
     add           lq, 8
-%else
-    mova          m0, m12
-    pslld         m0, 2
-    mova         m12, m0
-    add     dword lm, 8
-%endif
     add         dstq, 16
-%if ARCH_X86_64
     shl   mask_bitsd, 2
     sub           wd, 2
-%else
-    shl   mask_bitsm, 2
-    sub     dword wm, 2
-%endif
     jg .loop
 %undef mask_bitsm
 %undef bdmulq
-    UNRELOC_ARGS
     RET
 
 INIT_XMM ssse3
@@ -1504,7 +1094,6 @@ INIT_XMM ssse3
 ; r6 - p3
 ; r7-10 - p7-4
 ; r11-14 - q4-7
-%if ARCH_X86_64
 cglobal lpf_h_sb_y_16bpc, 6, 11, 16, -16 * 15, \
                           dst, stride, mask, l, l_stride, lut, \
                           h, stride3, tmp, mask_bits, bdmul
@@ -1515,68 +1104,27 @@ cglobal lpf_h_sb_y_16bpc, 6, 11, 16, -16 * 15, \
     add       bdmulq, r6
     mov           hd, hm
     shl    l_strideq, 2
-%else
-; stack layout [32bit only]:
-; r15 - GPRs [mask_bitsm]
-; r16 - m12/pb_mask
-; r17 - bdmulq
-; r18-24 - p2-q3
-cglobal lpf_h_sb_y_16bpc, 4, 7, 8, -16 * (25 + extra_stack), \
-                          dst, stride, mask, l, pic_reg, stride3, tmp
-    RELOC_ARGS     h, 25*16
-%if STACK_ALIGNMENT >= 16
-    mov          r5d, r7m
-%endif
-    sar          r5d, 7
-    and          r5d, 16                      ; 0 for 10bpc, 16 for 12bpc
-    LEA     pic_regq, PIC_base
-    mova          m0, [PIC_sym(pw_4)+r5]
-%define bdmulq esp+17*16
-    mova    [bdmulq], m0
-    shl dword lstridem, 2
-%endif
     sub           lq, 4
     lea     stride3q, [strideq*3]
-%if ARCH_X86_64
     mov   mask_bitsd, 0x3
     mova         m12, [pb_mask]
-%else
-%define mask_bitsm dword [esp+15*16+0*gprsize]
-    mov   mask_bitsm, 0x3
-    mova          m0, [PIC_sym(pb_mask)]
-%define m12 [esp+16*16]
-    mova         m12, m0
-%endif
 
 .loop:
-%if ARCH_X86_64
     test   [maskq+8], mask_bitsd            ; vmask[2]
-%else
-    mov         r6d, mask_bitsm
-    test   [maskq+8], r6d
-%endif
     jz .no_flat16
 
     FILTER        16, h
     jmp .end
 
 .no_flat16:
-%if ARCH_X86_64
     test   [maskq+4], mask_bitsd            ; vmask[1]
-%else
-    test   [maskq+4], r6d
-%endif
     jz .no_flat
 
     FILTER         8, h
     jmp .end
 
 .no_flat:
-%if ARCH_X86_64
     test   [maskq+0], mask_bitsd            ; vmask[0]
-%else
-    test   [maskq+0], r6d
-%endif
     jz .no_filter
 
     FILTER         4, h
@@ -1585,28 +1133,16 @@ cglobal lpf_h_sb_y_16bpc, 4, 7, 8, -16 * (25 + extra_stack), \
 .no_filter:
     lea         dstq, [dstq+strideq*8]
 .end:
-%if ARCH_X86_64
     pslld        m12, 2
     lea           lq, [lq+l_strideq*2]
     shl   mask_bitsd, 2
     sub           hd, 2
-%else
-    mova          m0, m12
-    pslld         m0, 2
-    mova         m12, m0
-    add           lq, dword lstridem
-    add           lq, dword lstridem
-    shl   mask_bitsm, 2
-    sub     dword hm, 2
-%endif
     jg .loop
 %undef mask_bitsm
 %undef bdmulq
-    UNRELOC_ARGS
     RET
 
 INIT_XMM ssse3
-%if ARCH_X86_64
 cglobal lpf_v_sb_uv_16bpc, 6, 12, 16, \
                            dst, stride, mask, l, l_stride, lut, \
                            w, stride3, mstride, tmp, mask_bits, bdmul
@@ -1618,91 +1154,37 @@ cglobal lpf_v_sb_uv_16bpc, 6, 12, 16, \
     mov           wd, wm
     shl    l_strideq, 2
     sub           lq, l_strideq
-%else
-; stack layout [32bit only]:
-; r0 - GPRs [mask_bitsm, mstridem]
-; r1 - m12/pb_mask
-; r2 - bdmulq
-cglobal lpf_v_sb_uv_16bpc, 4, 7, 8, -16 * (3 + extra_stack), \
-                           dst, stride, mask, mstride, pic_reg, stride3, tmp
-    RELOC_ARGS     v, 3*16
-%if STACK_ALIGNMENT >= 16
-    mov          r5d, r7m
-%endif
-    sar          r5d, 7
-    and          r5d, 16                      ; 0 for 10bpc, 16 for 12bpc
-    LEA     pic_regq, PIC_base
-    mova          m0, [PIC_sym(pw_4)+r5]
-%define bdmulq esp+2*16
-    mova    [bdmulq], m0
-    shl dword lstridem, 2
-    sub           r3, dword lstridem
-    mov     dword lm, r3
-%endif
     mov     mstrideq, strideq
     neg     mstrideq
     lea     stride3q, [strideq*3]
-%if ARCH_X86_64
     mov   mask_bitsd, 0x3
     mova         m12, [pb_mask]
-%else
-%define mask_bitsm dword [esp+0*gprsize]
-%define mstridem dword [esp+1*gprsize]
-    mov   mask_bitsm, 0x3
-    mov     mstridem, mstrideq
-    mova          m0, [PIC_sym(pb_mask)]
-%define m12 [esp+1*16]
-    mova         m12, m0
-%endif
 
 .loop:
-%if ARCH_X86_64
     test   [maskq+4], mask_bitsd            ; vmask[1]
-%else
-    mov          r6d, mask_bitsm
-    test   [maskq+4], r6d
-%endif
     jz .no_flat
 
     FILTER         6, v
     jmp .end
 
 .no_flat:
-%if ARCH_X86_64
     test   [maskq+0], mask_bitsd            ; vmask[0]
-%else
-    test   [maskq+0], r6d
-%endif
     jz .end
 
     FILTER         4, v
 
 .end:
-%if ARCH_X86_64
     pslld        m12, 2
     add           lq, 8
-%else
-    mova          m0, m12
-    pslld         m0, 2
-    mova         m12, m0
-    add     dword lm, 8
-%endif
     add         dstq, 16
-%if ARCH_X86_64
     shl   mask_bitsd, 2
     sub           wd, 2
-%else
-    shl   mask_bitsm, 2
-    sub     dword wm, 2
-%endif
     jg .loop
 %undef mask_bitsm
 %undef bdmulq
-    UNRELOC_ARGS
     RET
 
 INIT_XMM ssse3
-%if ARCH_X86_64
 cglobal lpf_h_sb_uv_16bpc, 6, 11, 16, \
                            dst, stride, mask, l, l_stride, lut, \
                            h, stride3, tmp, mask_bits, bdmul
@@ -1713,57 +1195,20 @@ cglobal lpf_h_sb_uv_16bpc, 6, 11, 16, \
     add       bdmulq, r6
     mov           hd, hm
     shl    l_strideq, 2
-%else
-; stack layout [32bit only]:
-; r0 - GPRs [mask_bitsm]
-; r1 - m12/pb_mask
-; r2 - bdmulq
-; r3-8 - p2-q2
-cglobal lpf_h_sb_uv_16bpc, 4, 7, 8, -16 * (9 + extra_stack), \
-                           dst, stride, mask, l, pic_reg, stride3, tmp
-    RELOC_ARGS     h, 9*16
-%if STACK_ALIGNMENT >= 16
-    mov          r5d, r7m
-%endif
-    sar          r5d, 7
-    and          r5d, 16                      ; 0 for 10bpc, 16 for 12bpc
-    LEA     pic_regq, PIC_base
-    mova          m0, [PIC_sym(pw_4)+r5]
-%define bdmulq esp+2*16
-    mova    [bdmulq], m0
-    shl dword lstridem, 2
-%endif
     sub           lq, 4
     lea     stride3q, [strideq*3]
-%if ARCH_X86_64
     mov   mask_bitsd, 0x3
     mova         m12, [pb_mask]
-%else
-%define mask_bitsm dword [esp+0*gprsize]
-    mov   mask_bitsm, 0x3
-    mova          m0, [PIC_sym(pb_mask)]
-%define m12 [esp+1*16]
-    mova         m12, m0
-%endif
 
 .loop:
-%if ARCH_X86_64
     test   [maskq+4], mask_bitsd            ; vmask[1]
-%else
-    mov          r6d, mask_bitsm
-    test   [maskq+4], r6d
-%endif
     jz .no_flat
 
     FILTER         6, h
     jmp .end
 
 .no_flat:
-%if ARCH_X86_64
     test   [maskq+0], mask_bitsd            ; vmask[0]
-%else
-    test   [maskq+0], r6d
-%endif
     jz .no_filter
 
     FILTER         4, h
@@ -1772,22 +1217,11 @@ cglobal lpf_h_sb_uv_16bpc, 4, 7, 8, -16 * (9 + extra_stack), \
 .no_filter:
     lea         dstq, [dstq+strideq*8]
 .end:
-%if ARCH_X86_64
     pslld        m12, 2
     lea           lq, [lq+l_strideq*2]
     shl   mask_bitsd, 2
     sub           hd, 2
-%else
-    mova          m0, m12
-    pslld         m0, 2
-    mova         m12, m0
-    add           lq, dword lstridem
-    add           lq, dword lstridem
-    shl   mask_bitsm, 2
-    sub     dword hm, 2
-%endif
     jg .loop
 %undef mask_bitsm
 %undef bdmulq
-    UNRELOC_ARGS
     RET

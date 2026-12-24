@@ -32,32 +32,11 @@ min_prob:  dw 60, 56, 52, 48, 44, 40, 36, 32, 28, 24, 20, 16, 12, 8, 4, 0
 pw_0xff00: times 8 dw 0xff00
 pw_32:     times 8 dw 32
 
-%if ARCH_X86_64
 %define resp   resq
 %define movp   movq
 %define c_shuf q3333
 %macro DECODE_SYMBOL_ADAPT_INIT 0-1
 %endmacro
-%else
-%define resp   resd
-%define movp   movd
-%define c_shuf q1111
-%macro DECODE_SYMBOL_ADAPT_INIT 0-1 0 ; hi_tok
-    mov            t0, r0m
-    mov            t1, r1m
-%if %1 == 0
-    mov            t2, r2m
-%endif
-%if STACK_ALIGNMENT >= 16
-    sub           esp, 40-%1*4
-%else
-    mov           eax, esp
-    and           esp, ~15
-    sub           esp, 40-%1*4
-    mov         [esp], eax
-%endif
-%endmacro
-%endif
 
 struc msac
     .buf:        resp 1
@@ -75,12 +54,9 @@ SECTION .text
 %if WIN64
 DECLARE_REG_TMP 0, 1, 2, 3, 4, 5, 7, 3, 8
 %define buf rsp+stack_offset+8 ; shadow space
-%elif UNIX64
+%else
 DECLARE_REG_TMP 0, 1, 2, 3, 4, 5, 7, 0, 8
 %define buf rsp-40 ; red zone
-%else
-DECLARE_REG_TMP 2, 3, 4, 1, 5, 6, 5, 2, 3
-%define buf esp+8
 %endif
 
 INIT_XMM sse2
@@ -136,13 +112,6 @@ cglobal msac_decode_symbol_adapt4, 0, 6, 6
     movzx         t2d, word [buf+rax+14] ; u
     shr           eax, 1
 .renorm2:
-%if ARCH_X86_64 == 0
-%if STACK_ALIGNMENT >= 16
-    add           esp, 40
-%else
-    mov           esp, [esp]
-%endif
-%endif
     sub           t2d, t1d ; rng
     shl            t1, gprsize*8-16
     sub            t4, t1  ; dif - v
@@ -160,9 +129,6 @@ cglobal msac_decode_symbol_adapt4, 0, 6, 6
     jae .end ; no refill required
 
 ; refill:
-%if ARCH_X86_64 == 0
-    push           t5
-%endif
     mov            t2, [t7+msac.buf]
     mov            t5, [t7+msac.end]
     lea           rcx, [t2+gprsize]
@@ -181,20 +147,13 @@ cglobal msac_decode_symbol_adapt4, 0, 6, 6
     lea           t1d, [t1+rcx*8] ; cnt += num_bits_read
     mov [t7+msac.buf], t2
 .refill_end2:
-%if ARCH_X86_64 == 0
-    pop            t5
-%endif
 .end:
     mov [t7+msac.cnt], t1d
     mov [t7+msac.dif], t4
     RET
 .pad_with_ones:
     lea           ecx, [t1-16]
-%if ARCH_X86_64
     ror           rcx, cl
-%else
-    shr           ecx, cl
-%endif
     or             t4, rcx
     jmp .refill_end2
 .refill_eob: ; avoid overreading the input buffer
@@ -344,9 +303,7 @@ cglobal msac_decode_bool_adapt, 0, 6, 0
     movzx         t3d, byte [t0+msac.rng+1]
     mov            t4, [t0+msac.dif]
     mov           t2d, [t0+msac.rng]
-%if ARCH_X86_64
     mov           t5d, eax
-%endif
     and           eax, ~63
     imul          eax, t3d
 %if UNIX64
@@ -366,19 +323,12 @@ cglobal msac_decode_bool_adapt, 0, 6, 0
 %else
     cmovb          t4, [t0+msac.dif]
 %endif
-%if ARCH_X86_64 == 0
-    movzx         eax, al
-%endif
     test          t3d, t3d
     jz m(msac_decode_symbol_adapt4, SUFFIX).renorm3
 %if UNIX64 == 0
     push           t6
 %endif
     movzx         t6d, word [t1+2]
-%if ARCH_X86_64 == 0
-    push           t5
-    movzx         t5d, word [t1]
-%endif
     movifnidn      t7, t0
     lea           ecx, [t6+64]
     cmp           t6d, 32
@@ -396,10 +346,6 @@ cglobal msac_decode_bool_adapt, 0, 6, 0
     pop            t6
     jmp m(msac_decode_symbol_adapt4, SUFFIX).renorm4
 %else
-%if ARCH_X86_64 == 0
-    pop            t5
-    pop            t6
-%endif
     jmp m(msac_decode_symbol_adapt4, SUFFIX).renorm3
 %endif
 
@@ -425,9 +371,6 @@ cglobal msac_decode_bool_equi, 0, 6, 0
     ; In this case of this function, (d =) 16 - clz(v) = 2 - (v >> 14)
     ;   i.e. (0 <= d <= 2) and v < (3 << 14)
     shr           ecx, 14           ; d
-%if ARCH_X86_64 == 0
-    movzx         eax, al
-%endif
     jmp m(msac_decode_symbol_adapt4, SUFFIX).renorm5
 
 cglobal msac_decode_bool, 0, 6, 0
@@ -448,15 +391,9 @@ cglobal msac_decode_bool, 0, 6, 0
     cmovb         t2d, t1d
     cmovb          t4, t3
     setb           al
-%if ARCH_X86_64 == 0
-    movzx         eax, al
-%endif
     jmp m(msac_decode_symbol_adapt4, SUFFIX).renorm3
 
 %macro HI_TOK 1 ; update_cdf
-%if ARCH_X86_64 == 0
-    mov           eax, -24
-%endif
 %%loop:
 %if %1
     movzx         t2d, word [t1+3*2]
@@ -468,10 +405,6 @@ cglobal msac_decode_bool, 0, 6, 0
     pand           m2, m4
     psllw          m1, 7
     pmulhuw        m1, m2
-%if ARCH_X86_64 == 0
-    add           eax, 5
-    mov       [buf+8], eax
-%endif
     pshuflw        m3, m3, c_shuf
     paddw          m1, m5
     movq     [buf+16], m1
@@ -497,9 +430,7 @@ cglobal msac_decode_bool, 0, 6, 0
     tzcnt         eax, eax
     movzx         ecx, word [buf+rax+16]
     movzx         t2d, word [buf+rax+14]
-%if ARCH_X86_64
     add           t6d, 5
-%endif
     sub           eax, 5   ; setup for merging the tok_br and tok branches
     sub           t2d, ecx
     shl           rcx, gprsize*8-16
@@ -538,20 +469,9 @@ cglobal msac_decode_bool, 0, 6, 0
 %endif
 %%end:
     movp           m3, t4
-%if ARCH_X86_64
     add           t6d, eax ; CF = tok_br < 3 || tok == 15
     jnc %%loop
     lea           eax, [t6+30]
-%else
-    add           eax, [buf+8]
-    jnc %%loop
-    add           eax, 30
-%if STACK_ALIGNMENT >= 16
-    add           esp, 36
-%else
-    mov           esp, [esp]
-%endif
-%endif
     mov [t7+msac.dif], t4
     shr           eax, 1
     mov [t7+msac.cnt], t5d
@@ -559,11 +479,7 @@ cglobal msac_decode_bool, 0, 6, 0
 %%pad_with_ones:
     ; ensure that dif is padded with at least 15 bits of ones at the end
     lea           ecx, [t5-16]
-%if ARCH_X86_64
     ror           rcx, cl
-%else
-    shr           ecx, cl
-%endif
     or             t4, rcx
     jmp %%refill_end2
 %%refill_eob:
@@ -586,14 +502,9 @@ cglobal msac_decode_bool, 0, 6, 0
     jmp %%refill_end
 %endmacro
 
-cglobal msac_decode_hi_tok, 0, 7 + ARCH_X86_64, 6
+cglobal msac_decode_hi_tok, 0, 8, 6
     DECODE_SYMBOL_ADAPT_INIT 1
-%if ARCH_X86_64 == 0 && PIC
-    LEA            t2, min_prob+12*2
-    %define base t2-(min_prob+12*2)
-%else
     %define base 0
-%endif
     movq           m0, [t1]
     movd           m2, [t0+msac.rng]
     mov           eax, [t0+msac.update_cdf]
@@ -602,9 +513,7 @@ cglobal msac_decode_hi_tok, 0, 7 + ARCH_X86_64, 6
     movq           m5, [base+min_prob+12*2]
     mov            t4, [t0+msac.dif]
     mov           t5d, [t0+msac.cnt]
-%if ARCH_X86_64
     mov           t6d, -24
-%endif
     movifnidn      t7, t0
     test          eax, eax
     jz .no_update_cdf
@@ -612,7 +521,6 @@ cglobal msac_decode_hi_tok, 0, 7 + ARCH_X86_64, 6
 .no_update_cdf:
     HI_TOK          0
 
-%if ARCH_X86_64
 INIT_YMM avx2
 cglobal msac_decode_symbol_adapt16, 3, 6, 6
     lea           rax, [pw_0xff00]
@@ -668,4 +576,3 @@ cglobal msac_decode_symbol_adapt16, 3, 6, 6
 %endif
     vzeroupper
     jmp m(msac_decode_symbol_adapt4, _sse2).renorm2
-%endif

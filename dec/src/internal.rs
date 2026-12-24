@@ -1,4 +1,6 @@
+use std::alloc::{alloc, Layout};
 use std::ffi::{c_int, c_uint};
+use std::mem;
 use std::ops::{Deref, Range};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
@@ -12,8 +14,9 @@ use crate::cdef::Rav1dCdefDSPContext;
 use crate::cdf::CdfContext;
 use crate::cpu::{rav1d_get_cpu_flags, CpuFlags};
 use crate::data::Data;
-use crate::disjoint_mut::{DisjointMut, DisjointMutArcSlice};
+use crate::disjoint_mut::DisjointMut;
 use crate::env::BlockContext;
+use crate::error::{Rav1dError, Rav1dResult};
 use crate::filmgrain::{Rav1dFilmGrainDSPContext, GRAIN_HEIGHT, GRAIN_WIDTH};
 use crate::headers::{
     Rav1dContentLightLevel, Rav1dFrameHeader, Rav1dMasteringDisplay, Rav1dSequenceHeader,
@@ -28,7 +31,7 @@ use crate::lr_apply::LrRestorePlanes;
 use crate::mc::Rav1dMCDSPContext;
 use crate::msac::{MsacContext, Rav1dMsacDSPContext};
 use crate::pal::Rav1dPalDSPContext;
-use crate::picture::{Rav1dOutputPicture, Rav1dPicture};
+use crate::picture::Rav1dPicture;
 use crate::recon::{
     rav1d_backup_ipred_edge, rav1d_copy_pal_block_uv, rav1d_copy_pal_block_y, rav1d_filter_sbrow,
     rav1d_read_pal_plane, rav1d_read_pal_uv, rav1d_recon_b_inter, rav1d_recon_b_intra,
@@ -37,7 +40,6 @@ use crate::recon::{
 };
 use crate::refmvs::{RefMvsFrame, RefmvsTile};
 use crate::relaxed_atomic::RelaxedAtomic;
-use crate::settings::Rav1dInloopFilterType;
 
 #[derive(Default)]
 pub struct Rav1dDSPContext {
@@ -171,6 +173,7 @@ impl<BD: BitDepth> Default for GrainBD<BD> {
 }
 
 /// What a decoder keeps between calls.
+#[derive(Default)]
 pub(crate) struct Rav1dState {
     /// The tiles of the frame whose header is in [`Self::frame_hdr`].
     /// It is decoded once all of them are there.
@@ -183,42 +186,11 @@ pub(crate) struct Rav1dState {
 
     /// Data that is still to be parsed.
     pub in_0: Option<Data>,
-    // decoded output picture queue
-    pub out: Rav1dOutputPicture,
-    pub cache: Rav1dOutputPicture,
+    /// The decoded picture that the caller has not taken yet.
+    pub out: Option<Rav1dPicture>,
 
+    /// The layers of the first operating point. OBUs of others are skipped.
     pub operating_point_idc: c_uint,
-    pub max_spatial_id: u8,
-    pub new_temporal_unit: bool,
-
-    /// The frame that is being decoded, and buffers for the next one.
-    pub f: Rav1dFrameData,
-    /// The task context of the calling thread.
-    pub t: Box<Rav1dTaskContext>,
-}
-
-impl Rav1dState {
-    pub fn new() -> Self {
-        let mut f = Rav1dFrameData::default();
-        // No frame has this sharpness, so the first one sets up `f.lf.lim_lut`.
-        f.lf.last_sharpness = u8::MAX;
-        Self {
-            tiles: Default::default(),
-            n_tiles: Default::default(),
-            seq_hdr: Default::default(),
-            frame_hdr: Default::default(),
-            content_light: Default::default(),
-            mastering_display: Default::default(),
-            in_0: Default::default(),
-            out: Default::default(),
-            cache: Default::default(),
-            operating_point_idc: Default::default(),
-            max_spatial_id: Default::default(),
-            new_temporal_unit: Default::default(),
-            f,
-            t: Rav1dTaskContext::new(),
-        }
-    }
 }
 
 /// What does not change while a decoder lives.
@@ -228,11 +200,7 @@ pub(crate) struct Rav1dContext {
     /// How many threads decode the tiles of a frame. At least 1.
     pub n_threads: u16,
     pub apply_grain: bool,
-    pub operating_point: u8,
-    pub all_layers: bool,
     pub frame_size_limit: c_uint,
-    pub strict_std_compliance: bool,
-    pub inloop_filters: Rav1dInloopFilterType,
 }
 
 pub(crate) struct Rav1dFrameContextBdFn {
@@ -277,8 +245,8 @@ pub(crate) struct TxLpfRightEdge {
 }
 
 impl TxLpfRightEdge {
-    pub fn resize(&mut self, right_edge_size: usize, value: u8) {
-        self.inner.resize(right_edge_size * 32 * 2, value)
+    pub fn try_resize(&mut self, right_edge_size: usize, value: u8) -> Rav1dResult {
+        self.inner.try_resize(right_edge_size * 32 * 2, value)
     }
 
     pub fn get<'a>(
@@ -320,7 +288,6 @@ pub struct Rav1dFrameContextLf {
     pub lr_mask: Vec<Av1Restoration>,
     pub lim_lut: Align16<Av1FilterLUT>,
     pub lvl: [[u8; 4]; SegmentId::COUNT], /* [8 seg_id][4 dir] */
-    pub last_sharpness: u8,
     pub tx_lpf_right_edge: TxLpfRightEdge,
     // cdef_line_buf was originally aligned to 32 bytes, but we need to pass
     // both cdef_line_buf and lr_line_buf as the same parameter type to
@@ -343,7 +310,8 @@ pub(crate) struct Rav1dFrameData {
     pub cur: Rav1dPicture,
     // after super-resolution upscaling
     pub sr_cur: Rav1dPicture,
-    pub cur_segmap: Option<DisjointMutArcSlice<SegmentId>>, // Previously pooled.
+    /// The segment of each 4x4 block, when the frame has segmentation.
+    pub cur_segmap: DisjointMut<Vec<SegmentId>>,
     pub tiles: Vec<Rav1dTileGroup>,
 
     // for super-resolution
@@ -359,6 +327,9 @@ pub(crate) struct Rav1dFrameData {
     // in pixel units when slicing.
     pub ipred_edge: DisjointMut<AlignedVec64<u8>>, // DynPixel
     pub ipred_edge_off: usize,
+    /// How many rows each sub-array has: one, which all tile rows use in turn,
+    /// or one for each tile row.
+    pub ipred_edge_rows: usize,
 
     pub b4_stride: isize,
     pub w4: c_int,
@@ -384,6 +355,31 @@ impl Rav1dFrameData {
     pub fn bd_fn(&self) -> &'static Rav1dFrameContextBdFn {
         let bpc = BPC::from_bitdepth_max(self.bitdepth_max);
         Rav1dFrameContextBdFn::get(bpc)
+    }
+
+    /// Offset in [`Self::ipred_edge`], in pixels, of the row of plane `pl` with
+    /// the unfiltered pixels above the superblock row a tile is decoding.
+    pub fn ipred_edge_row(&self, pl: usize, ts: &Rav1dTileState) -> usize {
+        let row = if self.ipred_edge_rows == 1 {
+            0
+        } else {
+            ts.tiling.row as usize
+        };
+        self.ipred_edge_off * pl + self.sb128w as usize * 128 * row
+    }
+
+    pub fn has_deblocking(&self) -> bool {
+        self.frame_hdr().loopfilter.level_y != [0; 2]
+    }
+
+    /// Whether any block may have a CDEF strength other than 0.
+    pub fn has_cdef(&self) -> bool {
+        let cdef = &self.frame_hdr().cdef;
+        let n_strengths = 1 << cdef.n_bits;
+        self.seq_hdr().cdef != 0
+            && [&cdef.y_strength, &cdef.uv_strength]
+                .iter()
+                .any(|strengths| strengths[..n_strengths].iter().any(|&s| s != 0))
     }
 
     pub fn frame_hdr(&self) -> &Rav1dFrameHeader {
@@ -594,8 +590,8 @@ pub(crate) struct Rav1dTaskContext {
 }
 
 impl Rav1dTaskContext {
-    pub fn new() -> Box<Self> {
-        Box::new(Self {
+    pub fn new() -> Rav1dResult<Box<Self>> {
+        let this = Self {
             ts: Default::default(),
             b: Default::default(),
             l: Default::default(),
@@ -608,6 +604,18 @@ impl Rav1dTaskContext {
             lf_mask: Default::default(),
             top_pre_cdef_toggle: Default::default(),
             cur_sb_cdef_idx: Default::default(),
+        };
+        const { assert!(mem::size_of::<Rav1dTaskContext>() != 0) };
+        // SAFETY: The size of the layout is not 0.
+        let ptr = unsafe { alloc(Layout::new::<Self>()) }.cast::<Self>();
+        if ptr.is_null() {
+            return Err(Rav1dError::OutOfMemory);
+        }
+        // SAFETY: `ptr` is not null, it is from the global allocator with the layout of `Self`,
+        // and it is initialized before the `Box` is made.
+        Ok(unsafe {
+            ptr.write(this);
+            Box::from_raw(ptr)
         })
     }
 }

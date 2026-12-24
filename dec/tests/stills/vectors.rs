@@ -5,7 +5,7 @@
 //! that temporal unit, decoded alone behind the sequence header in force
 //! (`dav1d --limit 1 --muxer md5`, once with `--filmgrain 0` and once with
 //! `--filmgrain 1`). For streams that hold a single frame they are also the
-//! values in the `meson.build` files of `dav1d-test-data`.
+//! values that dav1d's own test lists.
 
 /// A temporal unit of a conformance stream and the MD5 of its first picture.
 pub struct Vector {

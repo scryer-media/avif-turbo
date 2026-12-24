@@ -147,7 +147,6 @@ fn mask_edges_chroma(
     cbx4: usize,
     cw4: usize,
     ch4: usize,
-    skip_inter: bool,
     tx: TxfmSize,
     a: &mut [u8],
     l: &mut [u8],
@@ -182,35 +181,33 @@ fn mask_edges_chroma(
         masks[1][cby4][cmp::min(thl4c, a[x]) as usize][sidx].update(|it| it | smask as u16);
     }
 
-    if !skip_inter {
-        // inner (tx) left|right edges
-        let hstep = t_dim.w as usize;
-        let t = 1u32 << cby4;
-        let inner = (((t as u64) << ch4) - (t as u64)) as u32;
-        let inner = [(inner & ((1 << vmask) - 1)) as u16, (inner >> vmask) as u16];
-        for x in (hstep..cw4).step_by(hstep) {
-            if inner[0] != 0 {
-                masks[0][cbx4 + x][twl4c as usize][0].update(|it| it | inner[0]);
-            }
-            if inner[1] != 0 {
-                masks[0][cbx4 + x][twl4c as usize][1].update(|it| it | inner[1]);
-            }
+    // inner (tx) left|right edges
+    let hstep = t_dim.w as usize;
+    let t = 1u32 << cby4;
+    let inner = (((t as u64) << ch4) - (t as u64)) as u32;
+    let inner = [(inner & ((1 << vmask) - 1)) as u16, (inner >> vmask) as u16];
+    for x in (hstep..cw4).step_by(hstep) {
+        if inner[0] != 0 {
+            masks[0][cbx4 + x][twl4c as usize][0].update(|it| it | inner[0]);
         }
+        if inner[1] != 0 {
+            masks[0][cbx4 + x][twl4c as usize][1].update(|it| it | inner[1]);
+        }
+    }
 
-        //            top
-        // inner (tx) --- edges
-        //           bottom
-        let vstep = t_dim.h as usize;
-        let t = 1u32 << cbx4;
-        let inner = (((t as u64) << cw4) - (t as u64)) as u32;
-        let inner = [(inner & ((1 << hmask) - 1)) as u16, (inner >> hmask) as u16];
-        for y in (vstep..ch4).step_by(vstep) {
-            if inner[0] != 0 {
-                masks[1][cby4 + y][thl4c as usize][0].update(|it| it | inner[0]);
-            }
-            if inner[1] != 0 {
-                masks[1][cby4 + y][thl4c as usize][1].update(|it| it | inner[1]);
-            }
+    //            top
+    // inner (tx) --- edges
+    //           bottom
+    let vstep = t_dim.h as usize;
+    let t = 1u32 << cbx4;
+    let inner = (((t as u64) << cw4) - (t as u64)) as u32;
+    let inner = [(inner & ((1 << hmask) - 1)) as u16, (inner >> hmask) as u16];
+    for y in (vstep..ch4).step_by(vstep) {
+        if inner[0] != 0 {
+            masks[1][cby4 + y][thl4c as usize][0].update(|it| it | inner[0]);
+        }
+        if inner[1] != 0 {
+            masks[1][cby4 + y][thl4c as usize][1].update(|it| it | inner[1]);
         }
     }
 
@@ -312,7 +309,6 @@ pub(crate) fn rav1d_create_lf_mask_intra(
         cbx4,
         cbw4,
         cbh4,
-        false,
         uvtx,
         auv,
         luv,

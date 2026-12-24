@@ -11,7 +11,7 @@ use crate::env::get_uv_inter_txtp;
 use crate::headers::Rav1dPixelLayout;
 use crate::in_range::InRange;
 use crate::internal::{
-    Cf, Rav1dContext, Rav1dFrameData, Rav1dTaskContext, Rav1dTileStateContext, ScratchEmuEdge,
+    Cf, Rav1dFrameData, Rav1dTaskContext, Rav1dTileStateContext, ScratchEmuEdge,
     TaskContextScratch, TileStateRef, CF_LEN, EMU_EDGE_STRIDE,
 };
 use crate::intops::ulog2;
@@ -30,7 +30,6 @@ use crate::msac::{
 };
 use crate::picture::{Rav1dPictureDataComponent, Rav1dPictureDataComponentOffset};
 use crate::scan::DAV1D_SCANS;
-use crate::settings::Rav1dInloopFilterType;
 use crate::strided::Strided as _;
 use crate::tables::{
     LoCtxOffset, TxfmInfo, DAV1D_FILTER_MODE_TO_Y_MODE, DAV1D_LO_CTX_OFFSETS, DAV1D_SKIP_CTX,
@@ -57,8 +56,7 @@ pub(crate) type ReconBInterFn = fn(
     &Av1BlockInter,
 ) -> ();
 
-pub(crate) type FilterSbrowFn =
-    fn(&Rav1dContext, &Rav1dFrameData, &mut Rav1dTaskContext, c_int) -> ();
+pub(crate) type FilterSbrowFn = fn(&Rav1dFrameData, &mut Rav1dTaskContext, c_int) -> ();
 
 pub(crate) type BackupIpredEdgeFn = fn(&Rav1dFrameData, &mut Rav1dTaskContext) -> ();
 
@@ -96,7 +94,8 @@ fn read_golomb(msac: &mut MsacContext) -> u32 {
         val = (val << 1) + rav1d_msac_decode_bool_equi(msac) as u32;
     }
 
-    val - 1
+    // 32 zero bits, which only a broken stream has, shift every bit of `val` out.
+    val.wrapping_sub(1)
 }
 
 trait ReadInt {
@@ -1377,10 +1376,7 @@ pub(crate) fn rav1d_recon_b_intra<BD: BitDepth>(
                             ),
                         ]);
                         let top_sb_edge_slice = if t.b.y & f.sb_step - 1 == 0 {
-                            let sby = t.b.y >> f.sb_shift;
-                            let offset = f.ipred_edge_off as isize * 0
-                                + (f.sb128w * 128 * (sby - 1)) as isize;
-                            Some((&f.ipred_edge, offset))
+                            Some((&f.ipred_edge, f.ipred_edge_row(0, ts) as isize))
                         } else {
                             None
                         };
@@ -1507,10 +1503,7 @@ pub(crate) fn rav1d_recon_b_intra<BD: BitDepth>(
                     }
                     let mut angle = 0;
                     let top_sb_edge_slice = if t.b.y & !ss_ver & f.sb_step - 1 == 0 {
-                        let sby = t.b.y >> f.sb_shift;
-                        let offset = (f.ipred_edge_off * (pl + 1)) as isize
-                            + (f.sb128w * 128 * (sby - 1)) as isize;
-                        Some((&f.ipred_edge, offset))
+                        Some((&f.ipred_edge, f.ipred_edge_row(1 + pl, ts) as isize))
                     } else {
                         None
                     };
@@ -1622,10 +1615,7 @@ pub(crate) fn rav1d_recon_b_intra<BD: BitDepth>(
                                     || !uv_sb_has_bl && y + uv_t_dim.h as c_int >= sub_ch4),
                             );
                             let top_sb_edge_slice = if t.b.y & !ss_ver & f.sb_step - 1 == 0 {
-                                let sby = t.b.y >> f.sb_shift;
-                                let offset = (f.ipred_edge_off * (1 + pl)) as isize
-                                    + (f.sb128w * 128 * (sby - 1)) as isize;
-                                Some((&f.ipred_edge, offset))
+                                Some((&f.ipred_edge, f.ipred_edge_row(1 + pl, ts) as isize))
                             } else {
                                 None
                             };
@@ -1935,13 +1925,8 @@ pub(crate) fn rav1d_recon_b_inter<BD: BitDepth>(
     }
 }
 
-fn rav1d_filter_sbrow_deblock_cols<BD: BitDepth>(c: &Rav1dContext, f: &Rav1dFrameData, sby: c_int) {
-    if !c.inloop_filters.contains(Rav1dInloopFilterType::DEBLOCK) {
-        return;
-    }
-
-    let frame_hdr = &**f.frame_hdr.as_ref().unwrap();
-    if frame_hdr.loopfilter.level_y == [0; 2] {
+fn rav1d_filter_sbrow_deblock_cols<BD: BitDepth>(f: &Rav1dFrameData, sby: c_int) {
+    if !f.has_deblocking() {
         return;
     }
 
@@ -1958,35 +1943,26 @@ fn rav1d_filter_sbrow_deblock_cols<BD: BitDepth>(c: &Rav1dContext, f: &Rav1dFram
     );
 }
 
-fn rav1d_filter_sbrow_deblock_rows<BD: BitDepth>(c: &Rav1dContext, f: &Rav1dFrameData, sby: c_int) {
+fn rav1d_filter_sbrow_deblock_rows<BD: BitDepth>(f: &Rav1dFrameData, sby: c_int) {
     let y = sby * f.sb_step * 4;
     let p = f.cur.lf_offsets::<BD>(y);
     let seq_hdr = &**f.seq_hdr.as_ref().unwrap();
     let sb128 = seq_hdr.sb128;
-    let cdef = seq_hdr.cdef;
     let mask_offset = (sby >> (sb128 == 0) as c_int) * f.sb128w;
-    let frame_hdr = &**f.frame_hdr.as_ref().unwrap();
-    if c.inloop_filters.contains(Rav1dInloopFilterType::DEBLOCK)
-        && (frame_hdr.loopfilter.level_y != [0; 2])
-    {
+    if f.has_deblocking() {
         rav1d_loopfilter_sbrow_rows::<BD>(f, p, mask_offset as usize, sby);
     }
-    if cdef != 0 || !f.lf.restore_planes.is_empty() {
-        // Store loop filtered pixels required by CDEF / LR.
+    if !f.lf.restore_planes.is_empty() {
+        // Store loop filtered pixels required by LR.
         rav1d_copy_lpf::<BD>(f, p, sby);
     }
 }
 
 fn rav1d_filter_sbrow_cdef<BD: BitDepth>(
-    c: &Rav1dContext,
     f: &Rav1dFrameData,
     tc: &mut Rav1dTaskContext,
     sby: c_int,
 ) {
-    if !c.inloop_filters.contains(Rav1dInloopFilterType::CDEF) {
-        return;
-    }
-
     let sbsz = f.sb_step;
     let y = sby * sbsz * 4;
     let p = f.cur.lf_offsets::<BD>(y);
@@ -2041,36 +2017,28 @@ fn rav1d_filter_sbrow_resize<BD: BitDepth>(f: &Rav1dFrameData, sby: c_int) {
     }
 }
 
-fn rav1d_filter_sbrow_lr<BD: BitDepth>(c: &Rav1dContext, f: &Rav1dFrameData, sby: c_int) {
-    if !c
-        .inloop_filters
-        .contains(Rav1dInloopFilterType::RESTORATION)
-    {
-        return;
-    }
+fn rav1d_filter_sbrow_lr<BD: BitDepth>(f: &Rav1dFrameData, sby: c_int) {
     let y = sby * f.sb_step * 4;
     let sr_p = f.sr_cur.lf_offsets::<BD>(y);
     rav1d_lr_sbrow::<BD>(f, sr_p, sby);
 }
 
 pub(crate) fn rav1d_filter_sbrow<BD: BitDepth>(
-    c: &Rav1dContext,
     f: &Rav1dFrameData,
     t: &mut Rav1dTaskContext,
     sby: c_int,
 ) {
-    rav1d_filter_sbrow_deblock_cols::<BD>(c, f, sby);
-    rav1d_filter_sbrow_deblock_rows::<BD>(c, f, sby);
-    let seq_hdr = &**f.seq_hdr.as_ref().unwrap();
-    if seq_hdr.cdef != 0 {
-        rav1d_filter_sbrow_cdef::<BD>(c, f, t, sby);
+    rav1d_filter_sbrow_deblock_cols::<BD>(f, sby);
+    rav1d_filter_sbrow_deblock_rows::<BD>(f, sby);
+    if f.has_cdef() {
+        rav1d_filter_sbrow_cdef::<BD>(f, t, sby);
     }
     let frame_hdr = &**f.frame_hdr.as_ref().unwrap();
     if frame_hdr.size.width[0] != frame_hdr.size.width[1] {
         rav1d_filter_sbrow_resize::<BD>(f, sby);
     }
     if !f.lf.restore_planes.is_empty() {
-        rav1d_filter_sbrow_lr::<BD>(c, f, sby);
+        rav1d_filter_sbrow_lr::<BD>(f, sby);
     }
 }
 
@@ -2078,15 +2046,13 @@ pub(crate) fn rav1d_backup_ipred_edge<BD: BitDepth>(f: &Rav1dFrameData, t: &mut 
     let cur_data = &f.cur.data.as_ref().unwrap().data;
 
     let ts = &f.ts[t.ts];
-    let sby = t.b.y >> f.sb_shift;
-    let sby_off = f.sb128w * 128 * sby;
     let x_off = ts.tiling.col_start;
 
     let y = &cur_data[0];
     let y = y.with_offset::<BD>()
         + x_off as usize * 4
         + ((t.b.y + f.sb_step) * 4 - 1) as isize * y.pixel_stride::<BD>();
-    let ipred_edge_off = (f.ipred_edge_off * 0) + (sby_off + x_off * 4) as usize;
+    let ipred_edge_off = f.ipred_edge_row(0, ts) + x_off as usize * 4;
     let n = 4 * (ts.tiling.col_end - x_off) as usize;
     BD::pixel_copy(
         &mut f.ipred_edge.mut_slice_as((ipred_edge_off.., ..n)),
@@ -2101,8 +2067,7 @@ pub(crate) fn rav1d_backup_ipred_edge<BD: BitDepth>(f: &Rav1dFrameData, t: &mut 
         let uv_off = (x_off * 4 >> ss_hor) as isize
             + (((t.b.y + f.sb_step) * 4 >> ss_ver) - 1) as isize * BD::pxstride(f.cur.stride[1]);
         for pl in 1..3 {
-            let ipred_edge_off =
-                (f.ipred_edge_off * pl) + (sby_off + (x_off * 4 >> ss_hor)) as usize;
+            let ipred_edge_off = f.ipred_edge_row(pl, ts) + (x_off as usize * 4 >> ss_hor);
             let n = 4 * (ts.tiling.col_end - x_off) as usize >> ss_hor;
             let uv = &cur_data[pl];
             let uv = uv.with_offset::<BD>() + uv_off;

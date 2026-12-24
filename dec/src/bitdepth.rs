@@ -400,7 +400,7 @@ macro_rules! bd_fn {
 ///
 /// Similar to [`bd_fn!`] except that it selects which [`BitDepth`] `fn`
 /// based on `$bpc:literal bpc` instead of `$BD:ty`.
-#[cfg(all(feature = "asm", any(target_arch = "x86", target_arch = "x86_64")))]
+#[cfg(all(feature = "asm", target_arch = "x86_64"))]
 macro_rules! bpc_fn {
     ($decl_fn:path, $bpc:literal bpc, $name:ident, $asm:ident) => {{
         use paste::paste;
@@ -413,5 +413,5 @@ macro_rules! bpc_fn {
 
 #[cfg(feature = "asm")]
 pub(crate) use bd_fn;
-#[cfg(all(feature = "asm", any(target_arch = "x86", target_arch = "x86_64")))]
+#[cfg(all(feature = "asm", target_arch = "x86_64"))]
 pub(crate) use bpc_fn;

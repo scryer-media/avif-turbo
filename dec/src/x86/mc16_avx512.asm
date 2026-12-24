@@ -26,8 +26,6 @@
 %include "config.asm"
 %include "ext/x86/x86inc.asm"
 
-%if ARCH_X86_64
-
 SECTION_RODATA 64
 
 resize_permA:  dd  0,  4,  8, 12,  1,  5,  9, 13, 16, 20, 24, 28, 17, 21, 25, 29
@@ -844,5 +842,3 @@ cglobal resize_16bpc, 6, 12, 32, dst, dst_stride, src, src_stride, \
     dec                  hd
     jg .loop_y
     RET
-
-%endif ; ARCH_X86_64

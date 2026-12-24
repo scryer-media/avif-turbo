@@ -2,7 +2,7 @@
 
 use std::ffi::{c_int, c_uint};
 use std::sync::Arc;
-use std::{array, cmp, mem};
+use std::{array, cmp};
 
 use crate::data::Data;
 use crate::decode::rav1d_submit_frame;
@@ -21,27 +21,14 @@ use crate::headers::{
     RAV1D_MAX_TILE_ROWS,
 };
 use crate::internal::{Rav1dContext, Rav1dState, Rav1dTileGroup, Rav1dTileGroupHeader};
-use crate::intops::{clip_u8, ulog2};
+use crate::intops::clip_u8;
 use crate::levels::ObuMetaType;
 
-fn check_trailing_bits(gb: &mut GetBits, strict_std_compliance: bool) -> Rav1dResult {
-    let trailing_one_bit = gb.get_bit();
+/// Checks that there is room for the bit that ends an OBU, whatever its value.
+fn check_trailing_bits(gb: &mut GetBits) -> Rav1dResult {
+    gb.get_bit();
 
     if gb.has_error() != 0 {
-        return Err(Rav1dError::InvalidArgument);
-    }
-
-    if !strict_std_compliance {
-        return Ok(());
-    }
-
-    if !trailing_one_bit || gb.pending_bits() != 0 {
-        return Err(Rav1dError::InvalidArgument);
-    }
-
-    gb.bytealign();
-
-    if gb.get_bytes(gb.remaining_len()).iter().any(|&b| b != 0) {
         return Err(Rav1dError::InvalidArgument);
     }
 
@@ -49,10 +36,7 @@ fn check_trailing_bits(gb: &mut GetBits, strict_std_compliance: bool) -> Rav1dRe
 }
 
 #[inline(never)]
-fn parse_seq_hdr(
-    gb: &mut GetBits,
-    strict_std_compliance: bool,
-) -> Rav1dResult<Rav1dSequenceHeader> {
+fn parse_seq_hdr(gb: &mut GetBits) -> Rav1dResult<Rav1dSequenceHeader> {
     let profile =
         Rav1dProfile::from_repr(gb.get_bits(3) as usize).ok_or(Rav1dError::InvalidArgument)?;
 
@@ -76,11 +60,8 @@ fn parse_seq_hdr(
         let mut buffer_delay_length = 0;
         let timing_info_present = gb.get_bit();
         if timing_info_present {
-            let num_units_in_tick = gb.get_bits(32);
-            let time_scale = gb.get_bits(32);
-            if strict_std_compliance && (num_units_in_tick == 0 || time_scale == 0) {
-                return Err(Rav1dError::InvalidArgument);
-            }
+            gb.get_bits(32); // units in a tick
+            gb.get_bits(32); // time scale
             equal_picture_interval = gb.get_bit();
             if equal_picture_interval {
                 let num_ticks_per_picture_minus_1 = gb.get_vlc();
@@ -92,10 +73,7 @@ fn parse_seq_hdr(
             decoder_model_info_present = gb.get_bit();
             if decoder_model_info_present {
                 buffer_delay_length = gb.get_bits(5) as u8 + 1;
-                let num_units_in_decoding_tick = gb.get_bits(32);
-                if strict_std_compliance && num_units_in_decoding_tick == 0 {
-                    return Err(Rav1dError::InvalidArgument);
-                }
+                gb.get_bits(32); // units in a decoding tick
                 buffer_removal_delay_length = gb.get_bits(5) as u8 + 1;
                 frame_presentation_delay_length = gb.get_bits(5) as u8 + 1;
             }
@@ -271,12 +249,6 @@ fn parse_seq_hdr(
         };
     }
     let color_range = Rav1dColorRange::from_is_full(full_color_range);
-    if strict_std_compliance
-        && mtrx == Rav1dMatrixCoefficients::IDENTITY
-        && layout != Rav1dPixelLayout::I444
-    {
-        return Err(Rav1dError::InvalidArgument);
-    }
     let separate_uv_delta_q;
     if monochrome == 0 {
         separate_uv_delta_q = gb.get_bit() as u8;
@@ -291,7 +263,7 @@ fn parse_seq_hdr(
     // overrun in the caller and will then discard gb, so there's no
     // point in setting its position properly.
 
-    check_trailing_bits(gb, strict_std_compliance)?;
+    check_trailing_bits(gb)?;
     Ok(Rav1dSequenceHeader {
         max_width,
         max_height,
@@ -446,6 +418,10 @@ fn parse_tiling(
             widest_tile = cmp::max(widest_tile, tile_w);
             cols += 1;
         }
+        if sbx < sbw {
+            // More tile columns than a frame may have.
+            return Err(Rav1dError::InvalidArgument);
+        }
         log2_cols = tile_log2(1, cols.into());
         if min_log2_tiles != 0 {
             max_tile_area_sb >>= min_log2_tiles + 1;
@@ -464,6 +440,10 @@ fn parse_tiling(
             row_start_sb[rows as usize] = sby as u16;
             sby += tile_h;
             rows += 1;
+        }
+        if sby < sbh {
+            // More tile rows than a frame may have.
+            return Err(Rav1dError::InvalidArgument);
         }
         log2_rows = tile_log2(1, rows.into());
     }
@@ -999,7 +979,6 @@ fn parse_film_grain(
 }
 
 fn parse_frame_hdr(
-    c: &Rav1dContext,
     seqhdr: &Rav1dSequenceHeader,
     temporal_id: u8,
     spatial_id: u8,
@@ -1079,10 +1058,6 @@ fn parse_frame_hdr(
             gb.get_bits(seqhdr.order_hint_n_bits.into());
         }
     }
-    if c.strict_std_compliance && frame_type == Rav1dFrameType::Intra && refresh_frame_flags == 0xff
-    {
-        return Err(Rav1dError::InvalidArgument);
-    }
     let size = parse_frame_size(seqhdr, frame_size_override, gb);
     let allow_intrabc = allow_screen_content_tools && !size.super_res.enabled && gb.get_bit();
 
@@ -1119,7 +1094,6 @@ fn parse_frame_hdr(
     Ok(Rav1dFrameHeader {
         size,
         film_grain,
-        spatial_id,
         show_frame,
         disable_cdf_update,
         allow_screen_content_tools,
@@ -1164,10 +1138,7 @@ fn parse_obus(
     gb: &mut GetBits,
 ) -> Rav1dResult<()> {
     // obu header
-    let obu_forbidden_bit = gb.get_bit();
-    if c.strict_std_compliance && obu_forbidden_bit {
-        return Err(Rav1dError::InvalidArgument);
-    }
+    gb.get_bit(); // forbidden
     let r#type = Rav1dObuType::from_repr(gb.get_bits(4) as usize);
     let has_extension = gb.get_bit();
     let has_length_field = gb.get_bit();
@@ -1197,7 +1168,7 @@ fn parse_obus(
 
     assert!(gb.is_byte_aligned());
 
-    // skip obu not belonging to the selected temporal/spatial layer
+    // skip obu not belonging to the operating point
     if !matches!(r#type, Some(Rav1dObuType::SeqHdr | Rav1dObuType::Td))
         && has_extension
         && state.operating_point_idc != 0
@@ -1232,9 +1203,7 @@ fn parse_obus(
             state.n_tiles = 0;
             return Err(Rav1dError::InvalidArgument);
         }
-        if let Err(_) = state.tiles.try_reserve_exact(1) {
-            return Err(Rav1dError::InvalidArgument);
-        }
+        state.tiles.try_reserve_exact(1)?;
         state.n_tiles += 1 + hdr.end - hdr.start;
         state.tiles.push(Rav1dTileGroup { data, hdr });
 
@@ -1243,23 +1212,13 @@ fn parse_obus(
 
     match r#type {
         Some(Rav1dObuType::SeqHdr) => {
-            let seq_hdr = parse_seq_hdr(gb, c.strict_std_compliance)?;
+            let seq_hdr = parse_seq_hdr(gb)?;
             if gb.has_error() != 0 {
                 return Err(Rav1dError::InvalidArgument);
             }
 
-            let op_idx = if c.operating_point < seq_hdr.num_operating_points {
-                c.operating_point
-            } else {
-                0
-            };
-            state.operating_point_idc = seq_hdr.operating_points[op_idx as usize].idc as c_uint;
-            let spatial_mask = state.operating_point_idc >> 8;
-            state.max_spatial_id = if spatial_mask != 0 {
-                ulog2(spatial_mask) as u8
-            } else {
-                0
-            };
+            // The first operating point is the one with all layers.
+            state.operating_point_idc = seq_hdr.operating_points[0].idc as c_uint;
 
             // If we have read a sequence header which is different from the old one,
             // this is a new video sequence and can't use any previous state.
@@ -1271,21 +1230,18 @@ fn parse_obus(
                 }
                 Some(c_seq_hdr) if seq_hdr != **c_seq_hdr => {
                     state.frame_hdr = None;
-                    let _ = mem::take(&mut state.content_light);
-                    let _ = mem::take(&mut state.mastering_display);
+                    state.content_light = None;
+                    state.mastering_display = None;
                 }
                 _ => {}
             }
-            state.seq_hdr = Some(Arc::new(seq_hdr)); // TODO(kkysen) fallible allocation
+            state.seq_hdr = Some(Arc::new(seq_hdr));
         }
         Some(Rav1dObuType::RedundantFrameHdr) if state.frame_hdr.is_some() => {}
         Some(Rav1dObuType::RedundantFrameHdr | Rav1dObuType::Frame | Rav1dObuType::FrameHdr) => {
             state.frame_hdr = None;
-            // TODO(kkysen) C originally re-used this allocation,
-            // but it was also pooling, which we've dropped for now.
 
             let frame_hdr = parse_frame_hdr(
-                c,
                 state.seq_hdr.as_ref().ok_or(Rav1dError::InvalidArgument)?,
                 temporal_id,
                 spatial_id,
@@ -1297,7 +1253,7 @@ fn parse_obus(
             if r#type != Some(Rav1dObuType::Frame) {
                 // This is actually a frame header OBU,
                 // so read the trailing bit and check for overrun.
-                check_trailing_bits(gb, c.strict_std_compliance)?;
+                check_trailing_bits(gb)?;
             }
 
             if c.frame_size_limit != 0
@@ -1307,7 +1263,7 @@ fn parse_obus(
                 return Err(Rav1dError::OutOfRange);
             }
 
-            state.frame_hdr = Some(Arc::new(frame_hdr)); // TODO(kkysen) fallible allocation
+            state.frame_hdr = Some(Arc::new(frame_hdr));
 
             if r#type == Some(Rav1dObuType::Frame) {
                 // This is the frame header at the start of a frame OBU.
@@ -1332,12 +1288,12 @@ fn parse_obus(
                     let max_content_light_level = gb.get_bits(16) as u16;
                     let max_frame_average_light_level = gb.get_bits(16) as u16;
 
-                    check_trailing_bits(gb, c.strict_std_compliance)?;
+                    check_trailing_bits(gb)?;
 
                     state.content_light = Some(Arc::new(Rav1dContentLightLevel {
                         max_content_light_level,
                         max_frame_average_light_level,
-                    })); // TODO(kkysen) fallible allocation
+                    }));
                 }
                 Some(ObuMetaType::HdrMdcv) => {
                     let primaries =
@@ -1347,23 +1303,22 @@ fn parse_obus(
                     let white_point = [white_point_x, white_point_y];
                     let max_luminance = gb.get_bits(32);
                     let min_luminance = gb.get_bits(32);
-                    check_trailing_bits(gb, c.strict_std_compliance)?;
+                    check_trailing_bits(gb)?;
 
                     state.mastering_display = Some(Arc::new(Rav1dMasteringDisplay {
                         primaries,
                         white_point,
                         max_luminance,
                         min_luminance,
-                    })); // TODO(kkysen) fallible allocation
+                    }));
                 }
                 // Ignore metadata OBUs we don't care about, and don't fail for unknown types.
                 Some(ObuMetaType::ItutT35 | ObuMetaType::Scalability | ObuMetaType::Timecode)
                 | None => {}
             }
         }
-        Some(Rav1dObuType::Td) => state.new_temporal_unit = true,
         // Ignore OBUs we don't care about, and don't fail for unknown types.
-        Some(Rav1dObuType::Padding) | None => {}
+        Some(Rav1dObuType::Td | Rav1dObuType::Padding) | None => {}
     }
 
     if let (Some(_), Some(frame_hdr)) = (state.seq_hdr.as_ref(), state.frame_hdr.as_ref()) {
@@ -1406,7 +1361,7 @@ fn seq_hdr_keeps_reserved_color_values() {
     // with `color_primaries = 3`, `transfer_characteristics = 0` and `matrix_coefficients = 255`,
     // which are all reserved values.
     let payload = [0x18, 0x0c, 0xff, 0xc0, 0x20, 0x60, 0x1f, 0xe0, 0x80];
-    let seq_hdr = parse_seq_hdr(&mut GetBits::new(&payload), false).unwrap();
+    let seq_hdr = parse_seq_hdr(&mut GetBits::new(&payload)).unwrap();
     assert_eq!((seq_hdr.pri.0, seq_hdr.trc.0, seq_hdr.mtrx.0), (3, 0, 255));
 
     // Reserved values still convert to `av_data` types.

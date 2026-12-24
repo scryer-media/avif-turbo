@@ -5,7 +5,7 @@ use strum::EnumCount;
 
 #[cfg(feature = "asm")]
 use crate::bitdepth::bd_fn;
-#[cfg(all(feature = "asm", any(target_arch = "x86", target_arch = "x86_64")))]
+#[cfg(all(feature = "asm", target_arch = "x86_64"))]
 use crate::bitdepth::bpc_fn;
 use crate::bitdepth::{AsPrimitive, BitDepth, DynCoef, DynPixel};
 use crate::cpu::CpuFlags;
@@ -337,7 +337,7 @@ macro_rules! assign_itx_fn {
     }};
 }
 
-#[cfg(all(feature = "asm", any(target_arch = "x86", target_arch = "x86_64")))]
+#[cfg(all(feature = "asm", target_arch = "x86_64"))]
 macro_rules! assign_itx_bpc_fn {
     ($c:ident, $w:literal, $h:literal, $type:ident, $type_enum:ident, $bpc:literal bpc, $ext:ident) => {{
         use paste::paste;
@@ -351,7 +351,7 @@ macro_rules! assign_itx_bpc_fn {
     }};
 }
 
-#[cfg(all(feature = "asm", any(target_arch = "x86", target_arch = "x86_64")))]
+#[cfg(all(feature = "asm", target_arch = "x86_64"))]
 macro_rules! assign_itx1_bpc_fn {
     ($c:ident, $w:literal, $h:literal, $bpc:literal bpc, $ext:ident) => {{
         assign_itx_bpc_fn!($c, $w, $h, dct_dct, DCT_DCT, $bpc bpc, $ext)
@@ -365,7 +365,7 @@ macro_rules! assign_itx1_fn {
     }};
 }
 
-#[cfg(all(feature = "asm", any(target_arch = "x86", target_arch = "x86_64")))]
+#[cfg(all(feature = "asm", target_arch = "x86_64"))]
 macro_rules! assign_itx2_bpc_fn {
     ($c:ident, $w:literal, $h:literal, $bpc:literal bpc, $ext:ident) => {{
         assign_itx1_bpc_fn!($c, $w, $h, $bpc bpc, $ext);
@@ -381,7 +381,7 @@ macro_rules! assign_itx2_fn {
     }};
 }
 
-#[cfg(all(feature = "asm", any(target_arch = "x86", target_arch = "x86_64")))]
+#[cfg(all(feature = "asm", target_arch = "x86_64"))]
 macro_rules! assign_itx12_bpc_fn {
     ($c:ident, $w:literal, $h:literal, $bpc:literal bpc, $ext:ident) => {{
         assign_itx2_bpc_fn!($c, $w, $h, $bpc bpc, $ext);
@@ -415,7 +415,7 @@ macro_rules! assign_itx12_fn {
     }};
 }
 
-#[cfg(all(feature = "asm", any(target_arch = "x86", target_arch = "x86_64")))]
+#[cfg(all(feature = "asm", target_arch = "x86_64"))]
 macro_rules! assign_itx16_bpc_fn {
     ($c:ident, $w:literal, $h:literal, $bpc:literal bpc, $ext:ident) => {{
         assign_itx12_bpc_fn!($c, $w, $h, $bpc bpc, $ext);
@@ -515,7 +515,7 @@ impl Rav1dInvTxfmDSPContext {
         c
     }
 
-    #[cfg(all(feature = "asm", any(target_arch = "x86", target_arch = "x86_64")))]
+    #[cfg(all(feature = "asm", target_arch = "x86_64"))]
     #[inline(always)]
     const fn init_x86<BD: BitDepth>(mut self, flags: CpuFlags, bpc: u8) -> Self {
         if !flags.contains(CpuFlags::SSE2) {
@@ -578,114 +578,111 @@ impl Rav1dInvTxfmDSPContext {
             }
         }
 
-        #[cfg(target_arch = "x86_64")]
-        {
-            if !flags.contains(CpuFlags::AVX2) {
-                return self;
-            }
+        if !flags.contains(CpuFlags::AVX2) {
+            return self;
+        }
 
-            assign_itx_fn!(self, BD, 4, 4, wht_wht, WHT_WHT, avx2);
+        assign_itx_fn!(self, BD, 4, 4, wht_wht, WHT_WHT, avx2);
 
-            if BD::BITDEPTH == 8 {
-                assign_itx16_bpc_fn!(self,  4,  4, 8 bpc, avx2);
-                assign_itx16_bpc_fn!(self,  4,  8, 8 bpc, avx2);
-                assign_itx16_bpc_fn!(self,  4, 16, 8 bpc, avx2);
-                assign_itx16_bpc_fn!(self,  8,  4, 8 bpc, avx2);
-                assign_itx16_bpc_fn!(self,  8,  8, 8 bpc, avx2);
-                assign_itx16_bpc_fn!(self,  8, 16, 8 bpc, avx2);
-                assign_itx16_bpc_fn!(self, 16,  4, 8 bpc, avx2);
-                assign_itx16_bpc_fn!(self, 16,  8, 8 bpc, avx2);
-                assign_itx12_bpc_fn!(self, 16, 16, 8 bpc, avx2);
-                assign_itx2_bpc_fn! (self,  8, 32, 8 bpc, avx2);
-                assign_itx2_bpc_fn! (self, 16, 32, 8 bpc, avx2);
-                assign_itx2_bpc_fn! (self, 32,  8, 8 bpc, avx2);
-                assign_itx2_bpc_fn! (self, 32, 16, 8 bpc, avx2);
-                assign_itx2_bpc_fn! (self, 32, 32, 8 bpc, avx2);
-                assign_itx1_bpc_fn! (self, 16, 64, 8 bpc, avx2);
-                assign_itx1_bpc_fn! (self, 32, 64, 8 bpc, avx2);
-                assign_itx1_bpc_fn! (self, 64, 16, 8 bpc, avx2);
-                assign_itx1_bpc_fn! (self, 64, 32, 8 bpc, avx2);
-                assign_itx1_bpc_fn! (self, 64, 64, 8 bpc, avx2);
+        if BD::BITDEPTH == 8 {
+            assign_itx16_bpc_fn!(self,  4,  4, 8 bpc, avx2);
+            assign_itx16_bpc_fn!(self,  4,  8, 8 bpc, avx2);
+            assign_itx16_bpc_fn!(self,  4, 16, 8 bpc, avx2);
+            assign_itx16_bpc_fn!(self,  8,  4, 8 bpc, avx2);
+            assign_itx16_bpc_fn!(self,  8,  8, 8 bpc, avx2);
+            assign_itx16_bpc_fn!(self,  8, 16, 8 bpc, avx2);
+            assign_itx16_bpc_fn!(self, 16,  4, 8 bpc, avx2);
+            assign_itx16_bpc_fn!(self, 16,  8, 8 bpc, avx2);
+            assign_itx12_bpc_fn!(self, 16, 16, 8 bpc, avx2);
+            assign_itx2_bpc_fn! (self,  8, 32, 8 bpc, avx2);
+            assign_itx2_bpc_fn! (self, 16, 32, 8 bpc, avx2);
+            assign_itx2_bpc_fn! (self, 32,  8, 8 bpc, avx2);
+            assign_itx2_bpc_fn! (self, 32, 16, 8 bpc, avx2);
+            assign_itx2_bpc_fn! (self, 32, 32, 8 bpc, avx2);
+            assign_itx1_bpc_fn! (self, 16, 64, 8 bpc, avx2);
+            assign_itx1_bpc_fn! (self, 32, 64, 8 bpc, avx2);
+            assign_itx1_bpc_fn! (self, 64, 16, 8 bpc, avx2);
+            assign_itx1_bpc_fn! (self, 64, 32, 8 bpc, avx2);
+            assign_itx1_bpc_fn! (self, 64, 64, 8 bpc, avx2);
+        } else {
+            if bpc == 10 {
+                assign_itx16_bpc_fn!(self,  4,  4, 10 bpc, avx2);
+                assign_itx16_bpc_fn!(self,  4,  8, 10 bpc, avx2);
+                assign_itx16_bpc_fn!(self,  4, 16, 10 bpc, avx2);
+                assign_itx16_bpc_fn!(self,  8,  4, 10 bpc, avx2);
+                assign_itx16_bpc_fn!(self,  8,  8, 10 bpc, avx2);
+                assign_itx16_bpc_fn!(self,  8, 16, 10 bpc, avx2);
+                assign_itx16_bpc_fn!(self, 16,  4, 10 bpc, avx2);
+                assign_itx16_bpc_fn!(self, 16,  8, 10 bpc, avx2);
+                assign_itx12_bpc_fn!(self, 16, 16, 10 bpc, avx2);
+                assign_itx2_bpc_fn! (self,  8, 32, 10 bpc, avx2);
+                assign_itx2_bpc_fn! (self, 16, 32, 10 bpc, avx2);
+                assign_itx2_bpc_fn! (self, 32,  8, 10 bpc, avx2);
+                assign_itx2_bpc_fn! (self, 32, 16, 10 bpc, avx2);
+                assign_itx2_bpc_fn! (self, 32, 32, 10 bpc, avx2);
+                assign_itx1_bpc_fn! (self, 16, 64, 10 bpc, avx2);
+                assign_itx1_bpc_fn! (self, 32, 64, 10 bpc, avx2);
+                assign_itx1_bpc_fn! (self, 64, 16, 10 bpc, avx2);
+                assign_itx1_bpc_fn! (self, 64, 32, 10 bpc, avx2);
+                assign_itx1_bpc_fn! (self, 64, 64, 10 bpc, avx2);
             } else {
-                if bpc == 10 {
-                    assign_itx16_bpc_fn!(self,  4,  4, 10 bpc, avx2);
-                    assign_itx16_bpc_fn!(self,  4,  8, 10 bpc, avx2);
-                    assign_itx16_bpc_fn!(self,  4, 16, 10 bpc, avx2);
-                    assign_itx16_bpc_fn!(self,  8,  4, 10 bpc, avx2);
-                    assign_itx16_bpc_fn!(self,  8,  8, 10 bpc, avx2);
-                    assign_itx16_bpc_fn!(self,  8, 16, 10 bpc, avx2);
-                    assign_itx16_bpc_fn!(self, 16,  4, 10 bpc, avx2);
-                    assign_itx16_bpc_fn!(self, 16,  8, 10 bpc, avx2);
-                    assign_itx12_bpc_fn!(self, 16, 16, 10 bpc, avx2);
-                    assign_itx2_bpc_fn! (self,  8, 32, 10 bpc, avx2);
-                    assign_itx2_bpc_fn! (self, 16, 32, 10 bpc, avx2);
-                    assign_itx2_bpc_fn! (self, 32,  8, 10 bpc, avx2);
-                    assign_itx2_bpc_fn! (self, 32, 16, 10 bpc, avx2);
-                    assign_itx2_bpc_fn! (self, 32, 32, 10 bpc, avx2);
-                    assign_itx1_bpc_fn! (self, 16, 64, 10 bpc, avx2);
-                    assign_itx1_bpc_fn! (self, 32, 64, 10 bpc, avx2);
-                    assign_itx1_bpc_fn! (self, 64, 16, 10 bpc, avx2);
-                    assign_itx1_bpc_fn! (self, 64, 32, 10 bpc, avx2);
-                    assign_itx1_bpc_fn! (self, 64, 64, 10 bpc, avx2);
-                } else {
-                    assign_itx16_bpc_fn!(self,  4,  4, 12 bpc, avx2);
-                    assign_itx16_bpc_fn!(self,  4,  8, 12 bpc, avx2);
-                    assign_itx16_bpc_fn!(self,  4, 16, 12 bpc, avx2);
-                    assign_itx16_bpc_fn!(self,  8,  4, 12 bpc, avx2);
-                    assign_itx16_bpc_fn!(self,  8,  8, 12 bpc, avx2);
-                    assign_itx16_bpc_fn!(self,  8, 16, 12 bpc, avx2);
-                    assign_itx16_bpc_fn!(self, 16,  4, 12 bpc, avx2);
-                    assign_itx16_bpc_fn!(self, 16,  8, 12 bpc, avx2);
-                    assign_itx12_bpc_fn!(self, 16, 16, 12 bpc, avx2);
-                    assign_itx2_bpc_fn! (self,  8, 32, 12 bpc, avx2);
-                    assign_itx2_bpc_fn! (self, 32,  8, 12 bpc, avx2);
-                    assign_itx_bpc_fn!  (self, 16, 32, identity_identity, IDTX, 12 bpc, avx2);
-                    assign_itx_bpc_fn!  (self, 32, 16, identity_identity, IDTX, 12 bpc, avx2);
-                    assign_itx_bpc_fn!  (self, 32, 32, identity_identity, IDTX, 12 bpc, avx2);
-                }
+                assign_itx16_bpc_fn!(self,  4,  4, 12 bpc, avx2);
+                assign_itx16_bpc_fn!(self,  4,  8, 12 bpc, avx2);
+                assign_itx16_bpc_fn!(self,  4, 16, 12 bpc, avx2);
+                assign_itx16_bpc_fn!(self,  8,  4, 12 bpc, avx2);
+                assign_itx16_bpc_fn!(self,  8,  8, 12 bpc, avx2);
+                assign_itx16_bpc_fn!(self,  8, 16, 12 bpc, avx2);
+                assign_itx16_bpc_fn!(self, 16,  4, 12 bpc, avx2);
+                assign_itx16_bpc_fn!(self, 16,  8, 12 bpc, avx2);
+                assign_itx12_bpc_fn!(self, 16, 16, 12 bpc, avx2);
+                assign_itx2_bpc_fn! (self,  8, 32, 12 bpc, avx2);
+                assign_itx2_bpc_fn! (self, 32,  8, 12 bpc, avx2);
+                assign_itx_bpc_fn!  (self, 16, 32, identity_identity, IDTX, 12 bpc, avx2);
+                assign_itx_bpc_fn!  (self, 32, 16, identity_identity, IDTX, 12 bpc, avx2);
+                assign_itx_bpc_fn!  (self, 32, 32, identity_identity, IDTX, 12 bpc, avx2);
             }
+        }
 
-            if !flags.contains(CpuFlags::AVX512ICL) {
-                return self;
-            }
+        if !flags.contains(CpuFlags::AVX512ICL) {
+            return self;
+        }
 
-            if BD::BITDEPTH == 8 {
-                assign_itx16_bpc_fn!(self,  4,  4, 8 bpc, avx512icl); // no wht
-                assign_itx16_bpc_fn!(self,  4,  8, 8 bpc, avx512icl);
-                assign_itx16_bpc_fn!(self,  4, 16, 8 bpc, avx512icl);
-                assign_itx16_bpc_fn!(self,  8,  4, 8 bpc, avx512icl);
-                assign_itx16_bpc_fn!(self,  8,  8, 8 bpc, avx512icl);
-                assign_itx16_bpc_fn!(self,  8, 16, 8 bpc, avx512icl);
-                assign_itx16_bpc_fn!(self, 16,  4, 8 bpc, avx512icl);
-                assign_itx16_bpc_fn!(self, 16,  8, 8 bpc, avx512icl);
-                assign_itx12_bpc_fn!(self, 16, 16, 8 bpc, avx512icl);
-                assign_itx2_bpc_fn! (self,  8, 32, 8 bpc, avx512icl);
-                assign_itx2_bpc_fn! (self, 16, 32, 8 bpc, avx512icl);
-                assign_itx2_bpc_fn! (self, 32,  8, 8 bpc, avx512icl);
-                assign_itx2_bpc_fn! (self, 32, 16, 8 bpc, avx512icl);
-                assign_itx2_bpc_fn! (self, 32, 32, 8 bpc, avx512icl);
-                assign_itx1_bpc_fn! (self, 16, 64, 8 bpc, avx512icl);
-                assign_itx1_bpc_fn! (self, 32, 64, 8 bpc, avx512icl);
-                assign_itx1_bpc_fn! (self, 64, 16, 8 bpc, avx512icl);
-                assign_itx1_bpc_fn! (self, 64, 32, 8 bpc, avx512icl);
-                assign_itx1_bpc_fn! (self, 64, 64, 8 bpc, avx512icl);
-            } else {
-                if bpc == 10 {
-                    assign_itx16_bpc_fn!(self,  8,  8, 10 bpc, avx512icl);
-                    assign_itx16_bpc_fn!(self,  8, 16, 10 bpc, avx512icl);
-                    assign_itx16_bpc_fn!(self, 16,  8, 10 bpc, avx512icl);
-                    assign_itx12_bpc_fn!(self, 16, 16, 10 bpc, avx512icl);
-                    assign_itx2_bpc_fn! (self,  8, 32, 10 bpc, avx512icl);
-                    assign_itx2_bpc_fn! (self, 16, 32, 10 bpc, avx512icl);
-                    assign_itx2_bpc_fn! (self, 32,  8, 10 bpc, avx512icl);
-                    assign_itx2_bpc_fn! (self, 32, 16, 10 bpc, avx512icl);
-                    assign_itx2_bpc_fn! (self, 32, 32, 10 bpc, avx512icl);
-                    assign_itx1_bpc_fn! (self, 16, 64, 10 bpc, avx512icl);
-                    assign_itx1_bpc_fn! (self, 32, 64, 10 bpc, avx512icl);
-                    assign_itx1_bpc_fn! (self, 64, 16, 10 bpc, avx512icl);
-                    assign_itx1_bpc_fn! (self, 64, 32, 10 bpc, avx512icl);
-                    assign_itx1_bpc_fn! (self, 64, 64, 10 bpc, avx512icl);
-                }
+        if BD::BITDEPTH == 8 {
+            assign_itx16_bpc_fn!(self,  4,  4, 8 bpc, avx512icl); // no wht
+            assign_itx16_bpc_fn!(self,  4,  8, 8 bpc, avx512icl);
+            assign_itx16_bpc_fn!(self,  4, 16, 8 bpc, avx512icl);
+            assign_itx16_bpc_fn!(self,  8,  4, 8 bpc, avx512icl);
+            assign_itx16_bpc_fn!(self,  8,  8, 8 bpc, avx512icl);
+            assign_itx16_bpc_fn!(self,  8, 16, 8 bpc, avx512icl);
+            assign_itx16_bpc_fn!(self, 16,  4, 8 bpc, avx512icl);
+            assign_itx16_bpc_fn!(self, 16,  8, 8 bpc, avx512icl);
+            assign_itx12_bpc_fn!(self, 16, 16, 8 bpc, avx512icl);
+            assign_itx2_bpc_fn! (self,  8, 32, 8 bpc, avx512icl);
+            assign_itx2_bpc_fn! (self, 16, 32, 8 bpc, avx512icl);
+            assign_itx2_bpc_fn! (self, 32,  8, 8 bpc, avx512icl);
+            assign_itx2_bpc_fn! (self, 32, 16, 8 bpc, avx512icl);
+            assign_itx2_bpc_fn! (self, 32, 32, 8 bpc, avx512icl);
+            assign_itx1_bpc_fn! (self, 16, 64, 8 bpc, avx512icl);
+            assign_itx1_bpc_fn! (self, 32, 64, 8 bpc, avx512icl);
+            assign_itx1_bpc_fn! (self, 64, 16, 8 bpc, avx512icl);
+            assign_itx1_bpc_fn! (self, 64, 32, 8 bpc, avx512icl);
+            assign_itx1_bpc_fn! (self, 64, 64, 8 bpc, avx512icl);
+        } else {
+            if bpc == 10 {
+                assign_itx16_bpc_fn!(self,  8,  8, 10 bpc, avx512icl);
+                assign_itx16_bpc_fn!(self,  8, 16, 10 bpc, avx512icl);
+                assign_itx16_bpc_fn!(self, 16,  8, 10 bpc, avx512icl);
+                assign_itx12_bpc_fn!(self, 16, 16, 10 bpc, avx512icl);
+                assign_itx2_bpc_fn! (self,  8, 32, 10 bpc, avx512icl);
+                assign_itx2_bpc_fn! (self, 16, 32, 10 bpc, avx512icl);
+                assign_itx2_bpc_fn! (self, 32,  8, 10 bpc, avx512icl);
+                assign_itx2_bpc_fn! (self, 32, 16, 10 bpc, avx512icl);
+                assign_itx2_bpc_fn! (self, 32, 32, 10 bpc, avx512icl);
+                assign_itx1_bpc_fn! (self, 16, 64, 10 bpc, avx512icl);
+                assign_itx1_bpc_fn! (self, 32, 64, 10 bpc, avx512icl);
+                assign_itx1_bpc_fn! (self, 64, 16, 10 bpc, avx512icl);
+                assign_itx1_bpc_fn! (self, 64, 32, 10 bpc, avx512icl);
+                assign_itx1_bpc_fn! (self, 64, 64, 10 bpc, avx512icl);
             }
         }
 
@@ -737,7 +734,7 @@ impl Rav1dInvTxfmDSPContext {
     const fn init<BD: BitDepth>(self, flags: CpuFlags, bpc: u8) -> Self {
         #[cfg(feature = "asm")]
         {
-            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            #[cfg(target_arch = "x86_64")]
             {
                 return self.init_x86::<BD>(flags, bpc);
             }

@@ -82,7 +82,7 @@ impl Rav1dMsacDSPContext {
         }
     }
 
-    #[cfg(all(feature = "asm", any(target_arch = "x86", target_arch = "x86_64")))]
+    #[cfg(all(feature = "asm", target_arch = "x86_64"))]
     #[inline(always)]
     const fn init_x86(mut self, flags: CpuFlags) -> Self {
         if !flags.contains(CpuFlags::SSE2) {
@@ -91,14 +91,11 @@ impl Rav1dMsacDSPContext {
 
         self.symbol_adapt16 = dav1d_msac_decode_symbol_adapt16_sse2;
 
-        #[cfg(target_arch = "x86_64")]
-        {
-            if !flags.contains(CpuFlags::AVX2) {
-                return self;
-            }
-
-            self.symbol_adapt16 = dav1d_msac_decode_symbol_adapt16_avx2;
+        if !flags.contains(CpuFlags::AVX2) {
+            return self;
         }
+
+        self.symbol_adapt16 = dav1d_msac_decode_symbol_adapt16_avx2;
 
         self
     }
@@ -113,7 +110,7 @@ impl Rav1dMsacDSPContext {
     const fn init(self, flags: CpuFlags) -> Self {
         #[cfg(feature = "asm")]
         {
-            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            #[cfg(target_arch = "x86_64")]
             {
                 return self.init_x86(flags);
             }
@@ -244,11 +241,11 @@ impl DerefMut for MsacContext {
 }
 
 impl MsacContext {
-    pub fn data(&self) -> &[u8] {
+    fn data(&self) -> &[u8] {
         &**self.data.as_ref().unwrap()
     }
 
-    pub fn buf_index(&self) -> usize {
+    fn buf_index(&self) -> usize {
         // We safely subtract instead of unsafely use `ptr::offset_from`
         // as asm sets `buf_pos`, so we don't need to rely on its safety,
         // and because codegen is no less optimal this way.
@@ -325,7 +322,8 @@ fn ctx_norm(s: &mut MsacContext, dif: EcWin, rng: c_uint) {
     assert!(rng <= 65535);
     s.dif = dif << d;
     s.rng = rng << d;
-    s.cnt = cnt - d;
+    // This keeps falling while symbols are read past the end of the data.
+    s.cnt = cnt.wrapping_sub(d);
     // unsigned compare avoids redundant refills at eob
     if (cnt as u32) < (d as u32) {
         ctx_refill(s);
@@ -589,18 +587,6 @@ pub fn rav1d_msac_decode_symbol_adapt16(s: &mut MsacContext, cdf: &mut [u16], n_
             (s.symbol_adapt16)(&mut s.asm, cdf.as_mut_ptr(), n_symbols as usize, cdf.len())
         };
     }
-    #[cfg(all(feature = "asm", target_feature = "sse2", not(target_arch = "x86_64")))]
-    {
-        // SAFETY: `checkasm` has verified that it is equivalent to [`dav1d_msac_decode_symbol_adapt_rust`].
-        ret = unsafe {
-            dav1d_msac_decode_symbol_adapt16_sse2(
-                &mut s.asm,
-                cdf.as_mut_ptr(),
-                n_symbols as usize,
-                cdf.len(),
-            )
-        };
-    }
     #[cfg(all(feature = "asm", target_feature = "neon"))]
     {
         // SAFETY: `checkasm` has verified that it is equivalent to [`dav1d_msac_decode_symbol_adapt_rust`].
@@ -608,14 +594,7 @@ pub fn rav1d_msac_decode_symbol_adapt16(s: &mut MsacContext, cdf: &mut [u16], n_
             dav1d_msac_decode_symbol_adapt16_neon(&mut s.asm, cdf.as_mut_ptr(), n_symbols as usize)
         };
     }
-    #[cfg(not(all(
-        feature = "asm",
-        any(
-            target_arch = "x86_64",
-            target_feature = "sse2",
-            target_feature = "neon"
-        )
-    )))]
+    #[cfg(not(all(feature = "asm", any(target_arch = "x86_64", target_feature = "neon"))))]
     {
         ret = rav1d_msac_decode_symbol_adapt_rust(s, cdf, n_symbols);
     }

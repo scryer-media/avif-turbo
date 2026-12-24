@@ -54,50 +54,7 @@ pf_256:        times 4 dd 256.0
 
 SECTION .text
 
-%macro movif64 2 ; dst, src
- %if ARCH_X86_64
-    mov             %1, %2
- %endif
-%endmacro
-
-%macro movif32 2 ; dst, src
- %if ARCH_X86_32
-    mov             %1, %2
- %endif
-%endmacro
-
-%if ARCH_X86_32
- %define PIC_base_offset $$
-
- %macro SETUP_PIC 1-3 1,0 ; PIC_reg, save_PIC_reg, restore_PIC_reg
-  %assign pic_reg_stk_off 4
-  %xdefine PIC_reg %1
-  %if %2 == 1
-    mov        [esp], %1
-  %endif
-    LEA      PIC_reg, PIC_base_offset
-  %if %3 == 1
-    XCHG_PIC_REG
-  %endif
- %endmacro
-
- %macro XCHG_PIC_REG 0
-    mov [esp+pic_reg_stk_off], PIC_reg
-    %assign pic_reg_stk_off (pic_reg_stk_off+4) % 8
-    mov PIC_reg, [esp+pic_reg_stk_off]
- %endmacro
-
- %define PIC_sym(sym)   (PIC_reg+(sym)-PIC_base_offset)
-
-%else
- %macro XCHG_PIC_REG 0
- %endmacro
-
- %define PIC_sym(sym)   (sym)
-%endif
-
 %macro WIENER 0
-%if ARCH_X86_64
 DECLARE_REG_TMP 9, 7, 10, 11, 12, 13, 14 ; ring buffer pointers
 cglobal wiener_filter7_8bpc, 4, 15, 16, -384*12-16, dst, stride, left, lpf, \
                                                     w, h, edge, flt, x
@@ -130,77 +87,6 @@ cglobal wiener_filter7_8bpc, 4, 15, 16, -384*12-16, dst, stride, left, lpf, \
     pshufd         m12, m14, q1111 ; x1
     pshufd         m13, m14, q2222 ; x2
     pshufd         m14, m14, q3333 ; x3
-%endif
-%else
-DECLARE_REG_TMP 4, 0, _, 5
-%if cpuflag(ssse3)
-    %define m10         [base+wiener_shufC]
-    %define m11         [base+wiener_shufD]
-    %define stk_off     96
-%else
-    %define m10         [base+pw_m16380]
-    %define m11         [stk+96]
-    %define stk_off     112
-%endif
-cglobal wiener_filter7_8bpc, 0, 7, 8, -384*12-stk_off, _, x, left, lpf, tmpstride
-    %define base        r6-pb_right_ext_mask-21
-    %define stk         esp
-    %define dstq        leftq
-    %define edgeb       byte edged
-    %define edged       [stk+ 8]
-    %define dstmp       [stk+12]
-    %define hd    dword [stk+16]
-    %define wq          [stk+20]
-    %define strideq     [stk+24]
-    %define leftmp      [stk+28]
-    %define t2          [stk+32]
-    %define t4          [stk+36]
-    %define t5          [stk+40]
-    %define t6          [stk+44]
-    %define m8          [base+wiener_shufA]
-    %define m9          [base+wiener_shufB]
-    %define m12         [stk+48]
-    %define m13         [stk+64]
-    %define m14         [stk+80]
-    %define m15         [base+pw_2056]
-    mov             r1, r6m ; flt
-    mov             r0, r0m ; dst
-    mov             r4, r4m ; w
-    mov           lpfq, lpfm
-    mov             r2, r7m ; edge
-    mov             r5, r5m ; h
-    movq            m3, [r1+ 0]
-    movq            m7, [r1+16]
-    add             r0, r4
-    mov             r1, r1m ; stride
-    add           lpfq, r4
-    mov          edged, r2
-    mov             r2, r2m ; left
-    mov          dstmp, r0
-    lea             t1, [rsp+r4*2+stk_off]
-    mov             hd, r5
-    neg             r4
-    LEA             r6, pb_right_ext_mask+21
-    mov             wq, r4
-    mov        strideq, r1
-    mov         leftmp, r2
-    mov             r4, r1
-%if cpuflag(ssse3)
-    pshufb          m3, [base+wiener_init]
-    pshufd          m1, m3, q2222
-    pshufd          m2, m3, q3333
-    punpcklqdq      m3, m3
-%else
-    punpcklwd       m3, m3
-    pshufd          m0, m3, q0000
-    pshufd          m1, m3, q1111
-    pshufd          m2, m3, q2222
-    pshufd          m3, m3, q3333
-    mova           m11, m0
-%endif
-    mova           m12, m1
-    mova           m13, m2
-    mova           m14, m3
 %endif
     psllw           m7, 5
     pshufd          m6, m7, q0000 ; y0 y1
@@ -289,16 +175,11 @@ cglobal wiener_filter7_8bpc, 0, 7, 8, -384*12-stk_off, _, x, left, lpf, tmpstrid
     jmp .v1
 .extend_right:
     movd            m2, [lpfq-1]
-%if ARCH_X86_64
     push            r0
     lea             r0, [pb_right_ext_mask+21]
     movu            m0, [r0+xq+0]
     movu            m1, [r0+xq+8]
     pop             r0
-%else
-    movu            m0, [r6+xq+0]
-    movu            m1, [r6+xq+8]
-%endif
 %if cpuflag(ssse3)
     pxor            m3, m3
     pshufb          m2, m3
@@ -315,7 +196,6 @@ cglobal wiener_filter7_8bpc, 0, 7, 8, -384*12-stk_off, _, x, left, lpf, tmpstrid
     por             m5, m1
     ret
 .h:
-    %define stk esp+4 ; offset due to call
     mov             xq, wq
     test         edgeb, 1 ; LR_HAVE_LEFT
     jz .h_extend_left
@@ -493,34 +373,16 @@ ALIGN function_align
     call .extend_right
 .hv_have_right:
     %%h7
-%if ARCH_X86_64
     mova            m2, [t4+xq*2]
     paddw           m2, [t2+xq*2]
-%else
-    mov             r2, t4
-    mova            m2, [r2+xq*2]
-    mov             r2, t2
-    paddw           m2, [r2+xq*2]
-    mov             r2, t5
-%endif
     mova            m3, [t3+xq*2]
-%if ARCH_X86_64
     mova            m5, [t5+xq*2]
-%else
-    mova            m5, [r2+xq*2]
-    mov             r2, t6
-%endif
     paddw           m5, [t1+xq*2]
     psraw           m0, 3
     psraw           m1, 3
     paddw           m0, m15
     paddw           m1, m15
-%if ARCH_X86_64
     paddw           m4, m0, [t6+xq*2]
-%else
-    paddw           m4, m0, [r2+xq*2]
-    mov             r2, t4
-%endif
     mova     [t0+xq*2], m0
     punpcklwd       m0, m2, m3
     pmaddwd         m0, m7
@@ -533,26 +395,12 @@ ALIGN function_align
     paddd           m0, m3
     mova            m3, [t3+xq*2+16]
     paddd           m4, m2
-%if ARCH_X86_64
     mova            m2, [t4+xq*2+16]
     paddw           m2, [t2+xq*2+16]
     mova            m5, [t5+xq*2+16]
-%else
-    mova            m2, [r2+xq*2+16]
-    mov             r2, t2
-    paddw           m2, [r2+xq*2+16]
-    mov             r2, t5
-    mova            m5, [r2+xq*2+16]
-    mov             r2, t6
-%endif
     paddw           m5, [t1+xq*2+16]
     packuswb        m0, m4
-%if ARCH_X86_64
     paddw           m4, m1, [t6+xq*2+16]
-%else
-    paddw           m4, m1, [r2+xq*2+16]
-    mov           dstq, dstmp
-%endif
     mova  [t0+xq*2+16], m1
     punpcklwd       m1, m2, m3
     pmaddwd         m1, m7
@@ -572,7 +420,6 @@ ALIGN function_align
     add             xq, 16
     jl .hv_loop
     add           dstq, strideq
-%if ARCH_X86_64
     mov             t6, t5
     mov             t5, t4
     mov             t4, t3
@@ -580,44 +427,17 @@ ALIGN function_align
     mov             t2, t1
     mov             t1, t0
     mov             t0, t6
-%else
-    mov          dstmp, dstq
-    mov             r1, t5
-    mov             r2, t4
-    mov             t6, r1
-    mov             t5, r2
-    mov             t4, t3
-    mov             t3, t2
-    mov             t2, t1
-    mov             t1, t0
-    mov             t0, r1
-%endif
     ret
 %if cpuflag(ssse3) ; identical in sse2 and ssse3, so share code
 .v:
     mov             xq, wq
 .v_loop:
-%if ARCH_X86_64
     mova            m1, [t4+xq*2]
     paddw           m1, [t2+xq*2]
-%else
-    mov             r2, t4
-    mova            m1, [r2+xq*2]
-    mov             r2, t2
-    paddw           m1, [r2+xq*2]
-    mov             r2, t6
-%endif
     mova            m2, [t3+xq*2]
     mova            m4, [t1+xq*2]
-%if ARCH_X86_64
     paddw           m3, m4, [t6+xq*2]
     paddw           m4, [t5+xq*2]
-%else
-    paddw           m3, m4, [r2+xq*2]
-    mov             r2, t5
-    paddw           m4, [r2+xq*2]
-    mov             r2, t4
-%endif
     punpcklwd       m0, m1, m2
     pmaddwd         m0, m7
     punpckhwd       m1, m2
@@ -628,26 +448,12 @@ ALIGN function_align
     pmaddwd         m3, m6
     paddd           m0, m2
     paddd           m1, m3
-%if ARCH_X86_64
     mova            m2, [t4+xq*2+16]
     paddw           m2, [t2+xq*2+16]
-%else
-    mova            m2, [r2+xq*2+16]
-    mov             r2, t2
-    paddw           m2, [r2+xq*2+16]
-    mov             r2, t6
-%endif
     mova            m3, [t3+xq*2+16]
     mova            m5, [t1+xq*2+16]
-%if ARCH_X86_64
     paddw           m4, m5, [t6+xq*2+16]
     paddw           m5, [t5+xq*2+16]
-%else
-    paddw           m4, m5, [r2+xq*2+16]
-    mov             r2, t5
-    paddw           m5, [r2+xq*2+16]
-    movifnidn     dstq, dstmp
-%endif
     packuswb        m0, m1
     punpcklwd       m1, m2, m3
     pmaddwd         m1, m7
@@ -667,23 +473,14 @@ ALIGN function_align
     add             xq, 16
     jl .v_loop
     add           dstq, strideq
-%if ARCH_X86_64
     mov             t6, t5
     mov             t5, t4
-%else
-    mov          dstmp, dstq
-    mov             r1, t5
-    mov             r2, t4
-    mov             t6, r1
-    mov             t5, r2
-%endif
     mov             t4, t3
     mov             t3, t2
     mov             t2, t1
     ret
 %endif
 
-%if ARCH_X86_64
 cglobal wiener_filter5_8bpc, 4, 13, 16, 384*8+16, dst, stride, left, lpf, \
                                                   w, h, edge, flt, x
     mov           fltq, r6mp
@@ -711,55 +508,6 @@ cglobal wiener_filter5_8bpc, 4, 13, 16, 384*8+16, dst, stride, left, lpf, \
     pshufd         m11, m14, q1111 ; x1
     pshufd         m13, m14, q2222 ; x2
     pshufd         m14, m14, q3333 ; x3
-%endif
-%else
-%if cpuflag(ssse3)
-    %define stk_off     80
-%else
-    %define m11         [stk+80]
-    %define stk_off     96
-%endif
-cglobal wiener_filter5_8bpc, 0, 7, 8, -384*8-stk_off, _, x, left, lpf, tmpstride
-    %define stk         esp
-    %define leftmp      [stk+28]
-    %define m8          [base+pw_m16380]
-    %define m12         [base+wiener_l_shuf]
-    %define m14         [stk+48]
-    mov             r1, r6m ; flt
-    mov             r0, r0m ; dst
-    mov             r4, r4m ; w
-    mov           lpfq, lpfm
-    mov             r2, r7m ; edge
-    mov             r5, r5m ; h
-    movq            m2, [r1+ 0]
-    movq            m7, [r1+16]
-    add             r0, r4
-    mov             r1, r1m ; stride
-    add           lpfq, r4
-    mov          edged, r2
-    mov             r2, r2m ; left
-    mov          dstmp, r0
-    lea             t1, [rsp+r4*2+stk_off]
-    mov             hd, r5
-    neg             r4
-    LEA             r6, pb_right_ext_mask+21
-    mov             wq, r4
-    mov        strideq, r1
-    mov         leftmp, r2
-    mov             r4, r1
-%if cpuflag(ssse3)
-    pshufb          m2, [base+wiener_init]
-    pshufd          m1, m2, q3333
-    punpcklqdq      m2, m2
-%else
-    punpcklwd       m2, m2
-    pshufd          m0, m2, q1111
-    pshufd          m1, m2, q2222
-    pshufd          m2, m2, q3333
-    mova           m11, m0
-%endif
-    mova           m13, m1
-    mova           m14, m2
 %endif
     psllw           m7, 5
     pshufd          m6, m7, q0000 ; __ y1
@@ -835,7 +583,6 @@ cglobal wiener_filter5_8bpc, 0, 7, 8, -384*8-stk_off, _, x, left, lpf, tmpstride
     call mangle(private_prefix %+ _wiener_filter5_8bpc_ssse3).v
     jmp .end
 .h:
-    %define stk esp+4
     mov             xq, wq
     test         edgeb, 1 ; LR_HAVE_LEFT
     jz .h_extend_left
@@ -998,15 +745,8 @@ ALIGN function_align
     psraw           m1, 3
     paddw           m0, m15
     paddw           m1, m15
-%if ARCH_X86_64
     mova            m3, [t2+xq*2]
     paddw           m4, m0, [t4+xq*2]
-%else
-    mov             r2, t2
-    mova            m3, [r2+xq*2]
-    mov             r2, t4
-    paddw           m4, m0, [r2+xq*2]
-%endif
     mova     [t0+xq*2], m0
     punpcklwd       m0, m2, m3
     pmaddwd         m0, m7
@@ -1021,15 +761,8 @@ ALIGN function_align
     mova            m2, [t3+xq*2+16]
     paddw           m2, [t1+xq*2+16]
     packuswb        m0, m4
-%if ARCH_X86_64
     mova            m3, [t2+xq*2+16]
     paddw           m4, m1, [t4+xq*2+16]
-%else
-    paddw           m4, m1, [r2+xq*2+16]
-    mov             r2, t2
-    mova            m3, [r2+xq*2+16]
-    mov           dstq, dstmp
-%endif
     mova  [t0+xq*2+16], m1
     punpcklwd       m1, m2, m3
     pmaddwd         m1, m7
@@ -1062,15 +795,8 @@ ALIGN function_align
 .v_loop:
     mova            m3, [t1+xq*2]
     paddw           m1, m3, [t3+xq*2]
-%if ARCH_X86_64
     mova            m2, [t2+xq*2]
     paddw           m3, [t4+xq*2]
-%else
-    mov             r2, t2
-    mova            m2, [r2+xq*2]
-    mov             r2, t4
-    paddw           m3, [r2+xq*2]
-%endif
     punpcklwd       m0, m1, m2
     pmaddwd         m0, m7
     punpckhwd       m1, m2
@@ -1083,15 +809,8 @@ ALIGN function_align
     paddd           m1, m3
     mova            m4, [t1+xq*2+16]
     paddw           m2, m4, [t3+xq*2+16]
-%if ARCH_X86_64
     mova            m3, [t2+xq*2+16]
     paddw           m4, [t4+xq*2+16]
-%else
-    paddw           m4, [r2+xq*2+16]
-    mov             r2, t2
-    mova            m3, [r2+xq*2+16]
-    mov           dstq, dstmp
-%endif
     packuswb        m0, m1
     punpcklwd       m1, m2, m3
     pmaddwd         m1, m7
@@ -1163,70 +882,10 @@ WIENER
     pminsw          %1, %5                 ; x
 %endmacro
 
-%if ARCH_X86_32
-DECLARE_REG_TMP 0, 1, 2, 3, 5
- %if STACK_ALIGNMENT < 16
-  %assign extra_stack 5*16
- %else
-  %assign extra_stack 3*16
- %endif
-cglobal sgr_filter_5x5_8bpc, 1, 7, 8, -400*24-16-extra_stack, \
-                             dst, stride, left, lpf, w
- %if STACK_ALIGNMENT < 16
-  %define dstm         dword [esp+calloff+16*0+4*6]
-  %define stridemp     dword [esp+calloff+16*0+4*7]
-  %define leftm        dword [esp+calloff+16*3+4*0]
-  %define lpfm         dword [esp+calloff+16*3+4*1]
-  %define w0m          dword [esp+calloff+16*3+4*2]
-  %define hd           dword [esp+calloff+16*3+4*3]
-  %define edgeb         byte [esp+calloff+16*3+4*4]
-  %define edged        dword [esp+calloff+16*3+4*4]
-  %define leftmp leftm
- %else
-  %define w0m wm
-  %define hd dword r5m
-  %define edgeb  byte r7m
-  %define edged dword r7m
- %endif
- %define hvsrcm dword [esp+calloff+4*0]
- %define w1m    dword [esp+calloff+4*1]
- %define t0m    dword [esp+calloff+4*2]
- %define t2m    dword [esp+calloff+4*3]
- %define t3m    dword [esp+calloff+4*4]
- %define t4m    dword [esp+calloff+4*5]
- %define  m8 [base+pb_1]
- %define  m9 [esp+calloff+16*2]
- %define m10 [base+pw_164_24]
- %define m11 [base+sgr_lshuf5]
- %define m12 [base+pd_34816]
- %define m13 [base+pb_0to15]
- %define m14 [base+pf_256]
- %define r10 r4
- %define base r6-pw_2056
- %assign calloff 0
- %if STACK_ALIGNMENT < 16
-    mov        strideq, [rstk+stack_offset+ 8]
-    mov          leftq, [rstk+stack_offset+12]
-    mov           lpfq, [rstk+stack_offset+16]
-    mov             wd, [rstk+stack_offset+20]
-    mov           dstm, dstq
-    mov       stridemp, strideq
-    mov          leftm, leftq
-    mov             r1, [rstk+stack_offset+24]
-    mov             r2, [rstk+stack_offset+32]
-    mov           lpfm, lpfq
-    mov             hd, r1
-    mov          edged, r2
- %endif
-%else
 DECLARE_REG_TMP 8, 7, 9, 11, 12
 cglobal sgr_filter_5x5_8bpc, 4, 13, 15, -400*24-16, dst, stride, left, lpf, \
                                                     w, h, edge, params
-%endif
-%if ARCH_X86_64 || STACK_ALIGNMENT >= 16
     mov             wd, wm
-%endif
-%if ARCH_X86_64
     mov        paramsq, r6mp
     movifnidn       hd, hm
     mov          edged, r7m
@@ -1249,32 +908,7 @@ cglobal sgr_filter_5x5_8bpc, 4, 13, 15, -400*24-16, dst, stride, left, lpf, \
     psllw           m7, 4
     movaps         m14, [pf_256]
  DEFINE_ARGS dst, stride, left, lpf, _, h, edge, _, _, _, w
- %define lpfm [rsp]
-%else
-    mov             r1, [rstk+stack_offset+28] ; params
-    LEA             r6, pw_2056
-    movu            m1, [r1]
-    add           lpfm, wq
-    lea             t1, [rsp+extra_stack+wq*2+20]
-    add           dstq, wq
-    lea             t3, [rsp+extra_stack+wq*4+400*12+16]
-    mov           dstm, dstq
-    lea             t4, [rsp+extra_stack+wq*2+400*20+16]
-    mov            t3m, t3
-    pshufhw         m7, m1, q0000
-    mov            t4m, t4
-    pshufb          m1, [base+pw_256] ; s0
-    punpckhqdq      m7, m7            ; w0
-    psllw           m7, 4
-    neg             wq
-    mova            m9, m1
-    pxor            m6, m6
-    mov            w1m, wd
-    sub             wd, 2
-    mov           lpfq, lpfm
-    mov            w0m, wd
- %define strideq r5
-%endif
+%define lpfm [rsp]
     test         edgeb, 4 ; LR_HAVE_TOP
     jz .no_top
     call .h_top
@@ -1283,12 +917,10 @@ cglobal sgr_filter_5x5_8bpc, 4, 13, 15, -400*24-16, dst, stride, left, lpf, \
     call .top_fixup
     add             t1, 400*6
     call .h_top
-    movif32    strideq, stridemp
     lea            r10, [lpfq+strideq*4]
     mov           lpfq, dstq
     add            r10, strideq
     mov           lpfm, r10 ; below
-    movif32        t0m, t2
     mov             t0, t2
     dec             hd
     jz .height1
@@ -1296,29 +928,20 @@ cglobal sgr_filter_5x5_8bpc, 4, 13, 15, -400*24-16, dst, stride, left, lpf, \
     call .h
 .main:
     add           lpfq, stridemp
-    movif32         t4, t4m
     call .hv
     call .prep_n
     sub             hd, 2
     jl .extend_bottom
 .main_loop:
-    movif32       lpfq, hvsrcm
     add           lpfq, stridemp
-%if ARCH_X86_64
     test            hb, hb
-%else
-    mov             r4, hd
-    test            r4, r4
-%endif
     jz .odd_height
     call .h
     add           lpfq, stridemp
     call .hv
-    movif32       dstq, dstm
     call .n0
     call .n1
     sub             hd, 2
-    movif32         t0, t0m
     jge .main_loop
     test         edgeb, 8 ; LR_HAVE_BOTTOM
     jz .extend_bottom
@@ -1327,31 +950,26 @@ cglobal sgr_filter_5x5_8bpc, 4, 13, 15, -400*24-16, dst, stride, left, lpf, \
     add           lpfq, stridemp
     call .hv_bottom
 .end:
-    movif32       dstq, dstm
     call .n0
     call .n1
 .end2:
     RET
 .height1:
-    movif32         t4, t4m
     call .hv
     call .prep_n
     jmp .odd_height_end
 .odd_height:
     call .hv
-    movif32       dstq, dstm
     call .n0
     call .n1
 .odd_height_end:
     call .v
-    movif32       dstq, dstm
     call .n0
     jmp .end2
 .extend_bottom:
     call .v
     jmp .end
 .no_top:
-    movif32    strideq, stridemp
     lea            r10, [lpfq+strideq*4]
     mov           lpfq, dstq
     lea            r10, [r10+strideq*2]
@@ -1364,11 +982,8 @@ cglobal sgr_filter_5x5_8bpc, 4, 13, 15, -400*24-16, dst, stride, left, lpf, \
     or           edged, 16
     mov             t0, t1
     mov             t1, t2
-    movif32        t0m, t0
     jmp .main
 .no_top_height1:
-    movif32         t3, t3m
-    movif32         t4, t4m
     call .v
     call .prep_n
     jmp .odd_height_end
@@ -1388,32 +1003,22 @@ cglobal sgr_filter_5x5_8bpc, 4, 13, 15, -400*24-16, dst, stride, left, lpf, \
 %assign stack_offset stack_offset-4
 %assign calloff 4
 .h: ; horizontal boxsum
-%if ARCH_X86_64
     lea             wq, [r4-2]
-%else
- %define leftq r4
-%endif
     test         edgeb, 1 ; LR_HAVE_LEFT
     jz .h_extend_left
-    movif32      leftq, leftm
     movddup         m4, [leftq-4]
-    movif32         wq, w0m
     mova            m5, [lpfq+wq+2]
     add         leftmp, 4
     palignr         m5, m4, 13
     jmp .h_main
 .h_extend_left:
-    movif32         wq, w0m
     mova            m5, [lpfq+wq+2]
     pshufb          m5, m11
     jmp .h_main
 .h_top:
-%if ARCH_X86_64
     lea             wq, [r4-2]
-%endif
     test         edgeb, 1 ; LR_HAVE_LEFT
     jz .h_extend_left
-    movif32         wq, w0m
 .h_loop:
     movu            m5, [lpfq+wq-1]
 .h_main:
@@ -1462,11 +1067,7 @@ cglobal sgr_filter_5x5_8bpc, 4, 13, 15, -400*24-16, dst, stride, left, lpf, \
     jl .h_loop
     ret
 .top_fixup:
-%if ARCH_X86_64
     lea             wq, [r4-2]
-%else
-    mov             wd, w0m
-%endif
 .top_fixup_loop: ; the sums of the first row needs to be doubled
     mova            m0, [t1+wq*2+400*0]
     mova            m1, [t1+wq*2+400*2]
@@ -1482,39 +1083,23 @@ cglobal sgr_filter_5x5_8bpc, 4, 13, 15, -400*24-16, dst, stride, left, lpf, \
     ret
 ALIGN function_align
 .hv: ; horizontal boxsum + vertical boxsum + ab
-%if ARCH_X86_64
     lea             wq, [r4-2]
-%else
-    mov         hvsrcm, lpfq
-%endif
     test         edgeb, 1 ; LR_HAVE_LEFT
     jz .hv_extend_left
-    movif32      leftq, leftm
     movddup         m4, [leftq-4]
-    movif32         wq, w0m
     mova            m5, [lpfq+wq+2]
     add         leftmp, 4
     palignr         m5, m4, 13
     jmp .hv_main
 .hv_extend_left:
-    movif32         wq, w0m
     mova            m5, [lpfq+wq+2]
     pshufb          m5, m11
     jmp .hv_main
 .hv_bottom:
-%if ARCH_X86_64
     lea             wq, [r4-2]
-%else
-    mov         hvsrcm, lpfq
-%endif
     test         edgeb, 1 ; LR_HAVE_LEFT
     jz .hv_extend_left
-    movif32         wq, w0m
-%if ARCH_X86_32
-    jmp .hv_loop_start
-%endif
 .hv_loop:
-    movif32       lpfq, hvsrcm
 .hv_loop_start:
     movu            m5, [lpfq+wq-1]
 .hv_main:
@@ -1524,7 +1109,6 @@ ALIGN function_align
     jl .hv_have_right
     call .extend_right
 .hv_have_right:
-    movif32         t3, hd
     punpcklbw       m4, m5, m6
     punpckhbw       m5, m6
     palignr         m3, m5, m4, 2
@@ -1554,11 +1138,7 @@ ALIGN function_align
     paddw           m1, m0, [t1+wq*2+400*0]
     paddd           m4, m2, [t1+wq*2+400*2]
     paddd           m5, m3, [t1+wq*2+400*4]
-%if ARCH_X86_64
     test            hd, hd
-%else
-    test            t3, t3
-%endif
     jz .hv_last_row
 .hv_main2:
     paddw           m1, [t2+wq*2+400*0] ; hv sum
@@ -1578,7 +1158,6 @@ ALIGN function_align
     punpcklwd       m0, m1, m6         ; b
     punpckhwd       m1, m6
     SGR_CALC_X      m3, m2, m0, m1, m4, m5, m9, m10, m14
-    movif32         t3, t3m
     punpcklwd       m2, m3, m3
     mova   [t4+wq*2+4], m3
     punpckhwd       m3, m3
@@ -1594,7 +1173,6 @@ ALIGN function_align
     mov             t2, t1
     mov             t1, t0
     mov             t0, t2
-    movif32        t0m, t0
     ret
 .hv_last_row: ; esoteric edge case for odd heights
     mova [t1+wq*2+400*0], m1
@@ -1605,11 +1183,7 @@ ALIGN function_align
     paddd             m5, m3
     jmp .hv_main2
 .v: ; vertical boxsum + ab
-%if ARCH_X86_64
     lea             wq, [r4-2]
-%else
-    mov             wd, w0m
-%endif
 .v_loop:
     mova            m0, [t1+wq*2+400*0]
     mova            m2, [t1+wq*2+400*2]
@@ -1648,8 +1222,7 @@ ALIGN function_align
     jl .v_loop
     ret
 .prep_n: ; initial neighbor setup
-    movif64         wq, r4
-    movif32         wd, w1m
+    mov             wq, r4
 .prep_n_loop:
     movu            m0, [t4+wq*2+ 2]
     movu            m3, [t4+wq*2+ 4]
@@ -1680,8 +1253,7 @@ ALIGN function_align
     ret
 ALIGN function_align
 .n0: ; neighbor + output (even rows)
-    movif64         wq, r4
-    movif32         wd, w1m
+    mov             wq, r4
 .n0_loop:
     movu            m0, [t4+wq*2+ 2]
     movu            m3, [t4+wq*2+ 4]
@@ -1733,8 +1305,7 @@ ALIGN function_align
     ret
 ALIGN function_align
 .n1: ; neighbor + output (odd rows)
-    movif64         wq, r4
-    movif32         wd, w1m
+    mov             wq, r4
 .n1_loop:
     movq            m0, [dstq+wq]
     mova            m3, [t4+wq*2+400*2+ 0]
@@ -1759,68 +1330,11 @@ ALIGN function_align
     add             wq, 8
     jl .n1_loop
     add           dstq, stridemp
-    movif32       dstm, dstq
     ret
 
-%if ARCH_X86_32
- %if STACK_ALIGNMENT < 16
-  %assign extra_stack 4*16
- %else
-  %assign extra_stack 2*16
- %endif
-cglobal sgr_filter_3x3_8bpc, 1, 7, 8, -400*42-16-extra_stack, \
-                             dst, stride, left, lpf, w
- %if STACK_ALIGNMENT < 16
-  %define dstm         dword [esp+calloff+16*2+4*0]
-  %define stridemp     dword [esp+calloff+16*2+4*1]
-  %define leftm        dword [esp+calloff+16*2+4*2]
-  %define lpfm         dword [esp+calloff+16*2+4*3]
-  %define w0m          dword [esp+calloff+16*2+4*4]
-  %define hd           dword [esp+calloff+16*2+4*5]
-  %define edgeb         byte [esp+calloff+16*2+4*6]
-  %define edged        dword [esp+calloff+16*2+4*6]
-  %define leftmp leftm
- %else
-  %define w0m wm
-  %define hd dword r5m
-  %define edgeb  byte r7m
-  %define edged dword r7m
- %endif
- %define hvsrcm dword [esp+calloff+4*0]
- %define w1m    dword [esp+calloff+4*1]
- %define t3m    dword [esp+calloff+4*2]
- %define t4m    dword [esp+calloff+4*3]
- %define  m8 [base+pb_0to15]
- %define  m9 [esp+calloff+16*1]
- %define m10 [base+pw_455_24]
- %define m11 [base+pd_34816]
- %define m12 m6
- %define m13 [base+sgr_lshuf3]
- %define m14 [base+pf_256]
- %define base r6-pw_2056
- %assign calloff 0
- %if STACK_ALIGNMENT < 16
-    mov        strideq, [rstk+stack_offset+ 8]
-    mov          leftq, [rstk+stack_offset+12]
-    mov           lpfq, [rstk+stack_offset+16]
-    mov             wd, [rstk+stack_offset+20]
-    mov           dstm, dstq
-    mov       stridemp, strideq
-    mov          leftm, leftq
-    mov             r1, [rstk+stack_offset+24]
-    mov             r2, [rstk+stack_offset+32]
-    mov           lpfm, lpfq
-    mov             hd, r1
-    mov          edged, r2
- %endif
-%else
 cglobal sgr_filter_3x3_8bpc, 4, 13, 15, -400*42-8, dst, stride, left, lpf, \
                                                    w, h, edge, params
-%endif
-%if ARCH_X86_64 || STACK_ALIGNMENT >= 16
     mov             wd, wm
-%endif
-%if ARCH_X86_64
     mov        paramsq, r6mp
     mov             hd, hm
     mov          edged, r7m
@@ -1842,32 +1356,7 @@ cglobal sgr_filter_3x3_8bpc, 4, 13, 15, -400*42-8, dst, stride, left, lpf, \
     psllw           m7, 4
     movaps         m14, [pf_256]
  DEFINE_ARGS dst, stride, left, lpf, _, h, edge, _, _, _, w
- %define lpfm [rsp]
-%else
-    mov             r1, [rstk+stack_offset+28] ; params
-    LEA             r6, pw_2056
-    movq            m1, [r1+4]
-    add           lpfm, wq
-    lea             t1, [rsp+extra_stack+wq*2+20]
-    add           dstq, wq
-    lea             t3, [rsp+extra_stack+wq*4+400*12+16]
-    mov           dstm, dstq
-    lea             t4, [rsp+extra_stack+wq*2+400*32+16]
-    mov            t3m, t3
-    pshuflw         m7, m1, q3333
-    mov            t4m, t4
-    pshufb          m1, [base+pw_256] ; s1
-    punpcklqdq      m7, m7            ; w1
-    psllw           m7, 4
-    neg             wq
-    mova            m9, m1
-    pxor            m6, m6
-    mov            w1m, wd
-    sub             wd, 2
-    mov           lpfq, lpfm
-    mov            w0m, wd
- %define strideq r5
-%endif
+%define lpfm [rsp]
     test         edgeb, 4 ; LR_HAVE_TOP
     jz .no_top
     call .h_top
@@ -1875,34 +1364,24 @@ cglobal sgr_filter_3x3_8bpc, 4, 13, 15, -400*42-8, dst, stride, left, lpf, \
     mov             t2, t1
     add             t1, 400*6
     call .h_top
-    movif32    strideq, stridemp
     lea            r10, [lpfq+strideq*4]
     mov           lpfq, dstq
     add            r10, strideq
     mov           lpfm, r10 ; below
-    movif32         t4, t4m
     call .hv0
 .main:
     dec             hd
     jz .height1
-    movif32       lpfq, hvsrcm
     add           lpfq, stridemp
     call .hv1
     call .prep_n
     sub             hd, 2
     jl .extend_bottom
 .main_loop:
-    movif32       lpfq, hvsrcm
     add           lpfq, stridemp
     call .hv0
-%if ARCH_X86_64
     test            hb, hb
-%else
-    mov             r4, hd
-    test            r4, r4
-%endif
     jz .odd_height
-    movif32       lpfq, hvsrcm
     add           lpfq, stridemp
     call .hv1
     call .n0
@@ -1913,7 +1392,6 @@ cglobal sgr_filter_3x3_8bpc, 4, 13, 15, -400*42-8, dst, stride, left, lpf, \
     jz .extend_bottom
     mov           lpfq, lpfm
     call .hv0_bottom
-    movif32       lpfq, hvsrcm
     add           lpfq, stridemp
     call .hv1_bottom
 .end:
@@ -1939,18 +1417,12 @@ cglobal sgr_filter_3x3_8bpc, 4, 13, 15, -400*42-8, dst, stride, left, lpf, \
     call .v1
     jmp .end
 .no_top:
-    movif32    strideq, stridemp
     lea            r10, [lpfq+strideq*4]
     mov           lpfq, dstq
     lea            r10, [r10+strideq*2]
     mov           lpfm, r10
     call .h
-%if ARCH_X86_64
     lea             wq, [r4-2]
-%else
-    mov             wq, w0m
-    mov         hvsrcm, lpfq
-%endif
     lea             t2, [t1+400*6]
 .top_fixup_loop:
     mova            m0, [t1+wq*2+400*0]
@@ -1961,8 +1433,6 @@ cglobal sgr_filter_3x3_8bpc, 4, 13, 15, -400*42-8, dst, stride, left, lpf, \
     mova [t2+wq*2+400*4], m2
     add             wq, 8
     jl .top_fixup_loop
-    movif32         t3, t3m
-    movif32         t4, t4m
     call .v0
     jmp .main
 .extend_right:
@@ -1983,32 +1453,22 @@ cglobal sgr_filter_3x3_8bpc, 4, 13, 15, -400*42-8, dst, stride, left, lpf, \
 %assign stack_offset stack_offset-4
 %assign calloff 4
 .h: ; horizontal boxsum
-%if ARCH_X86_64
     lea             wq, [r4-2]
-%else
- %define leftq r4
-%endif
     test         edgeb, 1 ; LR_HAVE_LEFT
     jz .h_extend_left
-    movif32      leftq, leftm
     movddup         m4, [leftq-4]
-    movif32         wq, w0m
     mova            m5, [lpfq+wq+2]
     add         leftmp, 4
     palignr         m5, m4, 14
     jmp .h_main
 .h_extend_left:
-    movif32         wq, w0m
     mova            m5, [lpfq+wq+2]
     pshufb          m5, m13
     jmp .h_main
 .h_top:
-%if ARCH_X86_64
     lea             wq, [r4-2]
-%endif
     test         edgeb, 1 ; LR_HAVE_LEFT
     jz .h_extend_left
-    movif32         wq, w0m
 .h_loop:
     movu            m5, [lpfq+wq]
 .h_main:
@@ -2042,39 +1502,23 @@ cglobal sgr_filter_3x3_8bpc, 4, 13, 15, -400*42-8, dst, stride, left, lpf, \
     ret
 ALIGN function_align
 .hv0: ; horizontal boxsum + vertical boxsum + ab (even rows)
-%if ARCH_X86_64
     lea             wq, [r4-2]
-%else
-    mov         hvsrcm, lpfq
-%endif
     test         edgeb, 1 ; LR_HAVE_LEFT
     jz .hv0_extend_left
-    movif32      leftq, leftm
     movddup         m4, [leftq-4]
-    movif32         wq, w0m
     mova            m5, [lpfq+wq+2]
     add         leftmp, 4
     palignr         m5, m4, 14
     jmp .hv0_main
 .hv0_extend_left:
-    movif32         wq, w0m
     mova            m5, [lpfq+wq+2]
     pshufb          m5, m13
     jmp .hv0_main
 .hv0_bottom:
-%if ARCH_X86_64
     lea             wq, [r4-2]
-%else
-    mov         hvsrcm, lpfq
-%endif
     test         edgeb, 1 ; LR_HAVE_LEFT
     jz .hv0_extend_left
-    movif32         wq, w0m
-%if ARCH_X86_32
-    jmp .hv0_loop_start
-%endif
 .hv0_loop:
-    movif32       lpfq, hvsrcm
 .hv0_loop_start:
     movu            m5, [lpfq+wq]
 .hv0_main:
@@ -2119,7 +1563,6 @@ ALIGN function_align
     punpcklwd       m0, m1, m6         ; b
     punpckhwd       m1, m6
     SGR_CALC_X      m3, m2, m0, m1, m4, m5, m9, m10, m14
-    movif32         t3, t3m
     punpcklwd       m2, m3, m3
     mova   [t4+wq*2+4], m3
     punpckhwd       m3, m3
@@ -2135,39 +1578,23 @@ ALIGN function_align
     ret
 ALIGN function_align
 .hv1: ; horizontal boxsums + vertical boxsums + ab (odd rows)
-%if ARCH_X86_64
     lea             wq, [r4-2]
-%else
-    mov         hvsrcm, lpfq
-%endif
     test         edgeb, 1 ; LR_HAVE_LEFT
     jz .hv1_extend_left
-    movif32      leftq, leftm
     movddup         m4, [leftq-4]
-    movif32         wq, w0m
     mova            m5, [lpfq+wq+2]
     add         leftmp, 4
     palignr         m5, m4, 14
     jmp .hv1_main
 .hv1_extend_left:
-    movif32         wq, w0m
     mova            m5, [lpfq+wq+2]
     pshufb          m5, m13
     jmp .hv1_main
 .hv1_bottom:
-%if ARCH_X86_64
     lea             wq, [r4-2]
-%else
-    mov         hvsrcm, lpfq
-%endif
     test         edgeb, 1 ; LR_HAVE_LEFT
     jz .hv1_extend_left
-    movif32         wq, w0m
-%if ARCH_X86_32
-    jmp .hv1_loop_start
-%endif
 .hv1_loop:
-    movif32       lpfq, hvsrcm
 .hv1_loop_start:
     movu            m5, [lpfq+wq]
 .hv1_main:
@@ -2206,7 +1633,6 @@ ALIGN function_align
     punpcklwd       m0, m1, m6         ; b
     punpckhwd       m1, m6
     SGR_CALC_X      m3, m2, m0, m1, m4, m5, m9, m10, m14
-    movif32         t3, t3m
     punpcklwd       m2, m3, m3
     mova [t4+wq*2+400*2 +4], m3
     punpckhwd       m3, m3
@@ -2224,11 +1650,7 @@ ALIGN function_align
     mov             t1, r10
     ret
 .v0: ; vertical boxsums + ab (even rows)
-%if ARCH_X86_64
     lea             wq, [r4-2]
-%else
-    mov             wd, w0m
-%endif
 .v0_loop:
     mova            m0, [t1+wq*2+400*0]
     mova            m4, [t1+wq*2+400*2]
@@ -2263,11 +1685,7 @@ ALIGN function_align
     jl .v0_loop
     ret
 .v1: ; vertical boxsums + ab (odd rows)
-%if ARCH_X86_64
     lea             wq, [r4-2]
-%else
-    mov             wd, w0m
-%endif
 .v1_loop:
     mova            m0, [t1+wq*2+400*0]
     mova            m4, [t1+wq*2+400*2]
@@ -2302,8 +1720,7 @@ ALIGN function_align
     mov             t1, r10
     ret
 .prep_n: ; initial neighbor setup
-    movif64         wq, r4
-    movif32         wd, w1m
+    mov             wq, r4
 .prep_n_loop:
     movu            m0, [t4+wq*2+400*0+ 4]
     movu            m1, [t3+wq*4+400*0+ 8]
@@ -2355,8 +1772,7 @@ ALIGN function_align
     ret
 ALIGN function_align
 .n0: ; neighbor + output (even rows)
-    movif64         wq, r4
-    movif32         wd, w1m
+    mov             wq, r4
 .n0_loop:
     movu            m3, [t4+wq*2+400*0+4]
     movu            m1, [t4+wq*2+400*0+2]
@@ -2411,8 +1827,7 @@ ALIGN function_align
     ret
 ALIGN function_align
 .n1: ; neighbor + output (odd rows)
-    movif64         wq, r4
-    movif32         wd, w1m
+    mov             wq, r4
 .n1_loop:
     movu            m3, [t4+wq*2+400*2+4]
     movu            m1, [t4+wq*2+400*2+2]
@@ -2464,70 +1879,11 @@ ALIGN function_align
     add             wq, 8
     jl .n1_loop
     add           dstq, stridemp
-    movif32       dstm, dstq
     ret
 
-%if ARCH_X86_32
- %if STACK_ALIGNMENT < 16
-  %assign extra_stack 10*16
- %else
-  %assign extra_stack 8*16
- %endif
-cglobal sgr_filter_mix_8bpc, 1, 7, 8, -400*66-48-extra_stack, \
-                             dst, stride, left, lpf, w
- %if STACK_ALIGNMENT < 16
-  %define dstm         dword [esp+calloff+16*8+4*0]
-  %define stridemp     dword [esp+calloff+16*8+4*1]
-  %define leftm        dword [esp+calloff+16*8+4*2]
-  %define lpfm         dword [esp+calloff+16*8+4*3]
-  %define w0m          dword [esp+calloff+16*8+4*4]
-  %define hd           dword [esp+calloff+16*8+4*5]
-  %define edgeb         byte [esp+calloff+16*8+4*6]
-  %define edged        dword [esp+calloff+16*8+4*6]
-  %define leftmp leftm
- %else
-  %define w0m wm
-  %define hd dword r5m
-  %define edgeb  byte r7m
-  %define edged dword r7m
- %endif
- %define hvsrcm dword [esp+calloff+4*0]
- %define w1m    dword [esp+calloff+4*1]
- %define t3m    dword [esp+calloff+4*2]
- %define t4m    dword [esp+calloff+4*3]
- %xdefine m8 m6
- %define  m9 [base+pd_0xffff]
- %define m10 [base+pd_34816]
- %define m11 [base+pw_455_24]
- %define m12 [base+pw_164_24]
- %define m13 [esp+calloff+16*4]
- %define m14 [esp+calloff+16*5]
- %define m15 [esp+calloff+16*6]
- %define  m6 [esp+calloff+16*7]
- %define base r6-pw_2056
- %assign calloff 0
- %if STACK_ALIGNMENT < 16
-    mov        strideq, [rstk+stack_offset+ 8]
-    mov          leftq, [rstk+stack_offset+12]
-    mov           lpfq, [rstk+stack_offset+16]
-    mov             wd, [rstk+stack_offset+20]
-    mov           dstm, dstq
-    mov       stridemp, strideq
-    mov          leftm, leftq
-    mov             r1, [rstk+stack_offset+24]
-    mov             r2, [rstk+stack_offset+32]
-    mov           lpfm, lpfq
-    mov             hd, r1
-    mov          edged, r2
- %endif
-%else
 cglobal sgr_filter_mix_8bpc, 4, 13, 16, -400*66-40, dst, stride, left, lpf, \
                                                     w, h, edge, params
-%endif
-%if ARCH_X86_64 || STACK_ALIGNMENT >= 16
     mov             wd, wm
-%endif
-%if ARCH_X86_64
     mov        paramsq, r6mp
     movifnidn       hd, hm
     mov          edged, r7m
@@ -2551,79 +1907,33 @@ cglobal sgr_filter_mix_8bpc, 4, 13, 16, -400*66-40, dst, stride, left, lpf, \
     pxor            m6, m6
     psllw          m15, 2
  DEFINE_ARGS dst, stride, left, lpf, _, h, edge, _, _, _, w
- %define lpfm [rsp]
-%else
-    mov             r1, [rstk+stack_offset+28] ; params
-    LEA             r6, pw_2056
-    mova            m2, [r1]
-    add           lpfm, wq
-    lea             t1, [rsp+extra_stack+wq*2+52]
-    add           dstq, wq
-    lea             t3, [rsp+extra_stack+wq*4+400*24+48]
-    mov           dstm, dstq
-    lea             t4, [rsp+extra_stack+wq*2+400*52+48]
-    mov            t3m, t3
-    mov            t4m, t4
-    neg             wq
-    pshuflw         m0, m2, q0000
-    pshuflw         m1, m2, q2222
-    pshufhw         m2, m2, q1010
-    punpcklqdq      m0, m0 ; s0
-    punpcklqdq      m1, m1 ; s1
-    punpckhqdq      m2, m2 ; w0 w1
-    mov            w1m, wd
-    pxor            m3, m3
-    psllw           m2, 2
-    mova           m13, m0
-    mova           m14, m1
-    sub             wd, 2
-    mova           m15, m2
-    mova            m6, m3
-    mov           lpfq, lpfm
-    mov            w0m, wd
- %define strideq r5
-%endif
+%define lpfm [rsp]
     test         edgeb, 4 ; LR_HAVE_TOP
     jz .no_top
     call .h_top
     add           lpfq, stridemp
     mov             t2, t1
-%if ARCH_X86_64
     call mangle(private_prefix %+ _sgr_filter_5x5_8bpc_ssse3).top_fixup
-%else
-    mov             wq, w0m
-    call mangle(private_prefix %+ _sgr_filter_5x5_8bpc_ssse3).top_fixup_loop
-%endif
     add             t1, 400*12
     call .h_top
-    movif32    strideq, stridemp
     lea            r10, [lpfq+strideq*4]
     mov           lpfq, dstq
     add            r10, strideq
     mov           lpfm, r10 ; below
-    movif32         t4, t4m
     call .hv0
 .main:
     dec             hd
     jz .height1
-    movif32       lpfq, hvsrcm
     add           lpfq, stridemp
     call .hv1
     call .prep_n
     sub             hd, 2
     jl .extend_bottom
 .main_loop:
-    movif32       lpfq, hvsrcm
     add           lpfq, stridemp
     call .hv0
-%if ARCH_X86_64
     test            hd, hd
-%else
-    mov             r4, hd
-    test            r4, r4
-%endif
     jz .odd_height
-    movif32       lpfq, hvsrcm
     add           lpfq, stridemp
     call .hv1
     call .n0
@@ -2634,7 +1944,6 @@ cglobal sgr_filter_mix_8bpc, 4, 13, 16, -400*66-40, dst, stride, left, lpf, \
     jz .extend_bottom
     mov           lpfq, lpfm
     call .hv0_bottom
-    movif32       lpfq, hvsrcm
     add           lpfq, stridemp
     call .hv1_bottom
 .end:
@@ -2660,18 +1969,12 @@ cglobal sgr_filter_mix_8bpc, 4, 13, 16, -400*66-40, dst, stride, left, lpf, \
     call .v1
     jmp .end
 .no_top:
-    movif32    strideq, stridemp
     lea            r10, [lpfq+strideq*4]
     mov           lpfq, dstq
     lea            r10, [r10+strideq*2]
     mov           lpfm, r10
     call .h
-%if ARCH_X86_64
     lea             wq, [r4-2]
-%else
-    mov             wq, w0m
-    mov         hvsrcm, lpfq
-%endif
     lea             t2, [t1+400*12]
 .top_fixup_loop:
     mova            m0, [t1+wq*2+400* 0]
@@ -2691,16 +1994,12 @@ cglobal sgr_filter_mix_8bpc, 4, 13, 16, -400*66-40, dst, stride, left, lpf, \
     mova [t2+wq*2+400*10], m5
     add             wq, 8
     jl .top_fixup_loop
-    movif32         t3, t3m
-    movif32         t4, t4m
     call .v0
     jmp .main
 .extend_right:
 %assign stack_offset stack_offset+8
 %assign calloff 8
-%if ARCH_X86_64
     SWAP            m8, m6
-%endif
     movd            m1, wd
     movd            m3, [lpfq-1]
     pshufb          m1, m8
@@ -2710,48 +2009,32 @@ cglobal sgr_filter_mix_8bpc, 4, 13, 16, -400*66-40, dst, stride, left, lpf, \
     pand            m5, m2
     pandn           m2, m3
     por             m5, m2
-%if ARCH_X86_64
     SWAP            m6, m8
-%endif
     ret
 %assign stack_offset stack_offset-4
 %assign calloff 4
 .h: ; horizontal boxsum
-%if ARCH_X86_64
     lea             wq, [r4-2]
-%else
- %define leftq r4
-%endif
     test         edgeb, 1 ; LR_HAVE_LEFT
     jz .h_extend_left
-    movif32      leftq, leftm
     movddup         m4, [leftq-4]
-    movif32         wq, w0m
     mova            m5, [lpfq+wq+2]
     add         leftmp, 4
     palignr         m5, m4, 13
     jmp .h_main
 .h_extend_left:
-    movif32         wq, w0m
     mova            m5, [lpfq+wq+2]
     pshufb          m5, [base+sgr_lshuf5]
     jmp .h_main
 .h_top:
-%if ARCH_X86_64
     lea             wq, [r4-2]
-%endif
     test         edgeb, 1 ; LR_HAVE_LEFT
     jz .h_extend_left
-    movif32         wq, w0m
 .h_loop:
     movu            m5, [lpfq+wq-1]
 .h_main:
     test         edgeb, 2 ; LR_HAVE_RIGHT
-%if ARCH_X86_32
-    pxor            m8, m8
-%else
     SWAP            m8, m6
-%endif
     jnz .h_have_right
     cmp             wd, -10
     jl .h_have_right
@@ -2772,9 +2055,7 @@ cglobal sgr_filter_mix_8bpc, 4, 13, 16, -400*66-40, dst, stride, left, lpf, \
     pmaddwd         m7, m7
     punpckhwd       m0, m8
     pmaddwd         m0, m0
-%if ARCH_X86_64
     SWAP            m6, m8
-%endif
     paddd           m2, m7             ; sumsq3
     palignr         m5, m4, 8
     punpcklwd       m7, m5, m4
@@ -2797,48 +2078,28 @@ cglobal sgr_filter_mix_8bpc, 4, 13, 16, -400*66-40, dst, stride, left, lpf, \
     ret
 ALIGN function_align
 .hv0: ; horizontal boxsum + vertical boxsum + ab3 (even rows)
-%if ARCH_X86_64
     lea             wq, [r4-2]
-%else
-    mov         hvsrcm, lpfq
-%endif
     test         edgeb, 1 ; LR_HAVE_LEFT
     jz .hv0_extend_left
-    movif32      leftq, leftm
     movddup         m4, [leftq-4]
-    movif32         wq, w0m
     mova            m5, [lpfq+wq+2]
     add         leftmp, 4
     palignr         m5, m4, 13
     jmp .hv0_main
 .hv0_extend_left:
-    movif32         wq, w0m
     mova            m5, [lpfq+wq+2]
     pshufb          m5, [base+sgr_lshuf5]
     jmp .hv0_main
 .hv0_bottom:
-%if ARCH_X86_64
     lea             wq, [r4-2]
-%else
-    mov         hvsrcm, lpfq
-%endif
     test         edgeb, 1 ; LR_HAVE_LEFT
     jz .hv0_extend_left
-    movif32         wq, w0m
-%if ARCH_X86_32
-    jmp .hv0_loop_start
-%endif
 .hv0_loop:
-    movif32       lpfq, hvsrcm
 .hv0_loop_start:
     movu            m5, [lpfq+wq-1]
 .hv0_main:
     test         edgeb, 2 ; LR_HAVE_RIGHT
-%if ARCH_X86_32
-    pxor            m8, m8
-%else
     SWAP            m8, m6
-%endif
     jnz .hv0_have_right
     cmp             wd, -10
     jl .hv0_have_right
@@ -2848,7 +2109,6 @@ ALIGN function_align
     punpckhbw       m5, m8
     palignr         m3, m5, m4, 2
     palignr         m0, m5, m4, 4
-    movif32         t3, t3m
     paddw           m1, m3, m0
     punpcklwd       m2, m3, m0
     pmaddwd         m2, m2
@@ -2859,9 +2119,7 @@ ALIGN function_align
     punpcklwd       m7, m0, m8
     pmaddwd         m7, m7
     punpckhwd       m0, m8
-%if ARCH_X86_64
     SWAP            m6, m8
-%endif
     pmaddwd         m0, m0
     paddd           m2, m7             ; h sumsq3
     palignr         m5, m4, 8
@@ -2900,14 +2158,8 @@ ALIGN function_align
     paddd           m4, m2             ; a3 * 9
     paddd           m5, m3
     movaps          m7, [base+pf_256]
-%if ARCH_X86_32
-    pxor            m2, m2
-    punpcklwd       m0, m1, m2
-    punpckhwd       m1, m2
-%else
     punpcklwd       m0, m1, m6         ; b3
     punpckhwd       m1, m6
-%endif
     SGR_CALC_X      m3, m2, m0, m1, m4, m5, m14, m11, m7
     punpcklwd       m2, m3, m3
     mova [t4+wq*2+400*2+ 4], m3
@@ -2924,48 +2176,28 @@ ALIGN function_align
     ret
 ALIGN function_align
 .hv1: ; horizontal boxsums + vertical boxsums + ab (odd rows)
-%if ARCH_X86_64
     lea             wq, [r4-2]
-%else
-    mov         hvsrcm, lpfq
-%endif
     test         edgeb, 1 ; LR_HAVE_LEFT
     jz .hv1_extend_left
-    movif32      leftq, leftm
     movddup         m4, [leftq-4]
-    movif32         wq, w0m
     mova            m5, [lpfq+wq+2]
     add         leftmp, 4
     palignr         m5, m4, 13
     jmp .hv1_main
 .hv1_extend_left:
-    movif32         wq, w0m
     mova            m5, [lpfq+wq+2]
     pshufb          m5, [base+sgr_lshuf5]
     jmp .hv1_main
 .hv1_bottom:
-%if ARCH_X86_64
     lea             wq, [r4-2]
-%else
-    mov         hvsrcm, lpfq
-%endif
     test         edgeb, 1 ; LR_HAVE_LEFT
     jz .hv1_extend_left
-    movif32         wq, w0m
-%if ARCH_X86_32
-    jmp .hv1_loop_start
-%endif
 .hv1_loop:
-    movif32       lpfq, hvsrcm
 .hv1_loop_start:
     movu            m5, [lpfq+wq-1]
 .hv1_main:
     test         edgeb, 2 ; LR_HAVE_RIGHT
-%if ARCH_X86_32
-    pxor            m8, m8
-%else
     SWAP            m8, m6
-%endif
     jnz .hv1_have_right
     cmp             wd, -10
     jl .hv1_have_right
@@ -2985,9 +2217,7 @@ ALIGN function_align
     punpcklwd       m1, m3, m8
     pmaddwd         m1, m1
     punpckhwd       m3, m8
-%if ARCH_X86_64
     SWAP            m6, m8
-%endif
     pmaddwd         m3, m3
     paddd           m0, m1             ; h sumsq3
     palignr         m5, m4, 8
@@ -3010,16 +2240,10 @@ ALIGN function_align
     pslld           m7, m3, 3
     paddd           m2, m0             ; a3 * 9
     paddd           m3, m7
-%if ARCH_X86_32
-    mova      [esp+20], m8
-    pxor            m8, m8
-%else
     SWAP            m8, m6
-%endif
     punpcklwd       m0, m5, m8         ; b3
     punpckhwd       m5, m8
     SGR_CALC_X      m8, m7, m0, m5, m2, m3, m14, m11, [base+pf_256]
-    movif32         t3, t3m
     punpcklwd       m2, m8, m8
     mova [t4+wq*2+400*4+ 4], m8
     punpckhwd       m8, m8
@@ -3030,12 +2254,8 @@ ALIGN function_align
     psrld           m5, 12
     mova [t3+wq*4+400*8+ 8], m0
     mova [t3+wq*4+400*8+24], m5
-%if ARCH_X86_32
-    mova            m8, [esp+20]
-%else
     SWAP            m6, m8
     pxor            m6, m6
-%endif
     paddw           m5, m8, [t2+wq*2+400*0]
     paddd           m2, m4, [t2+wq*2+400*2]
     paddd           m3, m1, [t2+wq*2+400*4]
@@ -3053,14 +2273,8 @@ ALIGN function_align
     paddd           m3, m8
     paddd           m2, m4             ; a5 * 25
     paddd           m3, m0
-%if ARCH_X86_32
-    pxor            m7, m7
-    punpcklwd       m0, m5, m7
-    punpckhwd       m5, m7
-%else
     punpcklwd       m0, m5, m6         ; b5
     punpckhwd       m5, m6
-%endif
     movaps          m8, [base+pf_256]
     SGR_CALC_X      m1, m4, m0, m5, m2, m3, m13, m12, m8
     punpcklwd       m2, m1, m1
@@ -3080,11 +2294,7 @@ ALIGN function_align
     mov             t1, r10
     ret
 .v0: ; vertical boxsums + ab3 (even rows)
-%if ARCH_X86_64
     lea             wq, [r4-2]
-%else
-    mov             wd, w0m
-%endif
     movaps          m8, [base+pf_256]
 .v0_loop:
     mova            m0, [t1+wq*2+400* 6]
@@ -3103,14 +2313,8 @@ ALIGN function_align
     pslld           m5, m3, 3
     paddd           m4, m2             ; a3 * 9
     paddd           m5, m3
-%if ARCH_X86_32
-    pxor            m7, m7
-    punpcklwd       m0, m1, m7
-    punpckhwd       m1, m7
-%else
     punpcklwd       m0, m1, m6         ; b3
     punpckhwd       m1, m6
-%endif
     SGR_CALC_X      m3, m2, m0, m1, m4, m5, m14, m11, m8
     punpcklwd       m2, m3, m3
     mova [t4+wq*2+400*2+4], m3
@@ -3138,11 +2342,7 @@ ALIGN function_align
     jl .v0_loop
     ret
 .v1: ; vertical boxsums + ab (odd rows)
-%if ARCH_X86_64
     lea             wq, [r4-2]
-%else
-    mov             wd, w0m
-%endif
 .v1_loop:
     mova            m4, [t1+wq*2+400* 6]
     mova            m5, [t1+wq*2+400* 8]
@@ -3158,14 +2358,8 @@ ALIGN function_align
     paddd           m4, m2             ; ((a3 + 8) >> 4) * 9
     paddd           m5, m3
     movaps          m1, [base+pf_256]
-%if ARCH_X86_32
-    pxor            m7, m7
-    punpcklwd       m0, m8, m7
-    punpckhwd       m8, m7
-%else
     punpcklwd       m0, m8, m6         ; b3
     punpckhwd       m8, m6
-%endif
     SGR_CALC_X      m3, m2, m0, m8, m4, m5, m14, m11, m1
     punpcklwd       m2, m3, m3
     mova [t4+wq*2+400*4+4], m3
@@ -3198,14 +2392,8 @@ ALIGN function_align
     paddd           m2, m7             ; a5 * 25
     paddd           m3, m4
     movaps          m8, [base+pf_256]
-%if ARCH_X86_32
-    pxor            m7, m7
-    punpcklwd       m0, m1, m7
-    punpckhwd       m1, m7
-%else
     punpcklwd       m0, m1, m6         ; b5
     punpckhwd       m1, m6
-%endif
     SGR_CALC_X      m5, m4, m0, m1, m2, m3, m13, m12, m8
     punpcklwd       m4, m5, m5
     mova   [t4+wq*2+4], m5
@@ -3224,8 +2412,7 @@ ALIGN function_align
     mov             t1, r10
     ret
 .prep_n: ; initial neighbor setup
-    movif64         wq, r4
-    movif32         wd, w1m
+    mov             wq, r4
 .prep_n_loop:
     movu            m0, [t4+wq*2+400*0+ 2]
     movu            m1, [t3+wq*4+400*0+ 4]
@@ -3301,8 +2488,7 @@ ALIGN function_align
     ret
 ALIGN function_align
 .n0: ; neighbor + output (even rows)
-    movif64         wq, r4
-    movif32         wd, w1m
+    mov             wq, r4
 .n0_loop:
     movu            m0, [t4+wq*2+ 4]
     movu            m2, [t4+wq*2+ 2]
@@ -3332,7 +2518,7 @@ ALIGN function_align
     paddd           m1, m5, [t3+wq*4+400*12+16]
     mova [t3+wq*4+400*12+ 0], m4
     mova [t3+wq*4+400*12+16], m5
-    mova [rsp+16+ARCH_X86_32*4], m1
+    mova [rsp+16], m1
     movu            m3, [t4+wq*2+400*2+4]
     movu            m5, [t4+wq*2+400*2+2]
     paddw           m3, [t4+wq*2+400*2+0]
@@ -3355,13 +2541,8 @@ ALIGN function_align
     pslld           m5, 2                ; b3[ 1] 444
     pslld           m8, 2
     psubd           m4, m5, m1           ; b3[ 1] 343
-%if ARCH_X86_32
-    mova      [esp+52], m8
-    psubd           m8, m7
-%else
     psubd           m6, m8, m7
     SWAP            m8, m6
-%endif
     paddd           m1, m4, [t3+wq*4+400*16+ 0]
     paddd           m7, m8, [t3+wq*4+400*16+16]
     paddd           m1, [t3+wq*4+400*20+ 0]
@@ -3369,14 +2550,10 @@ ALIGN function_align
     mova [t3+wq*4+400*16+ 0], m4
     mova [t3+wq*4+400*16+16], m8
     mova [t3+wq*4+400*20+ 0], m5
-%if ARCH_X86_32
-    mova            m8, [esp+52]
-%else
     SWAP            m8, m6
     pxor            m6, m6
-%endif
     mova [t3+wq*4+400*20+16], m8
-    mova [rsp+32+ARCH_X86_32*4], m7
+    mova [rsp+32], m7
     movq            m4, [dstq+wq]
     punpcklbw       m4, m6
     punpcklwd       m5, m4, m6
@@ -3396,9 +2573,9 @@ ALIGN function_align
     pand            m0, m9
     pandn           m8, m9, m1
     por             m0, m8
-    mova            m1, [rsp+16+ARCH_X86_32*4]
+    mova            m1, [rsp+16]
     psubd           m1, m2
-    mova            m2, [rsp+32+ARCH_X86_32*4]
+    mova            m2, [rsp+32]
     psubd           m2, m3
     mova            m3, [base+pd_4096]
     psrld           m1, 9
@@ -3422,8 +2599,7 @@ ALIGN function_align
     ret
 ALIGN function_align
 .n1: ; neighbor + output (odd rows)
-    movif64         wq, r4
-    movif32         wd, w1m
+    mov             wq, r4
 .n1_loop:
     movu            m3, [t4+wq*2+400*4+4]
     movu            m5, [t4+wq*2+400*4+2]
@@ -3498,5 +2674,4 @@ ALIGN function_align
     add             wq, 8
     jl .n1_loop
     add           dstq, stridemp
-    movif32       dstm, dstq
     ret

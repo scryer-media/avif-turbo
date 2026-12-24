@@ -27,6 +27,10 @@ changes that lower its memory use on still pictures), under `enc/`, and
   `EncoderConfig::reconstruction` is new: when off, the encoder skips the
   filtering that only finishes the decoded picture and `Packet::rec` is
   `None`. Planes no longer carry a motion-search margin.
+- The decoder returns an error where broken input could make it panic or
+  abort, including when memory for a frame cannot be had. Its layer and
+  compliance settings and the 32-bit x86 assembly are removed; it always
+  decodes operating point 0.
 - The licence is `BSD-2-Clause AND BSD-3-Clause`. The still-picture encoder
   settings come from the ravif crate, whose `LICENSE-BSD-3-Clause` ships
   beside the BSD 2-Clause text.

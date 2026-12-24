@@ -7,13 +7,13 @@ use bitflags::bitflags;
 
 use crate::const_fn::const_for;
 
-#[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64",)))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 bitflags! {
     #[derive(Clone, Copy)]
     pub struct CpuFlags: c_uint {}
 }
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(target_arch = "x86_64")]
 bitflags! {
     #[derive(Clone, Copy)]
     pub struct CpuFlags: c_uint {
@@ -45,7 +45,7 @@ impl CpuFlags {
         let individual_flags = [
             #[cfg(target_feature = "sse2")]
             CpuFlags::SSE2,
-            #[cfg(target_feature = "sse3")]
+            #[cfg(target_feature = "ssse3")]
             CpuFlags::SSSE3,
             #[cfg(target_feature = "sse4.1")]
             CpuFlags::SSE41,
@@ -88,7 +88,7 @@ impl CpuFlags {
     pub fn run_time_detect() -> Self {
         let mut flags = Self::empty();
 
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        #[cfg(target_arch = "x86_64")]
         {
             use raw_cpuid::CpuId;
 

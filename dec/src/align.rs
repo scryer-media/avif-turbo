@@ -13,6 +13,8 @@ use std::ops::{Deref, DerefMut, Index, IndexMut};
 use std::{mem, slice};
 
 use crate::disjoint_mut::AsMutPtr;
+use crate::error::{Rav1dError, Rav1dResult};
+use crate::fallible::try_resize_with;
 
 /// [`Default`] isn't `impl`emented for all arrays `[T; N]`
 /// because they were implemented before `const` generics
@@ -173,7 +175,7 @@ impl<T: Copy, C: AlignedByteChunk> AlignedVec<T, C> {
     /// Extract a slice containing the entire vector.
     pub fn as_slice(&self) -> &[T] {
         // SAFETY: The first `len` elements have been
-        // initialized to `T`s in `Self::resize_with`.
+        // initialized to `T`s in `Self::try_resize`.
         // SAFETY: The pointer is sufficiently aligned,
         // as the chunks are always over-aligned with
         // respect to `T`.
@@ -183,23 +185,26 @@ impl<T: Copy, C: AlignedByteChunk> AlignedVec<T, C> {
     /// Extract a mutable slice of the entire vector.
     pub fn as_mut_slice(&mut self) -> &mut [T] {
         // SAFETY: The first `len` elements have been
-        // initialized to `T`s in `Self::resize_with`.
+        // initialized to `T`s in `Self::try_resize`.
         // SAFETY: The pointer is sufficiently aligned,
         // as the chunks are always over-aligned with
         // respect to `T`.
         unsafe { slice::from_raw_parts_mut(self.as_mut_ptr(), self.len) }
     }
 
-    pub fn resize(&mut self, new_len: usize, value: T) {
+    /// Resizes to `new_len` elements, the new ones being `value`.
+    ///
+    /// Returns [`Rav1dError::OutOfMemory`], and changes nothing,
+    /// when there is no memory for that many.
+    pub fn try_resize(&mut self, new_len: usize, value: T) -> Rav1dResult {
         let old_len = self.len();
 
         // Resize the underlying vector to have enough chunks for the new length.
         // SAFETY: The `new_bytes` calculation must not overflow,
         // ensuring a mathematical match with the underlying `inner` buffer size.
-        // NOTE: one can still pass ludicrous requested buffer lengths, just not unsound ones.
         let new_bytes = mem::size_of::<T>()
             .checked_mul(new_len)
-            .expect("Resizing would overflow the underlying aligned buffer");
+            .ok_or(Rav1dError::OutOfMemory)?;
 
         let chunk_size = mem::size_of::<C>();
         let new_chunks = if (new_bytes % chunk_size) == 0 {
@@ -210,7 +215,7 @@ impl<T: Copy, C: AlignedByteChunk> AlignedVec<T, C> {
         };
 
         // NOTE: We don't need to `drop` any elements if the `Vec` is truncated since `T: Copy`.
-        self.inner.resize_with(new_chunks, MaybeUninit::uninit);
+        try_resize_with(&mut self.inner, new_chunks, MaybeUninit::uninit)?;
 
         // If we grew the vector, initialize the new elements past `len`.
         for offset in old_len..new_len {
@@ -223,6 +228,7 @@ impl<T: Copy, C: AlignedByteChunk> AlignedVec<T, C> {
         }
 
         self.len = new_len;
+        Ok(())
     }
 }
 
@@ -287,17 +293,15 @@ unsafe impl<T: Copy, C: AlignedByteChunk> AsMutPtr for AlignedVec<T, C> {
 }
 
 #[test]
-#[should_panic]
 fn align_vec_fails() {
     let mut v = AlignedVec::<u16, Align8<[u8; 8]>>::new();
-    // This resize must fail. Otherwise, the code below creates a very small actual allocation, and
-    // consequently a slice reference that points to memory outside the buffer.
-    v.resize(isize::MAX as usize + 2, 0u16);
-    // Note that in Rust, no single allocation can exceed `isize::MAX` _bytes_. Meaning it is
-    // impossible to soundly create a slice of `u16` with `isize::MAX` elements. If we got to this
-    // point, everything is broken already. The indexing will the probably also wrap and appear to
-    // work.
-    assert_eq!(v.as_slice()[isize::MAX as usize], 0);
+    v.try_resize(3, 7).unwrap();
+    // The first length overflows a `usize` in bytes. If that wrapped, the allocation would be very
+    // small and the slice would reach outside it. The second is more than one allocation can hold.
+    for len in [isize::MAX as usize + 2, isize::MAX as usize / 2 + 1] {
+        assert_eq!(v.try_resize(len, 0), Err(Rav1dError::OutOfMemory));
+        assert_eq!(v.as_slice(), [7, 7, 7]);
+    }
 }
 
 #[test]
@@ -307,5 +311,5 @@ fn under_aligned_storage_fails() {
 
     // Would be UB: unaligned write of type u128 to pointer aligned to 2 (or 8 in most allocators,
     // but statically we only ensure an alignment of 2).
-    v.resize(1, 0u128);
+    let _ = v.try_resize(1, 0u128);
 }

@@ -388,7 +388,7 @@ impl Layer {
 /// One AV1 still through the decoder, on this thread.
 fn decode_av1(image: CodedImage<'_>) -> Result<Planar, DecodeError> {
     let mut settings = Settings::new();
-    settings.set_n_threads(1);
+    settings.set_n_threads(1).map_err(av1_failed)?;
     // The picture must be the size the container declares, so nothing larger
     // is worth decoding. The limit on that size was checked before this.
     let pixels = u64::from(image.width) * u64::from(image.height);

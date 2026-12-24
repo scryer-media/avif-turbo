@@ -9,6 +9,7 @@ use zerocopy::FromZeroes;
 
 use crate::align::AlignedVec64;
 use crate::disjoint_mut::DisjointMut;
+use crate::error::Rav1dResult;
 use crate::headers::{Rav1dFrameHeader, Rav1dSequenceHeader};
 use crate::internal::Bxy;
 use crate::intops::iclip;
@@ -321,7 +322,7 @@ pub(crate) fn rav1d_refmvs_init_frame(
     seq_hdr: &Rav1dSequenceHeader,
     frm_hdr: &Rav1dFrameHeader,
     n_tile_threads: usize,
-) {
+) -> Rav1dResult {
     let n_tile_rows = if n_tile_threads > 1 {
         frm_hdr.tiling.rows as usize
     } else {
@@ -333,6 +334,5 @@ pub(crate) fn rav1d_refmvs_init_frame(
     rf.ih4 = (frm_hdr.size.height + 7 >> 3) << 1;
     rf.r_stride = ((frm_hdr.size.width[0] + 127 & !127) >> 2) as usize;
     rf.n_tile_threads = n_tile_threads;
-    // TODO fallible allocation
-    rf.r.resize(35 * rf.r_stride * n_tile_rows, FromZeroes::new_zeroed());
+    rf.r.try_resize(35 * rf.r_stride * n_tile_rows, FromZeroes::new_zeroed())
 }

@@ -1226,24 +1226,12 @@ ALIGN function_align
     jg .w64_loop
     RET
 
-%if ARCH_X86_64
 cglobal ipred_z1_8bpc, 3, 8, 11, 16*12, dst, stride, tl, w, h, angle, dx
     %define            base  r7-$$
     lea                  r7, [$$]
     mova                 m8, [base+pw_62]
     mova                 m9, [base+pw_64]
     mova                m10, [base+pw_512]
-%else
-cglobal ipred_z1_8bpc, 3, 7, 8, -16*13, dst, _, tl, w, h, angle, dx
-    %define            base  r1-$$
-    %define              m8  [base+pw_62]
-    %define              m9  [base+pw_64]
-    %define             m10  [base+pw_512]
-    %define         strideq  r3
-    %define        stridemp  dword [rsp+16*12]
-    mov            stridemp, r1
-    LEA                  r1, $$
-%endif
     tzcnt                wd, wm
     movifnidn        angled, anglem
     movifnidn            hd, hm
@@ -1604,11 +1592,7 @@ cglobal ipred_z1_8bpc, 3, 7, 8, -16*13, dst, _, tl, w, h, angle, dx
     movd                 m1, [base+z_filter_k_tail+4+r5*4]
     lea                 r3d, [r5+33]
     pmaddubsw            m0, m1
-%if ARCH_X86_64
     pmulhrsw             m0, m10
-%else
-    pmulhrsw             m0, m4
-%endif
     packuswb             m0, m0
     movd           [tlq+32], m0
 .w16_main:
@@ -1696,11 +1680,7 @@ cglobal ipred_z1_8bpc, 3, 7, 8, -16*13, dst, _, tl, w, h, angle, dx
     movd                 m1, [base+z_filter_k_tail+4]
     add                 r3d, 2
     pmaddubsw            m0, m1
-%if ARCH_X86_64
     pmulhrsw             m0, m10
-%else
-    pmulhrsw             m0, m4
-%endif
     packuswb             m0, m0
     movd           [tlq+64], m0
 .w32_main:
@@ -1966,19 +1946,13 @@ ALIGN function_align
     paddw                m1, m5
     paddw                m3, m6
 .filter_end:
-%if ARCH_X86_64
     REPX  {pmulhrsw x, m10}, m0, m2, m1, m3
-%else
-    mova                 m4, m10
-    REPX  {pmulhrsw x, m4 }, m0, m2, m1, m3
-%endif
     packuswb             m0, m2
     packuswb             m1, m3
     mova         [tlq+16*0], m0
     mova         [tlq+16*1], m1
     ret
 
-%if ARCH_X86_64
 cglobal ipred_z2_8bpc, 4, 12, 13, 16*16, dst, stride, tl, w, h, angle, dx, _, dy
     %define            base  r7-$$
     %define           maxwm  r6m
@@ -1993,47 +1967,10 @@ cglobal ipred_z2_8bpc, 4, 12, 13, 16*16, dst, stride, tl, w, h, angle, dx, _, dy
     mova                m11, [base+z1_shuf_w4]
     or                  r9d, hd
     mova                m12, [base+z2_h_shuf]
-%else
-cglobal ipred_z2_8bpc, 4, 7, 8, -16*20, dst, _, tl, w, h, angle, dx
-    %define            base  r1-$$
-    %define              m8  [base+pw_62]
-    %define              m9  [base+pw_64]
-    %define             m10  [base+pw_512]
-    %define             m11  [rsp+16*16]
-    %define             m12  [rsp+16*17]
-    %define             r9b  byte [rsp+16*18+4*0]
-    %define             r9d  dword [rsp+16*18+4*0]
-    %define            r10d  dword [rsp+16*18+4*1]
-    %define            r11d  dword [rsp+16*18+4*2]
-    %define           maxwm  [rsp+16*18+4*3]
-    %define           maxhm  [rsp+16*19+4*0]
-    %define        stridemp  [rsp+16*19+4*1]
-    %define         strideq  r3
-    %define             dyd  r4
-    %define             dyq  r4
-    mov            stridemp, r1
-    mov                 r1d, r6m
-    mov                 r4d, r7m
-    mov               maxwm, r1d
-    mov               maxhm, r4d
-    LEA                  r1, $$
-    lea                  hd, [wq-4]
-    mova                 m0, [base+z1_shuf_w4]
-    shl                  hd, 6
-    mova                 m1, [base+z2_h_shuf]
-    or                   hd, hm
-    mova                m11, m0
-    mov                 r9d, hd
-    mova                m12, m1
-%endif
     tzcnt                wd, wd
     movifnidn        angled, anglem
     movsxd               wq, [base+ipred_z2_ssse3_table+wq*4]
-%if ARCH_X86_64
     movzx               dxd, angleb
-%else
-    movzx               dxd, byte anglem
-%endif
     xor              angled, 0x400
     mova                 m0, [tlq-16*4]
     mov                 dyd, dxd
@@ -2067,14 +2004,7 @@ cglobal ipred_z2_8bpc, 4, 7, 8, -16*20, dst, _, tl, w, h, angle, dx
     movq    [rsp+16*14+8*0], m0
     movq    [rsp+16*15+8*0], m1
     movq    [rsp+16*15+8*1], m2
-%if ARCH_X86_64
     lea                r10d, [dxq+(128<<6)] ; xpos
-%else
-    mov      [rsp+16*7+4*1], dyd
-    lea                 r4d, [dxq+(128<<6)]
-    mov                r10d, r4d
-    movzx                hd, r9b
-%endif
     mov                r11d, (128-4)<<6
     jmp                  wq
 .w4:
@@ -2111,18 +2041,9 @@ cglobal ipred_z2_8bpc, 4, 7, 8, -16*20, dst, _, tl, w, h, angle, dx
     punpcklbw            m2, m0, m4
     pmaddubsw            m1, m5
     pmaddubsw            m2, m5
-%if ARCH_X86_64
     mova                m11, [base+pb_0to15]
     lea                r10d, [r10+dxq+(1<<6)]
     mov                r11d, (128-7)<<6
-%else
-    mova                 m3, [base+pb_0to15]
-    mov                 r3d, [rsp+gprsize+16*18+4*1]
-    mov dword [rsp+gprsize+16*18+4*2], (128-7)<<6
-    lea                 r3d, [r3+dxq+(1<<6)]
-    mov [rsp+gprsize+16*18+4*1], r3d
-    mova [rsp+gprsize+16*16], m3
-%endif
     add                 dxd, dxd
     paddw                m1, m2
     pmulhrsw             m1, m10
@@ -2166,14 +2087,8 @@ cglobal ipred_z2_8bpc, 4, 7, 8, -16*20, dst, _, tl, w, h, angle, dx
     pmaddubsw            m1, m5
     pmaddubsw            m2, m5
     movshdup             m3, [base+z2_dy_offset]
-%if ARCH_X86_64
     mova                m12, [base+z2_upsample]
     add                 dyd, dyd
-%else
-    mova                 m4, [base+z2_upsample]
-    shl dword [rsp+16*7+4*1], 1
-    mova                m12, m4
-%endif
     paddw                m1, m2
     pmulhrsw             m1, m10
     movq        [rsp+16*15], m3
@@ -2182,11 +2097,7 @@ cglobal ipred_z2_8bpc, 4, 7, 8, -16*20, dst, _, tl, w, h, angle, dx
     mova         [rsp+16*5], m0
 .w4_main:
     movd                 m6, dxd
-%if ARCH_X86_64
     movd                 m3, dyd
-%else
-    movd                 m3, [rsp+16*7+4*1]
-%endif
     movddup              m0, [rsp+16*14+8*0]
     pshufb               m6, [base+pw_256]
     paddw                m7, m6, m6
@@ -2341,12 +2252,7 @@ cglobal ipred_z2_8bpc, 4, 7, 8, -16*20, dst, _, tl, w, h, angle, dx
     movd                 m5, [tlq+8]
     lea                 r3d, [angleq+126]
     pshufb               m5, m7
-%if ARCH_X86_64
     mov                 r3b, hb
-%else
-    xor                 r3b, r3b
-    or                  r3d, hd
-%endif
     movd       [rsp+16*8+8], m5
     cmp                 r3d, 8
     ja .w8_no_upsample_above ; angle >= 130 || h > 8 || is_sm
@@ -2364,12 +2270,7 @@ cglobal ipred_z2_8bpc, 4, 7, 8, -16*20, dst, _, tl, w, h, angle, dx
     pcmpeqb              m0, m1
     pand                 m6, m0
     pcmpgtb              m6, m2
-%if ARCH_X86_64
     movq    [rsp+16*15+8*1], m10 ; 8<<6
-%else
-    movq                 m0, m10
-    movq    [rsp+16*15+8*1], m0
-%endif
     jmp .w8_filter_left
 .w8_no_upsample_above:
     lea                 r3d, [hq+7]
@@ -2385,12 +2286,7 @@ cglobal ipred_z2_8bpc, 4, 7, 8, -16*20, dst, _, tl, w, h, angle, dx
     call .w8_filter_top
     mov                 r3d, [rsp]
     sub                 r3d, 141
-%if ARCH_X86_64
     mov                 r3b, hb
-%else
-    xor                 r3b, r3b
-    or                  r3d, hd
-%endif
     cmp                 r3d, 8
     jbe .upsample_left ; angle > 140 && h <= 8 && !is_sm
 .w8_filter_left:
@@ -2432,11 +2328,7 @@ cglobal ipred_z2_8bpc, 4, 7, 8, -16*20, dst, _, tl, w, h, angle, dx
     pmaddubsw            m2, m7
     paddw                m0, m1
     paddw                m0, m2
-%if ARCH_X86_64
     mov                 r3d, r7m ; maxw, offset due to call
-%else
-    mov                 r3d, [rsp+gprsize+16*18+4*3]
-%endif
     pmulhrsw             m0, m10
     pmulhrsw             m1, m10
     packuswb             m0, m1
@@ -2614,7 +2506,6 @@ cglobal ipred_z2_8bpc, 4, 7, 8, -16*20, dst, _, tl, w, h, angle, dx
     movu      [rsp+r2+16*3], m1
     jmp .w4_main
 
-%if ARCH_X86_64
 cglobal ipred_z3_8bpc, 4, 9, 11, 16*10, dst, stride, tl, w, h, angle, dy, _, org_w
     %define            base  r7-$$
     lea                  r7, [$$]
@@ -2622,18 +2513,6 @@ cglobal ipred_z3_8bpc, 4, 9, 11, 16*10, dst, stride, tl, w, h, angle, dy, _, org
     mova                 m9, [base+pw_64]
     mova                m10, [base+pw_512]
     mov              org_wd, wd
-%else
-cglobal ipred_z3_8bpc, 4, 7, 8, -16*10, dst, stride, tl, w, h, angle, dy
-    %define            base  r1-$$
-    %define              m8  [base+pw_62]
-    %define              m9  [base+pw_64]
-    %define             m10  [base+pw_512]
-    %define          org_wd  r5
-    %define          org_wq  r5
-    mov    [dstq+strideq*0], strideq
-    mov    [dstq+strideq*1], wd
-    LEA                  r1, $$
-%endif
     tzcnt                hd, hm
     movifnidn        angled, anglem
     dec                 tlq
@@ -2797,10 +2676,6 @@ cglobal ipred_z3_8bpc, 4, 7, 8, -16*10, dst, stride, tl, w, h, angle, dy
     jg .h4_end_loop
 .h4_transpose:
     mova                 m1, [base+z_transpose4]
-%if ARCH_X86_32
-    mov             strideq, [dstq]
-    mov              org_wd, [dstq+strideq]
-%endif
     lea                  r2, [strideq*3]
     lea                dstq, [dstq+org_wq-4]
 .h4_transpose_loop:
@@ -2970,17 +2845,9 @@ cglobal ipred_z3_8bpc, 4, 7, 8, -16*10, dst, stride, tl, w, h, angle, dy
     sub                  wd, 8
     jg .h8_end_loop
 .h8_transpose:
-%if ARCH_X86_32
-    mov             strideq, [dstq]
-    mov              org_wd, [dstq+strideq]
-%endif
     or                  r3d, 8
     cmp              org_wd, 4
-%if ARCH_X86_64
     jne .end_transpose_main
-%else
-    jne .end_transpose_loop
-%endif
     mova                 m1, [rsp+16*1]
     mova                 m0, [rsp+16*0]
     lea                  r2, [strideq*3]
@@ -3054,11 +2921,7 @@ cglobal ipred_z3_8bpc, 4, 7, 8, -16*10, dst, stride, tl, w, h, angle, dy
     movq                 m1, [base+z3_filter_k_tail+r5*4]
     lea                 r4d, [r5+33]
     pmaddubsw            m0, m1
-%if ARCH_X86_64
     pmulhrsw             m0, m10
-%else
-    pmulhrsw             m0, m4
-%endif
     packuswb             m0, m0
     movd           [tlq-35], m0
 .h16_main:
@@ -3111,17 +2974,9 @@ cglobal ipred_z3_8bpc, 4, 7, 8, -16*10, dst, stride, tl, w, h, angle, dy
     sub                  wd, 16
     jg .h16_end_loop
 .h16_transpose:
-%if ARCH_X86_32
-    mov             strideq, [dstq]
-    mov              org_wd, [dstq+strideq]
-%endif
     or                  r3d, 16
     cmp              org_wd, 4
-%if ARCH_X86_64
     jne .end_transpose_main
-%else
-    jne .end_transpose_loop
-%endif
 .h16_transpose_w4:
     mova                 m2, [rsp+16*3]
     mova                 m4, [rsp+16*2]
@@ -3175,11 +3030,7 @@ cglobal ipred_z3_8bpc, 4, 7, 8, -16*10, dst, stride, tl, w, h, angle, dy
     movq                 m1, [base+z3_filter_k_tail]
     add                 r4d, 2
     pmaddubsw            m0, m1
-%if ARCH_X86_64
     pmulhrsw             m0, m10
-%else
-    pmulhrsw             m0, m4
-%endif
     packuswb             m0, m0
     movd           [tlq-67], m0
 .h32_main:
@@ -3396,39 +3247,21 @@ cglobal ipred_z3_8bpc, 4, 7, 8, -16*10, dst, stride, tl, w, h, angle, dy
 .h64_transpose:
     or                  r3d, 64
 .end_transpose_main:
-%if ARCH_X86_64
     lea                  r5, [r3*3]
     lea                  r7, [strideq*3]
-%else
-    mov             strideq, [dstq]
-    mov              org_wd, [dstq+strideq]
-%endif
 .end_transpose_loop:
     lea                  r4, [rsp+r3-8]
     lea                  r6, [dstq+org_wq-8]
 .end_transpose_loop_y:
     movq                 m0, [r4+r3*1]
     movq                 m4, [r4+r3*0]
-%if ARCH_X86_64
     movq                 m1, [r4+r5  ]
     movq                 m5, [r4+r3*2]
     lea                  r2, [r4+r3*4]
-%else
-    lea                  r2, [r4+r3*2]
-    movq                 m1, [r2+r3*1]
-    movq                 m5, [r2+r3*0]
-    lea                  r2, [r2+r3*2]
-%endif
     movq                 m2, [r2+r3*1]
     movq                 m6, [r2+r3*0]
-%if ARCH_X86_64
     movq                 m3, [r2+r5  ]
     movq                 m7, [r2+r3*2]
-%else
-    lea                  r2, [r2+r3*2]
-    movq                 m3, [r2+r3*1]
-    movq                 m7, [r2+r3*0]
-%endif
     sub                  r4, 8
     punpcklbw            m0, m4
     punpcklbw            m1, m5
@@ -3444,28 +3277,14 @@ cglobal ipred_z3_8bpc, 4, 7, 8, -16*10, dst, stride, tl, w, h, angle, dy
     punpckhdq            m0, m4
     movhps   [r6+strideq*0], m0
     movq     [r6+strideq*1], m0
-%if ARCH_X86_64
     movhps   [r6+strideq*2], m1
     movq     [r6+r7       ], m1
     lea                  r6, [r6+strideq*4]
-%else
-    lea                  r6, [r6+strideq*2]
-    movhps   [r6+strideq*0], m1
-    movq     [r6+strideq*1], m1
-    lea                  r6, [r6+strideq*2]
-%endif
     movhps   [r6+strideq*0], m2
     movq     [r6+strideq*1], m2
-%if ARCH_X86_64
     movhps   [r6+strideq*2], m3
     movq     [r6+r7       ], m3
     lea                  r6, [r6+strideq*4]
-%else
-    lea                  r6, [r6+strideq*2]
-    movhps   [r6+strideq*0], m3
-    movq     [r6+strideq*1], m3
-    lea                  r6, [r6+strideq*2]
-%endif
     cmp                  r4, rsp
     jae .end_transpose_loop_y
     lea                 rsp, [rsp+r3*8]
@@ -3907,27 +3726,16 @@ cglobal ipred_cfl_128_8bpc, 3, 7, 6, dst, stride, tl, w, h, ac, alpha
     mov                 acq, ac_bakq       ; restore acq
 %endmacro
 
-%if ARCH_X86_64
 cglobal ipred_cfl_ac_420_8bpc, 4, 8, 7, ac, y, stride, wpad, hpad, w, h, ac_bak
 DECLARE_REG_TMP 7
     movddup              m2, [pb_2]
-%else
-cglobal ipred_cfl_ac_420_8bpc, 4, 7, 7, ac, y, stride, wpad, hpad, w, h
-DECLARE_REG_TMP 4
-%define ac_bakq acmp
-    mov                 t0d, 0x02020202
-    movd                 m2, t0d
-    pshufd               m2, m2, q0000
-%endif
     movifnidn            wd, wm
     mov                 t0d, hm
     mov                  hd, t0d
     imul                t0d, wd
     movd                 m5, t0d
     movifnidn         hpadd, hpadm
-%if ARCH_X86_64
     mov             ac_bakq, acq
-%endif
     shl               hpadd, 2
     sub                  hd, hpadd
     pxor                 m4, m4
@@ -3935,11 +3743,7 @@ DECLARE_REG_TMP 4
     jg .w16
     je .w8
     ; fall-through
-%if ARCH_X86_64
     DEFINE_ARGS ac, y, stride, wpad, hpad, stride3, h, ac_bak
-%else
-    DEFINE_ARGS ac, y, stride, wpad, hpad, stride3, h
-%endif
 .w4:
     lea            stride3q, [strideq*3]
 .w4_loop:
@@ -4111,11 +3915,7 @@ DECLARE_REG_TMP 4
     jg .w16_hpad_loop
     jmp .calc_avg16
 
-%if ARCH_X86_64
     DEFINE_ARGS ac, y, iptr, wpad, hpad, sz, h, ac_bak
-%else
-    DEFINE_ARGS ac, y, iptr, wpad, hpad, sz, h
-%endif
 .calc_avg_4_8:
     psrlw                m2, 9
     pmaddwd              m4, m2
@@ -4147,24 +3947,15 @@ DECLARE_REG_TMP 4
     jg .sub_loop
     RET
 
-%if ARCH_X86_64
 cglobal ipred_cfl_ac_422_8bpc, 4, 8, 7, ac, y, stride, wpad, hpad, w, h, ac_bak
     movddup              m2, [pb_4]
-%else
-cglobal ipred_cfl_ac_422_8bpc, 4, 7, 7, ac, y, stride, wpad, hpad, w, h
-    mov                 t0d, 0x04040404
-    movd                 m2, t0d
-    pshufd               m2, m2, q0000
-%endif
     movifnidn            wd, wm
     mov                 t0d, hm
     mov                  hd, t0d
     imul                t0d, wd
     movd                 m6, t0d
     movifnidn         hpadd, hpadm
-%if ARCH_X86_64
     mov             ac_bakq, acq
-%endif
     shl               hpadd, 2
     sub                  hd, hpadd
     pxor                 m4, m4
@@ -4174,11 +3965,7 @@ cglobal ipred_cfl_ac_422_8bpc, 4, 7, 7, ac, y, stride, wpad, hpad, w, h
     je .w8
     ; fall-through
 
-%if ARCH_X86_64
     DEFINE_ARGS ac, y, stride, wpad, hpad, stride3, h, ac_bak
-%else
-    DEFINE_ARGS ac, y, stride, wpad, hpad, stride3, h
-%endif
 .w4:
     lea            stride3q, [strideq*3]
 .w4_loop:
@@ -4376,11 +4163,7 @@ cglobal ipred_cfl_ac_422_8bpc, 4, 7, 7, ac, y, stride, wpad, hpad, w, h
     jg .w16_hpad_loop
     jmp .calc_avg_8_16
 
-%if ARCH_X86_64
     DEFINE_ARGS ac, y, iptr, wpad, hpad, sz, h, ac_bak
-%else
-    DEFINE_ARGS ac, y, iptr, wpad, hpad, sz, h
-%endif
 .calc_avg_4:
     psrlw                m2, 10
     pmaddwd              m5, m2
@@ -4420,16 +4203,8 @@ cglobal ipred_cfl_ac_422_8bpc, 4, 7, 7, ac, y, stride, wpad, hpad, w, h
     jg .sub_loop
     RET
 
-%if ARCH_X86_64
 cglobal ipred_cfl_ac_444_8bpc, 4, 8, 7, -4*16, ac, y, stride, wpad, hpad, w, h, ac_bak
     movddup              m2, [pb_4]
-%else
-cglobal ipred_cfl_ac_444_8bpc, 4, 7, 7, -5*16, ac, y, stride, wpad, hpad, w, h
-%define ac_bakq [rsp+16*4]
-    mov                 t0d, 0x04040404
-    movd                 m2, t0d
-    pshufd               m2, m2, q0000
-%endif
     movifnidn            wd, wm
     movifnidn         hpadd, hpadm
     movd                 m0, hpadd
@@ -4450,11 +4225,7 @@ cglobal ipred_cfl_ac_444_8bpc, 4, 7, 7, -5*16, ac, y, stride, wpad, hpad, w, h
     je .w8
     ; fall-through
 
-%if ARCH_X86_64
     DEFINE_ARGS ac, y, stride, wpad, hpad, stride3, h, ac_bak
-%else
-    DEFINE_ARGS ac, y, stride, wpad, hpad, stride3, h
-%endif
 .w4:
     lea            stride3q, [strideq*3]
 .w4_loop:
@@ -4969,11 +4740,7 @@ cglobal ipred_cfl_ac_444_8bpc, 4, 7, 7, -5*16, ac, y, stride, wpad, hpad, w, h
     sub               hpadd, 1
     jg .w32_hpad_loop
 
-%if ARCH_X86_64
     DEFINE_ARGS ac, y, iptr, wpad, hpad, sz, h, ac_bak
-%else
-    DEFINE_ARGS ac, y, iptr, wpad, hpad, sz, h
-%endif
 
 .calc_avg_32:
     mova                 m5, [rsp]

@@ -26,8 +26,6 @@
 %include "config.asm"
 %include "ext/x86/x86inc.asm"
 
-%if ARCH_X86_64
-
 SECTION_RODATA 64
 const \
 dup16_perm,  db  0,  1,  0,  1,  2,  3,  2,  3,  4,  5,  4,  5,  6,  7,  6,  7
@@ -7503,5 +7501,3 @@ ALIGN function_align
     mova         [r3+64*30], m15
     mova         [r3+64*31], m14
     ret
-
-%endif ; ARCH_X86_64

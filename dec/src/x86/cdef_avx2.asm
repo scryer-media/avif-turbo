@@ -26,16 +26,14 @@
 %include "config.asm"
 %include "ext/x86/x86inc.asm"
 
-%if ARCH_X86_64
-
 %macro JMP_TABLE 2-*
- %xdefine %1_jmptable %%table
- %xdefine %%base mangle(private_prefix %+ _%1_avx2)
- %%table:
- %rep %0 - 1
+%xdefine %1_jmptable %%table
+%xdefine %%base mangle(private_prefix %+ _%1_avx2)
+%%table:
+%rep %0 - 1
     dd %%base %+ .%2 - %%table
   %rotate 1
- %endrep
+%endrep
 %endmacro
 
 %macro CDEF_FILTER_JMP_TABLE 1
@@ -97,14 +95,14 @@ SECTION .text
     lea         tableq, [cdef_filter_%1x%2_8bpc_jmptable]
     lea           dirq, [tableq+dirq*2*4]
 %if %1 == 4
- %if %2 == 4
+%if %2 == 4
   DEFINE_ARGS dst, stride, left, top, bot, pri, sec, \
               table, dir, dirjmp, stride3, k
- %else
+%else
   DEFINE_ARGS dst, stride, left, top, bot, pri, sec, \
               table, dir, dirjmp, dst4, stride3, k
     lea          dst4q, [dstq+strideq*4]
- %endif
+%endif
 %else
   DEFINE_ARGS dst, stride, h, top1, bot, pri, sec, \
               table, dir, dirjmp, top2, stride3, k
@@ -122,7 +120,7 @@ SECTION .text
     pxor           m15, m15                     ; sum
 %if %2 == 8
     pxor           m12, m12
- %if %1 == 4
+%if %1 == 4
     movd           xm4, [dstq +strideq*0]
     movd           xm6, [dstq +strideq*1]
     movd           xm5, [dstq +strideq*2]
@@ -133,12 +131,12 @@ SECTION .text
     vinserti128     m7, [dst4q+stride3q ], 1
     punpckldq       m4, m6
     punpckldq       m5, m7
- %else
+%else
     movq           xm4, [dstq+strideq*0]
     movq           xm5, [dstq+strideq*1]
     vinserti128     m4, [dstq+strideq*2], 1
     vinserti128     m5, [dstq+stride3q ], 1
- %endif
+%endif
     punpcklqdq      m4, m5
 %else
     movd           xm4, [dstq+strideq*0]
@@ -217,21 +215,21 @@ SECTION .text
 
 %macro ADJUST_PIXEL 4-5 0 ; w, h, zero, pw_2048, clip
 %if %2 == 4
- %if %5 == 1
+%if %5 == 1
     punpcklbw       m4, %3
- %endif
+%endif
     pcmpgtw         %3, m15
     paddw          m15, %3
     pmulhrsw       m15, %4
- %if %5 == 0
+%if %5 == 0
     packsswb       m15, m15
     paddb           m4, m15
- %else
+%else
     paddw           m4, m15
     packuswb        m4, m4 ; clip px in [0x0,0xff]
     pminub          m4, m7
     pmaxub          m4, m8
- %endif
+%endif
     vextracti128   xm5, m4, 1
     movd   [dstq+strideq*0], xm4
     movd   [dstq+strideq*2], xm5
@@ -242,24 +240,24 @@ SECTION .text
     pcmpgtw         m5, %3, m15
     paddw          m12, m6
     paddw          m15, m5
- %if %5 == 1
+%if %5 == 1
     punpckhbw       m5, m4, %3
     punpcklbw       m4, %3
- %endif
+%endif
     pmulhrsw       m12, %4
     pmulhrsw       m15, %4
- %if %5 == 0
+%if %5 == 0
     packsswb       m15, m12
     paddb           m4, m15
- %else
+%else
     paddw           m5, m12
     paddw           m4, m15
     packuswb        m4, m5 ; clip px in [0x0,0xff]
     pminub          m4, m7
     pmaxub          m4, m8
- %endif
+%endif
     vextracti128   xm5, m4, 1
- %if %1 == 4
+%if %1 == 4
     movd   [dstq +strideq*0], xm4
     movd   [dst4q+strideq*0], xm5
     pextrd [dstq +strideq*1], xm4, 1
@@ -268,12 +266,12 @@ SECTION .text
     pextrd [dst4q+strideq*2], xm5, 2
     pextrd [dstq +stride3q ], xm4, 3
     pextrd [dst4q+stride3q ], xm5, 3
- %else
+%else
     movq   [dstq+strideq*0], xm4
     movq   [dstq+strideq*2], xm5
     movhps [dstq+strideq*1], xm4
     movhps [dstq+stride3q ], xm5
- %endif
+%endif
 %endif
 %endmacro
 
@@ -282,11 +280,11 @@ SECTION .text
     mov           dird, r7m
     lea           dirq, [tableq+dirq*2+14]
 %if %1*%2*2/mmsize > 1
- %if %1 == 4
+%if %1 == 4
     DEFINE_ARGS dst, stride, k, dir, stk, pri, sec, stride3, h, off
- %else
+%else
     DEFINE_ARGS dst, stride, k, dir, stk, pri, sec, h, off
- %endif
+%endif
     mov             hd, %1*%2*2/mmsize
 %else
     DEFINE_ARGS dst, stride, k, dir, stk, pri, sec, stride3, off
@@ -572,7 +570,7 @@ cglobal cdef_filter_%1x%2_8bpc, 5, 11, 0, dst, stride, left, top, bot, \
 
 .d0k0:
 %if %1 == 4
- %if %2 == 4
+%if %2 == 4
     vpbroadcastq    m6, [dstq+strideq*1-1]
     vpbroadcastq   m10, [dstq+strideq*2-1]
     movd           xm5, [topq+strideq*1+1]
@@ -587,7 +585,7 @@ cglobal cdef_filter_%1x%2_8bpc, 5, 11, 0, dst, stride, left, top, bot, \
     punpckldq       m6, m10
     punpckldq       m5, m9
     vpblendvb       m6, [rsp+gprsize+0x28], m11
- %else
+%else
     movd           xm5, [topq +strideq*1+1]
     movq           xm6, [dstq +strideq*1-1]
     movq          xm10, [dstq +stride3q -1]
@@ -610,7 +608,7 @@ cglobal cdef_filter_%1x%2_8bpc, 5, 11, 0, dst, stride, left, top, bot, \
     movu           m11, [blend_4x8_0+4]
     vinserti128     m5, xm10, 1
     vpblendvb       m6, m9, m11
- %endif
+%endif
 %else
     lea            r13, [blend_8x8_0+16]
     movq           xm5, [top2q         +1]
@@ -632,7 +630,7 @@ cglobal cdef_filter_%1x%2_8bpc, 5, 11, 0, dst, stride, left, top, bot, \
 .d2k0:
 .d3k0:
 %if %1 == 4
- %if %2 == 4
+%if %2 == 4
     movq           xm6, [dstq+strideq*0-1]
     movq           xm9, [dstq+strideq*1-1]
     vinserti128     m6, [dstq+strideq*2-1], 1
@@ -645,7 +643,7 @@ cglobal cdef_filter_%1x%2_8bpc, 5, 11, 0, dst, stride, left, top, bot, \
     punpckldq       m6, m9
     punpckldq       m5, m10
     vpblendvb       m6, m11, m12
- %else
+%else
     movq           xm6, [dstq +strideq*0-1]
     movq           xm9, [dstq +strideq*2-1]
     movhps         xm6, [dstq +strideq*1-1]
@@ -667,7 +665,7 @@ cglobal cdef_filter_%1x%2_8bpc, 5, 11, 0, dst, stride, left, top, bot, \
     vpbroadcastd   m11, [blend_4x8_0+4]
     vinserti128     m5, xm10, 1
     vpblendvb       m6, m9, m11
- %endif
+%endif
 %else
     movu           xm5, [dstq+strideq*0-1]
     movu           xm9, [dstq+strideq*1-1]
@@ -683,7 +681,7 @@ cglobal cdef_filter_%1x%2_8bpc, 5, 11, 0, dst, stride, left, top, bot, \
     ret
 .d4k0:
 %if %1 == 4
- %if %2 == 4
+%if %2 == 4
     vpbroadcastq   m10, [dstq+strideq*1-1]
     vpbroadcastq   m11, [dstq+strideq*2-1]
     movd           xm6, [topq+strideq*1-1]
@@ -698,7 +696,7 @@ cglobal cdef_filter_%1x%2_8bpc, 5, 11, 0, dst, stride, left, top, bot, \
     punpckldq       m6, m9
     punpckldq       m5, m12
     vpblendvb       m6, [rsp+gprsize+0x40], m10
- %else
+%else
     movd           xm6, [topq +strideq*1-1]
     movq           xm9, [dstq +strideq*1-1]
     movq          xm10, [dstq +stride3q -1]
@@ -721,7 +719,7 @@ cglobal cdef_filter_%1x%2_8bpc, 5, 11, 0, dst, stride, left, top, bot, \
     movu            m9, [blend_4x8_0]
     vinserti128     m5, xm11, 1
     vpblendvb       m6, m10, m9
- %endif
+%endif
 %else
     lea            r13, [blend_8x8_0+8]
     movq           xm6, [top2q         -1]
@@ -743,7 +741,7 @@ cglobal cdef_filter_%1x%2_8bpc, 5, 11, 0, dst, stride, left, top, bot, \
 .d6k0:
 .d7k0:
 %if %1 == 4
- %if %2 == 4
+%if %2 == 4
     movd           xm6, [topq+strideq*1  ]
     vpbroadcastd    m5, [dstq+strideq*1  ]
     vpbroadcastd    m9, [dstq+strideq*2  ]
@@ -752,7 +750,7 @@ cglobal cdef_filter_%1x%2_8bpc, 5, 11, 0, dst, stride, left, top, bot, \
     vpblendd        m6, m5, 0x30
     vinserti128     m5, [dstq+stride3q   ], 1
     vpblendd        m5, [botq         -20], 0x20
- %else
+%else
     movd           xm6, [topq +strideq*1]
     movd           xm5, [dstq +strideq*1]
     movd           xm9, [dstq +stride3q ]
@@ -769,7 +767,7 @@ cglobal cdef_filter_%1x%2_8bpc, 5, 11, 0, dst, stride, left, top, bot, \
     punpcklqdq    xm10, xm11
     vinserti128     m6, xm9, 1
     vinserti128     m5, xm10, 1
- %endif
+%endif
 %else
     movq           xm6, [top2q         ]
     movq           xm5, [dstq+strideq*1]
@@ -783,7 +781,7 @@ cglobal cdef_filter_%1x%2_8bpc, 5, 11, 0, dst, stride, left, top, bot, \
     ret
 .d0k1:
 %if %1 == 4
- %if %2 == 4
+%if %2 == 4
     movd           xm6, [dstq+strideq*2-2]
     movd           xm9, [dstq+stride3q -2]
     movd           xm5, [topq+strideq*0+2]
@@ -796,7 +794,7 @@ cglobal cdef_filter_%1x%2_8bpc, 5, 11, 0, dst, stride, left, top, bot, \
     vinserti128     m9, [botq+strideq*1-2], 1
     punpckldq       m5, m10
     punpckldq       m6, m9
- %else
+%else
     movq           xm6, [dstq +strideq*2-2]
     movd          xm10, [dst4q+strideq*2-2]
     movd           xm5, [topq +strideq*0+2]
@@ -815,7 +813,7 @@ cglobal cdef_filter_%1x%2_8bpc, 5, 11, 0, dst, stride, left, top, bot, \
     vinserti128     m6, xm10, 1
     vinserti128     m5, xm11, 1
     vpblendvb       m6, [rsp+gprsize+0x10+8], m9
- %endif
+%endif
 %else
     lea            r13, [blend_8x8_1+16]
     movq           xm6, [dstq+strideq*2-2]
@@ -834,7 +832,7 @@ cglobal cdef_filter_%1x%2_8bpc, 5, 11, 0, dst, stride, left, top, bot, \
     ret
 .d1k1:
 %if %1 == 4
- %if %2 == 4
+%if %2 == 4
     vpbroadcastq    m6, [dstq+strideq*1-2]
     vpbroadcastq    m9, [dstq+strideq*2-2]
     movd           xm5, [topq+strideq*1+2]
@@ -854,7 +852,7 @@ cglobal cdef_filter_%1x%2_8bpc, 5, 11, 0, dst, stride, left, top, bot, \
     vpblendvb       m6, m11, m12
     punpckldq       m5, m10
     vpblendd        m6, m9, 0x20
- %else
+%else
     movd           xm5, [topq +strideq*1+2]
     movq           xm6, [dstq +strideq*1-2]
     movq           xm9, [dstq +stride3q -2]
@@ -873,7 +871,7 @@ cglobal cdef_filter_%1x%2_8bpc, 5, 11, 0, dst, stride, left, top, bot, \
     vinserti128     m6, xm10, 1
     vinserti128     m5, xm9, 1
     vpblendvb       m6, [rsp+gprsize+0x10+4], m11
- %endif
+%endif
 %else
     lea            r13, [blend_8x8_1+16]
     movq           xm5, [top2q         +2]
@@ -891,7 +889,7 @@ cglobal cdef_filter_%1x%2_8bpc, 5, 11, 0, dst, stride, left, top, bot, \
     ret
 .d2k1:
 %if %1 == 4
- %if %2 == 4
+%if %2 == 4
     movq          xm11, [leftq]
     movq           xm6, [dstq+strideq*0-2]
     movq           xm9, [dstq+strideq*1-2]
@@ -904,7 +902,7 @@ cglobal cdef_filter_%1x%2_8bpc, 5, 11, 0, dst, stride, left, top, bot, \
     punpckldq       m6, m9
     punpckldq       m5, m10
     pblendw         m6, m11, 0x05
- %else
+%else
     movq           xm5, [dstq +strideq*0-2]
     movq           xm9, [dstq +strideq*2-2]
     movq          xm10, [dst4q+strideq*0-2]
@@ -921,7 +919,7 @@ cglobal cdef_filter_%1x%2_8bpc, 5, 11, 0, dst, stride, left, top, bot, \
     vinserti128     m6, xm9, 1
     vinserti128     m5, xm10, 1
     pblendw         m6, m11, 0x55
- %endif
+%endif
 %else
     mova           m11, [rsp+gprsize+0x20+hq*8+64]
     movu           xm5, [dstq+strideq*0-2]
@@ -935,7 +933,7 @@ cglobal cdef_filter_%1x%2_8bpc, 5, 11, 0, dst, stride, left, top, bot, \
     ret
 .d3k1:
 %if %1 == 4
- %if %2 == 4
+%if %2 == 4
     vpbroadcastq   m11, [dstq+strideq*1-2]
     vpbroadcastq   m12, [dstq+strideq*2-2]
     movd           xm6, [topq+strideq*1-2]
@@ -951,7 +949,7 @@ cglobal cdef_filter_%1x%2_8bpc, 5, 11, 0, dst, stride, left, top, bot, \
     vpblendd        m9, m12, 0x10
     punpckldq       m6, m9
     punpckldq       m5, m10
- %else
+%else
     movd           xm6, [topq +strideq*1-2]
     movq           xm5, [dstq +strideq*1-2]
     movq           xm9, [dstq +stride3q -2]
@@ -970,7 +968,7 @@ cglobal cdef_filter_%1x%2_8bpc, 5, 11, 0, dst, stride, left, top, bot, \
     vinserti128     m6, xm9, 1
     vinserti128     m5, xm10, 1
     vpblendvb       m6, [rsp+gprsize+0x10-4], m11
- %endif
+%endif
 %else
     lea            r13, [blend_8x8_1+8]
     movq           xm6, [top2q         -2]
@@ -988,7 +986,7 @@ cglobal cdef_filter_%1x%2_8bpc, 5, 11, 0, dst, stride, left, top, bot, \
     ret
 .d4k1:
 %if %1 == 4
- %if %2 == 4
+%if %2 == 4
     vinserti128     m6, [dstq+strideq*0-2], 1
     vinserti128     m9, [dstq+strideq*1-2], 1
     movd           xm5, [dstq+strideq*2+2]
@@ -1001,7 +999,7 @@ cglobal cdef_filter_%1x%2_8bpc, 5, 11, 0, dst, stride, left, top, bot, \
     vpblendd        m9, [topq+strideq*1-2], 0x01
     punpckldq       m5, m10
     punpckldq       m6, m9
- %else
+%else
     movd           xm6, [topq +strideq*0-2]
     movq           xm5, [dstq +strideq*2-2]
     movq           xm9, [dst4q+strideq*0-2]
@@ -1020,7 +1018,7 @@ cglobal cdef_filter_%1x%2_8bpc, 5, 11, 0, dst, stride, left, top, bot, \
     vinserti128     m6, xm11, 1
     vinserti128     m5, xm10, 1
     vpblendvb       m6, [rsp+gprsize+0x10-8], m9
- %endif
+%endif
 %else
     lea            r13, [blend_8x8_1]
     movu           m11, [r13+hq*2*2+16*2]
@@ -1039,7 +1037,7 @@ cglobal cdef_filter_%1x%2_8bpc, 5, 11, 0, dst, stride, left, top, bot, \
     ret
 .d5k1:
 %if %1 == 4
- %if %2 == 4
+%if %2 == 4
     movd           xm6, [topq+strideq*0-1]
     movd           xm9, [topq+strideq*1-1]
     movd           xm5, [dstq+strideq*2+1]
@@ -1056,7 +1054,7 @@ cglobal cdef_filter_%1x%2_8bpc, 5, 11, 0, dst, stride, left, top, bot, \
     vpblendd       m12, m9, 0x0F
     punpckldq       m5, m10
     vpblendvb       m6, m11, m12
- %else
+%else
     movd           xm6, [topq +strideq*0-1]
     movq           xm5, [dstq +strideq*2-1]
     movq           xm9, [dst4q+strideq*0-1]
@@ -1078,7 +1076,7 @@ cglobal cdef_filter_%1x%2_8bpc, 5, 11, 0, dst, stride, left, top, bot, \
     movu            m9, [blend_4x8_1]
     vinserti128     m5, xm10, 1
     vpblendvb       m6, m11, m9
- %endif
+%endif
 %else
     lea            r13, [blend_8x8_0]
     movu           m11, [r13+hq*2*2+16*2]
@@ -1097,7 +1095,7 @@ cglobal cdef_filter_%1x%2_8bpc, 5, 11, 0, dst, stride, left, top, bot, \
     ret
 .d6k1:
 %if %1 == 4
- %if %2 == 4
+%if %2 == 4
     movd           xm6, [topq+strideq*0]
     movd           xm9, [topq+strideq*1]
     movd           xm5, [dstq+strideq*2]
@@ -1108,7 +1106,7 @@ cglobal cdef_filter_%1x%2_8bpc, 5, 11, 0, dst, stride, left, top, bot, \
     vinserti128    m10, [botq+strideq*1], 1
     punpckldq       m6, m9
     punpckldq       m5, m10
- %else
+%else
     movd           xm5, [dstq +strideq*2]
     movd           xm6, [topq +strideq*0]
     movd           xm9, [dst4q+strideq*2]
@@ -1123,7 +1121,7 @@ cglobal cdef_filter_%1x%2_8bpc, 5, 11, 0, dst, stride, left, top, bot, \
     pinsrd         xm9, [botq +strideq*1], 3
     vinserti128     m6, xm5, 1
     vinserti128     m5, xm9, 1
- %endif
+%endif
 %else
     movq           xm5, [dstq+strideq*2]
     movq           xm9, [botq+strideq*0]
@@ -1139,7 +1137,7 @@ cglobal cdef_filter_%1x%2_8bpc, 5, 11, 0, dst, stride, left, top, bot, \
     ret
 .d7k1:
 %if %1 == 4
- %if %2 == 4
+%if %2 == 4
     movd           xm5, [dstq+strideq*2-1]
     movd           xm9, [dstq+stride3q -1]
     movd           xm6, [topq+strideq*0+1]
@@ -1152,7 +1150,7 @@ cglobal cdef_filter_%1x%2_8bpc, 5, 11, 0, dst, stride, left, top, bot, \
     vinserti128     m9, [botq+strideq*1-1], 1
     punpckldq       m6, m10
     punpckldq       m5, m9
- %else
+%else
     movd           xm6, [topq +strideq*0+1]
     movq           xm9, [dstq +strideq*2-1]
     movq          xm10, [dst4q+strideq*0-1]
@@ -1174,7 +1172,7 @@ cglobal cdef_filter_%1x%2_8bpc, 5, 11, 0, dst, stride, left, top, bot, \
     movu           m10, [blend_4x8_1+8]
     vinserti128     m6, xm9, 1
     vpblendvb       m5, m11, m10
- %endif
+%endif
 %else
     lea            r13, [blend_8x8_0+16]
     movq           xm5, [dstq+strideq*2-1]
@@ -1261,7 +1259,7 @@ cglobal cdef_filter_%1x%2_8bpc, 5, 11, 0, dst, stride, left, top, bot, \
     movd [px+2*32+%1*2], xm14
     movd [px+3*32+%1*2], xm14
 %if %2 == 8
- %if %1 == 4
+%if %1 == 4
     movd           xm1, [dst4q+strideq*0]
     movd           xm2, [dst4q+strideq*1]
     movd           xm3, [dst4q+strideq*2]
@@ -1274,7 +1272,7 @@ cglobal cdef_filter_%1x%2_8bpc, 5, 11, 0, dst, stride, left, top, bot, \
     movq     [px+5*32], xm2
     movq     [px+6*32], xm3
     movq     [px+7*32], xm4
- %else
+%else
     pmovzxbw       xm1, [dst4q+strideq*0]
     pmovzxbw       xm2, [dst4q+strideq*1]
     pmovzxbw       xm3, [dst4q+strideq*2]
@@ -1283,7 +1281,7 @@ cglobal cdef_filter_%1x%2_8bpc, 5, 11, 0, dst, stride, left, top, bot, \
     mova     [px+5*32], xm2
     mova     [px+6*32], xm3
     mova     [px+7*32], xm4
- %endif
+%endif
     movd [px+4*32+%1*2], xm14
     movd [px+5*32+%1*2], xm14
     movd [px+6*32+%1*2], xm14
@@ -1488,7 +1486,7 @@ cglobal cdef_filter_%1x%2_8bpc, 5, 11, 0, dst, stride, left, top, bot, \
     vpbroadcastd   m10, [pw_2048]
     BORDER_ADJUST_PIXEL %1, m10, 1
 %if %1*%2*2/mmsize > 1
- %define vloop_lines (mmsize/(%1*2))
+%define vloop_lines (mmsize/(%1*2))
     lea           dstq, [dstq+strideq*vloop_lines]
     add           stkq, 32*vloop_lines
     dec             hd
@@ -1517,7 +1515,7 @@ cglobal cdef_filter_%1x%2_8bpc, 5, 11, 0, dst, stride, left, top, bot, \
     jge .border_pri_k_loop
     BORDER_ADJUST_PIXEL %1, m1
 %if %1*%2*2/mmsize > 1
- %define vloop_lines (mmsize/(%1*2))
+%define vloop_lines (mmsize/(%1*2))
     lea           dstq, [dstq+strideq*vloop_lines]
     add           stkq, 32*vloop_lines
     dec             hd
@@ -1551,7 +1549,7 @@ cglobal cdef_filter_%1x%2_8bpc, 5, 11, 0, dst, stride, left, top, bot, \
     jge .border_sec_k_loop
     BORDER_ADJUST_PIXEL %1, m0
 %if %1*%2*2/mmsize > 1
- %define vloop_lines (mmsize/(%1*2))
+%define vloop_lines (mmsize/(%1*2))
     lea           dstq, [dstq+strideq*vloop_lines]
     add           stkq, 32*vloop_lines
     dec             hd
@@ -1767,5 +1765,3 @@ cglobal_label .main
     psrld          xm2, 10
     movd        [varq], xm2
     RET
-
-%endif ; ARCH_X86_64

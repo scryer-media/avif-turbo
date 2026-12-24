@@ -74,12 +74,6 @@ tap_table: ; masks for 8-bit shift emulation
 
 SECTION .text
 
-%macro movif32 2
- %if ARCH_X86_32
-    mov     %1, %2
- %endif
-%endmacro
-
 %macro PMOVZXBW 2-3 0 ; %3 = half
  %if cpuflag(sse4) && %3 == 0
     pmovzxbw        %1, %2
@@ -249,22 +243,11 @@ SECTION .text
 %endmacro
 
 %macro CDEF_FILTER 2 ; w, h
- %if ARCH_X86_64
 cglobal cdef_filter_%1x%2_8bpc, 5, 9, 16, 3 * 16 + (%2+4)*32, \
                                 dst, stride, left, top, bot, pri, dst4, edge, \
                                 stride3
   %define px rsp+3*16+2*32
   %define base 0
- %else
-cglobal cdef_filter_%1x%2_8bpc, 2, 7, 8, - 7 * 16 - (%2+4)*32, \
-                                dst, stride, left, edge, stride3
-    %define       topq  r2
-    %define       botq  r2
-    %define      dst4q  r2
-    LEA             r5, tap_table
-  %define px esp+7*16+2*32
-  %define base r5-tap_table
- %endif
     mov          edged, r9m
  %if cpuflag(sse4)
    %define OUT_OF_BOUNDS_MEM [base+pw_0x8000]
@@ -530,32 +513,17 @@ cglobal cdef_filter_%1x%2_8bpc, 2, 7, 8, - 7 * 16 - (%2+4)*32, \
 .bottom_done:
 
     ; actual filter
- %if ARCH_X86_64
     DEFINE_ARGS dst, stride, _, pridmp, damping, pri, sec
     mova           m13, [shufb_lohi]
- %if cpuflag(ssse3)
+%if cpuflag(ssse3)
     mova           m15, [pw_2048]
- %else
+%else
     mova           m15, [pw_8]
- %endif
+%endif
     mova           m14, m6
- %else
-    DEFINE_ARGS dst, pridmp, sec, damping, pri, tap
-    %xdefine        m8  m1
-    %xdefine        m9  m2
-    %xdefine       m10  m0
-    %xdefine       m13  [base+shufb_lohi]
-    %xdefine       m14  OUT_OF_BOUNDS_MEM
- %if cpuflag(ssse3)
-    %xdefine       m15  [base+pw_2048]
- %else
-    %xdefine       m15  [base+pw_8]
- %endif
- %endif
     movifnidn     prid, r5m
     movifnidn     secd, r6m
     mov       dampingd, r8m
-    movif32 [esp+0x3C], r1d
     test          prid, prid
     jz .sec_only
     movd            m1, r5m
@@ -574,7 +542,6 @@ cglobal cdef_filter_%1x%2_8bpc, 2, 7, 8, - 7 * 16 - (%2+4)*32, \
     neg           secd
     PSHUFB_0        m1, m7
     PSHUFB_0       m10, m7
- %if ARCH_X86_64
     DEFINE_ARGS dst, stride, _, pridmp, tap, pri, sec
     lea           tapq, [tap_table]
     MOVDDUP        m11, [tapq+pridmpq*8] ; pri_shift_mask
@@ -582,29 +549,12 @@ cglobal cdef_filter_%1x%2_8bpc, 2, 7, 8, - 7 * 16 - (%2+4)*32, \
     mov     [rsp+0x00], pridmpq          ; pri_shift
     mov     [rsp+0x10], secq             ; sec_shift
     DEFINE_ARGS dst, stride, h, dir, tap, pri, stk, k, off
- %else
-    MOVDDUP         m2, [tapq+pridmpq*8]
-    MOVDDUP         m3, [tapq+secq*8]
-    mov     [esp+0x04], dampingd         ; zero upper 32 bits of psrlw
-    mov     [esp+0x34], dampingd         ; source operand in ACCUMULATE_TAP
-    mov     [esp+0x00], pridmpd
-    mov     [esp+0x30], secd
-    DEFINE_ARGS dst, stride, dir, stk, pri, tap, h
-  %define         offq  dstq
-  %define           kd  strided
-  %define           kq  strideq
-    mova    [esp+0x10], m2
-    mova    [esp+0x40], m3
-    mova    [esp+0x20], m1
-    mova    [esp+0x50], m10
- %endif
     mov           dird, r7m
     lea           stkq, [px]
     lea           priq, [tapq+8*8+priq*8] ; pri_taps
     mov             hd, %1*%2/8
     lea           dirq, [tapq+dirq*2]
 .v_loop:
-    movif32 [esp+0x38], dstd
     mov             kd, 1
  %if %1 == 4
     movq            m4, [stkq+32*0]
@@ -617,34 +567,20 @@ cglobal cdef_filter_%1x%2_8bpc, 2, 7, 8, - 7 * 16 - (%2+4)*32, \
     mova            m8, m4                ; min
 .k_loop:
     MOVDDUP         m2, [priq+kq*8]
- %if ARCH_X86_64
     ACCUMULATE_TAP 0*2, [rsp+0x00], m11, m1, m2, %1, 1
     MOVDDUP         m2, [tapq+12*8+kq*8]
     ACCUMULATE_TAP 2*2, [rsp+0x10], m12, m10, m2, %1, 1
     ACCUMULATE_TAP 6*2, [rsp+0x10], m12, m10, m2, %1, 1
- %else
-    ACCUMULATE_TAP 0*2, [esp+0x00], [esp+0x10], [esp+0x20], m2, %1, 1
-    MOVDDUP         m2, [tapq+12*8+kq*8]
-    ACCUMULATE_TAP 2*2, [esp+0x30], [esp+0x40], [esp+0x50], m2, %1, 1
-    MOVDDUP         m2, [tapq+12*8+kq*8]
-    ACCUMULATE_TAP 6*2, [esp+0x30], [esp+0x40], [esp+0x50], m2, %1, 1
- %endif
     dec             kd
     jge .k_loop
-    movif32       dstq, [esp+0x38]
-    movif32    strideq, [esp+0x3C]
     CDEF_FILTER_END %1, 1
     dec             hd
     jg .v_loop
     RET
 
 .pri_only:
-%if ARCH_X86_64
     DEFINE_ARGS dst, stride, zero, pridmp, damping, pri, tap
     lea           tapq, [tap_table]
- %else
-    DEFINE_ARGS dst, pridmp, zero, damping, pri, tap
- %endif
     and           prid, 1
     xor          zerod, zerod
     sub       dampingd, pridmpd
@@ -653,19 +589,13 @@ cglobal cdef_filter_%1x%2_8bpc, 2, 7, 8, - 7 * 16 - (%2+4)*32, \
     PSHUFB_0        m1, m7
     MOVDDUP         m7, [tapq+dampingq*8]
     mov     [rsp+0x00], dampingq
- %if ARCH_X86_64
     DEFINE_ARGS dst, stride, h, dir, stk, pri, tap, k, off
- %else
-    mov     [rsp+0x04], zerod
-    DEFINE_ARGS dst, stride, dir, stk, pri, tap, h
- %endif
     mov           dird, r7m
     lea           stkq, [px]
     lea           priq, [tapq+8*8+priq*8]
     mov             hd, %1*%2/8
     lea           dirq, [tapq+dirq*2]
 .pri_v_loop:
-    movif32 [esp+0x38], dstd
     mov             kd, 1
  %if %1 == 4
     movq            m4, [stkq+32*0]
@@ -679,19 +609,13 @@ cglobal cdef_filter_%1x%2_8bpc, 2, 7, 8, - 7 * 16 - (%2+4)*32, \
     ACCUMULATE_TAP 0*2, [rsp], m7, m1, m2, %1, 0
     dec             kd
     jge .pri_k_loop
-    movif32       dstq, [esp+0x38]
-    movif32    strideq, [esp+0x3C]
     CDEF_FILTER_END %1, 0
     dec             hd
     jg .pri_v_loop
     RET
 
 .sec_only:
-%if ARCH_X86_64
     DEFINE_ARGS dst, stride, zero, dir, damping, tap, sec
-%else
-    DEFINE_ARGS dst, stride, sec, damping, dir, tap, zero
-%endif
     movd            m1, r6m
     tzcnt         secd, secd
     mov           dird, r7m
@@ -699,19 +623,11 @@ cglobal cdef_filter_%1x%2_8bpc, 2, 7, 8, - 7 * 16 - (%2+4)*32, \
     sub       dampingd, secd
     cmovs     dampingd, zerod
     PSHUFB_0        m1, m7
- %if ARCH_X86_64
     lea           tapq, [tap_table]
- %else
-    mov     [rsp+0x04], zerod
- %endif
     mov     [rsp+0x00], dampingq
     MOVDDUP         m7, [tapq+dampingq*8]
     lea           dirq, [tapq+dirq*2]
- %if ARCH_X86_64
     DEFINE_ARGS dst, stride, h, dir, stk, tap, off, k
- %else
-    DEFINE_ARGS dst, stride, off, stk, dir, tap, h
- %endif
     lea           stkq, [px]
     mov             hd, %1*%2/8
 .sec_v_loop:
@@ -726,13 +642,9 @@ cglobal cdef_filter_%1x%2_8bpc, 2, 7, 8, - 7 * 16 - (%2+4)*32, \
 .sec_k_loop:
     MOVDDUP         m2, [tapq+12*8+kq*8]
     ACCUMULATE_TAP 2*2, [rsp], m7, m1, m2, %1, 0
- %if ARCH_X86_32
-    MOVDDUP         m2, [tapq+12*8+kq*8]
- %endif
     ACCUMULATE_TAP 6*2, [rsp], m7, m1, m2, %1, 0
     dec             kd
     jge .sec_k_loop
-    movif32    strideq, [esp+0x3C]
     CDEF_FILTER_END %1, 0
     dec             hd
     jg .sec_v_loop
@@ -743,9 +655,6 @@ cglobal cdef_filter_%1x%2_8bpc, 2, 7, 8, - 7 * 16 - (%2+4)*32, \
  %if cpuflag(sse4)
     pmulld          %1, %2
  %else
-  %if ARCH_X86_32
-   %define m15 m1
-  %endif
     pmulhuw        m15, %1, %2
     pmullw          %1, %2
     pslld          m15, 16
@@ -754,7 +663,6 @@ cglobal cdef_filter_%1x%2_8bpc, 2, 7, 8, - 7 * 16 - (%2+4)*32, \
 %endmacro
 
 %macro CDEF_DIR 0
- %if ARCH_X86_64
 cglobal cdef_dir_8bpc, 3, 7, 16, src, stride, var
     lea             r6, [strideq*3]
     movq            m1, [srcq+strideq*0]
@@ -1031,310 +939,6 @@ cglobal_label .main
     shr            eax, 1                   ; get direction by converting byte-idx to word-idx
     shr            r1d, 10
     mov         [varq], r1d
- %else
-cglobal cdef_dir_8bpc, 2, 4, 8, 96, src, stride, var, stride3
-%define base r2-shufw_6543210x
-    LEA             r2, shufw_6543210x
-    pxor            m0, m0
-    lea       stride3q, [strideq*3]
-    movq            m5, [srcq+strideq*0]
-    movhps          m5, [srcq+strideq*1]
-    movq            m7, [srcq+strideq*2]
-    movhps          m7, [srcq+stride3q]
-    mova            m1, [base+pw_128]
-    psadbw          m2, m5, m0
-    psadbw          m3, m7, m0
-    packssdw        m2, m3
-    punpcklbw       m4, m5, m0
-    punpckhbw       m5, m0
-    punpcklbw       m6, m7, m0
-    punpckhbw       m7, m0
-    psubw           m4, m1
-    psubw           m5, m1
-    psubw           m6, m1
-    psubw           m7, m1
-
-    mova    [esp+0x00], m4
-    mova    [esp+0x10], m5
-    mova    [esp+0x20], m6
-    mova    [esp+0x50], m7
-
-    lea           srcq, [srcq+strideq*4]
-    movq            m5, [srcq+strideq*0]
-    movhps          m5, [srcq+strideq*1]
-    movq            m7, [srcq+strideq*2]
-    movhps          m7, [srcq+stride3q]
-    psadbw          m3, m5, m0
-    psadbw          m0, m7
-    packssdw        m3, m0
-    pxor            m0, m0
-    punpcklbw       m4, m5, m0
-    punpckhbw       m5, m0
-    punpcklbw       m6, m7, m0
-    punpckhbw       m7, m0
-cglobal_label .main
-    psubw           m4, m1
-    psubw           m5, m1
-    psubw           m6, m1
-    psubw           m7, m1
-    packssdw        m2, m3
-    psllw           m1, 3
-    psubw           m2, m1                  ; partial_sum_hv[0]
-    pmaddwd         m2, m2
-
-    mova            m3, [esp+0x50]
-    mova            m0, [esp+0x00]
-    paddw           m0, [esp+0x10]
-    paddw           m1, m3, [esp+0x20]
-    paddw           m0, m4
-    paddw           m1, m5
-    paddw           m0, m6
-    paddw           m1, m7
-    paddw           m0, m1                  ; partial_sum_hv[1]
-    pmaddwd         m0, m0
-
-    phaddd          m2, m0
-    MULLD           m2, [base+div_table%+SUFFIX+48]
-    mova    [esp+0x30], m2
-
-    mova            m1, [esp+0x10]
-    pslldq          m0, m1, 2
-    psrldq          m1, 14
-    paddw           m0, [esp+0x00]
-    pslldq          m2, m3, 6
-    psrldq          m3, 10
-    paddw           m0, m2
-    paddw           m1, m3
-    mova            m3, [esp+0x20]
-    pslldq          m2, m3, 4
-    psrldq          m3, 12
-    paddw           m0, m2                  ; partial_sum_diag[0] top/left half
-    paddw           m1, m3                  ; partial_sum_diag[0] top/right half
-    pslldq          m2, m4, 8
-    psrldq          m3, m4, 8
-    paddw           m0, m2
-    paddw           m1, m3
-    pslldq          m2, m5, 10
-    psrldq          m3, m5, 6
-    paddw           m0, m2
-    paddw           m1, m3
-    pslldq          m2, m6, 12
-    psrldq          m3, m6, 4
-    paddw           m0, m2
-    paddw           m1, m3
-    pslldq          m2, m7, 14
-    psrldq          m3, m7, 2
-    paddw           m0, m2                  ; partial_sum_diag[0][0-7]
-    paddw           m1, m3                  ; partial_sum_diag[0][8-14,zero]
-    mova            m3, [esp+0x50]
-    pshufb          m1, [base+shufw_6543210x]
-    punpckhwd       m2, m0, m1
-    punpcklwd       m0, m1
-    pmaddwd         m2, m2
-    pmaddwd         m0, m0
-    MULLD           m2, [base+div_table%+SUFFIX+16]
-    MULLD           m0, [base+div_table%+SUFFIX+ 0]
-    paddd           m0, m2                  ; cost[0a-d]
-    mova    [esp+0x40], m0
-
-    mova            m1, [esp+0x00]
-    pslldq          m0, m1, 14
-    psrldq          m1, 2
-    paddw           m0, m7
-    pslldq          m2, m3, 8
-    psrldq          m3, 8
-    paddw           m0, m2
-    paddw           m1, m3
-    mova            m3, [esp+0x20]
-    pslldq          m2, m3, 10
-    psrldq          m3, 6
-    paddw           m0, m2
-    paddw           m1, m3
-    mova            m3, [esp+0x10]
-    pslldq          m2, m3, 12
-    psrldq          m3, 4
-    paddw           m0, m2
-    paddw           m1, m3
-    pslldq          m2, m4, 6
-    psrldq          m3, m4, 10
-    paddw           m0, m2
-    paddw           m1, m3
-    pslldq          m2, m5, 4
-    psrldq          m3, m5, 12
-    paddw           m0, m2
-    paddw           m1, m3
-    pslldq          m2, m6, 2
-    psrldq          m3, m6, 14
-    paddw           m0, m2                  ; partial_sum_diag[1][0-7]
-    paddw           m1, m3                  ; partial_sum_diag[1][8-14,zero]
-    mova            m3, [esp+0x50]
-    pshufb          m1, [base+shufw_6543210x]
-    punpckhwd       m2, m0, m1
-    punpcklwd       m0, m1
-    pmaddwd         m2, m2
-    pmaddwd         m0, m0
-    MULLD           m2, [base+div_table%+SUFFIX+16]
-    MULLD           m0, [base+div_table%+SUFFIX+ 0]
-    paddd           m0, m2                  ; cost[4a-d]
-    phaddd          m1, [esp+0x40], m0      ; cost[0a/b,4a/b]
-    phaddd          m1, [esp+0x30]          ; cost[0,4,2,6]
-    mova    [esp+0x30], m1
-
-    phaddw          m0, [esp+0x00], m4
-    phaddw          m1, [esp+0x10], m5
-    paddw           m4, m5
-    mova            m2, [esp+0x20]
-    paddw           m5, m2, m3
-    phaddw          m2, m6
-    paddw           m6, m7
-    phaddw          m3, m7
-    mova            m7, [esp+0x00]
-    paddw           m7, [esp+0x10]
-    mova    [esp+0x00], m0
-    mova    [esp+0x10], m1
-    mova    [esp+0x20], m2
-
-    pslldq          m1, m4, 4
-    pslldq          m2, m6, 6
-    pslldq          m0, m5, 2
-    paddw           m1, m2
-    paddw           m0, m7
-    psrldq          m2, m5, 14
-    paddw           m0, m1                  ; partial_sum_alt[3] left
-    psrldq          m1, m4, 12
-    paddw           m1, m2
-    psrldq          m2, m6, 10
-    paddw           m1, m2                  ; partial_sum_alt[3] right
-    pshuflw         m1, m1, q3012
-    punpckhwd       m2, m0, m1
-    punpcklwd       m0, m1
-    pmaddwd         m2, m2
-    pmaddwd         m0, m0
-    MULLD           m2, [base+div_table%+SUFFIX+48]
-    MULLD           m0, [base+div_table%+SUFFIX+32]
-    paddd           m0, m2                  ; cost[7a-d]
-    mova    [esp+0x40], m0
-
-    pslldq          m0, m7, 6
-    psrldq          m7, 10
-    pslldq          m1, m5, 4
-    psrldq          m5, 12
-    pslldq          m2, m4, 2
-    psrldq          m4, 14
-    paddw           m0, m6
-    paddw           m7, m5
-    paddw           m0, m1
-    paddw           m7, m4
-    paddw           m0, m2
-    pshuflw         m2, m7, q3012
-    punpckhwd       m7, m0
-    punpcklwd       m0, m2
-    pmaddwd         m7, m7
-    pmaddwd         m0, m0
-    MULLD           m7, [base+div_table%+SUFFIX+48]
-    MULLD           m0, [base+div_table%+SUFFIX+32]
-    paddd           m0, m7                  ; cost[5a-d]
-    mova    [esp+0x50], m0
-
-    mova            m7, [esp+0x10]
-    mova            m2, [esp+0x20]
-    pslldq          m0, m7, 2
-    psrldq          m7, 14
-    pslldq          m4, m2, 4
-    psrldq          m2, 12
-    pslldq          m5, m3, 6
-    psrldq          m6, m3, 10
-    paddw           m0, [esp+0x00]
-    paddw           m7, m2
-    paddw           m4, m5
-    paddw           m7, m6                  ; partial_sum_alt[3] right
-    paddw           m0, m4                  ; partial_sum_alt[3] left
-    pshuflw         m2, m7, q3012
-    punpckhwd       m7, m0
-    punpcklwd       m0, m2
-    pmaddwd         m7, m7
-    pmaddwd         m0, m0
-    MULLD           m7, [base+div_table%+SUFFIX+48]
-    MULLD           m0, [base+div_table%+SUFFIX+32]
-    paddd           m0, m7                  ; cost[1a-d]
-    SWAP            m0, m4
-
-    pshufd          m0, [esp+0x00], q1032
-    pshufd          m1, [esp+0x10], q1032
-    pshufd          m2, [esp+0x20], q1032
-    pshufd          m3, m3, q1032
-    mova    [esp+0x00], m4
-
-    pslldq          m4, m0, 6
-    psrldq          m0, 10
-    pslldq          m5, m1, 4
-    psrldq          m1, 12
-    pslldq          m6, m2, 2
-    psrldq          m2, 14
-    paddw           m4, m3
-    paddw           m0, m1
-    paddw           m5, m6
-    paddw           m0, m2
-    paddw           m4, m5
-    pshuflw         m2, m0, q3012
-    punpckhwd       m0, m4
-    punpcklwd       m4, m2
-    pmaddwd         m0, m0
-    pmaddwd         m4, m4
-    MULLD           m0, [base+div_table%+SUFFIX+48]
-    MULLD           m4, [base+div_table%+SUFFIX+32]
-    paddd           m4, m0                   ; cost[3a-d]
-
-    mova            m1, [esp+0x00]
-    mova            m2, [esp+0x50]
-    mova            m0, [esp+0x30]          ; cost[0,4,2,6]
-    phaddd          m1, m4
-    phaddd          m2, [esp+0x40]          ; cost[1,3,5,7]
-    phaddd          m1, m2
-    pshufd          m2, m0, q3120
-
-    ; now find the best cost
-  %if cpuflag(sse4)
-    pmaxsd          m0, m1
-    pshufd          m3, m0, q1032
-    pmaxsd          m3, m0
-    pshufd          m0, m3, q2301
-    pmaxsd          m0, m3
-  %else
-    pcmpgtd         m3, m0, m1
-    pand            m0, m3
-    pandn           m3, m1
-    por             m0, m3
-    pshufd          m4, m0, q1032
-    pcmpgtd         m3, m0, m4
-    pand            m0, m3
-    pandn           m3, m4
-    por             m0, m3
-    pshufd          m4, m0, q2301
-    pcmpgtd         m3, m0, m4
-    pand            m0, m3
-    pandn           m3, m4
-    por             m0, m3
-  %endif
-
-    ; get direction and variance
-    mov           vard, varm
-    punpckhdq       m3, m2, m1
-    punpckldq       m2, m1
-    psubd           m1, m0, m3
-    psubd           m4, m0, m2
-    mova    [esp+0x00], m1                  ; emulate ymm in stack
-    mova    [esp+0x10], m4
-    pcmpeqd         m3, m0                  ; compute best cost mask
-    pcmpeqd         m2, m0
-    packssdw        m2, m3
-    pmovmskb       eax, m2                  ; get byte-idx from mask
-    tzcnt          eax, eax
-    mov            r1d, [esp+eax*2]         ; get idx^4 complement from emulated ymm
-    shr            eax, 1                   ; get direction by converting byte-idx to word-idx
-    shr            r1d, 10
-    mov         [vard], r1d
- %endif
 
     RET
 %endmacro

@@ -1,7 +1,7 @@
 use std::ffi::c_int;
 
 use crate::align::Align8;
-use crate::disjoint_mut::{DisjointMut, DisjointMutSlice};
+use crate::disjoint_mut::DisjointMut;
 use crate::internal::Bxy;
 use crate::levels::{
     BlockLevel, BlockPartition, SegmentId, TxfmSize, TxfmType, DCT_DCT, H_ADST, H_FLIPADST, IDTX,
@@ -105,7 +105,7 @@ pub fn get_cur_frame_segid(
     b: Bxy,
     have_top: bool,
     have_left: bool,
-    cur_seg_map: &DisjointMutSlice<SegmentId>,
+    cur_seg_map: &DisjointMut<Vec<SegmentId>>,
     stride: usize,
 ) -> (SegmentId, u8) {
     let negative_adjustment = have_left as usize + have_top as usize * stride;

@@ -10,14 +10,8 @@ mod asm {
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Arch {
-        X86(ArchX86),
-        Aarch64,
-    }
-
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum ArchX86 {
-        X86_32,
         X86_64,
+        Aarch64,
     }
 
     impl FromStr for Arch {
@@ -25,8 +19,7 @@ mod asm {
 
         fn from_str(arch: &str) -> Result<Self, Self::Err> {
             Ok(match arch {
-                "x86" => Self::X86(ArchX86::X86_32),
-                "x86_64" => Self::X86(ArchX86::X86_64),
+                "x86_64" => Self::X86_64,
                 "aarch64" => Self::Aarch64,
                 _ => return Err(format!("unexpected arch: {arch}")),
             })
@@ -72,44 +65,22 @@ mod asm {
             defines.push(define);
         };
 
-        if vendor == "apple" || (os == "windows" && matches!(arch, Arch::X86(ArchX86::X86_32))) {
+        if vendor == "apple" {
             define(Define::bool("PREFIX", true));
         }
 
-        if matches!(arch, Arch::X86(..)) {
-            define(Define::new("private_prefix", "dav1d"));
-        }
-        if matches!(arch, Arch::Aarch64) {
-            define(Define::new("PRIVATE_PREFIX", "dav1d_"));
-        }
-
-        if let Arch::X86(arch) = arch {
-            define(Define::bool("ARCH_X86_32", arch == ArchX86::X86_32));
-            define(Define::bool("ARCH_X86_64", arch == ArchX86::X86_64));
-        }
-
-        if let Arch::X86(arch) = arch {
-            let stack_alignment = if arch == ArchX86::X86_64 || os == "linux" || vendor == "apple" {
-                16
-            } else {
-                4
-            };
-            define(Define::new("STACK_ALIGNMENT", stack_alignment));
+        match arch {
+            Arch::X86_64 => {
+                define(Define::new("private_prefix", "dav1d"));
+                // Convert SSE asm into (128-bit) AVX when compiler flags are set to use AVX instructions.
+                // Note that this checks compile-time CPU features, not runtime features,
+                // but that does seem to be what `dav1d` does, too.
+                define(Define::bool("FORCE_VEX_ENCODING", features.contains("avx")));
+            }
+            Arch::Aarch64 => define(Define::new("PRIVATE_PREFIX", "dav1d_")),
         }
 
-        if matches!(arch, Arch::X86(..)) {
-            define(Define::bool("PIC", true));
-
-            // Convert SSE asm into (128-bit) AVX when compiler flags are set to use AVX instructions.
-            // Note that this checks compile-time CPU features, not runtime features,
-            // but that does seem to be what `dav1d` does, too.
-            define(Define::bool("FORCE_VEX_ENCODING", features.contains("avx")));
-        }
-
-        let use_nasm = match arch {
-            Arch::X86(..) => true,
-            Arch::Aarch64 => false,
-        };
+        let use_nasm = arch == Arch::X86_64;
 
         let define_prefix = if use_nasm { "%" } else { " #" };
 
@@ -123,58 +94,55 @@ mod asm {
         let config_path = out_dir.join(config_file_name);
         fs::write(&config_path, &config_contents).unwrap();
 
-        // Note that avx* is never (at runtime) supported on x86.
-        let x86_generic = &["cdef_sse", "itx_sse", "msac", "pal"][..];
-        let x86_64_generic = &["cdef_avx2", "itx_avx2", "itx_avx512"][..];
-        let x86_bpc8 = &[
-            "filmgrain_sse",
-            "ipred_sse",
-            "loopfilter_sse",
-            "looprestoration_sse",
-            "mc_sse",
+        let x86_generic = &[
+            "cdef_avx2",
+            "cdef_sse",
+            "itx_avx2",
+            "itx_avx512",
+            "itx_sse",
+            "msac",
+            "pal",
         ][..];
-        let x86_64_bpc8 = &[
+        let x86_bpc8 = &[
             "cdef_avx512",
             "filmgrain_avx2",
             "filmgrain_avx512",
+            "filmgrain_sse",
             "ipred_avx2",
             "ipred_avx512",
+            "ipred_sse",
             "loopfilter_avx2",
             "loopfilter_avx512",
+            "loopfilter_sse",
             "looprestoration_avx2",
             "looprestoration_avx512",
+            "looprestoration_sse",
             "mc_avx2",
             "mc_avx512",
+            "mc_sse",
         ][..];
         let x86_bpc16 = &[
-            "cdef16_sse",
-            "filmgrain16_sse",
-            "ipred16_sse",
-            "itx16_sse",
-            "loopfilter16_sse",
-            "looprestoration16_sse",
-            "mc16_sse",
-            // TODO(kkysen) avx2 shouldn't be in x86,
-            // but a const used in sse is defined in avx2 (a bug).
-            "ipred16_avx2",
-        ][..];
-        let x86_64_bpc16 = &[
             "cdef16_avx2",
             "cdef16_avx512",
+            "cdef16_sse",
             "filmgrain16_avx2",
             "filmgrain16_avx512",
-            // TODO(kkysen) avx2 should only be in x86_64,
-            // but a const used in sse is defined in avx2 (a bug).
-            // "ipred16_avx2",
+            "filmgrain16_sse",
+            "ipred16_avx2",
             "ipred16_avx512",
+            "ipred16_sse",
             "itx16_avx2",
             "itx16_avx512",
+            "itx16_sse",
             "loopfilter16_avx2",
             "loopfilter16_avx512",
+            "loopfilter16_sse",
             "looprestoration16_avx2",
             "looprestoration16_avx512",
+            "looprestoration16_sse",
             "mc16_avx2",
             "mc16_avx512",
+            "mc16_sse",
         ][..];
 
         let arm_generic = &["itx", "msac", "looprestoration_common"][..];
@@ -196,24 +164,12 @@ mod asm {
             "mc16",
         ][..];
 
-        let x86_all = &[
-            x86_generic,
-            #[cfg(feature = "bitdepth_8")]
-            x86_bpc8,
-            #[cfg(feature = "bitdepth_16")]
-            x86_bpc16,
-        ][..];
         let x86_64_all = &[
             x86_generic,
-            x86_64_generic,
             #[cfg(feature = "bitdepth_8")]
             x86_bpc8,
-            #[cfg(feature = "bitdepth_8")]
-            x86_64_bpc8,
             #[cfg(feature = "bitdepth_16")]
             x86_bpc16,
-            #[cfg(feature = "bitdepth_16")]
-            x86_64_bpc16,
         ][..];
         let arm64_all = &[
             arm_generic,
@@ -224,13 +180,12 @@ mod asm {
         ][..];
 
         let asm_file_names = match arch {
-            Arch::X86(ArchX86::X86_32) => x86_all,
-            Arch::X86(ArchX86::X86_64) => x86_64_all,
+            Arch::X86_64 => x86_64_all,
             Arch::Aarch64 => arm64_all,
         };
 
         let asm_file_dir = match arch {
-            Arch::X86(..) => ["x86", "."],
+            Arch::X86_64 => ["x86", "."],
             Arch::Aarch64 => ["arm", "64"],
         };
         let asm_extension = if use_nasm { "asm" } else { "S" };

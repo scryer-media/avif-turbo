@@ -8,12 +8,9 @@ use bitflags::bitflags;
 use zerocopy::{AsBytes, FromBytes, FromZeroes};
 
 use crate::align::AlignedVec64;
-#[cfg(all(
-    feature = "asm",
-    any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(all(feature = "asm", any(target_arch = "x86_64", target_arch = "aarch64")))]
 use crate::bitdepth::bd_fn;
-#[cfg(all(feature = "asm", any(target_arch = "x86", target_arch = "x86_64")))]
+#[cfg(all(feature = "asm", target_arch = "x86_64"))]
 use crate::bitdepth::bpc_fn;
 use crate::bitdepth::{AsPrimitive, BitDepth, DynPixel, LeftPixelRow, ToPrimitive, BPC};
 use crate::cpu::CpuFlags;
@@ -2784,7 +2781,7 @@ impl Rav1dLoopRestorationDSPContext {
         }
     }
 
-    #[cfg(all(feature = "asm", any(target_arch = "x86", target_arch = "x86_64")))]
+    #[cfg(all(feature = "asm", target_arch = "x86_64"))]
     #[inline(always)]
     const fn init_x86<BD: BitDepth>(mut self, flags: CpuFlags, bpc: u8) -> Self {
         if !flags.contains(CpuFlags::SSE2) {
@@ -2809,59 +2806,56 @@ impl Rav1dLoopRestorationDSPContext {
             self.sgr[2] = bd_fn!(loop_restoration_filter::decl_fn, BD, sgr_filter_mix, ssse3);
         }
 
-        #[cfg(target_arch = "x86_64")]
-        {
-            if !flags.contains(CpuFlags::AVX2) {
-                return self;
+        if !flags.contains(CpuFlags::AVX2) {
+            return self;
+        }
+
+        self.wiener[0] = bd_fn!(loop_restoration_filter::decl_fn, BD, wiener_filter7, avx2);
+        self.wiener[1] = bd_fn!(loop_restoration_filter::decl_fn, BD, wiener_filter5, avx2);
+
+        if matches!(BD::BPC, BPC::BPC8) || bpc == 10 {
+            self.sgr[0] = bd_fn!(loop_restoration_filter::decl_fn, BD, sgr_filter_5x5, avx2);
+            self.sgr[1] = bd_fn!(loop_restoration_filter::decl_fn, BD, sgr_filter_3x3, avx2);
+            self.sgr[2] = bd_fn!(loop_restoration_filter::decl_fn, BD, sgr_filter_mix, avx2);
+        }
+
+        if !flags.contains(CpuFlags::AVX512ICL) {
+            return self;
+        }
+
+        self.wiener[0] = bd_fn!(
+            loop_restoration_filter::decl_fn,
+            BD,
+            wiener_filter7,
+            avx512icl
+        );
+        self.wiener[1] = match BD::BPC {
+            // With VNNI we don't need a 5-tap version.
+            BPC::BPC8 => self.wiener[0],
+            BPC::BPC16 => {
+                bpc_fn!(loop_restoration_filter::decl_fn, 16 bpc, wiener_filter5, avx512icl)
             }
+        };
 
-            self.wiener[0] = bd_fn!(loop_restoration_filter::decl_fn, BD, wiener_filter7, avx2);
-            self.wiener[1] = bd_fn!(loop_restoration_filter::decl_fn, BD, wiener_filter5, avx2);
-
-            if matches!(BD::BPC, BPC::BPC8) || bpc == 10 {
-                self.sgr[0] = bd_fn!(loop_restoration_filter::decl_fn, BD, sgr_filter_5x5, avx2);
-                self.sgr[1] = bd_fn!(loop_restoration_filter::decl_fn, BD, sgr_filter_3x3, avx2);
-                self.sgr[2] = bd_fn!(loop_restoration_filter::decl_fn, BD, sgr_filter_mix, avx2);
-            }
-
-            if !flags.contains(CpuFlags::AVX512ICL) {
-                return self;
-            }
-
-            self.wiener[0] = bd_fn!(
+        if matches!(BD::BPC, BPC::BPC8) || bpc == 10 {
+            self.sgr[0] = bd_fn!(
                 loop_restoration_filter::decl_fn,
                 BD,
-                wiener_filter7,
+                sgr_filter_5x5,
                 avx512icl
             );
-            self.wiener[1] = match BD::BPC {
-                // With VNNI we don't need a 5-tap version.
-                BPC::BPC8 => self.wiener[0],
-                BPC::BPC16 => {
-                    bpc_fn!(loop_restoration_filter::decl_fn, 16 bpc, wiener_filter5, avx512icl)
-                }
-            };
-
-            if matches!(BD::BPC, BPC::BPC8) || bpc == 10 {
-                self.sgr[0] = bd_fn!(
-                    loop_restoration_filter::decl_fn,
-                    BD,
-                    sgr_filter_5x5,
-                    avx512icl
-                );
-                self.sgr[1] = bd_fn!(
-                    loop_restoration_filter::decl_fn,
-                    BD,
-                    sgr_filter_3x3,
-                    avx512icl
-                );
-                self.sgr[2] = bd_fn!(
-                    loop_restoration_filter::decl_fn,
-                    BD,
-                    sgr_filter_mix,
-                    avx512icl
-                );
-            }
+            self.sgr[1] = bd_fn!(
+                loop_restoration_filter::decl_fn,
+                BD,
+                sgr_filter_3x3,
+                avx512icl
+            );
+            self.sgr[2] = bd_fn!(
+                loop_restoration_filter::decl_fn,
+                BD,
+                sgr_filter_mix,
+                avx512icl
+            );
         }
 
         self
@@ -2892,7 +2886,7 @@ impl Rav1dLoopRestorationDSPContext {
     const fn init<BD: BitDepth>(self, flags: CpuFlags, bpc: u8) -> Self {
         #[cfg(feature = "asm")]
         {
-            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            #[cfg(target_arch = "x86_64")]
             {
                 return self.init_x86::<BD>(flags, bpc);
             }

@@ -26,8 +26,6 @@
 %include "config.asm"
 %include "ext/x86/x86inc.asm"
 
-%if ARCH_X86_64
-
 SECTION_RODATA 16
 
 wiener_shufA:  db  2,  3,  4,  5,  4,  5,  6,  7,  6,  7,  8,  9,  8,  9, 10, 11
@@ -2520,5 +2518,3 @@ ALIGN function_align
     jl .n1_loop
     add           dstq, strideq
     ret
-
-%endif ; ARCH_X86_64
