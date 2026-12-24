@@ -559,6 +559,553 @@ unsafe fn quantize_ac_narrow_avx2(
   Some((last + 1, any_open != 0))
 }
 
+/// `quantize_ac` with the step of each coefficient weighted by a matrix.
+/// Returns `None`, with nothing written, when a magnitude is too large for
+/// the kernels.
+///
+/// # Panics
+///
+/// - If `cpu` is below [`QUANTIZE_AC_LEVEL`]
+pub(crate) fn quantize_ac_with_matrix<T: Coefficient>(
+  qc: &MatrixQuant, coeffs: &[T], qcoeffs: &mut [T], scan: &[u16],
+  iscan: &[u16], cpu: CpuFeatureLevel,
+) -> Option<u16> {
+  assert!(cpu >= QUANTIZE_AC_LEVEL);
+  let n = iscan.len();
+  assert!(n % 8 == 0);
+  assert!(coeffs.len() >= n && qcoeffs.len() >= n && scan.len() == n);
+  assert!(qc.weights.len() >= n);
+  let mut open: OpenLevels = [0; 128];
+  assert!(n <= 8 * open.len());
+  let dc = qcoeffs[0];
+  let (src, dst, order) =
+    (coeffs.as_ptr(), qcoeffs.as_mut_ptr(), iscan.as_ptr());
+  // SAFETY: every load and store lies in the first `n` elements of slices
+  // checked above to hold them, `T` is the type its pixel type names, and
+  // the CPU has the features of the level each kernel is run at.
+  let (eob, any_open) = unsafe {
+    let open = &mut open;
+    let avx2 = cpu >= CpuFeatureLevel::AVX2;
+    match <T::Pixel as Pixel>::type_enum() {
+      PixelType::U8 => {
+        let (src, dst) = (src as *const i16, dst as *mut i16);
+        let narrow = if !qc.is_narrow() {
+          None
+        } else if avx2 && n % 16 == 0 {
+          // This one takes sixteen at a time.
+          quantize_ac_with_matrix_narrow_avx2(qc, src, dst, order, n, open)
+        } else {
+          quantize_ac_with_matrix_narrow_sse4(qc, src, dst, order, n, open)
+        };
+        match narrow {
+          Some(done) => done,
+          None if avx2 => {
+            quantize_ac_with_matrix_avx2(qc, src, dst, order, n, open)?
+          }
+          None => quantize_ac_with_matrix_sse4(qc, src, dst, order, n, open)?,
+        }
+      }
+      PixelType::U16 => {
+        let (src, dst) = (src as *const i32, dst as *mut i32);
+        if avx2 {
+          quantize_ac_with_matrix_avx2(qc, src, dst, order, n, open)?
+        } else {
+          quantize_ac_with_matrix_sse4(qc, src, dst, order, n, open)?
+        }
+      }
+    }
+  };
+  qcoeffs[0] = dc;
+  if eob == 0 {
+    return Some(u16::from(dc != T::cast_from(0)));
+  }
+  if any_open {
+    settle_open_levels(&mut open, qcoeffs, scan, iscan, eob);
+  }
+  Some(eob)
+}
+
+/// `(quant * weight + 16) >> 5` for eight weights, where `quant8` is eight
+/// times a quantizer below 2^12.
+#[target_feature(enable = "sse4.1")]
+#[inline]
+unsafe fn matrix_steps_sse4(weights: *const u8, quant8: __m128i) -> __m128i {
+  let weights = _mm_loadl_epi64(weights as *const __m128i);
+  // The rounding multiply shifts right by fifteen, so the factors carry ten
+  // more bits between them.
+  let weights = _mm_slli_epi16::<7>(_mm_cvtepu8_epi16(weights));
+  _mm_mulhrs_epi16(weights, quant8)
+}
+
+/// `step - step * bias / 256`, where `bias` holds a bias times 256.
+#[target_feature(enable = "sse4.1")]
+#[inline]
+unsafe fn round_up_from_sse4(step: __m128i, bias: __m128i) -> __m128i {
+  _mm_sub_epi16(step, _mm_mulhi_epu16(step, bias))
+}
+
+/// `a / b` for unsigned 16-bit lanes, in single precision.
+#[target_feature(enable = "sse4.1")]
+#[inline]
+unsafe fn div_epu16_sse4(a: __m128i, b: __m128i) -> __m128i {
+  let zero = _mm_setzero_si128();
+  let lo = _mm_div_ps(
+    _mm_cvtepi32_ps(_mm_unpacklo_epi16(a, zero)),
+    _mm_cvtepi32_ps(_mm_unpacklo_epi16(b, zero)),
+  );
+  let hi = _mm_div_ps(
+    _mm_cvtepi32_ps(_mm_unpackhi_epi16(a, zero)),
+    _mm_cvtepi32_ps(_mm_unpackhi_epi16(b, zero)),
+  );
+  _mm_packus_epi32(_mm_cvttps_epi32(lo), _mm_cvttps_epi32(hi))
+}
+
+/// `quantize_ac_with_matrix_sse4` in 16-bit lanes. Returns `None`, with
+/// nothing written, when a scaled magnitude takes more than 16 bits.
+///
+/// # Safety
+///
+/// The pointers, and the weights, are to `n` elements each, `n` is a multiple
+/// of eight, `qc.is_narrow()`, and the CPU has SSE4.1.
+#[target_feature(enable = "sse4.1")]
+unsafe fn quantize_ac_with_matrix_narrow_sse4(
+  qc: &MatrixQuant, coeffs: *const i16, qcoeffs: *mut i16, iscan: *const u16,
+  n: usize, open: &mut OpenLevels,
+) -> Option<(u16, bool)> {
+  let zero = _mm_setzero_si128();
+  let weights = qc.weights.as_ptr();
+  let quant8 = _mm_set1_epi16((qc.quant << 3) as i16);
+  let scale = _mm_cvtsi32_si128(qc.log_tx_scale as i32);
+  let bias_eob = _mm_set1_epi16((AC_BIAS_EOB << 8) as i16);
+  // What rounds a threshold up when it is divided by the scale
+  let ceil = _mm_set1_epi16((1 << qc.log_tx_scale) - 1);
+  let mut last = zero;
+  let mut peak = zero;
+  for i in (0..n).step_by(8) {
+    let abs = _mm_abs_epi16(_mm_loadu_si128(coeffs.add(i) as *const __m128i));
+    peak = _mm_max_epu16(peak, abs);
+    let step = matrix_steps_sse4(weights.add(i), quant8);
+    let least = round_up_from_sse4(step, bias_eob);
+    let least = _mm_srl_epi16(_mm_add_epi16(least, ceil), scale);
+    let order = _mm_loadu_si128(iscan.add(i) as *const __m128i);
+    let above = ge_epu16_sse4(abs, least);
+    last = _mm_max_epu16(last, _mm_and_si128(order, above));
+  }
+  if u32::from(max_lane_epu16(peak)) << qc.log_tx_scale > 0xffff {
+    return None;
+  }
+  // The DC coefficient has scan index zero and its own quantizer.
+  let last = max_lane_epu16(last);
+  if last == 0 {
+    for i in (0..n).step_by(8) {
+      _mm_storeu_si128(qcoeffs.add(i) as *mut __m128i, zero);
+    }
+    return Some((0, false));
+  }
+
+  let bias0 = _mm_set1_epi16((AC_BIAS_SMALL << 8) as i16);
+  let bias1 = _mm_set1_epi16((AC_BIAS_LARGE << 8) as i16);
+  let one = _mm_set1_epi16(1);
+  let end = _mm_set1_epi16(last as i16);
+  let mut any_open = 0;
+  for i in (0..n).step_by(8) {
+    let c = _mm_loadu_si128(coeffs.add(i) as *const __m128i);
+    let sign = _mm_srai_epi16::<15>(c);
+    let abs = _mm_sll_epi16(_mm_abs_epi16(c), scale);
+    let step = matrix_steps_sse4(weights.add(i), quant8);
+    let up0 = round_up_from_sse4(step, bias0);
+    let up1 = round_up_from_sse4(step, bias1);
+    let order = _mm_loadu_si128(iscan.add(i) as *const __m128i);
+    // Smaller magnitudes round to zero under the bias for a level of zero.
+    let coded =
+      _mm_and_si128(ge_epu16_sse4(end, order), ge_epu16_sse4(abs, up0));
+    if _mm_testz_si128(coded, coded) != 0 {
+      _mm_storeu_si128(qcoeffs.add(i) as *mut __m128i, zero);
+      continue;
+    }
+
+    let trunc = div_epu16_sse4(abs, step);
+    let rest = _mm_sub_epi16(abs, _mm_mullo_epi16(trunc, step));
+    let round0 = ge_epu16_sse4(rest, up0);
+    let round1 = ge_epu16_sse4(rest, up1);
+    let small = ge_epu16_sse4(one, trunc);
+    let round = _mm_blendv_epi8(round1, round0, small);
+    let hangs = _mm_and_si128(
+      _mm_and_si128(_mm_cmpeq_epi16(trunc, one), coded),
+      _mm_andnot_si128(round0, round1),
+    );
+    let hangs = _mm_movemask_epi8(_mm_packs_epi16(hangs, zero)) as u8;
+    any_open |= hangs;
+    open[i / 8] = hangs;
+    let level = _mm_and_si128(_mm_sub_epi16(trunc, round), coded);
+    let level = _mm_sub_epi16(_mm_xor_si128(level, sign), sign);
+    _mm_storeu_si128(qcoeffs.add(i) as *mut __m128i, level);
+  }
+  Some((last + 1, any_open != 0))
+}
+
+/// `matrix_steps_sse4`, for sixteen weights.
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn matrix_steps_avx2(weights: *const u8, quant8: __m256i) -> __m256i {
+  let weights = _mm_loadu_si128(weights as *const __m128i);
+  let weights = _mm256_slli_epi16::<7>(_mm256_cvtepu8_epi16(weights));
+  _mm256_mulhrs_epi16(weights, quant8)
+}
+
+/// `step - step * bias / 256`, where `bias` holds a bias times 256.
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn round_up_from_avx2(step: __m256i, bias: __m256i) -> __m256i {
+  _mm256_sub_epi16(step, _mm256_mulhi_epu16(step, bias))
+}
+
+/// `a / b` for unsigned 16-bit lanes, in single precision.
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn div_epu16_avx2(a: __m256i, b: __m256i) -> __m256i {
+  let zero = _mm256_setzero_si256();
+  let lo = _mm256_div_ps(
+    _mm256_cvtepi32_ps(_mm256_unpacklo_epi16(a, zero)),
+    _mm256_cvtepi32_ps(_mm256_unpacklo_epi16(b, zero)),
+  );
+  let hi = _mm256_div_ps(
+    _mm256_cvtepi32_ps(_mm256_unpackhi_epi16(a, zero)),
+    _mm256_cvtepi32_ps(_mm256_unpackhi_epi16(b, zero)),
+  );
+  // The unpacking and the packing both stay in their 128-bit halves.
+  _mm256_packus_epi32(_mm256_cvttps_epi32(lo), _mm256_cvttps_epi32(hi))
+}
+
+/// `quantize_ac_with_matrix_narrow_sse4`, sixteen at a time.
+///
+/// # Safety
+///
+/// The pointers, and the weights, are to `n` elements each, `n` is a multiple
+/// of sixteen, `qc.is_narrow()`, and the CPU has AVX2.
+#[target_feature(enable = "avx2")]
+unsafe fn quantize_ac_with_matrix_narrow_avx2(
+  qc: &MatrixQuant, coeffs: *const i16, qcoeffs: *mut i16, iscan: *const u16,
+  n: usize, open: &mut OpenLevels,
+) -> Option<(u16, bool)> {
+  let zero = _mm256_setzero_si256();
+  let weights = qc.weights.as_ptr();
+  let quant8 = _mm256_set1_epi16((qc.quant << 3) as i16);
+  let scale = _mm_cvtsi32_si128(qc.log_tx_scale as i32);
+  let bias_eob = _mm256_set1_epi16((AC_BIAS_EOB << 8) as i16);
+  // What rounds a threshold up when it is divided by the scale
+  let ceil = _mm256_set1_epi16((1 << qc.log_tx_scale) - 1);
+  let mut last = zero;
+  let mut peak = zero;
+  for i in (0..n).step_by(16) {
+    let c = _mm256_loadu_si256(coeffs.add(i) as *const __m256i);
+    let abs = _mm256_abs_epi16(c);
+    peak = _mm256_max_epu16(peak, abs);
+    let step = matrix_steps_avx2(weights.add(i), quant8);
+    let least = round_up_from_avx2(step, bias_eob);
+    let least = _mm256_srl_epi16(_mm256_add_epi16(least, ceil), scale);
+    let order = _mm256_loadu_si256(iscan.add(i) as *const __m256i);
+    let above = ge_epu16_avx2(abs, least);
+    last = _mm256_max_epu16(last, _mm256_and_si256(order, above));
+  }
+  let peak = max_lane_epu16(max_half_epu16(peak));
+  if u32::from(peak) << qc.log_tx_scale > 0xffff {
+    return None;
+  }
+  // The DC coefficient has scan index zero and its own quantizer.
+  let last = max_lane_epu16(max_half_epu16(last));
+  if last == 0 {
+    for i in (0..n).step_by(16) {
+      _mm256_storeu_si256(qcoeffs.add(i) as *mut __m256i, zero);
+    }
+    return Some((0, false));
+  }
+
+  let bias0 = _mm256_set1_epi16((AC_BIAS_SMALL << 8) as i16);
+  let bias1 = _mm256_set1_epi16((AC_BIAS_LARGE << 8) as i16);
+  let one = _mm256_set1_epi16(1);
+  let end = _mm256_set1_epi16(last as i16);
+  let mut any_open = 0;
+  for i in (0..n).step_by(16) {
+    let c = _mm256_loadu_si256(coeffs.add(i) as *const __m256i);
+    let sign = _mm256_srai_epi16::<15>(c);
+    let abs = _mm256_sll_epi16(_mm256_abs_epi16(c), scale);
+    let step = matrix_steps_avx2(weights.add(i), quant8);
+    let up0 = round_up_from_avx2(step, bias0);
+    let up1 = round_up_from_avx2(step, bias1);
+    let order = _mm256_loadu_si256(iscan.add(i) as *const __m256i);
+    // Smaller magnitudes round to zero under the bias for a level of zero.
+    let coded =
+      _mm256_and_si256(ge_epu16_avx2(end, order), ge_epu16_avx2(abs, up0));
+    if _mm256_testz_si256(coded, coded) != 0 {
+      _mm256_storeu_si256(qcoeffs.add(i) as *mut __m256i, zero);
+      continue;
+    }
+
+    let trunc = div_epu16_avx2(abs, step);
+    let rest = _mm256_sub_epi16(abs, _mm256_mullo_epi16(trunc, step));
+    let round0 = ge_epu16_avx2(rest, up0);
+    let round1 = ge_epu16_avx2(rest, up1);
+    let small = ge_epu16_avx2(one, trunc);
+    let round = _mm256_blendv_epi8(round1, round0, small);
+    let hangs = _mm256_and_si256(
+      _mm256_and_si256(_mm256_cmpeq_epi16(trunc, one), coded),
+      _mm256_andnot_si256(round0, round1),
+    );
+    let hangs = _mm_movemask_epi8(_mm_packs_epi16(
+      _mm256_castsi256_si128(hangs),
+      _mm256_extracti128_si256::<1>(hangs),
+    ));
+    any_open |= hangs;
+    open[i / 8] = hangs as u8;
+    open[i / 8 + 1] = (hangs >> 8) as u8;
+    let level = _mm256_and_si256(_mm256_sub_epi16(trunc, round), coded);
+    let level = _mm256_sub_epi16(_mm256_xor_si256(level, sign), sign);
+    _mm256_storeu_si256(qcoeffs.add(i) as *mut __m256i, level);
+  }
+  Some((last + 1, any_open != 0))
+}
+
+/// `(quant * weight + 16) >> 5` for four weights.
+#[target_feature(enable = "sse4.1")]
+#[inline]
+unsafe fn matrix_steps_wide_sse4(
+  weights: *const u8, quant: __m128i,
+) -> __m128i {
+  let weights = _mm_cvtsi32_si128((weights as *const i32).read_unaligned());
+  let step = _mm_mullo_epi32(_mm_cvtepu8_epi32(weights), quant);
+  _mm_srli_epi32::<5>(_mm_add_epi32(step, _mm_set1_epi32(16)))
+}
+
+/// `step - step * bias / 256`
+#[target_feature(enable = "sse4.1")]
+#[inline]
+unsafe fn round_up_from_wide_sse4(step: __m128i, bias: u32) -> __m128i {
+  let bias = _mm_mullo_epi32(step, _mm_set1_epi32(bias as i32));
+  _mm_sub_epi32(step, _mm_srli_epi32::<8>(bias))
+}
+
+/// The signed levels of the scaled coefficients `c` where `coded` is set, and
+/// the lanes among them that hang on the levels before them. `up0` is where a
+/// remainder rounds up after a zero.
+#[target_feature(enable = "sse4.1")]
+#[inline]
+unsafe fn matrix_level_sse4(
+  c: __m128i, step: __m128i, up0: __m128i, coded: __m128i,
+) -> (__m128i, __m128i) {
+  let abs = _mm_abs_epi32(c);
+  let sign = _mm_srai_epi32::<31>(c);
+  let one = _mm_set1_epi32(1);
+  let trunc =
+    _mm_cvttps_epi32(_mm_div_ps(_mm_cvtepi32_ps(abs), _mm_cvtepi32_ps(step)));
+  let rest = _mm_sub_epi32(abs, _mm_mullo_epi32(trunc, step));
+  let up1 = round_up_from_wide_sse4(step, AC_BIAS_LARGE);
+  let round0 = ge_epu32_sse4(rest, up0);
+  let round1 = ge_epu32_sse4(rest, up1);
+  let round = _mm_blendv_epi8(round0, round1, _mm_cmpgt_epi32(trunc, one));
+  let hangs = _mm_and_si128(
+    _mm_and_si128(_mm_cmpeq_epi32(trunc, one), coded),
+    _mm_andnot_si128(round0, round1),
+  );
+  let level = _mm_and_si128(_mm_sub_epi32(trunc, round), coded);
+  (_mm_sub_epi32(_mm_xor_si128(level, sign), sign), hangs)
+}
+
+/// Returns what `quantize_ac_sse4` does, or `None`, with nothing written,
+/// when a scaled magnitude is not below 2^24.
+///
+/// # Safety
+///
+/// The pointers, and the weights, are to `n` elements each, `n` is a multiple
+/// of eight, and the CPU has SSE4.1.
+#[target_feature(enable = "sse4.1")]
+unsafe fn quantize_ac_with_matrix_sse4<C: Lanes>(
+  qc: &MatrixQuant, coeffs: *const C, qcoeffs: *mut C, iscan: *const u16,
+  n: usize, open: &mut OpenLevels,
+) -> Option<(u16, bool)> {
+  let zero = _mm_setzero_si128();
+  let weights = qc.weights.as_ptr();
+  let quant = _mm_set1_epi32(qc.quant as i32);
+  let scale = _mm_cvtsi32_si128(qc.log_tx_scale as i32);
+  let mut last = zero;
+  let mut peak = zero;
+  for i in (0..n).step_by(8) {
+    let (c0, c1) = C::load_sse4(coeffs.add(i));
+    let (a0, a1) = (_mm_abs_epi32(c0), _mm_abs_epi32(c1));
+    // The bits of every magnitude
+    peak = _mm_or_si128(peak, _mm_or_si128(a0, a1));
+    let s0 = matrix_steps_wide_sse4(weights.add(i), quant);
+    let s1 = matrix_steps_wide_sse4(weights.add(i + 4), quant);
+    let above = _mm_packs_epi32(
+      ge_epu32_sse4(
+        _mm_sll_epi32(a0, scale),
+        round_up_from_wide_sse4(s0, AC_BIAS_EOB),
+      ),
+      ge_epu32_sse4(
+        _mm_sll_epi32(a1, scale),
+        round_up_from_wide_sse4(s1, AC_BIAS_EOB),
+      ),
+    );
+    let order = _mm_loadu_si128(iscan.add(i) as *const __m128i);
+    last = _mm_max_epu16(last, _mm_and_si128(order, above));
+  }
+  let large = _mm_set1_epi32(!((1 << (24 - qc.log_tx_scale)) - 1));
+  if _mm_testz_si128(peak, large) == 0 {
+    return None;
+  }
+  // The DC coefficient has scan index zero and its own quantizer.
+  let last = max_lane_epu16(last);
+  if last == 0 {
+    for i in (0..n).step_by(8) {
+      C::store_sse4(qcoeffs.add(i), zero, zero);
+    }
+    return Some((0, false));
+  }
+
+  let end = _mm_set1_epi16(last as i16);
+  let mut any_open = 0;
+  for i in (0..n).step_by(8) {
+    let (c0, c1) = C::load_sse4(coeffs.add(i));
+    let (c0, c1) = (_mm_sll_epi32(c0, scale), _mm_sll_epi32(c1, scale));
+    let s0 = matrix_steps_wide_sse4(weights.add(i), quant);
+    let s1 = matrix_steps_wide_sse4(weights.add(i + 4), quant);
+    let least0 = round_up_from_wide_sse4(s0, AC_BIAS_SMALL);
+    let least1 = round_up_from_wide_sse4(s1, AC_BIAS_SMALL);
+    let order = _mm_loadu_si128(iscan.add(i) as *const __m128i);
+    let inside = ge_epu16_sse4(end, order);
+    // Smaller magnitudes round to zero under the bias for a level of zero.
+    let coded0 = _mm_and_si128(
+      _mm_unpacklo_epi16(inside, inside),
+      ge_epu32_sse4(_mm_abs_epi32(c0), least0),
+    );
+    let coded1 = _mm_and_si128(
+      _mm_unpackhi_epi16(inside, inside),
+      ge_epu32_sse4(_mm_abs_epi32(c1), least1),
+    );
+    let coded = _mm_or_si128(coded0, coded1);
+    if _mm_testz_si128(coded, coded) != 0 {
+      C::store_sse4(qcoeffs.add(i), zero, zero);
+      continue;
+    }
+    let (l0, open0) = matrix_level_sse4(c0, s0, least0, coded0);
+    let (l1, open1) = matrix_level_sse4(c1, s1, least1, coded1);
+    let hangs = _mm_packs_epi16(_mm_packs_epi32(open0, open1), zero);
+    let hangs = _mm_movemask_epi8(hangs) as u8;
+    any_open |= hangs;
+    open[i / 8] = hangs;
+    C::store_sse4(qcoeffs.add(i), l0, l1);
+  }
+  Some((last + 1, any_open != 0))
+}
+
+/// `(quant * weight + 16) >> 5` for eight weights.
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn matrix_steps_wide_avx2(
+  weights: *const u8, quant: __m256i,
+) -> __m256i {
+  let weights = _mm_loadl_epi64(weights as *const __m128i);
+  let step = _mm256_mullo_epi32(_mm256_cvtepu8_epi32(weights), quant);
+  _mm256_srli_epi32::<5>(_mm256_add_epi32(step, _mm256_set1_epi32(16)))
+}
+
+/// `step - step * bias / 256`
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn round_up_from_wide_avx2(step: __m256i, bias: u32) -> __m256i {
+  let bias = _mm256_mullo_epi32(step, _mm256_set1_epi32(bias as i32));
+  _mm256_sub_epi32(step, _mm256_srli_epi32::<8>(bias))
+}
+
+/// `quantize_ac_with_matrix_sse4`, on eight 32-bit lanes.
+///
+/// # Safety
+///
+/// The pointers, and the weights, are to `n` elements each, `n` is a multiple
+/// of eight, and the CPU has AVX2.
+#[target_feature(enable = "avx2")]
+unsafe fn quantize_ac_with_matrix_avx2<C: Lanes>(
+  qc: &MatrixQuant, coeffs: *const C, qcoeffs: *mut C, iscan: *const u16,
+  n: usize, open: &mut OpenLevels,
+) -> Option<(u16, bool)> {
+  let zero = _mm256_setzero_si256();
+  let weights = qc.weights.as_ptr();
+  let quant = _mm256_set1_epi32(qc.quant as i32);
+  let scale = _mm_cvtsi32_si128(qc.log_tx_scale as i32);
+  let mut last = zero;
+  let mut peak = zero;
+  for i in (0..n).step_by(8) {
+    let abs = _mm256_abs_epi32(C::load_avx2(coeffs.add(i)));
+    // The bits of every magnitude
+    peak = _mm256_or_si256(peak, abs);
+    let step = matrix_steps_wide_avx2(weights.add(i), quant);
+    let least = round_up_from_wide_avx2(step, AC_BIAS_EOB);
+    let above = ge_epu32_avx2(_mm256_sll_epi32(abs, scale), least);
+    let order = _mm_loadu_si128(iscan.add(i) as *const __m128i);
+    let order = _mm256_cvtepu16_epi32(order);
+    last = _mm256_max_epi32(last, _mm256_and_si256(order, above));
+  }
+  let large = _mm256_set1_epi32(!((1 << (24 - qc.log_tx_scale)) - 1));
+  if _mm256_testz_si256(peak, large) == 0 {
+    return None;
+  }
+  let last = _mm_max_epi32(
+    _mm256_castsi256_si128(last),
+    _mm256_extracti128_si256::<1>(last),
+  );
+  let last = _mm_max_epi32(last, _mm_shuffle_epi32::<0b01_00_11_10>(last));
+  let last = _mm_max_epi32(last, _mm_shuffle_epi32::<0b10_11_00_01>(last));
+  let last = _mm_cvtsi128_si32(last);
+  // The DC coefficient has scan index zero and its own quantizer.
+  if last == 0 {
+    for i in (0..n).step_by(8) {
+      C::store_avx2(qcoeffs.add(i), zero);
+    }
+    return Some((0, false));
+  }
+
+  let one = _mm256_set1_epi32(1);
+  let past = _mm256_set1_epi32(last + 1);
+  let mut any_open = 0;
+  for i in (0..n).step_by(8) {
+    let c = _mm256_sll_epi32(C::load_avx2(coeffs.add(i)), scale);
+    let abs = _mm256_abs_epi32(c);
+    let step = matrix_steps_wide_avx2(weights.add(i), quant);
+    let up0 = round_up_from_wide_avx2(step, AC_BIAS_SMALL);
+    let up1 = round_up_from_wide_avx2(step, AC_BIAS_LARGE);
+    let order = _mm_loadu_si128(iscan.add(i) as *const __m128i);
+    let inside = _mm256_cmpgt_epi32(past, _mm256_cvtepu16_epi32(order));
+    // Smaller magnitudes round to zero under the bias for a level of zero.
+    let coded = _mm256_and_si256(inside, ge_epu32_avx2(abs, up0));
+    if _mm256_testz_si256(coded, coded) != 0 {
+      C::store_avx2(qcoeffs.add(i), zero);
+      continue;
+    }
+
+    let trunc = _mm256_cvttps_epi32(_mm256_div_ps(
+      _mm256_cvtepi32_ps(abs),
+      _mm256_cvtepi32_ps(step),
+    ));
+    let rest = _mm256_sub_epi32(abs, _mm256_mullo_epi32(trunc, step));
+    let round0 = ge_epu32_avx2(rest, up0);
+    let round1 = ge_epu32_avx2(rest, up1);
+    let round =
+      _mm256_blendv_epi8(round0, round1, _mm256_cmpgt_epi32(trunc, one));
+    let is_open = _mm256_and_si256(
+      _mm256_and_si256(_mm256_cmpeq_epi32(trunc, one), coded),
+      _mm256_andnot_si256(round0, round1),
+    );
+    let hangs = _mm256_movemask_ps(_mm256_castsi256_ps(is_open)) as u8;
+    any_open |= hangs;
+    open[i / 8] = hangs;
+    let level = _mm256_and_si256(_mm256_sub_epi32(trunc, round), coded);
+    let sign = _mm256_srai_epi32::<31>(c);
+    let level = _mm256_sub_epi32(_mm256_xor_si256(level, sign), sign);
+    C::store_avx2(qcoeffs.add(i), level);
+  }
+  Some((last as u16 + 1, any_open != 0))
+}
+
 /// `crate::quantize::rust::dequantize` in a kernel where one runs.
 #[inline(always)]
 pub fn dequantize<T: Coefficient>(
@@ -784,5 +1331,196 @@ unsafe fn dequantize_avx2(
     quants = quants_ac;
     coeffs_ptr = coeffs_ptr.add(step);
     rcoeffs_ptr = rcoeffs_ptr.add(step);
+  }
+}
+
+/// `crate::quantize::rust::dequantize_with_matrix` in a kernel where one
+/// runs.
+#[inline(always)]
+pub fn dequantize_with_matrix<T: Coefficient>(
+  qindex: u8, coeffs: &[T], rcoeffs: &mut [MaybeUninit<T>], tx_size: TxSize,
+  bit_depth: usize, dc_delta_q: i8, ac_delta_q: i8, matrix: &[u8],
+  cpu: CpuFeatureLevel,
+) {
+  let n = coeffs.len().min(rcoeffs.len());
+  let quants = [
+    i32::from(dc_q(qindex, dc_delta_q, bit_depth).get()),
+    i32::from(ac_q(qindex, ac_delta_q, bit_depth).get()),
+  ];
+  let pixel = <T::Pixel as Pixel>::type_enum();
+  // The kernels for 16-bit coefficients find the steps in 16-bit lanes.
+  let too_wide =
+    matches!(pixel, PixelType::U8) && quants[0].max(quants[1]) >= 1 << 12;
+  if cpu < CpuFeatureLevel::SSE4_1 || n % 8 != 0 || too_wide {
+    return crate::quantize::rust::dequantize_with_matrix(
+      qindex, coeffs, rcoeffs, tx_size, bit_depth, dc_delta_q, ac_delta_q,
+      matrix, cpu,
+    );
+  }
+  assert!(matrix.len() >= n);
+  let scale = get_log_tx_scale(tx_size);
+  let limit = 1 << (bit_depth + 7);
+  let (src, dst) = (coeffs.as_ptr(), rcoeffs.as_mut_ptr());
+  let weights = matrix.as_ptr();
+  let avx2 = cpu >= CpuFeatureLevel::AVX2;
+  // SAFETY: every load and store lies in the first `n` elements of the
+  // slices, `T` is the type its pixel type names, the quantizers of the
+  // 16-bit kernels are checked above, and the CPU has the features of the
+  // level each kernel is run at.
+  unsafe {
+    match pixel {
+      PixelType::U8 => {
+        let (src, dst) = (src as *const i16, dst as *mut i16);
+        // The AVX2 kernel takes sixteen at a time.
+        if avx2 && n % 16 == 0 {
+          dequantize_with_matrix_avx2(src, dst, weights, quants, scale, n);
+        } else {
+          dequantize_with_matrix_sse4(src, dst, weights, quants, scale, n);
+        }
+      }
+      PixelType::U16 => {
+        let (src, dst) = (src as *const i32, dst as *mut i32);
+        if avx2 {
+          dequantize_with_matrix_hbd_avx2(
+            src, dst, weights, quants, scale, limit, n,
+          );
+        } else {
+          dequantize_with_matrix_hbd_sse4(
+            src, dst, weights, quants, scale, limit, n,
+          );
+        }
+      }
+    }
+  }
+}
+
+/// `dequantize_with_matrix` for the coefficients of 8-bit pictures, whose
+/// limits are those of an `i16`.
+///
+/// # Safety
+///
+/// The pointers are to `n` elements each, `n` is a multiple of eight, the
+/// quantizers are below 2^12, and the CPU has SSE4.1.
+#[target_feature(enable = "sse4.1")]
+unsafe fn dequantize_with_matrix_sse4(
+  coeffs: *const i16, rcoeffs: *mut i16, weights: *const u8, quants: [i32; 2],
+  log_tx_scale: usize, n: usize,
+) {
+  let shift = _mm_cvtsi32_si128(log_tx_scale as i32);
+  let low24 = _mm_set1_epi32(0xff_ffff);
+  let max = _mm_set1_epi16(0x7fff);
+  let ac = _mm_set1_epi16((quants[1] << 3) as i16);
+  let mut quant8 = _mm_insert_epi16::<0>(ac, quants[0] << 3);
+  for i in (0..n).step_by(8) {
+    let c = _mm_loadu_si128(coeffs.add(i) as *const __m128i);
+    let abs = _mm_abs_epi16(c);
+    let step = matrix_steps_sse4(weights.add(i), quant8);
+    // Both halves of the unsigned products
+    let lo = _mm_mullo_epi16(abs, step);
+    let hi = _mm_mulhi_epu16(abs, step);
+    let r0 = _mm_and_si128(_mm_unpacklo_epi16(lo, hi), low24);
+    let r1 = _mm_and_si128(_mm_unpackhi_epi16(lo, hi), low24);
+    let value =
+      _mm_packus_epi32(_mm_srl_epi32(r0, shift), _mm_srl_epi32(r1, shift));
+    // A negative value reaches one further.
+    let sign = _mm_srai_epi16::<15>(c);
+    let value = _mm_min_epu16(value, _mm_sub_epi16(max, sign));
+    let value = _mm_sub_epi16(_mm_xor_si128(value, sign), sign);
+    _mm_storeu_si128(rcoeffs.add(i) as *mut __m128i, value);
+    quant8 = ac;
+  }
+}
+
+/// `dequantize_with_matrix_sse4`, sixteen at a time.
+///
+/// # Safety
+///
+/// The pointers are to `n` elements each, `n` is a multiple of sixteen, the
+/// quantizers are below 2^12, and the CPU has AVX2.
+#[target_feature(enable = "avx2")]
+unsafe fn dequantize_with_matrix_avx2(
+  coeffs: *const i16, rcoeffs: *mut i16, weights: *const u8, quants: [i32; 2],
+  log_tx_scale: usize, n: usize,
+) {
+  let shift = _mm_cvtsi32_si128(log_tx_scale as i32);
+  let low24 = _mm256_set1_epi32(0xff_ffff);
+  let max = _mm256_set1_epi16(0x7fff);
+  let ac = _mm256_set1_epi16((quants[1] << 3) as i16);
+  let mut quant8 = _mm256_insert_epi16::<0>(ac, (quants[0] << 3) as i16);
+  for i in (0..n).step_by(16) {
+    let c = _mm256_loadu_si256(coeffs.add(i) as *const __m256i);
+    let abs = _mm256_abs_epi16(c);
+    let step = matrix_steps_avx2(weights.add(i), quant8);
+    // Both halves of the unsigned products
+    let lo = _mm256_mullo_epi16(abs, step);
+    let hi = _mm256_mulhi_epu16(abs, step);
+    let r0 = _mm256_and_si256(_mm256_unpacklo_epi16(lo, hi), low24);
+    let r1 = _mm256_and_si256(_mm256_unpackhi_epi16(lo, hi), low24);
+    let value = _mm256_packus_epi32(
+      _mm256_srl_epi32(r0, shift),
+      _mm256_srl_epi32(r1, shift),
+    );
+    // A negative value reaches one further.
+    let sign = _mm256_srai_epi16::<15>(c);
+    let value = _mm256_min_epu16(value, _mm256_sub_epi16(max, sign));
+    let value = _mm256_sub_epi16(_mm256_xor_si256(value, sign), sign);
+    _mm256_storeu_si256(rcoeffs.add(i) as *mut __m256i, value);
+    quant8 = ac;
+  }
+}
+
+/// # Safety
+///
+/// The pointers are to `n` elements each, `n` is a multiple of eight, and the
+/// CPU has SSE4.1.
+#[target_feature(enable = "sse4.1")]
+unsafe fn dequantize_with_matrix_hbd_sse4(
+  coeffs: *const i32, rcoeffs: *mut i32, weights: *const u8, quants: [i32; 2],
+  log_tx_scale: usize, limit: i32, n: usize,
+) {
+  let shift = _mm_cvtsi32_si128(log_tx_scale as i32);
+  let low24 = _mm_set1_epi32(0xff_ffff);
+  let (low, high) = (_mm_set1_epi32(-limit), _mm_set1_epi32(limit - 1));
+  let ac = _mm_set1_epi32(quants[1]);
+  let mut quant = _mm_insert_epi32::<0>(ac, quants[0]);
+  for i in (0..n).step_by(4) {
+    let c = _mm_loadu_si128(coeffs.add(i) as *const __m128i);
+    let step = matrix_steps_wide_sse4(weights.add(i), quant);
+    let value = _mm_mullo_epi32(_mm_abs_epi32(c), step);
+    let value = _mm_srl_epi32(_mm_and_si128(value, low24), shift);
+    let sign = _mm_srai_epi32::<31>(c);
+    let value = _mm_sub_epi32(_mm_xor_si128(value, sign), sign);
+    let value = _mm_max_epi32(_mm_min_epi32(value, high), low);
+    _mm_storeu_si128(rcoeffs.add(i) as *mut __m128i, value);
+    quant = ac;
+  }
+}
+
+/// `dequantize_with_matrix_hbd_sse4`, on eight lanes.
+///
+/// # Safety
+///
+/// The pointers are to `n` elements each, `n` is a multiple of eight, and the
+/// CPU has AVX2.
+#[target_feature(enable = "avx2")]
+unsafe fn dequantize_with_matrix_hbd_avx2(
+  coeffs: *const i32, rcoeffs: *mut i32, weights: *const u8, quants: [i32; 2],
+  log_tx_scale: usize, limit: i32, n: usize,
+) {
+  let shift = _mm_cvtsi32_si128(log_tx_scale as i32);
+  let low24 = _mm256_set1_epi32(0xff_ffff);
+  let (low, high) = (_mm256_set1_epi32(-limit), _mm256_set1_epi32(limit - 1));
+  let ac = _mm256_set1_epi32(quants[1]);
+  let mut quant = _mm256_insert_epi32::<0>(ac, quants[0]);
+  for i in (0..n).step_by(8) {
+    let c = _mm256_loadu_si256(coeffs.add(i) as *const __m256i);
+    let step = matrix_steps_wide_avx2(weights.add(i), quant);
+    let value = _mm256_mullo_epi32(_mm256_abs_epi32(c), step);
+    let value = _mm256_srl_epi32(_mm256_and_si256(value, low24), shift);
+    let sign = _mm256_srai_epi32::<31>(c);
+    let value = _mm256_sub_epi32(_mm256_xor_si256(value, sign), sign);
+    let value = _mm256_max_epi32(_mm256_min_epi32(value, high), low);
+    _mm256_storeu_si256(rcoeffs.add(i) as *mut __m256i, value);
+    quant = ac;
   }
 }

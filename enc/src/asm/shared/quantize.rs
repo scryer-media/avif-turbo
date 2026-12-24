@@ -57,6 +57,27 @@ impl AcQuant {
   }
 }
 
+/// The AC quantizer of a block whose steps a matrix weights.
+///
+/// The kernels divide in single precision and truncate. That is exact for
+/// magnitudes below 2^24: a quotient that is not whole lies at least
+/// `1 / step` below the next integer, which is more than the rounding of the
+/// division can close.
+pub(crate) struct MatrixQuant<'a> {
+  pub quant: u32,
+  /// A weight for every coefficient, where 32 is no change.
+  pub weights: &'a [u8],
+  pub log_tx_scale: usize,
+}
+
+impl MatrixQuant<'_> {
+  /// Whether the steps can be found in 16-bit lanes: they are then below
+  /// 2^15, and so is eight times the quantizer. Those of 8-bit pictures are.
+  pub const fn is_narrow(&self) -> bool {
+    self.quant < 1 << 12
+  }
+}
+
 /// A bit for every coefficient of a coded block, eight to a byte, lowest
 /// first: the levels that hang on the levels before them.
 pub(crate) type OpenLevels = [u8; 32 * 32 / 8];

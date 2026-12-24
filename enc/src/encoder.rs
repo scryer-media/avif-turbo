@@ -888,7 +888,9 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
   };
   let eob = match matrix {
     Some(matrix) => {
-      ts.qc.quantize_with_matrix(coeffs, qcoeffs, tx_size, tx_type, matrix)
+      let cpu = fi.cpu_feature_level;
+      ts.qc
+        .quantize_with_matrix(coeffs, qcoeffs, tx_size, tx_type, matrix, cpu)
     }
     None => {
       ts.qc.quantize(coeffs, qcoeffs, tx_size, tx_type, fi.cpu_feature_level)
@@ -978,6 +980,7 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
       fi.dc_delta_q[p],
       fi.ac_delta_q[p],
       matrix,
+      fi.cpu_feature_level,
     ),
     None => dequantize(
       qidx,

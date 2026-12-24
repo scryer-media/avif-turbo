@@ -111,9 +111,9 @@ const fn matrix_step(quant: NonZeroU16, weight: u8) -> u32 {
 // Rounding biases, as 256ths of a coefficient's step. See
 // `QuantizationContext::update`.
 const DC_BIAS: u32 = 109;
-const AC_BIAS_SMALL: u32 = 98;
-const AC_BIAS_LARGE: u32 = 109;
-const AC_BIAS_EOB: u32 = 88;
+pub(crate) const AC_BIAS_SMALL: u32 = 98;
+pub(crate) const AC_BIAS_LARGE: u32 = 109;
+pub(crate) const AC_BIAS_EOB: u32 = 88;
 
 #[derive(Debug, Clone, Copy)]
 pub struct QuantizationContext {
@@ -259,10 +259,19 @@ mod test {
             tx_size,
             TxType::DCT_DCT,
             matrix,
+            CpuFeatureLevel::default(),
           );
           let mut recon = vec![MaybeUninit::new(i32::MAX); len];
           dequantize_with_matrix(
-            qindex, &qcoeffs, &mut recon, tx_size, depth, -7, 3, matrix,
+            qindex,
+            &qcoeffs,
+            &mut recon,
+            tx_size,
+            depth,
+            -7,
+            3,
+            matrix,
+            CpuFeatureLevel::default(),
           );
           for i in 0..len {
             let base = if i == 0 {
@@ -317,12 +326,21 @@ mod test {
           tx_size,
           tx_type,
           matrix,
+          CpuFeatureLevel::default(),
         );
         assert_eq!(eob, 1);
         assert_eq!(i32::cast_from(quantized[0]), sign * token);
         let mut recon = [MaybeUninit::new(T::cast_from(0)); 256];
         dequantize_with_matrix(
-          qindex, &quantized, &mut recon, tx_size, depth, 0, 0, matrix,
+          qindex,
+          &quantized,
+          &mut recon,
+          tx_size,
+          depth,
+          0,
+          0,
+          matrix,
+          CpuFeatureLevel::default(),
         );
         // SAFETY: The buffer was initialized before reconstruction.
         let dc = i32::cast_from(unsafe { recon[0].assume_init() });
@@ -343,7 +361,15 @@ mod test {
     coeffs[2] = -1695;
     let mut recon = [MaybeUninit::new(0); 1024];
     dequantize_with_matrix(
-      200, &coeffs, &mut recon, TX_32X32, 12, 0, 0, matrix,
+      200,
+      &coeffs,
+      &mut recon,
+      TX_32X32,
+      12,
+      0,
+      0,
+      matrix,
+      CpuFeatureLevel::default(),
     );
     // 1695 * 9901 = 2^24 + 4979. The transform shifts the magnitude by one.
     // SAFETY: The buffer was initialized before reconstruction.
@@ -376,6 +402,7 @@ mod test {
         tx_size,
         tx_type,
         &matrix,
+        CpuFeatureLevel::default(),
       );
       assert_eq!(eob, expected_eob);
       assert_eq!(quantized[0], -1);
@@ -451,11 +478,19 @@ mod test {
         tx_size,
         TxType::DCT_DCT,
         matrix,
+        CpuFeatureLevel::default(),
       );
       let mut recon = vec![MaybeUninit::new(0i32); len];
       dequantize_with_matrix(
-        qindex, &quantized, &mut recon, tx_size, depth, dc_delta, ac_delta,
+        qindex,
+        &quantized,
+        &mut recon,
+        tx_size,
+        depth,
+        dc_delta,
+        ac_delta,
         matrix,
+        CpuFeatureLevel::default(),
       );
       // SAFETY: The buffer was initialized before reconstruction.
       let recon = unsafe { slice_assume_init_mut(&mut recon) };
@@ -508,6 +543,7 @@ mod test {
         tx_size,
         TxType::DCT_DCT,
         &flat,
+        CpuFeatureLevel::default(),
       );
       assert_eq!(eob, expected_eob);
       assert_eq!(quantized, reference);
@@ -521,6 +557,7 @@ mod test {
         -3,
         2,
         &flat,
+        CpuFeatureLevel::default(),
       );
       // SAFETY: Both buffers were initialized before reconstruction.
       unsafe {
@@ -758,6 +795,204 @@ mod kernel_test {
     dequantize_matches::<i32>(10, 1 << 28);
     dequantize_matches::<i32>(12, 1 << 28);
   }
+
+  /// The weights of a matrix, as it is or spread over most values a table may
+  /// hold.
+  fn weights(level: u8, tx_size: TxSize, rng: &mut ChaChaRng) -> Vec<u8> {
+    let table = quant_matrix(level, level % 2 == 1, tx_size).unwrap();
+    if level < 10 {
+      table.to_vec()
+    } else {
+      table.iter().map(|_| rng.random_range(16..=255)).collect()
+    }
+  }
+
+  /// Blocks whose coefficients sit on and around every rounding boundary of
+  /// the levels zero to three under the weighted step of their position,
+  /// among zeros and large values, quantized and dequantized.
+  fn matrix_matches<T: Coefficient>(bit_depth: usize, max: i32) {
+    let mut rng = ChaChaRng::seed_from_u64(0x700 + bit_depth as u64);
+    let mut raised = 0;
+    for tx_size in SIZES {
+      let types: &[TxType] = if tx_size.sqr_up() > TxSize::TX_16X16 {
+        &[TxType::DCT_DCT]
+      } else {
+        &[TxType::DCT_DCT, TxType::ADST_DCT]
+      };
+      let coded = crate::context::av1_get_coded_tx_size(tx_size).area();
+      for qindex in [0, 1, 9, 40, 81, 121, 153, 200, 255] {
+        for level in [0, 5, 8, 9, 13] {
+          let matrix = weights(level, tx_size, &mut rng);
+          let mut qc = QuantizationContext::default();
+          qc.update(qindex, tx_size, bit_depth, -3, 2);
+          let step = |i: usize| matrix_step(qc.ac_quant, matrix[i % coded]);
+          for round in 0..9 {
+            let zeros = [2, 5, 9][round % 3];
+            let coeffs: Vec<T> = (0..tx_size.area())
+              .map(|i| {
+                let step = step(i);
+                let below = |bias| step - step * bias / 256;
+                let near = [
+                  below(AC_BIAS_EOB),
+                  below(AC_BIAS_SMALL),
+                  below(AC_BIAS_LARGE),
+                  step,
+                  step + below(AC_BIAS_SMALL),
+                  step + below(AC_BIAS_LARGE),
+                  2 * step,
+                  2 * step + below(AC_BIAS_LARGE),
+                  3 * step,
+                ];
+                let v = match rng.random_range(0..10) {
+                  k if k < zeros => 0,
+                  9 => rng.random_range(0..=max),
+                  _ => {
+                    let near = near[rng.random_range(0..near.len())] as i32;
+                    (near >> qc.log_tx_scale) + rng.random_range(-1..=1)
+                  }
+                };
+                let v = v.clamp(0, max);
+                T::cast_from(if rng.random() { -v } else { v })
+              })
+              .collect();
+            for &tx_type in types {
+              let run = |cpu| {
+                let mut levels = vec![T::cast_from(0); coded];
+                let eob = qc.quantize_with_matrix(
+                  &coeffs,
+                  &mut levels,
+                  tx_size,
+                  tx_type,
+                  &matrix,
+                  cpu,
+                );
+                let mut out = vec![MaybeUninit::new(T::cast_from(0)); coded];
+                dequantize_with_matrix(
+                  qindex, &levels, &mut out, tx_size, bit_depth, -3, 2,
+                  &matrix, cpu,
+                );
+                // SAFETY: every element was initialized above.
+                let out = unsafe { slice_assume_init_mut(&mut out) }.to_vec();
+                (eob, levels, out)
+              };
+              let want = run(CpuFeatureLevel::RUST);
+              for &cpu in levels() {
+                assert_eq!(
+                  run(cpu),
+                  want,
+                  "{cpu:?} {tx_size:?} {tx_type:?} q{qindex} level {level}"
+                );
+              }
+              raised += (1..coded)
+                .filter(|&i| {
+                  let abs = i32::cast_from(coeffs[i]).unsigned_abs();
+                  let step = step(i);
+                  i32::cast_from(want.1[i]).abs() == 2
+                    && (abs << qc.log_tx_scale) + step * AC_BIAS_SMALL / 256
+                      < 2 * step
+                })
+                .count();
+            }
+          }
+        }
+      }
+    }
+    assert!(raised > 0, "no level depended on the levels before it");
+  }
+
+  #[test]
+  fn quantize_kernel_with_matrix_matches_scalar() {
+    matrix_matches::<i16>(8, i16::MAX as i32);
+    matrix_matches::<i16>(8, 4000);
+    matrix_matches::<i32>(8, 1 << 18);
+    matrix_matches::<i32>(10, 1 << 20);
+    matrix_matches::<i32>(12, (1 << 22) - 1);
+    // Past what the kernels take.
+    matrix_matches::<i32>(12, 1 << 25);
+  }
+
+  /// Every magnitude under every step a matrix can make of the quantizers of
+  /// an 8-bit picture, as near as the tables of steps go.
+  #[test]
+  fn quantize_kernel_with_matrix_matches_scalar_everywhere() {
+    let tx_size = TxSize::TX_32X32;
+    for qindex in (0..=255).step_by(15) {
+      let mut qc = QuantizationContext::default();
+      qc.update(qindex, tx_size, 8, 0, 0);
+      for turn in 0..16u32 {
+        let matrix: Vec<u8> = (0..1024u32)
+          .map(|i| (16 + (i * 7 + turn * 15) % 240) as u8)
+          .collect();
+        for start in (0..1 << 15).step_by(1024) {
+          let coeffs: Vec<i16> =
+            (0..1024).map(|i| (-start - i) as i16).collect();
+          let run = |cpu| {
+            let mut levels = vec![0i16; 1024];
+            let eob = qc.quantize_with_matrix(
+              &coeffs,
+              &mut levels,
+              tx_size,
+              TxType::DCT_DCT,
+              &matrix,
+              cpu,
+            );
+            (eob, levels)
+          };
+          let want = run(CpuFeatureLevel::RUST);
+          for &cpu in levels() {
+            assert_eq!(run(cpu), want, "{cpu:?} q{qindex} {turn} {start}");
+          }
+        }
+      }
+    }
+  }
+
+  /// Levels of any size, past the 24 bits AV1 keeps of a product and past the
+  /// limits of a coefficient.
+  fn dequantize_matrix_matches<T: Coefficient>(bit_depth: usize, max: i32) {
+    let mut rng = ChaChaRng::seed_from_u64(0x900 + bit_depth as u64);
+    for tx_size in SIZES {
+      let coded = crate::context::av1_get_coded_tx_size(tx_size).area();
+      for len in [coded, coded - 8, coded - 1] {
+        for (qindex, level) in [(1, 0), (81, 11), (153, 6), (255, 12)] {
+          let matrix = weights(level, tx_size, &mut rng);
+          let coeffs: Vec<T> = (0..len)
+            .map(|_| {
+              let level = match rng.random_range(0..8) {
+                0 => max,
+                1 => rng.random_range(0..=max),
+                2 => rng.random_range(0..=max.min(2000)),
+                3 | 4 => rng.random_range(0..=16),
+                _ => 0,
+              };
+              T::cast_from(if rng.random() { -level } else { level })
+            })
+            .collect();
+          let run = |cpu| {
+            let mut out = vec![MaybeUninit::new(T::cast_from(0)); len];
+            dequantize_with_matrix(
+              qindex, &coeffs, &mut out, tx_size, bit_depth, 4, -5, &matrix,
+              cpu,
+            );
+            // SAFETY: every element was initialized above.
+            unsafe { slice_assume_init_mut(&mut out) }.to_vec()
+          };
+          let want = run(CpuFeatureLevel::RUST);
+          for &cpu in levels() {
+            assert_eq!(run(cpu), want, "{cpu:?} {tx_size:?} q{qindex} {len}");
+          }
+        }
+      }
+    }
+  }
+
+  #[test]
+  fn dequantize_kernel_with_matrix_matches_scalar() {
+    dequantize_matrix_matches::<i16>(8, i16::MAX as i32);
+    dequantize_matrix_matches::<i32>(8, 1 << 18);
+    dequantize_matrix_matches::<i32>(10, 1 << 20);
+    dequantize_matrix_matches::<i32>(12, i32::MAX);
+  }
 }
 
 impl QuantizationContext {
@@ -914,7 +1149,7 @@ impl QuantizationContext {
   /// `quantize`, with the step of each coefficient weighted by `matrix`.
   pub(crate) fn quantize_with_matrix<T: Coefficient>(
     &self, coeffs: &[T], qcoeffs: &mut [T], tx_size: TxSize, tx_type: TxType,
-    matrix: &[u8],
+    matrix: &[u8], cpu: CpuFeatureLevel,
   ) -> u16 {
     let scan = av1_scan_orders[tx_size as usize][tx_type as usize].scan;
     debug_assert_eq!(scan.len(), matrix.len());
@@ -925,6 +1160,23 @@ impl QuantizationContext {
       (dc.unsigned_abs() + step * DC_BIAS / 256) / step,
       dc,
     ));
+
+    #[cfg(any(asm_neon, nasm_x86_64))]
+    if cpu >= QUANTIZE_AC_LEVEL {
+      let ac = crate::asm::shared::quantize::MatrixQuant {
+        quant: self.ac_quant.get().into(),
+        weights: matrix,
+        log_tx_scale: self.log_tx_scale,
+      };
+      let iscan = av1_scan_orders[tx_size as usize][tx_type as usize].iscan;
+      if let Some(eob) =
+        quantize_ac_with_matrix(&ac, coeffs, qcoeffs, scan, iscan, cpu)
+      {
+        return eob;
+      }
+    }
+    #[cfg(not(any(asm_neon, nasm_x86_64)))]
+    let _ = cpu;
 
     // Each position has its own threshold for extending the coded block.
     let last_ac = scan[1..].iter().rposition(|&pos| {
@@ -966,28 +1218,6 @@ impl QuantizationContext {
   }
 }
 
-/// `dequantize`, with the step of each coefficient weighted by `matrix`.
-pub(crate) fn dequantize_with_matrix<T: Coefficient>(
-  qindex: u8, coeffs: &[T], rcoeffs: &mut [MaybeUninit<T>], tx_size: TxSize,
-  bit_depth: usize, dc_delta_q: i8, ac_delta_q: i8, matrix: &[u8],
-) {
-  debug_assert!(matrix.len() >= rcoeffs.len());
-  let log_tx_scale = get_log_tx_scale(tx_size);
-  let limit = 1 << (bit_depth + 7);
-  let dc_quant = dc_q(qindex, dc_delta_q, bit_depth);
-  let ac_quant = ac_q(qindex, ac_delta_q, bit_depth);
-  for (i, (r, &c)) in rcoeffs.iter_mut().zip(coeffs).enumerate() {
-    let c = i32::cast_from(c);
-    let quant = if i == 0 { dc_quant } else { ac_quant };
-    let step = matrix_step(quant, matrix[i]);
-    // AV1 scales the low 24 bits of the magnitude, then clips the
-    // signed coefficient before the inverse transform.
-    let magnitude = c.unsigned_abs().wrapping_mul(step) & 0xff_ffff;
-    let value = copysign(magnitude >> log_tx_scale, c);
-    r.write(T::cast_from(value.clamp(-limit, limit - 1)));
-  }
-}
-
 pub mod rust {
   use super::*;
 
@@ -1011,6 +1241,29 @@ pub mod rust {
       r.write(T::cast_from(
         (c * quant + ((c >> 31) & offset)) >> log_tx_scale,
       ));
+    }
+  }
+
+  /// `dequantize`, with the step of each coefficient weighted by `matrix`.
+  pub fn dequantize_with_matrix<T: Coefficient>(
+    qindex: u8, coeffs: &[T], rcoeffs: &mut [MaybeUninit<T>], tx_size: TxSize,
+    bit_depth: usize, dc_delta_q: i8, ac_delta_q: i8, matrix: &[u8],
+    _cpu: CpuFeatureLevel,
+  ) {
+    debug_assert!(matrix.len() >= rcoeffs.len());
+    let log_tx_scale = get_log_tx_scale(tx_size);
+    let limit = 1 << (bit_depth + 7);
+    let dc_quant = dc_q(qindex, dc_delta_q, bit_depth);
+    let ac_quant = ac_q(qindex, ac_delta_q, bit_depth);
+    for (i, (r, &c)) in rcoeffs.iter_mut().zip(coeffs).enumerate() {
+      let c = i32::cast_from(c);
+      let quant = if i == 0 { dc_quant } else { ac_quant };
+      let step = matrix_step(quant, matrix[i]);
+      // AV1 scales the low 24 bits of the magnitude, then clips the
+      // signed coefficient before the inverse transform.
+      let magnitude = c.unsigned_abs().wrapping_mul(step) & 0xff_ffff;
+      let value = copysign(magnitude >> log_tx_scale, c);
+      r.write(T::cast_from(value.clamp(-limit, limit - 1)));
     }
   }
 }
