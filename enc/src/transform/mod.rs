@@ -8,7 +8,6 @@
 // PATENTS file, you can obtain it at www.aomedia.org/license/patent.
 
 #![allow(non_camel_case_types)]
-#![allow(dead_code)]
 
 #[macro_use]
 pub mod forward_shared;
@@ -71,29 +70,6 @@ pub enum TxType {
   V_FLIPADST = 14,
   H_FLIPADST = 15,
   WHT_WHT = 16,
-}
-
-impl TxType {
-  /// Compute transform type for inter chroma.
-  ///
-  /// <https://aomediacodec.github.io/av1-spec/#compute-transform-type-function>
-  #[inline]
-  pub fn uv_inter(self, uv_tx_size: TxSize) -> Self {
-    use TxType::*;
-    if uv_tx_size.sqr_up() == TX_32X32 {
-      match self {
-        IDTX => IDTX,
-        _ => DCT_DCT,
-      }
-    } else if uv_tx_size.sqr() == TX_16X16 {
-      match self {
-        V_ADST | H_ADST | V_FLIPADST | H_FLIPADST => DCT_DCT,
-        _ => self,
-      }
-    } else {
-      self
-    }
-  }
 }
 
 /// Transform Size
@@ -280,16 +256,10 @@ impl TxSize {
 pub enum TxSet {
   // DCT only
   TX_SET_DCTONLY,
-  // DCT + Identity only
-  TX_SET_INTER_3, // TX_SET_DCT_IDTX
   // Discrete Trig transforms w/o flip (4) + Identity (1)
   TX_SET_INTRA_2, // TX_SET_DTT4_IDTX
   // Discrete Trig transforms w/o flip (4) + Identity (1) + 1D Hor/vert DCT (2)
   TX_SET_INTRA_1, // TX_SET_DTT4_IDTX_1DDCT
-  // Discrete Trig transforms w/ flip (9) + Identity (1) + 1D Hor/Ver DCT (2)
-  TX_SET_INTER_2, // TX_SET_DTT9_IDTX_1DDCT
-  // Discrete Trig transforms w/ flip (9) + Identity (1) + 1D Hor/Ver (6)
-  TX_SET_INTER_1, // TX_SET_ALL16
 }
 
 // performs half a butterfly

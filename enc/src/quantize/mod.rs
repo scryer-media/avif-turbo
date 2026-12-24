@@ -217,8 +217,8 @@ mod test {
 
 impl QuantizationContext {
   pub fn update(
-    &mut self, qindex: u8, tx_size: TxSize, is_intra: bool, bit_depth: usize,
-    dc_delta_q: i8, ac_delta_q: i8,
+    &mut self, qindex: u8, tx_size: TxSize, bit_depth: usize, dc_delta_q: i8,
+    ac_delta_q: i8,
   ) {
     self.log_tx_scale = get_log_tx_scale(tx_size);
 
@@ -247,22 +247,11 @@ impl QuantizationContext {
     // Biases were then updated, and cost collection was re-run, until
     // the calculated biases started to converge after 2-4 iterations.
     //
-    // In theory, the rounding biases for inter should be somewhat smaller
-    // than the biases for intra, but this turns out to only be the case
-    // for EOB optimization, or at least, is covered by EOB optimization.
-    // The RD-optimal rounding biases for the actual coefficients seem
-    // to be quite close (+/- 1/256), for both inter and intra,
-    // post-deadzoning.
-    //
     // [1] https://jmvalin.ca/notes/theoretical_results.pdf
-    self.dc_offset =
-      self.dc_quant.get() as u32 * (if is_intra { 109 } else { 108 }) / 256;
-    self.ac_offset0 =
-      self.ac_quant.get() as u32 * (if is_intra { 98 } else { 97 }) / 256;
-    self.ac_offset1 =
-      self.ac_quant.get() as u32 * (if is_intra { 109 } else { 108 }) / 256;
-    self.ac_offset_eob =
-      self.ac_quant.get() as u32 * (if is_intra { 88 } else { 44 }) / 256;
+    self.dc_offset = self.dc_quant.get() as u32 * 109 / 256;
+    self.ac_offset0 = self.ac_quant.get() as u32 * 98 / 256;
+    self.ac_offset1 = self.ac_quant.get() as u32 * 109 / 256;
+    self.ac_offset_eob = self.ac_quant.get() as u32 * 88 / 256;
   }
 
   #[inline]

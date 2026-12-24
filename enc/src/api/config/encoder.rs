@@ -13,17 +13,14 @@ use crate::api::color::*;
 use crate::api::config::GrainTableSegment;
 use crate::api::{Rational, SpeedSettings};
 use crate::encoder::Tune;
-use crate::serialize::{Deserialize, Serialize};
 
 use std::fmt;
 
-// We add 1 to rdo_lookahead_frames in a bunch of places.
-pub(crate) const MAX_RDO_LOOKAHEAD_FRAMES: usize = usize::MAX - 1;
-// Due to the math in RCState::new() regarding the reservoir frame delay.
+// Stands for "no maximum interval".
 pub(crate) const MAX_MAX_KEY_FRAME_INTERVAL: u64 = i32::MAX as u64 / 3;
 
 /// Encoder settings which impact the produced bitstream.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 pub struct EncoderConfig {
   // output size
   /// Width of the frames in pixels.
@@ -60,38 +57,52 @@ pub struct EncoderConfig {
   /// Enable signaling timing info in the bitstream.
   pub enable_timing_info: bool,
 
-  /// Still picture mode flag.
+  /// Still picture mode flag. Must be `true`, the default: the encoder only
+  /// produces still pictures.
   pub still_picture: bool,
 
   /// Flag to force all frames to be error resilient.
+  ///
+  /// Has no effect on a still picture.
   pub error_resilient: bool,
 
   /// Interval between switch frames (0 to disable)
+  ///
+  /// Has no effect on a still picture.
   pub switch_frame_interval: u64,
 
   // encoder configuration
   /// The *minimum* interval between two keyframes
+  ///
+  /// Has no effect on a still picture.
   pub min_key_frame_interval: u64,
   /// The *maximum* interval between two keyframes
+  ///
+  /// Has no effect on a still picture.
   pub max_key_frame_interval: u64,
   /// The number of temporal units over which to distribute the reservoir
   /// usage.
+  ///
+  /// Has no effect on a still picture.
   pub reservoir_frame_delay: Option<i32>,
   /// Flag to enable low latency mode.
   ///
-  /// In this mode the frame reordering is disabled.
+  /// Has no effect on a still picture.
   pub low_latency: bool,
   /// The base quantizer to use.
   pub quantizer: usize,
   /// Search frame-level CDEF strengths and damping on the deblocked picture.
-  #[cfg_attr(feature = "serialize", serde(default))]
   pub cdef_search: bool,
   /// Search and signal separate vertical and horizontal interpolation filters.
-  #[cfg_attr(feature = "serialize", serde(default))]
+  ///
+  /// Has no effect on a still picture.
   pub switchable_filters: bool,
   /// The minimum allowed base quantizer to use in bitrate mode.
+  ///
+  /// Has no effect on a still picture: there is no bitrate mode.
   pub min_quantizer: u8,
-  /// The target bitrate for the bitrate mode.
+  /// The target bitrate for the bitrate mode. Must be 0: a still picture is
+  /// encoded with a constant quantizer.
   pub bitrate: i32,
   /// Metric to tune the quality for.
   pub tune: Tune,
@@ -159,7 +170,7 @@ impl EncoderConfig {
 
       enable_timing_info: false,
 
-      still_picture: false,
+      still_picture: true,
 
       error_resilient: false,
       switch_frame_interval: 0,
@@ -219,20 +230,20 @@ impl EncoderConfig {
     }
   }
 
-  /// Is temporal RDO enabled ?
+  /// Whether block distortions are weighted by a scale of their own.
   #[inline]
   pub const fn temporal_rdo(&self) -> bool {
     // Note: This function is called frequently, unlike most other functions here.
 
-    // `compute_distortion_scale` computes a scaling factor for the distortion
-    // of an 8x8 block (4x4 blocks simply use the scaling of the enclosing 8x8
-    // block). As long as distortion is always computed on <= 8x8 blocks, this
-    // has the property that the scaled distortion of a 2Nx2N block is always
-    // equal to the sum of the scaled distortions of the NxN sub-blocks it's
-    // made of, this is a necessary property to be able to do RDO between
-    // multiple partition sizes properly. Unfortunately, when tx domain
-    // distortion is used, distortion is only known at the tx block level which
-    // might be bigger than 8x8. So temporal RDO is always disabled in that case.
+    // `distortion_scale` returns a scaling factor for the distortion of an 8x8
+    // block (4x4 blocks simply use the scaling of the enclosing 8x8 block). As
+    // long as distortion is always computed on <= 8x8 blocks, this has the
+    // property that the scaled distortion of a 2Nx2N block is always equal to
+    // the sum of the scaled distortions of the NxN sub-blocks it's made of,
+    // this is a necessary property to be able to do RDO between multiple
+    // partition sizes properly. Unfortunately, when tx domain distortion is
+    // used, distortion is only known at the tx block level which might be
+    // bigger than 8x8. So the scales are always disabled in that case.
     !self.speed_settings.transform.tx_domain_distortion
   }
 
@@ -255,41 +266,14 @@ impl EncoderConfig {
       })
     })
   }
-
-  pub(crate) fn get_film_grain_mut_at(
-    &mut self, timestamp: u64,
-  ) -> Option<&mut GrainTableSegment> {
-    self.film_grain_params.as_mut().and_then(|entries| {
-      entries.iter_mut().find(|entry| {
-        timestamp >= entry.start_time && timestamp < entry.end_time
-      })
-    })
-  }
 }
 
 impl fmt::Display for EncoderConfig {
   fn fmt(&self, f: &mut fmt::Formatter) -> Result<(), fmt::Error> {
     let pairs = [
-      ("keyint_min", self.min_key_frame_interval.to_string()),
-      ("keyint_max", self.max_key_frame_interval.to_string()),
       ("quantizer", self.quantizer.to_string()),
-      ("bitrate", self.bitrate.to_string()),
-      ("min_quantizer", self.min_quantizer.to_string()),
-      ("low_latency", self.low_latency.to_string()),
       ("tune", self.tune.to_string()),
-      (
-        "rdo_lookahead_frames",
-        self.speed_settings.rdo_lookahead_frames.to_string(),
-      ),
-      (
-        "multiref",
-        (!self.low_latency || self.speed_settings.multiref).to_string(),
-      ),
       ("fast_deblock", self.speed_settings.fast_deblock.to_string()),
-      (
-        "scene_detection_mode",
-        self.speed_settings.scene_detection_mode.to_string(),
-      ),
       ("cdef", self.speed_settings.cdef.to_string()),
       ("lrf", self.speed_settings.lrf.to_string()),
       ("enable_timing_info", self.enable_timing_info.to_string()),
@@ -336,14 +320,6 @@ impl fmt::Display for EncoderConfig {
       (
         "fine_directional_intra",
         self.speed_settings.prediction.fine_directional_intra.to_string(),
-      ),
-      (
-        "include_near_mvs",
-        self.speed_settings.motion.include_near_mvs.to_string(),
-      ),
-      (
-        "use_satd_subpel",
-        self.speed_settings.motion.use_satd_subpel.to_string(),
       ),
     ];
     write!(

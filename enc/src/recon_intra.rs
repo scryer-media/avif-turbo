@@ -9,14 +9,11 @@
 
 #![allow(non_upper_case_globals)]
 #![allow(non_camel_case_types)]
-#![allow(dead_code)]
 
 use crate::context::*;
 use crate::partition::BlockSize::*;
 use crate::partition::*;
 use crate::transform::*;
-
-static has_null: &[u8] = &[];
 
 // Tables to store if the top-right reference pixels are available. The flags
 // are represented with bits, packed into 8-bit integers. E.g., for the 32x32
@@ -115,60 +112,8 @@ static has_tr_tables: &[&[u8]] = &[
   has_tr_64x16,   // 64x16
 ];
 
-#[rustfmt::skip]
-static has_tr_vert_8x8: &[u8] = &[
-  255, 255, 0, 0, 119, 119, 0, 0, 127, 127, 0, 0, 119, 119, 0, 0,
-  255, 127, 0, 0, 119, 119, 0, 0, 127, 127, 0, 0, 119, 119, 0, 0,
-];
-static has_tr_vert_16x16: &[u8] = &[255, 0, 119, 0, 127, 0, 119, 0];
-static has_tr_vert_32x32: &[u8] = &[15, 7];
-static has_tr_vert_64x64: &[u8] = &[3];
-
-// The _vert_* tables are like the ordinary tables above, but describe the
-// order we visit square blocks when doing a PARTITION_VERT_A or
-// PARTITION_VERT_B. This is the same order as normal except for on the last
-// split where we go vertically (TL, BL, TR, BR). We treat the rectangular block
-// as a pair of squares, which means that these tables work correctly for both
-// mixed vertical partition types.
-//
-// There are tables for each of the square sizes. Vertical rectangles (like
-// BLOCK_16X32) use their respective "non-vert" table
-static has_tr_vert_tables: &[&[u8]] = &[
-  has_null,          // 4X4
-  has_tr_4x8,        // 4X8
-  has_null,          // 8X4
-  has_tr_vert_8x8,   // 8X8
-  has_tr_8x16,       // 8X16
-  has_null,          // 16X8
-  has_tr_vert_16x16, // 16X16
-  has_tr_16x32,      // 16X32
-  has_null,          // 32X16
-  has_tr_vert_32x32, // 32X32
-  has_tr_32x64,      // 32X64
-  has_null,          // 64X32
-  has_tr_vert_64x64, // 64X64
-  has_tr_64x128,     // 64x128
-  has_null,          // 128x64
-  has_tr_128x128,    // 128x128
-];
-
-// TODO: Enable the case for PARTITION_VERT_A/B once they can be encoded by rav1e.
-pub fn get_has_tr_table(
-  /*partition: PartitionType, */ bsize: BlockSize,
-) -> &'static [u8] {
-  let ret: &[u8];
-  // If this is a mixed vertical partition, look up bsize in orders_vert.
-  /*if partition == PartitionType::PARTITION_VERT_A || partition == PartitionType::PARTITION_VERT_B {
-    debug_assert!(bsize < BlockSize::BLOCK_SIZES);
-    ret = has_tr_vert_tables[bsize as usize];
-  } else */
-  {
-    ret = has_tr_tables[bsize as usize];
-  }
-
-  //debug_assert!(ret != ptr::has_null());
-
-  ret
+pub fn get_has_tr_table(bsize: BlockSize) -> &'static [u8] {
+  has_tr_tables[bsize as usize]
 }
 
 pub fn has_top_right(
@@ -318,57 +263,8 @@ static has_bl_tables: &[&[u8]] = &[
   has_bl_64x16,   // 64x16
 ];
 
-#[rustfmt::skip]
-static has_bl_vert_8x8: &[u8] = &[
-  254, 255, 16, 17, 254, 255, 0, 1, 254, 255, 16, 17, 254, 255, 0, 0,
-  254, 255, 16, 17, 254, 255, 0, 1, 254, 255, 16, 17, 254, 255, 0, 0,
-];
-static has_bl_vert_16x16: &[u8] = &[254, 16, 254, 0, 254, 16, 254, 0];
-static has_bl_vert_32x32: &[u8] = &[14, 14];
-static has_bl_vert_64x64: &[u8] = &[2];
-
-// The _vert_* tables are like the ordinary tables above, but describe the
-// order we visit square blocks when doing a PARTITION_VERT_A or
-// PARTITION_VERT_B. This is the same order as normal except for on the last
-// split where we go vertically (TL, BL, TR, BR). We treat the rectangular block
-// as a pair of squares, which means that these tables work correctly for both
-// mixed vertical partition types.
-//
-// There are tables for each of the square sizes. Vertical rectangles (like
-// BLOCK_16X32) use their respective "non-vert" table
-static has_bl_vert_tables: &[&[u8]] = &[
-  has_null,          // 4x4
-  has_bl_4x8,        // 4x8
-  has_null,          // 8x4
-  has_bl_vert_8x8,   // 8x8
-  has_bl_8x16,       // 8x16
-  has_null,          // 16x8
-  has_bl_vert_16x16, // 16x16
-  has_bl_16x32,      // 16x32
-  has_null,          // 32x16
-  has_bl_vert_32x32, // 32x32
-  has_bl_32x64,      // 32x64
-  has_null,          // 64x32
-  has_bl_vert_64x64, // 64x64
-  has_bl_64x128,     // 64x128
-  has_null,          // 128x64
-  has_bl_128x128,    // 128x128
-];
-
-pub fn get_has_bl_table(
-  /*partition: PartitionType, */ bsize: BlockSize,
-) -> &'static [u8] {
-  let ret: &[u8];
-  // If this is a mixed vertical partition, look up bsize in orders_vert.
-  /*if (partition == PARTITION_VERT_A || partition == PARTITION_VERT_B) {
-    //assert(bsize < BLOCK_SIZES);
-    ret = has_bl_vert_tables[bsize as usize];
-  } else*/
-  {
-    ret = has_bl_tables[bsize as usize];
-  }
-  //debug_assert!(ret != ptr::has_null());
-  ret
+pub fn get_has_bl_table(bsize: BlockSize) -> &'static [u8] {
+  has_bl_tables[bsize as usize]
 }
 
 pub fn has_bottom_left(

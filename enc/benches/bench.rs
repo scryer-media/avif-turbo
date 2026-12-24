@@ -8,7 +8,6 @@
 // PATENTS file, you can obtain it at www.aomedia.org/license/patent.
 
 mod dist;
-mod mc;
 mod plane;
 mod predict;
 mod rdo;
@@ -74,7 +73,6 @@ fn write_b_bench(b: &mut Bencher, tx_size: TxSize, qindex: usize) {
           ts.qc.update(
             fi.base_q_idx,
             tx_size,
-            mode.is_intra(),
             8,
             fi.dc_delta_q[p],
             fi.ac_delta_q[p],
@@ -190,7 +188,7 @@ fn update_cdf_4(b: &mut Bencher) {
   b.iter(|| {
     for i in 0..1000 {
       update_cdf(&mut cdf, i & 3);
-      black_box(cdf);
+      std::hint::black_box(cdf);
     }
   });
 }
@@ -203,7 +201,7 @@ criterion_group!(write_block, write_b);
 criterion_group! {
   name = dist;
   config = Criterion::default().warm_up_time(Duration::new(1,0));
-  targets = dist::get_sad, dist::get_satd, dist::get_weighted_sse
+  targets = dist::get_satd, dist::get_weighted_sse
 }
 
 criterion_group!(ec, ec_bench);
@@ -218,6 +216,5 @@ criterion_main!(
   inverse_transforms,
   ec,
   rdo,
-  plane,
-  mc::mc
+  plane
 );

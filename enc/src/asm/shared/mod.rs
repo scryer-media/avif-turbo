@@ -8,6 +8,5 @@
 // PATENTS file, you can obtain it at www.aomedia.org/license/patent.
 
 pub mod dist;
-pub mod mc;
 pub mod predict;
 pub mod transform;

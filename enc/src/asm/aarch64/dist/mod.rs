@@ -20,22 +20,19 @@ pub(super) mod abi;
 mod cdef_dist;
 mod sse;
 
-type SadFn = unsafe extern fn(
+type SatdFn = unsafe extern fn(
   src: *const u8,
   src_stride: isize,
   dst: *const u8,
   dst_stride: isize,
 ) -> u32;
 
-type SadHbdFn = unsafe extern fn(
+type SatdHbdFn = unsafe extern fn(
   src: *const u16,
   src_stride: isize,
   dst: *const u16,
   dst_stride: isize,
 ) -> u32;
-
-type SatdFn = SadFn;
-type SatdHbdFn = SadHbdFn;
 
 macro_rules! declare_asm_dist_fn {
   ($(($name: ident, $T: ident)),+) => (
@@ -48,52 +45,6 @@ macro_rules! declare_asm_dist_fn {
 }
 
 declare_asm_dist_fn![
-  (rav1e_sad4x4_neon, u8),
-  (rav1e_sad4x8_neon, u8),
-  (rav1e_sad4x16_neon, u8),
-  (rav1e_sad8x4_neon, u8),
-  (rav1e_sad8x8_neon, u8),
-  (rav1e_sad8x16_neon, u8),
-  (rav1e_sad8x32_neon, u8),
-  (rav1e_sad16x4_neon, u8),
-  (rav1e_sad16x8_neon, u8),
-  (rav1e_sad16x16_neon, u8),
-  (rav1e_sad16x32_neon, u8),
-  (rav1e_sad16x64_neon, u8),
-  (rav1e_sad32x8_neon, u8),
-  (rav1e_sad32x16_neon, u8),
-  (rav1e_sad32x32_neon, u8),
-  (rav1e_sad32x64_neon, u8),
-  (rav1e_sad64x16_neon, u8),
-  (rav1e_sad64x32_neon, u8),
-  (rav1e_sad64x64_neon, u8),
-  (rav1e_sad64x128_neon, u8),
-  (rav1e_sad128x64_neon, u8),
-  (rav1e_sad128x128_neon, u8),
-  /* SAD HBD */
-  (rav1e_sad4x4_hbd_neon, u16),
-  (rav1e_sad4x8_hbd_neon, u16),
-  (rav1e_sad4x16_hbd_neon, u16),
-  (rav1e_sad8x4_hbd_neon, u16),
-  (rav1e_sad8x8_hbd_neon, u16),
-  (rav1e_sad8x16_hbd_neon, u16),
-  (rav1e_sad8x32_hbd_neon, u16),
-  (rav1e_sad16x4_hbd_neon, u16),
-  (rav1e_sad16x8_hbd_neon, u16),
-  (rav1e_sad16x16_hbd_neon, u16),
-  (rav1e_sad16x32_hbd_neon, u16),
-  (rav1e_sad16x64_hbd_neon, u16),
-  (rav1e_sad32x8_hbd_neon, u16),
-  (rav1e_sad32x16_hbd_neon, u16),
-  (rav1e_sad32x32_hbd_neon, u16),
-  (rav1e_sad32x64_hbd_neon, u16),
-  (rav1e_sad64x16_hbd_neon, u16),
-  (rav1e_sad64x32_hbd_neon, u16),
-  (rav1e_sad64x64_hbd_neon, u16),
-  (rav1e_sad64x128_hbd_neon, u16),
-  (rav1e_sad128x64_hbd_neon, u16),
-  (rav1e_sad128x128_hbd_neon, u16),
-  /* SATD */
   (rav1e_satd4x4_neon, u8),
   (rav1e_satd4x8_neon, u8),
   (rav1e_satd4x16_neon, u8),
@@ -151,55 +102,6 @@ const fn to_index(bsize: BlockSize) -> usize {
 
 #[inline(always)]
 #[allow(clippy::let_and_return)]
-pub fn get_sad<T: Pixel>(
-  src: &PlaneRegion<'_, T>, dst: &PlaneRegion<'_, T>, w: usize, h: usize,
-  bit_depth: usize, cpu: CpuFeatureLevel,
-) -> u32 {
-  let bsize_opt = BlockSize::from_width_and_height_opt(w, h);
-
-  let call_rust = || -> u32 { rust::get_sad(src, dst, w, h, bit_depth, cpu) };
-
-  #[cfg(feature = "check_asm")]
-  let ref_dist = call_rust();
-
-  let dist = match (bsize_opt, T::type_enum()) {
-    (Err(_), _) => call_rust(),
-    (Ok(bsize), PixelType::U8) => {
-      match SAD_FNS[cpu.as_index()][to_index(bsize)] {
-        Some(func) => unsafe {
-          (func)(
-            src.data_ptr() as *const _,
-            T::to_asm_stride(src.plane_cfg.stride),
-            dst.data_ptr() as *const _,
-            T::to_asm_stride(dst.plane_cfg.stride),
-          )
-        },
-        None => call_rust(),
-      }
-    }
-    (Ok(bsize), PixelType::U16) => {
-      match SAD_HBD_FNS[cpu.as_index()][to_index(bsize)] {
-        Some(func) => unsafe {
-          (func)(
-            src.data_ptr() as *const _,
-            T::to_asm_stride(src.plane_cfg.stride),
-            dst.data_ptr() as *const _,
-            T::to_asm_stride(dst.plane_cfg.stride),
-          )
-        },
-        None => call_rust(),
-      }
-    }
-  };
-
-  #[cfg(feature = "check_asm")]
-  assert_eq!(dist, ref_dist, "{w}x{h} bit depth {bit_depth}");
-
-  dist
-}
-
-#[inline(always)]
-#[allow(clippy::let_and_return)]
 pub fn get_satd<T: Pixel>(
   src: &PlaneRegion<'_, T>, dst: &PlaneRegion<'_, T>, w: usize, h: usize,
   bit_depth: usize, cpu: CpuFeatureLevel,
@@ -248,78 +150,6 @@ pub fn get_satd<T: Pixel>(
 
   dist
 }
-
-static SAD_FNS_NEON: [Option<SadFn>; DIST_FNS_LENGTH] = {
-  let mut out: [Option<SadFn>; DIST_FNS_LENGTH] = [None; DIST_FNS_LENGTH];
-
-  use BlockSize::*;
-
-  out[BLOCK_4X4 as usize] = Some(rav1e_sad4x4_neon);
-  out[BLOCK_4X8 as usize] = Some(rav1e_sad4x8_neon);
-  out[BLOCK_4X16 as usize] = Some(rav1e_sad4x16_neon);
-
-  out[BLOCK_8X4 as usize] = Some(rav1e_sad8x4_neon);
-  out[BLOCK_8X8 as usize] = Some(rav1e_sad8x8_neon);
-  out[BLOCK_8X16 as usize] = Some(rav1e_sad8x16_neon);
-  out[BLOCK_8X32 as usize] = Some(rav1e_sad8x32_neon);
-
-  out[BLOCK_16X4 as usize] = Some(rav1e_sad16x4_neon);
-  out[BLOCK_16X8 as usize] = Some(rav1e_sad16x8_neon);
-  out[BLOCK_16X16 as usize] = Some(rav1e_sad16x16_neon);
-  out[BLOCK_16X32 as usize] = Some(rav1e_sad16x32_neon);
-  out[BLOCK_16X64 as usize] = Some(rav1e_sad16x64_neon);
-
-  out[BLOCK_32X8 as usize] = Some(rav1e_sad32x8_neon);
-  out[BLOCK_32X16 as usize] = Some(rav1e_sad32x16_neon);
-  out[BLOCK_32X32 as usize] = Some(rav1e_sad32x32_neon);
-  out[BLOCK_32X64 as usize] = Some(rav1e_sad32x64_neon);
-
-  out[BLOCK_64X16 as usize] = Some(rav1e_sad64x16_neon);
-  out[BLOCK_64X32 as usize] = Some(rav1e_sad64x32_neon);
-  out[BLOCK_64X64 as usize] = Some(rav1e_sad64x64_neon);
-  out[BLOCK_64X128 as usize] = Some(rav1e_sad64x128_neon);
-
-  out[BLOCK_128X64 as usize] = Some(rav1e_sad128x64_neon);
-  out[BLOCK_128X128 as usize] = Some(rav1e_sad128x128_neon);
-
-  out
-};
-
-static SAD_HBD_FNS_NEON: [Option<SadHbdFn>; DIST_FNS_LENGTH] = {
-  let mut out: [Option<SadHbdFn>; DIST_FNS_LENGTH] = [None; DIST_FNS_LENGTH];
-
-  use BlockSize::*;
-
-  out[BLOCK_4X4 as usize] = Some(rav1e_sad4x4_hbd_neon);
-  out[BLOCK_4X8 as usize] = Some(rav1e_sad4x8_hbd_neon);
-  out[BLOCK_4X16 as usize] = Some(rav1e_sad4x16_hbd_neon);
-
-  out[BLOCK_8X4 as usize] = Some(rav1e_sad8x4_hbd_neon);
-  out[BLOCK_8X8 as usize] = Some(rav1e_sad8x8_hbd_neon);
-  out[BLOCK_8X16 as usize] = Some(rav1e_sad8x16_hbd_neon);
-  out[BLOCK_8X32 as usize] = Some(rav1e_sad8x32_hbd_neon);
-
-  out[BLOCK_16X4 as usize] = Some(rav1e_sad16x4_hbd_neon);
-  out[BLOCK_16X8 as usize] = Some(rav1e_sad16x8_hbd_neon);
-  out[BLOCK_16X16 as usize] = Some(rav1e_sad16x16_hbd_neon);
-  out[BLOCK_16X32 as usize] = Some(rav1e_sad16x32_hbd_neon);
-  out[BLOCK_16X64 as usize] = Some(rav1e_sad16x64_hbd_neon);
-
-  out[BLOCK_32X8 as usize] = Some(rav1e_sad32x8_hbd_neon);
-  out[BLOCK_32X16 as usize] = Some(rav1e_sad32x16_hbd_neon);
-  out[BLOCK_32X32 as usize] = Some(rav1e_sad32x32_hbd_neon);
-  out[BLOCK_32X64 as usize] = Some(rav1e_sad32x64_hbd_neon);
-
-  out[BLOCK_64X16 as usize] = Some(rav1e_sad64x16_hbd_neon);
-  out[BLOCK_64X32 as usize] = Some(rav1e_sad64x32_hbd_neon);
-  out[BLOCK_64X64 as usize] = Some(rav1e_sad64x64_hbd_neon);
-  out[BLOCK_64X128 as usize] = Some(rav1e_sad64x128_hbd_neon);
-
-  out[BLOCK_128X64 as usize] = Some(rav1e_sad128x64_hbd_neon);
-  out[BLOCK_128X128 as usize] = Some(rav1e_sad128x128_hbd_neon);
-
-  out
-};
 
 static SATD_FNS_NEON: [Option<SatdFn>; DIST_FNS_LENGTH] = {
   let mut out: [Option<SatdFn>; DIST_FNS_LENGTH] = [None; DIST_FNS_LENGTH];
@@ -386,18 +216,6 @@ static SATD_HBD_FNS_NEON: [Option<SatdHbdFn>; DIST_FNS_LENGTH] = {
 };
 
 cpu_function_lookup_table!(
-  SAD_FNS: [[Option<SadFn>; DIST_FNS_LENGTH]],
-  default: [None; DIST_FNS_LENGTH],
-  [NEON]
-);
-
-cpu_function_lookup_table!(
-  SAD_HBD_FNS: [[Option<SadHbdFn>; DIST_FNS_LENGTH]],
-  default: [None; DIST_FNS_LENGTH],
-  [NEON]
-);
-
-cpu_function_lookup_table!(
   SATD_FNS: [[Option<SatdFn>; DIST_FNS_LENGTH]],
   default: [None; DIST_FNS_LENGTH],
   [NEON]
@@ -454,93 +272,6 @@ mod test {
       )*
     }
   }
-
-  test_dist_fns!(
-    (4, 4),
-    (4, 8),
-    (4, 16),
-    (8, 4),
-    (8, 8),
-    (8, 16),
-    (8, 32),
-    (16, 4),
-    (16, 8),
-    (16, 16),
-    (16, 32),
-    (16, 64),
-    (32, 8),
-    (32, 16),
-    (32, 32),
-    (32, 64),
-    (64, 16),
-    (64, 32),
-    (64, 64),
-    (64, 128),
-    (128, 64),
-    (128, 128),
-    sad,
-    8,
-    neon,
-    "neon"
-  );
-
-  test_dist_fns!(
-    (4, 4),
-    (4, 8),
-    (4, 16),
-    (8, 4),
-    (8, 8),
-    (8, 16),
-    (8, 32),
-    (16, 4),
-    (16, 8),
-    (16, 16),
-    (16, 32),
-    (16, 64),
-    (32, 8),
-    (32, 16),
-    (32, 32),
-    (32, 64),
-    (64, 16),
-    (64, 32),
-    (64, 64),
-    (64, 128),
-    (128, 64),
-    (128, 128),
-    sad,
-    10,
-    neon,
-    "neon"
-  );
-
-  test_dist_fns!(
-    (4, 4),
-    (4, 8),
-    (4, 16),
-    (8, 4),
-    (8, 8),
-    (8, 16),
-    (8, 32),
-    (16, 4),
-    (16, 8),
-    (16, 16),
-    (16, 32),
-    (16, 64),
-    (32, 8),
-    (32, 16),
-    (32, 32),
-    (32, 64),
-    (64, 16),
-    (64, 32),
-    (64, 64),
-    (64, 128),
-    (128, 64),
-    (128, 128),
-    sad,
-    12,
-    neon,
-    "neon"
-  );
 
   test_dist_fns!(
     (4, 4),
@@ -655,8 +386,7 @@ mod test {
   ];
 
   /// Full-range high bit depth input in a strided plane, with the second
-  /// block either independent or a small perturbation of the first, as in
-  /// motion search. The two planes have different strides.
+  /// block either independent or a small perturbation of the first. The two planes have different strides.
   fn hbd_full_range(bd: usize) {
     const STRIDE: usize = 192;
     const DST_STRIDE: usize = 136;
@@ -691,20 +421,10 @@ mod test {
         let src = Plane::from_slice(&src_data, STRIDE);
         let dst = Plane::from_slice(&dst_data, DST_STRIDE);
         let (s, d) = (src.as_region(), dst.as_region());
-        let run = |satd: bool, cpu| {
-          if satd {
-            get_satd(&s, &d, w, h, bd, cpu)
-          } else {
-            get_sad(&s, &d, w, h, bd, cpu)
-          }
-        };
-        for satd in [true, false] {
-          let asm = run(satd, CpuFeatureLevel::NEON);
-          let rust = run(satd, CpuFeatureLevel::RUST);
-          let name = if satd { "satd" } else { "sad" };
-          if asm != rust {
-            failures.push(format!("{name} {w}x{h} round {round}"));
-          }
+        let asm = get_satd(&s, &d, w, h, bd, CpuFeatureLevel::NEON);
+        let rust = get_satd(&s, &d, w, h, bd, CpuFeatureLevel::RUST);
+        if asm != rust {
+          failures.push(format!("satd {w}x{h} round {round}"));
         }
       }
     }
@@ -712,12 +432,12 @@ mod test {
   }
 
   #[test]
-  fn sad_satd_hbd_full_range_10bit() {
+  fn satd_hbd_full_range_10bit() {
     hbd_full_range(10);
   }
 
   #[test]
-  fn sad_satd_hbd_full_range_12bit() {
+  fn satd_hbd_full_range_12bit() {
     hbd_full_range(12);
   }
 }

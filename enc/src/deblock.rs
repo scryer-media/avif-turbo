@@ -7,66 +7,15 @@
 // Media Patent License 1.0 was not distributed with this source code in the
 // PATENTS file, you can obtain it at www.aomedia.org/license/patent.
 
-use crate::api::FrameType;
 use crate::color::ChromaSampling::Cs400;
 use crate::context::*;
 use crate::encoder::FrameInvariants;
-use crate::partition::RefType::*;
-use crate::predict::PredictionMode::*;
 use crate::quantize::*;
 use crate::tiling::*;
 use crate::util::{clamp, ILog, Pixel};
 use crate::DeblockState;
 use rayon::iter::*;
 use std::cmp;
-
-fn deblock_adjusted_level(
-  deblock: &DeblockState, block: &Block, pli: usize, vertical: bool,
-) -> usize {
-  let idx = if pli == 0 { usize::from(!vertical) } else { pli + 1 };
-
-  let level = if deblock.block_deltas_enabled {
-    // By-block filter strength delta, if the feature is active.
-    let block_delta = if deblock.block_delta_multi {
-      block.deblock_deltas[idx] << deblock.block_delta_shift
-    } else {
-      block.deblock_deltas[0] << deblock.block_delta_shift
-    };
-
-    // Add to frame-specified filter strength (Y-vertical, Y-horizontal, U, V)
-    clamp(block_delta + deblock.levels[idx] as i8, 0, MAX_LOOP_FILTER as i8)
-      as u8
-  } else {
-    deblock.levels[idx]
-  };
-
-  // if fi.seg_feaure_active {
-  // rav1e does not yet support segments or segment features
-  // }
-
-  // Are delta modifiers for specific references and modes active?  If so, add them too.
-  if deblock.deltas_enabled {
-    let mode = block.mode;
-    let reference = block.ref_frames[0];
-    let mode_type = usize::from(
-      mode >= NEARESTMV && mode != GLOBALMV && mode != GLOBAL_GLOBALMV,
-    );
-    let l5 = level >> 5;
-    clamp(
-      level as i32
-        + ((deblock.ref_deltas[reference.to_index()] as i32) << l5)
-        + if reference == INTRA_FRAME {
-          0
-        } else {
-          (deblock.mode_deltas[mode_type] as i32) << l5
-        },
-      0,
-      MAX_LOOP_FILTER as i32,
-    ) as usize
-  } else {
-    level as usize
-  }
-}
 
 #[inline]
 fn deblock_left<'a, T: Pixel>(
@@ -94,52 +43,34 @@ fn deblock_up<'a, T: Pixel>(
 // Must be called on a tx edge, and not on a frame edge.  This is enforced above the call.
 fn deblock_size<T: Pixel>(
   block: &Block, prev_block: &Block, p: &PlaneRegion<T>, pli: usize,
-  vertical: bool, block_edge: bool,
+  vertical: bool,
 ) -> usize {
   let xdec = p.plane_cfg.xdec;
   let ydec = p.plane_cfg.ydec;
 
-  // filter application is conditional on skip and block edge
-  if !(block_edge
-    || !block.skip
-    || !prev_block.skip
-    || block.ref_frames[0] == INTRA_FRAME
-    || prev_block.ref_frames[0] == INTRA_FRAME)
-  {
-    0
+  // An intra block is filtered on every transform edge, skipped or not.
+  let (txsize, prev_txsize) = if pli == 0 {
+    (block.txsize, prev_block.txsize)
   } else {
-    let (txsize, prev_txsize) = if pli == 0 {
-      (block.txsize, prev_block.txsize)
-    } else {
-      (
-        block.bsize.largest_chroma_tx_size(xdec, ydec),
-        prev_block.bsize.largest_chroma_tx_size(xdec, ydec),
-      )
-    };
-    let (tx_n, prev_tx_n) = if vertical {
-      (cmp::max(txsize.width_mi(), 1), cmp::max(prev_txsize.width_mi(), 1))
-    } else {
-      (cmp::max(txsize.height_mi(), 1), cmp::max(prev_txsize.height_mi(), 1))
-    };
-    cmp::min(
-      if pli == 0 { 14 } else { 6 },
-      cmp::min(tx_n, prev_tx_n) << MI_SIZE_LOG2,
+    (
+      block.bsize.largest_chroma_tx_size(xdec, ydec),
+      prev_block.bsize.largest_chroma_tx_size(xdec, ydec),
     )
-  }
+  };
+  let (tx_n, prev_tx_n) = if vertical {
+    (cmp::max(txsize.width_mi(), 1), cmp::max(prev_txsize.width_mi(), 1))
+  } else {
+    (cmp::max(txsize.height_mi(), 1), cmp::max(prev_txsize.height_mi(), 1))
+  };
+  cmp::min(
+    if pli == 0 { 14 } else { 6 },
+    cmp::min(tx_n, prev_tx_n) << MI_SIZE_LOG2,
+  )
 }
 
-// Must be called on a tx edge
-#[inline]
-fn deblock_level(
-  deblock: &DeblockState, block: &Block, prev_block: &Block, pli: usize,
-  vertical: bool,
-) -> usize {
-  let level = deblock_adjusted_level(deblock, block, pli, vertical);
-  if level == 0 {
-    deblock_adjusted_level(deblock, prev_block, pli, vertical)
-  } else {
-    level
-  }
+fn deblock_level(deblock: &DeblockState, pli: usize, vertical: bool) -> usize {
+  let idx = if pli == 0 { usize::from(!vertical) } else { pli + 1 };
+  deblock.levels[idx] as usize
 }
 
 // four taps, 4 outputs (two are trivial)
@@ -1109,34 +1040,31 @@ fn filter_v_edge<T: Pixel>(
   let tx_edge = (bo.0.x >> xdec) & (txsize.width_mi() - 1) == 0;
   if tx_edge {
     let prev_block = deblock_left(blocks, bo, &p.as_const());
-    let block_edge = bo.0.x & (block.n4_w as usize - 1) == 0;
     let filter_size =
-      deblock_size(block, prev_block, &p.as_const(), pli, true, block_edge);
-    if filter_size > 0 {
-      let level = deblock_level(deblock, block, prev_block, pli, true);
-      if level > 0 {
-        let po = bo.plane_offset(p.plane_cfg);
-        let mut plane_region = p.subregion_mut(Area::Rect {
-          x: po.x - (filter_size >> 1) as isize,
-          y: po.y,
-          width: filter_size,
-          height: 4,
-        });
-        match filter_size {
-          4 => {
-            deblock_v_size4(&mut plane_region, level, bd);
-          }
-          6 => {
-            deblock_v_size6(&mut plane_region, level, bd);
-          }
-          8 => {
-            deblock_v_size8(&mut plane_region, level, bd);
-          }
-          14 => {
-            deblock_v_size14(&mut plane_region, level, bd);
-          }
-          _ => unreachable!(),
+      deblock_size(block, prev_block, &p.as_const(), pli, true);
+    let level = deblock_level(deblock, pli, true);
+    if level > 0 {
+      let po = bo.plane_offset(p.plane_cfg);
+      let mut plane_region = p.subregion_mut(Area::Rect {
+        x: po.x - (filter_size >> 1) as isize,
+        y: po.y,
+        width: filter_size,
+        height: 4,
+      });
+      match filter_size {
+        4 => {
+          deblock_v_size4(&mut plane_region, level, bd);
         }
+        6 => {
+          deblock_v_size6(&mut plane_region, level, bd);
+        }
+        8 => {
+          deblock_v_size8(&mut plane_region, level, bd);
+        }
+        14 => {
+          deblock_v_size14(&mut plane_region, level, bd);
+        }
+        _ => unreachable!(),
       }
     }
   }
@@ -1156,38 +1084,34 @@ fn sse_v_edge<T: Pixel>(
   let tx_edge = (bo.0.x >> xdec) & (txsize.width_mi() - 1) == 0;
   if tx_edge {
     let prev_block = deblock_left(blocks, bo, rec_plane);
-    let block_edge = bo.0.x & (block.n4_w as usize - 1) == 0;
-    let filter_size =
-      deblock_size(block, prev_block, rec_plane, pli, true, block_edge);
-    if filter_size > 0 {
-      let po = bo.plane_offset(rec_plane.plane_cfg); // rec and src have identical subsampling
-      let rec_region = rec_plane.subregion(Area::Rect {
-        x: po.x - (filter_size >> 1) as isize,
-        y: po.y,
-        width: filter_size,
-        height: 4,
-      });
-      let src_region = src_plane.subregion(Area::Rect {
-        x: po.x - (filter_size >> 1) as isize,
-        y: po.y,
-        width: filter_size,
-        height: 4,
-      });
-      match filter_size {
-        4 => {
-          sse_size4(&rec_region, &src_region, tally, false, bd);
-        }
-        6 => {
-          sse_size6(&rec_region, &src_region, tally, false, bd);
-        }
-        8 => {
-          sse_size8(&rec_region, &src_region, tally, false, bd);
-        }
-        14 => {
-          sse_size14(&rec_region, &src_region, tally, false, bd);
-        }
-        _ => unreachable!(),
+    let filter_size = deblock_size(block, prev_block, rec_plane, pli, true);
+    let po = bo.plane_offset(rec_plane.plane_cfg); // rec and src have identical subsampling
+    let rec_region = rec_plane.subregion(Area::Rect {
+      x: po.x - (filter_size >> 1) as isize,
+      y: po.y,
+      width: filter_size,
+      height: 4,
+    });
+    let src_region = src_plane.subregion(Area::Rect {
+      x: po.x - (filter_size >> 1) as isize,
+      y: po.y,
+      width: filter_size,
+      height: 4,
+    });
+    match filter_size {
+      4 => {
+        sse_size4(&rec_region, &src_region, tally, false, bd);
       }
+      6 => {
+        sse_size6(&rec_region, &src_region, tally, false, bd);
+      }
+      8 => {
+        sse_size8(&rec_region, &src_region, tally, false, bd);
+      }
+      14 => {
+        sse_size14(&rec_region, &src_region, tally, false, bd);
+      }
+      _ => unreachable!(),
     }
   }
 }
@@ -1205,34 +1129,31 @@ fn filter_h_edge<T: Pixel>(
   let tx_edge = (bo.0.y >> ydec) & (txsize.height_mi() - 1) == 0;
   if tx_edge {
     let prev_block = deblock_up(blocks, bo, &p.as_const());
-    let block_edge = bo.0.y & (block.n4_h as usize - 1) == 0;
     let filter_size =
-      deblock_size(block, prev_block, &p.as_const(), pli, false, block_edge);
-    if filter_size > 0 {
-      let level = deblock_level(deblock, block, prev_block, pli, false);
-      if level > 0 {
-        let po = bo.plane_offset(p.plane_cfg);
-        let mut plane_region = p.subregion_mut(Area::Rect {
-          x: po.x,
-          y: po.y - (filter_size >> 1) as isize,
-          width: 4,
-          height: filter_size,
-        });
-        match filter_size {
-          4 => {
-            deblock_h_size4(&mut plane_region, level, bd);
-          }
-          6 => {
-            deblock_h_size6(&mut plane_region, level, bd);
-          }
-          8 => {
-            deblock_h_size8(&mut plane_region, level, bd);
-          }
-          14 => {
-            deblock_h_size14(&mut plane_region, level, bd);
-          }
-          _ => unreachable!(),
+      deblock_size(block, prev_block, &p.as_const(), pli, false);
+    let level = deblock_level(deblock, pli, false);
+    if level > 0 {
+      let po = bo.plane_offset(p.plane_cfg);
+      let mut plane_region = p.subregion_mut(Area::Rect {
+        x: po.x,
+        y: po.y - (filter_size >> 1) as isize,
+        width: 4,
+        height: filter_size,
+      });
+      match filter_size {
+        4 => {
+          deblock_h_size4(&mut plane_region, level, bd);
         }
+        6 => {
+          deblock_h_size6(&mut plane_region, level, bd);
+        }
+        8 => {
+          deblock_h_size8(&mut plane_region, level, bd);
+        }
+        14 => {
+          deblock_h_size14(&mut plane_region, level, bd);
+        }
+        _ => unreachable!(),
       }
     }
   }
@@ -1252,45 +1173,40 @@ fn sse_h_edge<T: Pixel>(
   let tx_edge = (bo.0.y >> ydec) & (txsize.height_mi() - 1) == 0;
   if tx_edge {
     let prev_block = deblock_up(blocks, bo, rec_plane);
-    let block_edge = bo.0.y & (block.n4_h as usize - 1) == 0;
-    let filter_size =
-      deblock_size(block, prev_block, rec_plane, pli, true, block_edge);
-    if filter_size > 0 {
-      let po = bo.plane_offset(rec_plane.plane_cfg); // rec and src have identical subsampling
-      let rec_region = rec_plane.subregion(Area::Rect {
-        x: po.x,
-        y: po.y - (filter_size >> 1) as isize,
-        width: 4,
-        height: filter_size,
-      });
-      let src_region = src_plane.subregion(Area::Rect {
-        x: po.x,
-        y: po.y - (filter_size >> 1) as isize,
-        width: 4,
-        height: filter_size,
-      });
+    let filter_size = deblock_size(block, prev_block, rec_plane, pli, true);
+    let po = bo.plane_offset(rec_plane.plane_cfg); // rec and src have identical subsampling
+    let rec_region = rec_plane.subregion(Area::Rect {
+      x: po.x,
+      y: po.y - (filter_size >> 1) as isize,
+      width: 4,
+      height: filter_size,
+    });
+    let src_region = src_plane.subregion(Area::Rect {
+      x: po.x,
+      y: po.y - (filter_size >> 1) as isize,
+      width: 4,
+      height: filter_size,
+    });
 
-      match filter_size {
-        4 => {
-          sse_size4(&rec_region, &src_region, tally, true, bd);
-        }
-        6 => {
-          sse_size6(&rec_region, &src_region, tally, true, bd);
-        }
-        8 => {
-          sse_size8(&rec_region, &src_region, tally, true, bd);
-        }
-        14 => {
-          sse_size14(&rec_region, &src_region, tally, true, bd);
-        }
-        _ => unreachable!(),
+    match filter_size {
+      4 => {
+        sse_size4(&rec_region, &src_region, tally, true, bd);
       }
+      6 => {
+        sse_size6(&rec_region, &src_region, tally, true, bd);
+      }
+      8 => {
+        sse_size8(&rec_region, &src_region, tally, true, bd);
+      }
+      14 => {
+        sse_size14(&rec_region, &src_region, tally, true, bd);
+      }
+      _ => unreachable!(),
     }
   }
 }
 
 // Deblocks all edges, vertical and horizontal, in a single plane
-#[profiling::function]
 pub fn deblock_plane<T: Pixel>(
   deblock: &DeblockState, p: &mut PlaneRegionMut<T>, pli: usize,
   blocks: &TileBlocks, crop_w: usize, crop_h: usize, bd: usize,
@@ -1540,7 +1456,6 @@ fn sse_plane<T: Pixel>(
 }
 
 // Deblocks all edges in all planes of a frame
-#[profiling::function]
 pub fn deblock_filter_frame<T: Pixel>(
   deblock: &DeblockState, tile: &mut TileMut<T>, blocks: &TileBlocks,
   crop_w: usize, crop_h: usize, bd: usize, planes: usize,
@@ -1616,7 +1531,6 @@ fn sse_optimize<T: Pixel>(
   level
 }
 
-#[profiling::function]
 pub fn deblock_filter_optimize<T: Pixel, U: Pixel>(
   fi: &FrameInvariants<T>, rec: &Tile<U>, input: &Tile<U>,
   blocks: &TileBlocks, crop_w: usize, crop_h: usize,
@@ -1625,27 +1539,9 @@ pub fn deblock_filter_optimize<T: Pixel, U: Pixel>(
     let q = ac_q(fi.base_q_idx, 0, fi.sequence.bit_depth).get() as i32;
     let level = clamp(
       match fi.sequence.bit_depth {
-        8 => {
-          if fi.frame_type == FrameType::KEY {
-            (q * 17563 - 421_574 + (1 << 18 >> 1)) >> 18
-          } else {
-            (q * 6017 + 650_707 + (1 << 18 >> 1)) >> 18
-          }
-        }
-        10 => {
-          if fi.frame_type == FrameType::KEY {
-            ((q * 20723 + 4_060_632 + (1 << 20 >> 1)) >> 20) - 4
-          } else {
-            (q * 20723 + 4_060_632 + (1 << 20 >> 1)) >> 20
-          }
-        }
-        12 => {
-          if fi.frame_type == FrameType::KEY {
-            ((q * 20723 + 16_242_526 + (1 << 22 >> 1)) >> 22) - 4
-          } else {
-            (q * 20723 + 16_242_526 + (1 << 22 >> 1)) >> 22
-          }
-        }
+        8 => (q * 17563 - 421_574 + (1 << 18 >> 1)) >> 18,
+        10 => ((q * 20723 + 4_060_632 + (1 << 20 >> 1)) >> 20) - 4,
+        12 => ((q * 20723 + 16_242_526 + (1 << 22 >> 1)) >> 22) - 4,
         _ => unreachable!(),
       },
       0,

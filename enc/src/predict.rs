@@ -9,7 +9,6 @@
 
 #![allow(non_upper_case_globals)]
 #![allow(non_camel_case_types)]
-#![allow(dead_code)]
 
 use std::mem::MaybeUninit;
 
@@ -23,13 +22,10 @@ cfg_if::cfg_if! {
   }
 }
 
-use aligned_vec::{avec, ABox};
-
-use crate::context::{TileBlockOffset, MAX_SB_SIZE_LOG2, MAX_TX_SIZE};
+use crate::context::{TileBlockOffset, MAX_TX_SIZE};
 use crate::cpu_features::CpuFeatureLevel;
 use crate::encoder::FrameInvariants;
 use crate::frame::*;
-use crate::mc::*;
 use crate::partition::*;
 use crate::tiling::*;
 use crate::transform::*;
@@ -55,22 +51,6 @@ pub static RAV1E_INTRA_MODES: &[PredictionMode] = &[
   PredictionMode::D67_PRED,
 ];
 
-pub static RAV1E_INTER_MODES_MINIMAL: &[PredictionMode] =
-  &[PredictionMode::NEARESTMV];
-
-pub static RAV1E_INTER_COMPOUND_MODES: &[PredictionMode] = &[
-  PredictionMode::GLOBAL_GLOBALMV,
-  PredictionMode::NEAREST_NEARESTMV,
-  PredictionMode::NEW_NEWMV,
-  PredictionMode::NEAREST_NEWMV,
-  PredictionMode::NEW_NEARESTMV,
-  PredictionMode::NEAR_NEAR0MV,
-  PredictionMode::NEAR_NEAR1MV,
-  PredictionMode::NEAR_NEAR2MV,
-];
-
-// There are more modes than in the spec because every allowed
-// drl index for NEAR modes is considered its own mode.
 #[derive(Copy, Clone, Debug, PartialEq, PartialOrd, Eq, Ord, Default)]
 pub enum PredictionMode {
   #[default]
@@ -88,32 +68,9 @@ pub enum PredictionMode {
   SMOOTH_H_PRED,
   PAETH_PRED,
   UV_CFL_PRED,
-  NEARESTMV,
-  NEAR0MV,
-  NEAR1MV,
-  NEAR2MV,
-  GLOBALMV,
-  NEWMV,
-  // Compound ref compound modes
-  NEAREST_NEARESTMV,
-  NEAR_NEAR0MV,
-  NEAR_NEAR1MV,
-  NEAR_NEAR2MV,
-  NEAREST_NEWMV,
-  NEW_NEARESTMV,
-  NEAR_NEW0MV,
-  NEAR_NEW1MV,
-  NEAR_NEW2MV,
-  NEW_NEAR0MV,
-  NEW_NEAR1MV,
-  NEW_NEAR2MV,
-  GLOBAL_GLOBALMV,
-  NEW_NEWMV,
 }
 
-// This is a higher number than in the spec and cannot be used
-// for bitstream writing purposes.
-pub const PREDICTION_MODES: usize = 34;
+pub const PREDICTION_MODES: usize = 14;
 
 #[derive(Copy, Clone, Debug)]
 pub enum PredictionVariant {
@@ -150,86 +107,12 @@ pub const fn intra_mode_to_angle(mode: PredictionMode) -> isize {
 }
 
 impl PredictionMode {
-  #[inline]
-  pub fn is_compound(self) -> bool {
-    self >= PredictionMode::NEAREST_NEARESTMV
-  }
-
-  /// AV1 needs_interp_filter() for the encoder's simple, non-skip-mode inter
-  /// prediction. An identity global model is distinct from TRANSLATION.
-  pub(crate) fn needs_interp_filter(
-    self, bsize: BlockSize, refs: [RefType; 2],
-    global_motion: &[GlobalMVMode; INTER_REFS_PER_FRAME],
-  ) -> bool {
-    if self.is_intra() {
-      return false;
-    }
-    if !matches!(self, Self::GLOBALMV | Self::GLOBAL_GLOBALMV)
-      || bsize.width().min(bsize.height()) < 8
-    {
-      return true;
-    }
-    let count = if self.is_compound() { 2 } else { 1 };
-    refs[..count]
-      .iter()
-      .any(|r| global_motion[r.to_index()] == GlobalMVMode::TRANSLATION)
-  }
-
-  #[inline]
-  pub fn has_nearmv(self) -> bool {
-    self == PredictionMode::NEAR0MV
-      || self == PredictionMode::NEAR1MV
-      || self == PredictionMode::NEAR2MV
-      || self == PredictionMode::NEAR_NEAR0MV
-      || self == PredictionMode::NEAR_NEAR1MV
-      || self == PredictionMode::NEAR_NEAR2MV
-      || self == PredictionMode::NEAR_NEW0MV
-      || self == PredictionMode::NEAR_NEW1MV
-      || self == PredictionMode::NEAR_NEW2MV
-      || self == PredictionMode::NEW_NEAR0MV
-      || self == PredictionMode::NEW_NEAR1MV
-      || self == PredictionMode::NEW_NEAR2MV
-  }
-  #[inline]
-  pub fn has_newmv(self) -> bool {
-    self == PredictionMode::NEWMV
-      || self == PredictionMode::NEW_NEWMV
-      || self == PredictionMode::NEAREST_NEWMV
-      || self == PredictionMode::NEW_NEARESTMV
-      || self == PredictionMode::NEAR_NEW0MV
-      || self == PredictionMode::NEAR_NEW1MV
-      || self == PredictionMode::NEAR_NEW2MV
-      || self == PredictionMode::NEW_NEAR0MV
-      || self == PredictionMode::NEW_NEAR1MV
-      || self == PredictionMode::NEW_NEAR2MV
-  }
-  #[inline]
-  pub fn ref_mv_idx(self) -> usize {
-    if self == PredictionMode::NEAR0MV
-      || self == PredictionMode::NEAR1MV
-      || self == PredictionMode::NEAR2MV
-    {
-      self as usize - PredictionMode::NEAR0MV as usize + 1
-    } else if self == PredictionMode::NEAR_NEAR0MV
-      || self == PredictionMode::NEAR_NEAR1MV
-      || self == PredictionMode::NEAR_NEAR2MV
-    {
-      self as usize - PredictionMode::NEAR_NEAR0MV as usize + 1
-    } else {
-      1
-    }
-  }
-
-  /// # Panics
-  ///
-  /// - If called on an inter `PredictionMode`
   pub fn predict_intra<T: Pixel>(
     self, tile_rect: TileRect, dst: &mut PlaneRegionMut<'_, T>,
     tx_size: TxSize, bit_depth: usize, ac: &[i16], intra_param: IntraParam,
     ief_params: Option<IntraEdgeFilterParameters>, edge_buf: &IntraEdge<T>,
     cpu: CpuFeatureLevel,
   ) {
-    assert!(self.is_intra());
     let &Rect { x: frame_x, y: frame_y, .. } = dst.rect();
     debug_assert!(frame_x >= 0 && frame_y >= 0);
     // x and y are expressed relative to the tile
@@ -270,11 +153,6 @@ impl PredictionMode {
   }
 
   #[inline]
-  pub fn is_intra(self) -> bool {
-    self < PredictionMode::NEARESTMV
-  }
-
-  #[inline]
   pub fn is_cfl(self) -> bool {
     self == PredictionMode::UV_CFL_PRED
   }
@@ -298,255 +176,6 @@ impl PredictionMode {
       _ => 1,
     }
   }
-
-  // Used by inter prediction to extract the fractional component of a mv and
-  // obtain the correct PlaneSlice to operate on.
-  #[inline]
-  fn get_mv_params<T: Pixel>(
-    rec_plane: &Plane<T>, po: PlaneOffset, mv: MotionVector,
-  ) -> (i32, i32, PlaneSlice<T>) {
-    let &PlaneConfig { xdec, ydec, .. } = &rec_plane.cfg;
-    let row_offset = mv.row as i32 >> (3 + ydec);
-    let col_offset = mv.col as i32 >> (3 + xdec);
-    let row_frac = ((mv.row as i32) << (1 - ydec)) & 0xf;
-    let col_frac = ((mv.col as i32) << (1 - xdec)) & 0xf;
-    let qo = PlaneOffset {
-      x: po.x + col_offset as isize - 3,
-      y: po.y + row_offset as isize - 3,
-    };
-    (row_frac, col_frac, rec_plane.slice(qo).clamp().subslice(3, 3))
-  }
-
-  /// Inter prediction with a single reference (i.e. not compound mode)
-  ///
-  /// # Panics
-  ///
-  /// - If called on an intra `PredictionMode`
-  pub fn predict_inter_single<T: Pixel>(
-    self, fi: &FrameInvariants<T>, tile_rect: TileRect, p: usize,
-    po: PlaneOffset, dst: &mut PlaneRegionMut<'_, T>, width: usize,
-    height: usize, ref_frame: RefType, mv: MotionVector,
-    filters: [FilterMode; 2],
-  ) {
-    assert!(!self.is_intra());
-    let frame_po = tile_rect.to_frame_plane_offset(po);
-
-    let [vertical, horizontal] = filters;
-
-    if let Some(ref rec) =
-      fi.rec_buffer.frames[fi.ref_frames[ref_frame.to_index()] as usize]
-    {
-      let (row_frac, col_frac, src) =
-        PredictionMode::get_mv_params(&rec.frame.planes[p], frame_po, mv);
-      put_8tap(
-        dst,
-        src,
-        width,
-        height,
-        col_frac,
-        row_frac,
-        horizontal,
-        vertical,
-        fi.sequence.bit_depth,
-        fi.cpu_feature_level,
-      );
-    }
-  }
-
-  /// Inter prediction with two references.
-  ///
-  /// # Panics
-  ///
-  /// - If called on an intra `PredictionMode`
-  pub fn predict_inter_compound<T: Pixel>(
-    self, fi: &FrameInvariants<T>, tile_rect: TileRect, p: usize,
-    po: PlaneOffset, dst: &mut PlaneRegionMut<'_, T>, width: usize,
-    height: usize, ref_frames: [RefType; 2], mvs: [MotionVector; 2],
-    filters: [FilterMode; 2], buffer: &mut InterCompoundBuffers,
-  ) {
-    assert!(!self.is_intra());
-    let frame_po = tile_rect.to_frame_plane_offset(po);
-
-    let [vertical, horizontal] = filters;
-
-    for i in 0..2 {
-      if let Some(ref rec) =
-        fi.rec_buffer.frames[fi.ref_frames[ref_frames[i].to_index()] as usize]
-      {
-        let (row_frac, col_frac, src) = PredictionMode::get_mv_params(
-          &rec.frame.planes[p],
-          frame_po,
-          mvs[i],
-        );
-        prep_8tap(
-          buffer.get_buffer_mut(i),
-          src,
-          width,
-          height,
-          col_frac,
-          row_frac,
-          horizontal,
-          vertical,
-          fi.sequence.bit_depth,
-          fi.cpu_feature_level,
-        );
-      }
-    }
-    mc_avg(
-      dst,
-      buffer.get_buffer(0),
-      buffer.get_buffer(1),
-      width,
-      height,
-      fi.sequence.bit_depth,
-      fi.cpu_feature_level,
-    );
-  }
-
-  /// Inter prediction that determines whether compound mode is being used based
-  /// on the second [`RefType`] in [`ref_frames`].
-  pub fn predict_inter<T: Pixel>(
-    self, fi: &FrameInvariants<T>, tile_rect: TileRect, p: usize,
-    po: PlaneOffset, dst: &mut PlaneRegionMut<'_, T>, width: usize,
-    height: usize, ref_frames: [RefType; 2], mvs: [MotionVector; 2],
-    filters: [FilterMode; 2], compound_buffer: &mut InterCompoundBuffers,
-  ) {
-    let is_compound = ref_frames[1] != RefType::INTRA_FRAME
-      && ref_frames[1] != RefType::NONE_FRAME;
-
-    if !is_compound {
-      self.predict_inter_single(
-        fi,
-        tile_rect,
-        p,
-        po,
-        dst,
-        width,
-        height,
-        ref_frames[0],
-        mvs[0],
-        filters,
-      )
-    } else {
-      self.predict_inter_compound(
-        fi,
-        tile_rect,
-        p,
-        po,
-        dst,
-        width,
-        height,
-        ref_frames,
-        mvs,
-        filters,
-        compound_buffer,
-      );
-    }
-  }
-}
-
-/// A pair of buffers holding the interpolation of two references. Use for
-/// compound inter prediction.
-#[derive(Debug)]
-pub struct InterCompoundBuffers {
-  data: ABox<[i16]>,
-}
-
-impl InterCompoundBuffers {
-  // Size of one of the two buffers used.
-  const BUFFER_SIZE: usize = 1 << (2 * MAX_SB_SIZE_LOG2);
-
-  /// Get the buffer for eith
-  #[inline]
-  fn get_buffer_mut(&mut self, i: usize) -> &mut [i16] {
-    match i {
-      0 => &mut self.data[0..Self::BUFFER_SIZE],
-      1 => &mut self.data[Self::BUFFER_SIZE..2 * Self::BUFFER_SIZE],
-      _ => panic!(),
-    }
-  }
-
-  #[inline]
-  fn get_buffer(&self, i: usize) -> &[i16] {
-    match i {
-      0 => &self.data[0..Self::BUFFER_SIZE],
-      1 => &self.data[Self::BUFFER_SIZE..2 * Self::BUFFER_SIZE],
-      _ => panic!(),
-    }
-  }
-}
-
-impl InterCompoundBuffers {
-  /// No buffers; a tile that is not encoding holds these.
-  pub fn empty() -> Self {
-    Self { data: avec![0; 0].into_boxed_slice() }
-  }
-}
-
-impl Default for InterCompoundBuffers {
-  fn default() -> Self {
-    Self { data: avec![0; 2 * Self::BUFFER_SIZE].into_boxed_slice() }
-  }
-}
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd)]
-pub enum InterIntraMode {
-  II_DC_PRED,
-  II_V_PRED,
-  II_H_PRED,
-  II_SMOOTH_PRED,
-  INTERINTRA_MODES,
-}
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd)]
-pub enum CompoundType {
-  COMPOUND_AVERAGE,
-  COMPOUND_WEDGE,
-  COMPOUND_DIFFWTD,
-  COMPOUND_TYPES,
-}
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd)]
-pub enum MotionMode {
-  SIMPLE_TRANSLATION,
-  OBMC_CAUSAL,   // 2-sided OBMC
-  WARPED_CAUSAL, // 2-sided WARPED
-  MOTION_MODES,
-}
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd)]
-pub enum PaletteSize {
-  TWO_COLORS,
-  THREE_COLORS,
-  FOUR_COLORS,
-  FIVE_COLORS,
-  SIX_COLORS,
-  SEVEN_COLORS,
-  EIGHT_COLORS,
-  PALETTE_SIZES,
-}
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd)]
-pub enum PaletteColor {
-  PALETTE_COLOR_ONE,
-  PALETTE_COLOR_TWO,
-  PALETTE_COLOR_THREE,
-  PALETTE_COLOR_FOUR,
-  PALETTE_COLOR_FIVE,
-  PALETTE_COLOR_SIX,
-  PALETTE_COLOR_SEVEN,
-  PALETTE_COLOR_EIGHT,
-  PALETTE_COLORS,
-}
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd)]
-pub enum FilterIntraMode {
-  FILTER_DC_PRED,
-  FILTER_V_PRED,
-  FILTER_H_PRED,
-  FILTER_D157_PRED,
-  FILTER_PAETH_PRED,
-  FILTER_INTRA_MODES,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -565,8 +194,6 @@ pub struct AngleDelta {
 #[derive(Copy, Clone, Default)]
 pub struct IntraEdgeFilterParameters {
   pub plane: usize,
-  pub above_ref_frame_types: Option<[RefType; 2]>,
-  pub left_ref_frame_types: Option<[RefType; 2]>,
   pub above_mode: Option<PredictionMode>,
   pub left_mode: Option<PredictionMode>,
 }
@@ -594,36 +221,21 @@ impl IntraEdgeFilterParameters {
         .into(),
         None => None,
       },
-      above_ref_frame_types: above_ctx.map(|bi| bi.reference_types),
-      left_ref_frame_types: left_ctx.map(|bi| bi.reference_types),
     }
   }
 
-  /// # Panics
-  ///
-  /// - If the appropriate ref frame types are not set on `self`
-  pub fn use_smooth_filter(self) -> bool {
-    let above_smooth = match self.above_mode {
-      Some(PredictionMode::SMOOTH_PRED)
-      | Some(PredictionMode::SMOOTH_V_PRED)
-      | Some(PredictionMode::SMOOTH_H_PRED) => {
-        self.plane == 0
-          || self.above_ref_frame_types.unwrap()[0] == RefType::INTRA_FRAME
-      }
-      _ => false,
-    };
-
-    let left_smooth = match self.left_mode {
-      Some(PredictionMode::SMOOTH_PRED)
-      | Some(PredictionMode::SMOOTH_V_PRED)
-      | Some(PredictionMode::SMOOTH_H_PRED) => {
-        self.plane == 0
-          || self.left_ref_frame_types.unwrap()[0] == RefType::INTRA_FRAME
-      }
-      _ => false,
-    };
-
-    above_smooth || left_smooth
+  pub const fn use_smooth_filter(self) -> bool {
+    const fn is_smooth(mode: Option<PredictionMode>) -> bool {
+      matches!(
+        mode,
+        Some(
+          PredictionMode::SMOOTH_PRED
+            | PredictionMode::SMOOTH_V_PRED
+            | PredictionMode::SMOOTH_H_PRED
+        )
+      )
+    }
+    is_smooth(self.above_mode) || is_smooth(self.left_mode)
   }
 }
 
@@ -810,7 +422,6 @@ pub(crate) mod rust {
         height,
         bit_depth,
       ),
-      _ => unimplemented!(),
     }
   }
 

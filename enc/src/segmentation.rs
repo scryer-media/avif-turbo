@@ -8,7 +8,6 @@
 // PATENTS file, you can obtain it at www.aomedia.org/license/patent.
 
 use crate::context::*;
-use crate::header::PRIMARY_REF_NONE;
 use crate::partition::BlockSize;
 use crate::rdo::spatiotemporal_scale;
 use crate::rdo::DistortionScale;
@@ -19,7 +18,6 @@ use crate::FrameState;
 
 pub const MAX_SEGMENTS: usize = 8;
 
-#[profiling::function]
 pub fn segmentation_optimize<T: Pixel>(
   fi: &FrameInvariants<T>, fs: &mut FrameState<T>,
 ) {
@@ -29,31 +27,10 @@ pub fn segmentation_optimize<T: Pixel>(
   if fs.segmentation.enabled {
     fs.segmentation.update_map = true;
 
-    // We don't change the values between frames.
-    fs.segmentation.update_data = fi.primary_ref_frame == PRIMARY_REF_NONE;
+    fs.segmentation.update_data = true;
 
     // Avoid going into lossless mode by never bringing qidx below 1.
-    // Because base_q_idx changes more frequently than the segmentation
-    // data, it is still possible for a segment to enter lossless, so
-    // enforcement elsewhere is needed.
     let offset_lower_limit = 1 - fi.base_q_idx as i16;
-
-    if !fs.segmentation.update_data {
-      let mut min_segment = MAX_SEGMENTS;
-      for i in 0..MAX_SEGMENTS {
-        if fs.segmentation.features[i][SegLvl::SEG_LVL_ALT_Q as usize]
-          && fs.segmentation.data[i][SegLvl::SEG_LVL_ALT_Q as usize]
-            >= offset_lower_limit
-        {
-          min_segment = i;
-          break;
-        }
-      }
-      assert_ne!(min_segment, MAX_SEGMENTS);
-      fs.segmentation.min_segment = min_segment as u8;
-      fs.segmentation.update_threshold(fi.base_q_idx, fi.config.bit_depth);
-      return;
-    }
 
     segmentation_optimize_inner(fi, fs, offset_lower_limit);
 
@@ -84,8 +61,7 @@ fn segmentation_optimize_inner<T: Pixel>(
   // Minimize the total distance from a small set of values to all scales.
   // Find k-means of log(spatiotemporal scale), k in 3..=8
   let c: ([_; 8], [_; 7], [_; 6], [_; 5], [_; 4], [_; 3]) = {
-    let spatiotemporal_scores =
-      &fi.coded_frame_data.as_ref().unwrap().spatiotemporal_scores;
+    let spatiotemporal_scores = &fi.coded_frame_data.spatiotemporal_scores;
     let mut log2_scale_q11 = Vec::with_capacity(spatiotemporal_scores.len());
     log2_scale_q11.extend(spatiotemporal_scores.iter().map(|&s| s.blog16()));
     log2_scale_q11.sort_unstable();
@@ -110,7 +86,8 @@ fn segmentation_optimize_inner<T: Pixel>(
 
   // For the selected centroids, derive a target quantizer:
   //   scale Q'^2 = Q^2
-  // See `distortion_scale_for` for more information.
+  // Lambda is proportional to Q^2, so scaling the distortion by `scale` is
+  // the same as lowering the quantizer by its square root.
   let compute_delta = |centroids: &[i16]| {
     use crate::util::{bexp64, blog64};
     let log2_base_ac_q_q57 =
@@ -159,7 +136,6 @@ fn segmentation_optimize_inner<T: Pixel>(
   fs.segmentation.update_threshold(fi.base_q_idx, fi.config.bit_depth);
 }
 
-#[profiling::function]
 pub fn select_segment<T: Pixel>(
   fi: &FrameInvariants<T>, ts: &TileStateMut<'_, T>, tile_bo: TileBlockOffset,
   bsize: BlockSize, skip: bool,

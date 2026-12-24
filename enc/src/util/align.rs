@@ -17,9 +17,6 @@ pub struct Align64;
 // ```
 // let mut x: Aligned<[i16; 64 * 64]> = Aligned::new([0; 64 * 64]);
 // assert!(x.data.as_ptr() as usize % 16 == 0);
-//
-// let mut x: Aligned<[i16; 64 * 64]> = Aligned::uninitialized();
-// assert!(x.data.as_ptr() as usize % 16 == 0);
 // ```
 pub struct Aligned<T> {
   _alignment: [Align64; 0],
@@ -52,6 +49,7 @@ impl<T> Aligned<T> {
   pub const fn new(data: T) -> Self {
     Aligned { _alignment: [], data }
   }
+  #[cfg(nasm_x86_64)]
   #[allow(clippy::uninit_assumed_init)]
   /// # Safety
   ///

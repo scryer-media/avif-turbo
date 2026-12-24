@@ -13,11 +13,7 @@ use crate::context::*;
 use crate::encoder::*;
 use crate::frame::*;
 use crate::lrf::IntegralImageBuffer;
-use crate::mc::MotionVector;
-use crate::me::FrameMEStats;
-use crate::me::WriteGuardMEStats;
-use crate::partition::{RefType, REF_FRAMES};
-use crate::predict::{InterCompoundBuffers, PredictionMode};
+use crate::predict::PredictionMode;
 use crate::quantize::*;
 use crate::rdo::*;
 use crate::stats::EncoderStats;
@@ -57,17 +53,13 @@ pub struct TileStateMut<'a, T: Pixel> {
   pub height: usize,
   pub input: &'a Frame<T>,     // the whole frame
   pub input_tile: Tile<'a, T>, // the current tile
-  pub input_hres: &'a Plane<T>,
-  pub input_qres: &'a Plane<T>,
   pub deblock: &'a DeblockState,
   pub rec: TileMut<'a, T>,
   pub qc: QuantizationContext,
   pub segmentation: &'a SegmentationState,
   pub restoration: TileRestorationStateMut<'a>,
-  pub me_stats: Vec<TileMEStatsMut<'a>>,
   pub coded_block_info: MiTileState,
   pub integral_buffer: IntegralImageBuffer,
-  pub inter_compound_buffers: InterCompoundBuffers,
 }
 
 /// Contains information for a coded block that is
@@ -77,7 +69,6 @@ pub struct TileStateMut<'a, T: Pixel> {
 pub struct CodedBlockInfo {
   pub luma_mode: PredictionMode,
   pub chroma_mode: PredictionMode,
-  pub reference_types: [RefType; 2],
 }
 
 impl Default for CodedBlockInfo {
@@ -85,7 +76,6 @@ impl Default for CodedBlockInfo {
     CodedBlockInfo {
       luma_mode: PredictionMode::DC_PRED,
       chroma_mode: PredictionMode::DC_PRED,
-      reference_types: [RefType::INTRA_FRAME, RefType::NONE_FRAME],
     }
   }
 }
@@ -127,7 +117,6 @@ impl<'a, T: Pixel> TileStateMut<'a, T> {
   pub fn new(
     fs: &'a mut FrameState<T>, sbo: PlaneSuperBlockOffset,
     sb_size_log2: usize, width: usize, height: usize,
-    frame_me_stats: &'a mut [FrameMEStats],
   ) -> Self {
     debug_assert!(
       width % MI_SIZE == 0,
@@ -161,8 +150,6 @@ impl<'a, T: Pixel> TileStateMut<'a, T> {
       height,
       input: &fs.input,
       input_tile: Tile::new(&fs.input, luma_rect),
-      input_hres: &fs.input_hres,
-      input_qres: &fs.input_qres,
       deblock: &fs.deblock,
       rec: TileMut::new(Arc::make_mut(&mut fs.rec), luma_rect),
       qc: Default::default(),
@@ -173,27 +160,12 @@ impl<'a, T: Pixel> TileStateMut<'a, T> {
         sb_width,
         sb_height,
       ),
-      // Empty frame stats (a still picture) give the tile no views at all.
-      me_stats: frame_me_stats
-        .iter_mut()
-        .filter(|fmvs| fmvs.cols != 0)
-        .map(|fmvs| {
-          TileMEStatsMut::new(
-            fmvs,
-            sbo.0.x << (sb_size_log2 - MI_SIZE_LOG2),
-            sbo.0.y << (sb_size_log2 - MI_SIZE_LOG2),
-            width >> MI_SIZE_LOG2,
-            height >> MI_SIZE_LOG2,
-          )
-        })
-        .collect(),
       coded_block_info: MiTileState::new(
         width >> MI_SIZE_LOG2,
         height >> MI_SIZE_LOG2,
       ),
-      // `encode_tile` allocates these for the tile it encodes.
+      // `encode_tile` allocates this for the tile it encodes.
       integral_buffer: IntegralImageBuffer::zeroed(0),
-      inter_compound_buffers: InterCompoundBuffers::empty(),
     }
   }
 

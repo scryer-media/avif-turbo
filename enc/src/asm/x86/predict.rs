@@ -372,7 +372,6 @@ pub fn dispatch_predict_intra<T: Pixel>(
                 PredictionVariant::BOTH => rav1e_ipred_cfl_8bpc_avx2,
               })(dst_ptr, stride, edge_ptr, w, h, ac_ptr, angle);
             }
-            _ => call_rust(dst),
           }
         } else if cpu >= CpuFeatureLevel::AVX2 {
           match mode {
@@ -466,7 +465,6 @@ pub fn dispatch_predict_intra<T: Pixel>(
                 PredictionVariant::BOTH => rav1e_ipred_cfl_8bpc_avx2,
               })(dst_ptr, stride, edge_ptr, w, h, ac_ptr, angle);
             }
-            _ => call_rust(dst),
           }
         } else if cpu >= CpuFeatureLevel::SSSE3 {
           match mode {
@@ -560,7 +558,6 @@ pub fn dispatch_predict_intra<T: Pixel>(
                 PredictionVariant::BOTH => rav1e_ipred_cfl_8bpc_ssse3,
               })(dst_ptr, stride, edge_ptr, w, h, ac_ptr, angle);
             }
-            _ => call_rust(dst),
           }
         } else {
           call_rust(dst)
@@ -670,7 +667,6 @@ pub fn dispatch_predict_intra<T: Pixel>(
                 dst_ptr, stride, edge_ptr, w, h, ac_ptr, angle, bd_max
               );
             }
-            _ => call_rust(dst),
           }
         } else if cpu >= CpuFeatureLevel::AVX2 {
           match mode {
@@ -772,7 +768,6 @@ pub fn dispatch_predict_intra<T: Pixel>(
                 dst_ptr, stride, edge_ptr, w, h, ac_ptr, angle, bd_max
               );
             }
-            _ => call_rust(dst),
           }
         } else if cpu >= CpuFeatureLevel::SSSE3 {
           match mode {
@@ -874,7 +869,6 @@ pub fn dispatch_predict_intra<T: Pixel>(
                 dst_ptr, stride, edge_ptr, w, h, ac_ptr, angle, bd_max
               );
             }
-            _ => call_rust(dst),
           }
         } else {
           call_rust(dst)

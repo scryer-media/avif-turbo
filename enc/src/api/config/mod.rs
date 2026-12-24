@@ -22,10 +22,6 @@ pub use av1_grain::*;
 
 use crate::levels::*;
 
-mod rate;
-pub use rate::Error as RateControlError;
-pub use rate::{RateControlConfig, RateControlSummary};
-
 mod speedsettings;
 pub use speedsettings::*;
 
@@ -36,10 +32,10 @@ pub use crate::tiling::TilingInfo;
 #[non_exhaustive]
 pub enum InvalidConfig {
   /// The width is invalid.
-  #[error("invalid width {0} (expected >= 16, <= 65535)")]
+  #[error("invalid width {0} (expected >= 1, <= 65535)")]
   InvalidWidth(usize),
   /// The height is invalid.
-  #[error("invalid height {0} (expected >= 16, <= 65535)")]
+  #[error("invalid height {0} (expected >= 1, <= 65535)")]
   InvalidHeight(usize),
   /// Aspect ratio numerator is invalid.
   #[error("invalid aspect ratio numerator {0} (expected > 0)")]
@@ -53,26 +49,6 @@ pub enum InvalidConfig {
   /// The render height (height adjusted based on the aspect ratio) is invalid.
   #[error("invalid render height {0} (expected >= 1, <= 65535")]
   InvalidRenderHeight(usize),
-  /// RDO lookahead frame count is invalid.
-  #[error(
-    "invalid rdo lookahead frames {actual} (expected <= {max} and >= {min})"
-  )]
-  InvalidRdoLookaheadFrames {
-    /// The actual value.
-    actual: usize,
-    /// The maximal supported value.
-    max: usize,
-    /// The minimal supported value.
-    min: usize,
-  },
-  /// Maximal keyframe interval is invalid.
-  #[error("invalid max keyframe interval {actual} (expected <= {max})")]
-  InvalidMaxKeyFrameInterval {
-    /// The actual value.
-    actual: u64,
-    /// The maximal supported value.
-    max: u64,
-  },
   /// Tile columns is invalid.
   #[error("invalid tile cols {0} (expected power of 2)")]
   InvalidTileCols(usize),
@@ -95,26 +71,14 @@ pub enum InvalidConfig {
     /// The maximal supported value.
     max: u64,
   },
-  /// Reservoir frame delay is invalid.
-  #[error("invalid reservoir frame delay {0} (expected >= 12, <= 131072)")]
-  InvalidReservoirFrameDelay(i32),
-  /// Reservoir frame delay is invalid.
-  #[error(
-    "invalid switch frame interval {0} (must only be used with low latency mode)"
-  )]
-  InvalidSwitchFrameInterval(u64),
+  /// The configuration asks for more than one frame: the encoder only
+  /// produces still pictures.
+  #[error("only still pictures are supported")]
+  StillPictureRequired,
 
   /// An option unsupported in still picture mode was enabled along with it.
   #[error("invalid option {0} specified with still picture mode")]
   InvalidOptionWithStillPicture(&'static str),
-
-  /// The rate control needs a target bitrate in order to produce results
-  #[error("The rate control requires a target bitrate")]
-  TargetBitrateNeeded,
-
-  /// The configuration
-  #[error("Mismatch in the rate control configuration")]
-  RateControlConfigurationMismatch,
 
   /// The color configuration mismatches AV1 constraints.
   #[error("Mismatch in the color configuration")]
@@ -134,15 +98,8 @@ pub enum InvalidConfig {
 pub struct Config {
   /// Settings which impact the produced bitstream.
   pub(crate) enc: EncoderConfig,
-  /// Rate control configuration
-  pub(crate) rate_control: RateControlConfig,
   /// The number of threads in the threadpool.
   pub(crate) threads: usize,
-  /// Shared thread pool
-  pub(crate) pool: Option<Arc<ThreadPool>>,
-  #[cfg(feature = "unstable")]
-  /// Number of parallel encoding slots
-  pub(crate) slots: usize,
 }
 
 impl Config {
@@ -173,32 +130,6 @@ impl Config {
     self.threads = threads;
     self
   }
-
-  /// Set the rate control configuration
-  ///
-  /// The default configuration is single pass
-  pub const fn with_rate_control(
-    mut self, rate_control: RateControlConfig,
-  ) -> Self {
-    self.rate_control = rate_control;
-    self
-  }
-
-  #[cfg(feature = "unstable")]
-  /// Use the provided threadpool
-  ///
-  /// It takes priority over `with_threads()`
-  pub fn with_thread_pool(mut self, pool: Arc<ThreadPool>) -> Self {
-    self.pool = Some(pool);
-    self
-  }
-
-  #[cfg(feature = "unstable")]
-  /// Set the maximum number of GOPs to encode in parallel
-  pub const fn with_parallel_gops(mut self, slots: usize) -> Self {
-    self.slots = slots;
-    self
-  }
 }
 
 fn check_tile_log2(n: usize) -> bool {
@@ -225,12 +156,6 @@ impl Config {
     self.validate()?;
 
     let mut config = self.enc.clone();
-    config.set_key_frame_interval(
-      config.min_key_frame_interval,
-      config.max_key_frame_interval,
-    );
-
-    // FIXME: inter unsupported with 4:2:2 and 4:4:4 chroma sampling
     let chroma_sampling = config.chroma_sampling;
 
     // FIXME: tx partition for intra not supported for chroma 422
@@ -238,30 +163,13 @@ impl Config {
       config.speed_settings.transform.rdo_tx_decision = false;
     }
 
-    let mut inner = ContextInner::new(&config);
-
-    if let Some(ref s) = self.rate_control.summary {
-      inner.rc_state.init_second_pass();
-      inner.rc_state.setup_second_pass(s);
-    }
-
-    // First-pass parameters depend on whether second-pass is in effect.
-    // So `init_first_pass` must follow `init_second_pass`.
-    if self.rate_control.emit_pass_data {
-      let maybe_pass1_log_base_q = (self.rate_control.summary.is_none())
-        .then(|| inner.rc_state.select_pass1_log_base_q(&inner, 0));
-      inner.rc_state.init_first_pass(maybe_pass1_log_base_q);
-    }
-
-    Ok(inner)
+    Ok(ContextInner::new(&config))
   }
 
   /// Create a new threadpool with this configuration if set,
   /// or return `None` if global threadpool should be used instead.
   pub(crate) fn new_thread_pool(&self) -> Option<Arc<ThreadPool>> {
-    if let Some(ref p) = self.pool {
-      Some(p.clone())
-    } else if self.threads != 0 {
+    if self.threads != 0 {
       let pool =
         ThreadPoolBuilder::new().num_threads(self.threads).build().unwrap();
       Some(Arc::new(pool))
@@ -307,16 +215,13 @@ impl Config {
 
     let config = &self.enc;
 
-    if (config.still_picture && config.width < 1)
-      || (!config.still_picture && config.width < 16)
-      || config.width > u16::MAX as usize
-    {
+    if !config.still_picture {
+      return Err(StillPictureRequired);
+    }
+    if config.width < 1 || config.width > u16::MAX as usize {
       return Err(InvalidWidth(config.width));
     }
-    if (config.still_picture && config.height < 1)
-      || (!config.still_picture && config.height < 16)
-      || config.height > u16::MAX as usize
-    {
+    if config.height < 1 || config.height > u16::MAX as usize {
       return Err(InvalidHeight(config.height));
     }
 
@@ -339,22 +244,6 @@ impl Config {
       return Err(InvalidRenderHeight(render_height));
     }
 
-    if config.speed_settings.rdo_lookahead_frames > MAX_RDO_LOOKAHEAD_FRAMES
-      || config.speed_settings.rdo_lookahead_frames < 1
-    {
-      return Err(InvalidRdoLookaheadFrames {
-        actual: config.speed_settings.rdo_lookahead_frames,
-        max: MAX_RDO_LOOKAHEAD_FRAMES,
-        min: 1,
-      });
-    }
-    if config.max_key_frame_interval > MAX_MAX_KEY_FRAME_INTERVAL {
-      return Err(InvalidMaxKeyFrameInterval {
-        actual: config.max_key_frame_interval,
-        max: MAX_MAX_KEY_FRAME_INTERVAL,
-      });
-    }
-
     if !check_tile_log2(config.tile_cols) {
       return Err(InvalidTileCols(config.tile_cols));
     }
@@ -375,18 +264,11 @@ impl Config {
       });
     }
 
-    if let Some(delay) = config.reservoir_frame_delay {
-      if !(12..=131_072).contains(&delay) {
-        return Err(InvalidReservoirFrameDelay(delay));
-      }
-    }
-
-    if config.switch_frame_interval > 0 && !config.low_latency {
-      return Err(InvalidSwitchFrameInterval(config.switch_frame_interval));
-    }
-
-    if config.enable_timing_info && config.still_picture {
+    if config.enable_timing_info {
       return Err(InvalidOptionWithStillPicture("enable_timing_info"));
+    }
+    if config.bitrate > 0 {
+      return Err(InvalidOptionWithStillPicture("bitrate"));
     }
 
     // <https://aomediacodec.github.io/av1-spec/#color-config-syntax>
@@ -429,13 +311,6 @@ impl Config {
           return Err(LevelConstraintsExceeded);
         }
       }
-    }
-
-    // TODO: add more validation
-    let rc = &self.rate_control;
-
-    if (rc.emit_pass_data || rc.summary.is_some()) && config.bitrate == 0 {
-      return Err(TargetBitrateNeeded);
     }
 
     Ok(())

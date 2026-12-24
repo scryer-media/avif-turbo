@@ -26,18 +26,10 @@ pub(crate) mod rust {
   use crate::encoder::IMPORTANCE_BLOCK_SIZE;
   use crate::rdo::DistortionScale;
 
-  /// Compute the sum of absolute differences over a block.
-  /// w and h can be at most 128, the size of the largest block.
-  pub fn get_sad<T: Pixel>(
-    plane_org: &PlaneRegion<'_, T>, plane_ref: &PlaneRegion<'_, T>, w: usize,
-    h: usize, _bit_depth: usize, _cpu: CpuFeatureLevel,
+  /// Compute the sum of absolute differences over two blocks of the same size.
+  pub(super) fn sad<T: Pixel>(
+    plane_org: &PlaneRegion<'_, T>, plane_ref: &PlaneRegion<'_, T>,
   ) -> u32 {
-    debug_assert!(w <= 128 && h <= 128);
-    let plane_org =
-      plane_org.subregion(Area::Rect { x: 0, y: 0, width: w, height: h });
-    let plane_ref =
-      plane_ref.subregion(Area::Rect { x: 0, y: 0, width: w, height: h });
-
     plane_org
       .rows_iter()
       .zip(plane_ref.rows_iter())
@@ -184,9 +176,7 @@ pub(crate) mod rust {
 
         // Revert to sad on edge blocks (frame edges)
         if chunk_w != size || chunk_h != size {
-          sum += get_sad(
-            &chunk_org, &chunk_ref, chunk_w, chunk_h, _bit_depth, _cpu,
-          ) as u64;
+          sum += sad(&chunk_org, &chunk_ref) as u64;
           continue;
         }
 
@@ -380,7 +370,7 @@ pub mod test {
   use crate::tiling::Area;
   use crate::util::Pixel;
 
-  // Generate plane data for get_sad_same()
+  // Generate plane data for the distortion tests
   fn setup_planes<T: Pixel>() -> (Plane<T>, Plane<T>) {
     // Two planes with different strides
     let mut input_plane = Plane::new(640, 480, 0, 0, 128 + 8, 128 + 8);
@@ -413,7 +403,7 @@ pub mod test {
   }
 
   // Regression and validation test for SAD computation
-  fn get_sad_same_inner<T: Pixel>() {
+  fn sad_same_inner<T: Pixel>() {
     // dynamic allocation: test
     let blocks: Vec<(usize, usize, u32)> = vec![
       (4, 4, 1912),
@@ -440,37 +430,26 @@ pub mod test {
       (64, 16, 116384),
     ];
 
-    let bit_depth: usize = 8;
     let (input_plane, rec_plane) = setup_planes::<T>();
 
     for (w, h, distortion) in blocks {
-      let area = Area::StartingAt { x: 32, y: 40 };
+      let area = Area::Rect { x: 32, y: 40, width: w, height: h };
 
       let input_region = input_plane.region(area);
       let rec_region = rec_plane.region(area);
 
-      assert_eq!(
-        distortion,
-        get_sad(
-          &input_region,
-          &rec_region,
-          w,
-          h,
-          bit_depth,
-          CpuFeatureLevel::default()
-        )
-      );
+      assert_eq!(distortion, rust::sad(&input_region, &rec_region));
     }
   }
 
   #[test]
-  fn get_sad_same_u8() {
-    get_sad_same_inner::<u8>();
+  fn sad_same_u8() {
+    sad_same_inner::<u8>();
   }
 
   #[test]
-  fn get_sad_same_u16() {
-    get_sad_same_inner::<u16>();
+  fn sad_same_u16() {
+    sad_same_inner::<u16>();
   }
 
   fn get_satd_same_inner<T: Pixel>() {

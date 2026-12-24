@@ -50,7 +50,6 @@ pub const PARTITION_TYPES: usize = 4;
 pub const EXT_PARTITION_TYPES: usize = 10;
 
 pub const SKIP_CONTEXTS: usize = 3;
-pub const SKIP_MODE_CONTEXTS: usize = 3;
 
 // partition contexts are at 8x8 granularity, as it is not possible to
 // split 4x4 blocks any further than that
@@ -505,16 +504,6 @@ impl BlockContext<'_> {
 
 #[cfg(test)]
 mod test {
-  #[test]
-  fn cdf_map() {
-    use super::*;
-
-    let cdf = CDFContext::new(8);
-    let cdf_map = FieldMap { map: cdf.build_map() };
-    let f = &cdf.partition_cdf[2];
-    cdf_map.lookup(f.as_ptr() as usize);
-  }
-
   use super::CFLSign;
   use super::CFLSign::*;
 

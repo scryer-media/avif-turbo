@@ -11,7 +11,6 @@ use num_derive::FromPrimitive;
 
 use crate::api::{Opaque, T35};
 use crate::context::SB_SIZE;
-use crate::mc::SUBPEL_FILTER_SIZE;
 use crate::util::*;
 
 use crate::tiling::*;
@@ -19,7 +18,7 @@ use crate::tiling::*;
 mod plane;
 pub use plane::*;
 
-const FRAME_MARGIN: usize = 16 + SUBPEL_FILTER_SIZE;
+const FRAME_MARGIN: usize = 24;
 const LUMA_PADDING: usize = SB_SIZE + FRAME_MARGIN;
 
 /// Override the frame type decision

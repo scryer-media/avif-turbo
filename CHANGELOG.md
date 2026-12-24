@@ -11,6 +11,12 @@ changes that lower its memory use on still pictures), under `enc/`, and
 - Both are members of one Cargo workspace. Their own workspace and profile
   sections, lock files, continuous integration files and toolchain pins are
   removed; the repository root has one of each.
+- The encoder in `enc/` codes one still picture and nothing else: a single
+  key frame. Rate control, two-pass, scene detection, lookahead, motion
+  search and compensation, the command-line program and the C interface are
+  removed, with the assembly only they used. `still_picture` defaults to
+  true and a configuration that turns it off, or asks for a bitrate, is
+  refused. The bytes it writes for a still are unchanged.
 - The licence is `BSD-2-Clause AND BSD-3-Clause`. The still-picture encoder
   settings come from the ravif crate, whose `LICENSE-BSD-3-Clause` ships
   beside the BSD 2-Clause text.
