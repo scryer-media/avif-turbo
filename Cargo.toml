@@ -3,7 +3,7 @@ name = "avif-turbo"
 version = "0.1.0"
 edition = "2024"
 license = "BSD-2-Clause AND BSD-3-Clause"
-rust-version = "1.97.1"
+rust-version = "1.94"
 
 description = "AVIF still pictures in Rust, encode and decode; a fork of rav1e and rav1d cut down to what a still picture needs"
 repository = "https://github.com/scryer-media/avif-turbo"
