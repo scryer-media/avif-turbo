@@ -1,7 +1,6 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use std::ffi::{c_int, c_uint};
-use std::hint::assert_unchecked;
 use std::ops::BitOr;
 use std::{array, cmp};
 
@@ -14,15 +13,15 @@ use crate::env::get_uv_inter_txtp;
 use crate::headers::Rav1dPixelLayout;
 use crate::in_range::InRange;
 use crate::internal::{
-    Cf, CodedBlockInfo, Rav1dContext, Rav1dFrameData, Rav1dTaskContext, Rav1dTileStateContext,
-    ScratchEmuEdge, TaskContextScratch, TileStateRef, EMU_EDGE_STRIDE,
+    Cf, Rav1dContext, Rav1dFrameData, Rav1dTaskContext, Rav1dTileStateContext, ScratchEmuEdge,
+    TaskContextScratch, TileStateRef, CF_LEN, EMU_EDGE_STRIDE,
 };
 use crate::intops::ulog2;
 use crate::intra_edge::EdgeFlags;
 use crate::ipred_prepare::{rav1d_prepare_intra_edges, sm_flag, sm_uv_flag};
 use crate::levels::{
-    Av1Block, Av1BlockInter, Av1BlockIntra, Av1BlockIntraInter, BlockSize, IntraPredMode, Mv,
-    TxClass, TxfmSize, TxfmType, CFL_PRED, DCT_DCT, DC_PRED, FILTER_PRED, IDTX, WHT_WHT,
+    Av1Block, Av1BlockInter, Av1BlockIntra, BlockSize, IntraPredMode, Mv, TxClass, TxfmSize,
+    TxfmType, CFL_PRED, DCT_DCT, DC_PRED, FILTER_PRED, IDTX, WHT_WHT,
 };
 use crate::lf_apply::{rav1d_copy_lpf, rav1d_loopfilter_sbrow_cols, rav1d_loopfilter_sbrow_rows};
 use crate::lr_apply::rav1d_lr_sbrow;
@@ -44,7 +43,7 @@ use crate::with_offset::WithOffset;
 pub(crate) type ReconBIntraFn = fn(
     &Rav1dFrameData,
     &mut Rav1dTaskContext,
-    Option<&mut Rav1dTileStateContext>,
+    &mut Rav1dTileStateContext,
     BlockSize,
     EdgeFlags,
     &Av1Block,
@@ -54,7 +53,7 @@ pub(crate) type ReconBIntraFn = fn(
 pub(crate) type ReconBInterFn = fn(
     &Rav1dFrameData,
     &mut Rav1dTaskContext,
-    Option<&mut Rav1dTileStateContext>,
+    &mut Rav1dTileStateContext,
     BlockSize,
     &Av1Block,
     &Av1BlockInter,
@@ -65,22 +64,8 @@ pub(crate) type FilterSbrowFn =
 
 pub(crate) type BackupIpredEdgeFn = fn(&Rav1dFrameData, &mut Rav1dTaskContext) -> ();
 
-pub(crate) type ReadCoefBlocksFn = fn(
-    &Rav1dFrameData,
-    &mut Rav1dTaskContext,
-    &mut Rav1dTileStateContext,
-    BlockSize,
-    &Av1Block,
-) -> ();
-
-pub(crate) type CopyPalBlockFn = fn(
-    t: &mut Rav1dTaskContext,
-    f: &Rav1dFrameData,
-    bx4: usize,
-    by4: usize,
-    bw4: usize,
-    bh4: usize,
-) -> ();
+pub(crate) type CopyPalBlockFn =
+    fn(t: &mut Rav1dTaskContext, bx4: usize, by4: usize, bw4: usize, bh4: usize) -> ();
 
 pub(crate) type ReadPalPlaneFn = fn(
     t: &mut Rav1dTaskContext,
@@ -474,8 +459,9 @@ fn decode_coefs<BD: BitDepth>(
     tx: TxfmSize,
     bs: BlockSize,
     b: &Av1Block,
+    // `None` for a block predicted by intra block copy
+    intra: Option<&Av1BlockIntra>,
     plane: usize,
-    cf: CfSelect,
     txtp: &mut TxfmType,
     res_ctx: &mut u8,
 ) -> c_int {
@@ -501,22 +487,21 @@ fn decode_coefs<BD: BitDepth>(
     }
 
     // transform type (chroma: derived, luma: explicitly coded)
-    use Av1BlockIntraInter::*;
-    *txtp = match &b.ii {
+    *txtp = match intra {
         _ if lossless => {
             assert!(t_dim.max == TxfmSize::S4x4 as _);
             WHT_WHT
         }
-        Intra(_) if t_dim.max >= TxfmSize::S32x32 as _ => DCT_DCT,
-        Inter(_) if t_dim.max >= TxfmSize::S64x64 as _ => DCT_DCT,
-        Intra(intra) if chroma => DAV1D_TXTP_FROM_UVMODE[intra.uv_mode as usize],
+        Some(_) if t_dim.max >= TxfmSize::S32x32 as _ => DCT_DCT,
+        None if t_dim.max >= TxfmSize::S64x64 as _ => DCT_DCT,
+        Some(intra) if chroma => DAV1D_TXTP_FROM_UVMODE[intra.uv_mode as usize],
         // inferred from either the luma txtp (inter) or a LUT (intra)
-        Inter(_) if chroma => get_uv_inter_txtp(t_dim, *txtp),
+        None if chroma => get_uv_inter_txtp(t_dim, *txtp),
         // In libaom, lossless is checked by a literal qidx == 0, but not all
         // such blocks are actually lossless. The remainder gets an implicit
         // transform type (for luma)
         _ if frame_hdr.segmentation.qidx[b.seg_id.get()] == 0 => DCT_DCT,
-        Intra(intra) => {
+        Some(intra) => {
             let y_mode_nofilt = if intra.y_mode == FILTER_PRED {
                 DAV1D_FILTER_MODE_TO_Y_MODE[intra.y_angle as usize]
             } else {
@@ -540,7 +525,7 @@ fn decode_coefs<BD: BitDepth>(
             };
             txtp
         }
-        Inter(_) => {
+        None => {
             let idx;
             let txtp = if frame_hdr.reduced_txtp_set != 0 || t_dim.max == TxfmSize::S32x32 as _ {
                 let is_dct = rav1d_msac_decode_bool_adapt(
@@ -621,41 +606,21 @@ fn decode_coefs<BD: BitDepth>(
         eob_bin as u16
     };
 
-    struct Cf<'a, BD: BitDepth>(&'a mut [BD::Coef]);
+    struct Cf<'a, BD: BitDepth>(&'a mut [BD::Coef; CF_LEN]);
 
     impl<'a, BD: BitDepth> Cf<'a, BD> {
-        fn index(&self, rc: u16) -> usize {
-            let i = rc as usize & (self.0.len() - 1);
-            // SAFETY: `self.0.len()` is either `cf_len` or `CF_LEN`,
-            // both of which are powers of 2.
-            // `cf_len` is a power of 2 since it's from `1 << n`, etc.
-            // Thus, `& (self.0.len() - 1)` is the same as `% self.0.len()`.
-            unsafe { assert_unchecked(i < self.0.len()) };
-            i
-        }
-
         #[cfg_attr(debug_assertions, track_caller)]
         pub fn get(&self, rc: u16) -> i32 {
-            self.0[self.index(rc)].into()
+            self.0[rc as usize % CF_LEN].into()
         }
 
         #[cfg_attr(debug_assertions, track_caller)]
         pub fn set<T: ToPrimitive<BD::Coef>>(&mut self, rc: u16, value: T) {
-            self.0[self.index(rc)] = value.as_();
+            self.0[rc as usize % CF_LEN] = value.as_();
         }
     }
 
-    let sw = cmp::min(1 << t_dim.lw, 8) as usize;
-    let sh = cmp::min(1 << t_dim.lh, 8) as usize;
-    let cf_len = sw * 4 * sh * 4;
-    let cf = match cf {
-        CfSelect::Frame(offset) => &mut *f
-            .frame_thread
-            .cf
-            .mut_slice_as((offset as usize.., ..cf_len)),
-        CfSelect::Task => t_cf.select_mut::<BD>(),
-    };
-    let mut cf = Cf::<BD>(cf);
+    let mut cf = Cf::<BD>(t_cf.select_mut::<BD>());
 
     // base tokens
     let mut rc;
@@ -1110,19 +1075,10 @@ fn decode_coefs<BD: BitDepth>(
     eob as i32
 }
 
-#[derive(Clone, Copy)]
-enum CfSelect {
-    /// Use `f.frame_thread.cf` at the specified offset.
-    Frame(u32),
-
-    /// Use `t.cf`.
-    Task,
-}
-
 fn read_coef_tree<BD: BitDepth>(
     f: &Rav1dFrameData,
     t: &mut Rav1dTaskContext,
-    mut ts_c: Option<&mut Rav1dTileStateContext>,
+    ts_c: &mut Rav1dTileStateContext,
     bs: BlockSize,
     b: &Av1Block,
     ytx: TxfmSize,
@@ -1130,11 +1086,10 @@ fn read_coef_tree<BD: BitDepth>(
     tx_split: [u16; 2],
     x_off: c_int,
     y_off: c_int,
-    mut y_dst: Option<Rav1dPictureDataComponentOffset>,
+    mut y_dst: Rav1dPictureDataComponentOffset,
 ) {
     let bd = BD::from_c(f.bitdepth_max);
 
-    let ts = &f.ts[t.ts];
     let t_dim = &DAV1D_TXFM_DIMENSIONS[ytx as usize];
     let txw = t_dim.w;
     let txh = t_dim.h;
@@ -1151,7 +1106,7 @@ fn read_coef_tree<BD: BitDepth>(
         read_coef_tree::<BD>(
             f,
             t,
-            ts_c.as_deref_mut(),
+            ts_c,
             bs,
             b,
             sub,
@@ -1166,7 +1121,7 @@ fn read_coef_tree<BD: BitDepth>(
             read_coef_tree::<BD>(
                 f,
                 t,
-                ts_c.as_deref_mut(),
+                ts_c,
                 bs,
                 b,
                 sub,
@@ -1174,17 +1129,17 @@ fn read_coef_tree<BD: BitDepth>(
                 tx_split,
                 x_off * 2 + 1,
                 y_off * 2 + 0,
-                y_dst.map(|dst| dst + (4 * txsw as usize)),
+                y_dst + (4 * txsw as usize),
             );
         }
         t.b.x -= txsw as c_int;
         t.b.y += txsh as c_int;
         if txh >= txw && t.b.y < f.bh {
-            y_dst = y_dst.map(|dst| dst + (4 * txsh as isize * dst.pixel_stride::<BD>()));
+            y_dst += 4 * txsh as isize * y_dst.pixel_stride::<BD>();
             read_coef_tree::<BD>(
                 f,
                 t,
-                ts_c.as_deref_mut(),
+                ts_c,
                 bs,
                 b,
                 sub,
@@ -1199,7 +1154,7 @@ fn read_coef_tree<BD: BitDepth>(
                 read_coef_tree::<BD>(
                     f,
                     t,
-                    ts_c.as_deref_mut(),
+                    ts_c,
                     bs,
                     b,
                     sub,
@@ -1207,7 +1162,7 @@ fn read_coef_tree<BD: BitDepth>(
                     tx_split,
                     x_off * 2 + 1,
                     y_off * 2 + 1,
-                    y_dst.map(|dst| dst + (4 * txsw as usize)),
+                    y_dst + (4 * txsw as usize),
                 );
             }
             t.b.x -= txsw as c_int;
@@ -1218,305 +1173,45 @@ fn read_coef_tree<BD: BitDepth>(
         let by4 = t.b.y as usize & 31;
         let mut txtp = DCT_DCT;
         let mut cf_ctx = 0;
-        let eob;
 
-        let cf =
-            if t.frame_thread.pass != 0 {
-                let p = t.frame_thread.pass & 1;
-                CfSelect::Frame(ts.frame_thread[p as usize].cf.get_update(|i| {
-                    i + cmp::min(t_dim.w, 8) as u32 * cmp::min(t_dim.h, 8) as u32 * 16
-                }))
-            } else {
-                CfSelect::Task
-            };
-        if t.frame_thread.pass != 2 {
-            let ts_c = ts_c.as_deref_mut().unwrap();
-            eob = decode_coefs::<BD>(
-                f,
-                t.ts,
-                ts_c,
-                &mut t.scratch,
-                &mut t.cf,
-                &mut f.a[t.a].lcoef.index_mut(bx4..bx4 + txw as usize),
-                &mut t.l.lcoef.index_mut(by4..by4 + txh as usize),
-                ytx,
-                bs,
-                b,
-                0,
-                cf,
-                &mut txtp,
-                &mut cf_ctx,
-            );
-            CaseSet::<16, true>::many(
-                [&t.l.lcoef, &f.a[t.a].lcoef],
-                [
-                    cmp::min(txh as c_int, f.bh - t.b.y) as usize,
-                    cmp::min(txw as c_int, f.bw - t.b.x) as usize,
-                ],
-                [by4, bx4],
-                |case, dir| {
-                    case.set_disjoint(dir, cf_ctx);
-                },
-            );
-            let txtp_map = &mut t.scratch.ac_txtp_map.txtp_map_mut()[by4 * 32 + bx4..];
-            CaseSet::<16, false>::one((), txw as usize, 0, |case, ()| {
-                for txtp_map in txtp_map.chunks_mut(32).take(txh as usize) {
-                    case.set(txtp_map, txtp);
-                }
-            });
-            if t.frame_thread.pass == 1 {
-                let cbi_idx = ts.frame_thread[1].cbi_idx.get_update(|i| i + 1);
-                f.frame_thread.cbi[cbi_idx as usize].set(CodedBlockInfo::new(eob as i16, txtp));
-            }
-        } else {
-            let cbi_idx = ts.frame_thread[0].cbi_idx.get_update(|i| i + 1);
-            let cbi = f.frame_thread.cbi[cbi_idx as usize].get();
-            eob = cbi.eob().into();
-            txtp = cbi.txtp();
-        }
-        if t.frame_thread.pass & 1 == 0 {
-            let y_dst = y_dst.unwrap();
-            if eob >= 0 {
-                let cf = match cf {
-                    CfSelect::Frame(offset) => {
-                        let len =
-                            cmp::min(t_dim.h as usize, 8) * 4 * cmp::min(t_dim.w as usize, 8) * 4;
-                        &mut *f.frame_thread.cf.mut_slice_as((offset as usize.., ..len))
-                    }
-                    CfSelect::Task => t.cf.select_mut::<BD>(),
-                };
-                f.dsp.itx.itxfm_add[ytx as usize][txtp as usize].call::<BD>(y_dst, cf, eob, bd);
-            }
-        }
-    };
-}
-
-pub(crate) fn rav1d_read_coef_blocks<BD: BitDepth>(
-    f: &Rav1dFrameData,
-    t: &mut Rav1dTaskContext,
-    ts_c: &mut Rav1dTileStateContext,
-    bs: BlockSize,
-    b: &Av1Block,
-) {
-    let ss_ver = (f.cur.p.layout == Rav1dPixelLayout::I420) as u8;
-    let ss_hor = (f.cur.p.layout != Rav1dPixelLayout::I444) as u8;
-    let bx4 = t.b.x as usize & 31;
-    let by4 = t.b.y as usize & 31;
-    let cbx4 = bx4 >> ss_hor;
-    let cby4 = by4 >> ss_ver;
-    let b_dim = bs.dimensions();
-    let bw4 = b_dim[0];
-    let bh4 = b_dim[1];
-    let cbw4 = bw4 + ss_hor >> ss_hor;
-    let cbh4 = bh4 + ss_ver >> ss_ver;
-    let has_chroma = f.cur.p.layout != Rav1dPixelLayout::I400
-        && (bw4 > ss_hor || t.b.x & 1 != 0)
-        && (bh4 > ss_ver || t.b.y & 1 != 0);
-
-    if b.skip != 0 {
-        CaseSet::<32, false>::many(
-            [&t.l, &f.a[t.a]],
-            [bh4 as usize, bw4 as usize],
+        let eob = decode_coefs::<BD>(
+            f,
+            t.ts,
+            ts_c,
+            &mut t.scratch,
+            &mut t.cf,
+            &mut f.a[t.a].lcoef.index_mut(bx4..bx4 + txw as usize),
+            &mut t.l.lcoef.index_mut(by4..by4 + txh as usize),
+            ytx,
+            bs,
+            b,
+            None,
+            0,
+            &mut txtp,
+            &mut cf_ctx,
+        );
+        CaseSet::<16, true>::many(
+            [&t.l.lcoef, &f.a[t.a].lcoef],
+            [
+                cmp::min(txh as c_int, f.bh - t.b.y) as usize,
+                cmp::min(txw as c_int, f.bw - t.b.x) as usize,
+            ],
             [by4, bx4],
             |case, dir| {
-                case.set_disjoint(&dir.lcoef, 0x40);
+                case.set_disjoint(dir, cf_ctx);
             },
         );
-        if has_chroma {
-            CaseSet::<32, false>::many(
-                [&t.l, &f.a[t.a]],
-                [cbh4 as usize, cbw4 as usize],
-                [cby4, cbx4],
-                |case, dir| {
-                    for ccoef in &dir.ccoef {
-                        case.set_disjoint(ccoef, 0x40)
-                    }
-                },
-            );
+        let txtp_map = &mut t.scratch.ac_txtp_map.txtp_map_mut()[by4 * 32 + bx4..];
+        CaseSet::<16, false>::one((), txw as usize, 0, |case, ()| {
+            for txtp_map in txtp_map.chunks_mut(32).take(txh as usize) {
+                case.set(txtp_map, txtp);
+            }
+        });
+        if eob >= 0 {
+            let cf = t.cf.select_mut::<BD>();
+            f.dsp.itx.itxfm_add[ytx as usize][txtp as usize].call::<BD>(y_dst, cf, eob, bd);
         }
-        return;
-    }
-
-    let ts = &f.ts[t.ts];
-    let w4 = cmp::min(bw4 as c_int, f.bw - t.b.x) as u8;
-    let h4 = cmp::min(bh4 as c_int, f.bh - t.b.y) as u8;
-    let cw4 = w4 + ss_hor >> ss_hor;
-    let ch4 = h4 + ss_ver >> ss_ver;
-    assert!(t.frame_thread.pass == 1);
-    assert!(b.skip == 0);
-    let uv_t_dim = &DAV1D_TXFM_DIMENSIONS[b.uvtx as usize];
-    let t_dim = &DAV1D_TXFM_DIMENSIONS[match &b.ii {
-        Av1BlockIntraInter::Intra(intra) => intra.tx,
-        Av1BlockIntraInter::Inter(inter) => inter.max_ytx,
-    } as usize];
-
-    for init_y in (0..h4).step_by(16) {
-        let sub_h4 = cmp::min(h4, 16 + init_y);
-        for init_x in (0..w4).step_by(16) {
-            let sub_w4 = cmp::min(w4, init_x + 16);
-            let mut y_off = (init_y != 0) as c_int;
-            let mut y;
-            let mut x;
-            y = init_y;
-            t.b.y += init_y as c_int;
-            while y < sub_h4 {
-                let mut x_off = (init_x != 0) as c_int;
-                x = init_x;
-                t.b.x += init_x as c_int;
-                while x < sub_w4 {
-                    match &b.ii {
-                        Av1BlockIntraInter::Inter(inter) => {
-                            let tx_split = [inter.tx_split0 as u16, inter.tx_split1];
-                            read_coef_tree::<BD>(
-                                f,
-                                t,
-                                Some(ts_c),
-                                bs,
-                                b,
-                                inter.max_ytx,
-                                0,
-                                tx_split,
-                                x_off,
-                                y_off,
-                                None,
-                            );
-                        }
-                        Av1BlockIntraInter::Intra(intra) => {
-                            let mut cf_ctx = 0x40;
-                            let mut txtp = DCT_DCT;
-                            let a_start = bx4 + x as usize;
-                            let a_len = t_dim.w as usize;
-                            let l_start = by4 + y as usize;
-                            let l_len = t_dim.h as usize;
-                            // Increment moved up from after `decode_coefs` call in C.
-                            // This is fine since `decode_coefs` does not access `cf`.
-                            // `decode_coefs` must not be changed to access `cf`.
-                            let cf = CfSelect::Frame(ts.frame_thread[1].cf.get_update(|i| {
-                                i + cmp::min(t_dim.w, 8) as u32 * cmp::min(t_dim.h, 8) as u32 * 16
-                            }));
-                            let eob = decode_coefs::<BD>(
-                                f,
-                                t.ts,
-                                ts_c,
-                                &mut t.scratch,
-                                &mut t.cf,
-                                &mut f.a[t.a].lcoef.index_mut((a_start.., ..a_len)),
-                                &mut t.l.lcoef.index_mut((l_start.., ..l_len)),
-                                intra.tx,
-                                bs,
-                                b,
-                                0,
-                                cf,
-                                &mut txtp,
-                                &mut cf_ctx,
-                            );
-                            let cbi_idx = ts.frame_thread[1].cbi_idx.get_update(|i| i + 1);
-                            f.frame_thread.cbi[cbi_idx as usize]
-                                .set(CodedBlockInfo::new(eob as i16, txtp));
-                            CaseSet::<16, true>::many(
-                                [&t.l.lcoef, &f.a[t.a].lcoef],
-                                [
-                                    cmp::min(t_dim.h as i32, f.bh - t.b.y) as usize,
-                                    cmp::min(t_dim.w as i32, f.bw - t.b.x) as usize,
-                                ],
-                                [by4 + y as usize, bx4 + x as usize],
-                                |case, dir| {
-                                    case.set_disjoint(dir, cf_ctx);
-                                },
-                            );
-                        }
-                    }
-                    x += t_dim.w;
-                    t.b.x += t_dim.w as c_int;
-                    x_off += 1;
-                }
-                t.b.x -= x as c_int;
-                y += t_dim.h;
-                t.b.y += t_dim.h as c_int;
-                y_off += 1;
-            }
-            t.b.y -= y as c_int;
-
-            if !has_chroma {
-                continue;
-            }
-            let sub_ch4 = cmp::min(ch4, init_y + 16 >> ss_ver);
-            let sub_cw4 = cmp::min(cw4, init_x + 16 >> ss_hor);
-            let mut pl = 0;
-            while pl < 2 {
-                y = init_y >> ss_ver;
-                t.b.y += init_y as c_int;
-                while y < sub_ch4 {
-                    x = init_x >> ss_hor;
-                    t.b.x += init_x as c_int;
-                    while x < sub_cw4 {
-                        let mut cf_ctx = 0x40;
-                        let mut txtp =
-                            match b.ii {
-                                Av1BlockIntraInter::Intra(_) => DCT_DCT,
-                                Av1BlockIntraInter::Inter(_) => t.scratch.ac_txtp_map.txtp_map()
-                                    [(by4 as usize + (y << ss_ver) as usize) * 32
-                                        + bx4
-                                        + (x << ss_hor) as usize],
-                            };
-                        let a_start = cbx4 + x as usize;
-                        let a_len = uv_t_dim.w as usize;
-                        let a_ccoef = &f.a[t.a].ccoef[pl];
-                        let l_start = cby4 + y as usize;
-                        let l_len = uv_t_dim.h as usize;
-                        let l_ccoef = &t.l.ccoef[pl];
-                        let cf_idx = ts.frame_thread[1].cf.get();
-                        let eob = decode_coefs::<BD>(
-                            f,
-                            t.ts,
-                            ts_c,
-                            &mut t.scratch,
-                            &mut t.cf,
-                            &mut a_ccoef.index_mut((a_start.., ..a_len)),
-                            &mut l_ccoef.index_mut((l_start.., ..l_len)),
-                            b.uvtx,
-                            bs,
-                            b,
-                            1 + pl,
-                            CfSelect::Frame(cf_idx),
-                            &mut txtp,
-                            &mut cf_ctx,
-                        );
-                        let cbi_idx = ts.frame_thread[1].cbi_idx.get_update(|i| i + 1);
-                        f.frame_thread.cbi[cbi_idx as usize]
-                            .set(CodedBlockInfo::new(eob as i16, txtp));
-                        ts.frame_thread[1]
-                            .cf
-                            .set(cf_idx + uv_t_dim.w as u32 * uv_t_dim.h as u32 * 16);
-                        CaseSet::<16, true>::many(
-                            [l_ccoef, a_ccoef],
-                            [
-                                cmp::min(
-                                    uv_t_dim.h as i32,
-                                    f.bh - t.b.y + ss_ver as c_int >> ss_ver,
-                                ) as usize,
-                                cmp::min(
-                                    uv_t_dim.w as i32,
-                                    f.bw - t.b.x + ss_hor as c_int >> ss_hor,
-                                ) as usize,
-                            ],
-                            [cby4 + y as usize, cbx4 as usize + x as usize],
-                            |case, dir| {
-                                case.set_disjoint(dir, cf_ctx);
-                            },
-                        );
-                        x += uv_t_dim.w;
-                        t.b.x += (uv_t_dim.w as c_int) << ss_hor;
-                    }
-                    t.b.x -= (x << ss_hor) as c_int;
-                    y += uv_t_dim.h;
-                    t.b.y += (uv_t_dim.h as c_int) << ss_ver;
-                }
-                t.b.y -= (y << ss_ver) as c_int;
-                pl += 1;
-            }
-        }
-    }
+    };
 }
 
 /// Predict a block by copying an already decoded part of the same picture,
@@ -1584,7 +1279,7 @@ fn copy_block<BD: BitDepth>(
 pub(crate) fn rav1d_recon_b_intra<BD: BitDepth>(
     f: &Rav1dFrameData,
     t: &mut Rav1dTaskContext,
-    mut ts_c: Option<&mut Rav1dTileStateContext>,
+    ts_c: &mut Rav1dTileStateContext,
     bs: BlockSize,
     intra_edge_flags: EdgeFlags,
     b: &Av1Block,
@@ -1629,30 +1324,14 @@ pub(crate) fn rav1d_recon_b_intra<BD: BitDepth>(
                 let y_dst = y_dst.with_offset::<BD>()
                     + 4 * (t.b.y as isize * y_dst.pixel_stride::<BD>() + t.b.x as isize);
                 let scratch = &mut t.scratch;
-                let pal_idx = if t.frame_thread.pass != 0 {
-                    let p = (t.frame_thread.pass & 1) as usize;
-                    let frame_thread = &ts.frame_thread[p];
-                    let len = (bw4 * bh4 * 8) as u32;
-                    let pal_idx = frame_thread.pal_idx.get_update(|i| i + len);
-                    &*f.frame_thread
-                        .pal_idx
-                        .index((pal_idx as usize.., ..len as usize))
-                } else {
-                    &scratch.pal_idx_y
-                };
-                let pal = if t.frame_thread.pass != 0 {
-                    let x = t.b.x as usize;
-                    let y = t.b.y as usize;
-                    let index =
-                        ((y >> 1) + (x & 1)) * (f.b4_stride as usize >> 1) + (x >> 1) + (y & 1);
-                    &*f.frame_thread.pal.index::<BD>(index)
-                } else {
-                    scratch.pal.buf::<BD>()
-                };
-                f.dsp
-                    .ipred
-                    .pal_pred
-                    .call::<BD>(y_dst, &pal[0], pal_idx, bw4 * 4, bh4 * 4);
+                let pal = scratch.pal.buf::<BD>();
+                f.dsp.ipred.pal_pred.call::<BD>(
+                    y_dst,
+                    &pal[0],
+                    &scratch.pal_idx_y,
+                    bw4 * 4,
+                    bh4 * 4,
+                );
             }
 
             let intra_flags = sm_flag(&f.a[t.a], bx4 as usize)
@@ -1742,64 +1421,45 @@ pub(crate) fn rav1d_recon_b_intra<BD: BitDepth>(
                     }
 
                     if b.skip == 0 {
-                        let mut cf_guard;
-                        let cf;
-                        let eob;
                         let mut txtp = DCT_DCT;
-                        if t.frame_thread.pass != 0 {
-                            let p = (t.frame_thread.pass & 1) as usize;
-                            let len =
-                                cmp::min(t_dim.h, 8) as u32 * 4 * cmp::min(t_dim.w, 8) as u32 * 4;
-                            let cf_idx = ts.frame_thread[p].cf.get_update(|i| i + len);
-                            cf_guard = f
-                                .frame_thread
-                                .cf
-                                .mut_slice_as((cf_idx as usize.., ..len as usize));
-                            cf = &mut *cf_guard;
-                            let cbi_idx = ts.frame_thread[p].cbi_idx.get_update(|i| i + 1);
-                            let cbi = f.frame_thread.cbi[cbi_idx as usize].get();
-                            eob = cbi.eob().into();
-                            txtp = cbi.txtp();
-                        } else {
-                            let mut cf_ctx = 0;
-                            let a_start = (bx4 + x) as usize;
-                            let l_start = (by4 + y) as usize;
-                            eob = decode_coefs::<BD>(
-                                f,
-                                t.ts,
-                                ts_c.as_deref_mut().unwrap(),
-                                &mut t.scratch,
-                                &mut t.cf,
-                                &mut f.a[t.a]
-                                    .lcoef
-                                    .index_mut(a_start..a_start + t_dim.w as usize),
-                                &mut t.l.lcoef.index_mut(l_start..l_start + t_dim.h as usize),
-                                intra.tx,
-                                bs,
-                                b,
-                                0,
-                                CfSelect::Task,
-                                &mut txtp,
-                                &mut cf_ctx,
-                            );
-                            cf = t.cf.select_mut::<BD>();
-                            CaseSet::<16, true>::many(
-                                [&t.l, &f.a[t.a]],
-                                [
-                                    cmp::min(t_dim.h as i32, f.bh - t.b.y) as usize,
-                                    cmp::min(t_dim.w as i32, f.bw - t.b.x) as usize,
-                                ],
-                                [(by4 + y) as usize, (bx4 + x) as usize],
-                                |case, dir| {
-                                    case.set_disjoint(&dir.lcoef, cf_ctx);
-                                },
-                            );
-                        }
+                        let mut cf_ctx = 0;
+                        let a_start = (bx4 + x) as usize;
+                        let l_start = (by4 + y) as usize;
+                        let eob = decode_coefs::<BD>(
+                            f,
+                            t.ts,
+                            ts_c,
+                            &mut t.scratch,
+                            &mut t.cf,
+                            &mut f.a[t.a]
+                                .lcoef
+                                .index_mut(a_start..a_start + t_dim.w as usize),
+                            &mut t.l.lcoef.index_mut(l_start..l_start + t_dim.h as usize),
+                            intra.tx,
+                            bs,
+                            b,
+                            Some(intra),
+                            0,
+                            &mut txtp,
+                            &mut cf_ctx,
+                        );
+                        let cf = t.cf.select_mut::<BD>();
+                        CaseSet::<16, true>::many(
+                            [&t.l, &f.a[t.a]],
+                            [
+                                cmp::min(t_dim.h as i32, f.bh - t.b.y) as usize,
+                                cmp::min(t_dim.w as i32, f.bw - t.b.x) as usize,
+                            ],
+                            [(by4 + y) as usize, (bx4 + x) as usize],
+                            |case, dir| {
+                                case.set_disjoint(&dir.lcoef, cf_ctx);
+                            },
+                        );
                         if eob >= 0 {
                             f.dsp.itx.itxfm_add[intra.tx as usize][txtp as usize]
                                 .call::<BD>(y_dst, cf, eob, bd);
                         }
-                    } else if t.frame_thread.pass == 0 {
+                    } else {
                         CaseSet::<16, false>::many(
                             [&t.l, &f.a[t.a]],
                             [t_dim.h as usize, t_dim.w as usize],
@@ -1900,24 +1560,9 @@ pub(crate) fn rav1d_recon_b_intra<BD: BitDepth>(
                 let uv_dstoff = 4
                     * ((t.b.x >> ss_hor) as isize
                         + (t.b.y >> ss_ver) as isize * BD::pxstride(f.cur.stride[1]));
-                let (pal, pal_idx) = if t.frame_thread.pass != 0 {
-                    let p = (t.frame_thread.pass & 1) as usize;
-                    let x = t.b.x as usize;
-                    let y = t.b.y as usize;
-                    let index =
-                        ((y >> 1) + (x & 1)) * (f.b4_stride as usize >> 1) + (x >> 1) + (y & 1);
-                    let len = (cbw4 * cbh4 * 8) as u32;
-                    let pal_idx_offset = ts.frame_thread[p].pal_idx.get_update(|i| i + len);
-                    (
-                        &*f.frame_thread.pal.index::<BD>(index),
-                        &*f.frame_thread
-                            .pal_idx
-                            .index((pal_idx_offset as usize.., ..len as usize)),
-                    )
-                } else {
-                    let scratch = &mut t.scratch;
-                    (scratch.pal.buf::<BD>(), scratch.pal_idx_uv.as_slice())
-                };
+                let scratch = &mut t.scratch;
+                let pal = scratch.pal.buf::<BD>();
+                let pal_idx = scratch.pal_idx_uv.as_slice();
 
                 for pl in 1..3 {
                     let uv = cur_data[pl].with_offset::<BD>() + uv_dstoff;
@@ -2032,64 +1677,46 @@ pub(crate) fn rav1d_recon_b_intra<BD: BitDepth>(
 
                         if b.skip == 0 {
                             let mut txtp = DCT_DCT;
-                            let eob;
-                            let mut cf_guard;
-                            let cf;
-                            if t.frame_thread.pass != 0 {
-                                let p = (t.frame_thread.pass & 1) as usize;
-                                let len = uv_t_dim.w as u32 * 4 * uv_t_dim.h as u32 * 4;
-                                let cf_idx = ts.frame_thread[p].cf.get_update(|i| i + len);
-                                cf_guard = f
-                                    .frame_thread
-                                    .cf
-                                    .mut_slice_as((cf_idx as usize.., ..len as usize));
-                                cf = &mut *cf_guard;
-                                let cbi_idx = ts.frame_thread[p].cbi_idx.get_update(|i| i + 1);
-                                let cbi = f.frame_thread.cbi[cbi_idx as usize].get();
-                                eob = cbi.eob().into();
-                                txtp = cbi.txtp();
-                            } else {
-                                let mut cf_ctx: u8 = 0;
-                                let a_start = (cbx4 + x) as usize;
-                                let a_ccoef = &f.a[t.a].ccoef[pl];
-                                let l_start = (cby4 + y) as usize;
-                                let l_ccoef = &t.l.ccoef[pl];
-                                eob = decode_coefs::<BD>(
-                                    f,
-                                    t.ts,
-                                    ts_c.as_deref_mut().unwrap(),
-                                    &mut t.scratch,
-                                    &mut t.cf,
-                                    &mut a_ccoef.index_mut(a_start..a_start + uv_t_dim.w as usize),
-                                    &mut l_ccoef.index_mut(l_start..l_start + uv_t_dim.h as usize),
-                                    b.uvtx,
-                                    bs,
-                                    b,
-                                    1 + pl,
-                                    CfSelect::Task,
-                                    &mut txtp,
-                                    &mut cf_ctx,
-                                );
-                                cf = t.cf.select_mut::<BD>();
-                                CaseSet::<16, true>::many(
-                                    [l_ccoef, a_ccoef],
-                                    [
-                                        cmp::min(uv_t_dim.h as i32, f.bh - t.b.y + ss_ver >> ss_ver)
-                                            as usize,
-                                        cmp::min(uv_t_dim.w as i32, f.bw - t.b.x + ss_hor >> ss_hor)
-                                            as usize,
-                                    ],
-                                    [(cby4 + y) as usize, (cbx4 + x) as usize],
-                                    |case, dir| {
-                                        case.set_disjoint(dir, cf_ctx);
-                                    },
-                                );
-                            }
+                            let mut cf_ctx: u8 = 0;
+                            let a_start = (cbx4 + x) as usize;
+                            let a_ccoef = &f.a[t.a].ccoef[pl];
+                            let l_start = (cby4 + y) as usize;
+                            let l_ccoef = &t.l.ccoef[pl];
+                            let eob = decode_coefs::<BD>(
+                                f,
+                                t.ts,
+                                ts_c,
+                                &mut t.scratch,
+                                &mut t.cf,
+                                &mut a_ccoef.index_mut(a_start..a_start + uv_t_dim.w as usize),
+                                &mut l_ccoef.index_mut(l_start..l_start + uv_t_dim.h as usize),
+                                b.uvtx,
+                                bs,
+                                b,
+                                Some(intra),
+                                1 + pl,
+                                &mut txtp,
+                                &mut cf_ctx,
+                            );
+                            let cf = t.cf.select_mut::<BD>();
+                            CaseSet::<16, true>::many(
+                                [l_ccoef, a_ccoef],
+                                [
+                                    cmp::min(uv_t_dim.h as i32, f.bh - t.b.y + ss_ver >> ss_ver)
+                                        as usize,
+                                    cmp::min(uv_t_dim.w as i32, f.bw - t.b.x + ss_hor >> ss_hor)
+                                        as usize,
+                                ],
+                                [(cby4 + y) as usize, (cbx4 + x) as usize],
+                                |case, dir| {
+                                    case.set_disjoint(dir, cf_ctx);
+                                },
+                            );
                             if eob >= 0 {
                                 f.dsp.itx.itxfm_add[b.uvtx as usize][txtp as usize]
                                     .call::<BD>(uv_dst, cf, eob, bd);
                             }
-                        } else if t.frame_thread.pass == 0 {
+                        } else {
                             CaseSet::<16, false>::many(
                                 [&t.l, &f.a[t.a]],
                                 [uv_t_dim.h as usize, uv_t_dim.w as usize],
@@ -2116,7 +1743,7 @@ pub(crate) fn rav1d_recon_b_intra<BD: BitDepth>(
 pub(crate) fn rav1d_recon_b_inter<BD: BitDepth>(
     f: &Rav1dFrameData,
     t: &mut Rav1dTaskContext,
-    mut ts_c: Option<&mut Rav1dTileStateContext>,
+    ts_c: &mut Rav1dTileStateContext,
     bs: BlockSize,
     b: &Av1Block,
     inter: &Av1BlockInter,
@@ -2124,7 +1751,6 @@ pub(crate) fn rav1d_recon_b_inter<BD: BitDepth>(
     let bd = BD::from_c(f.bitdepth_max);
     let cur_data = &f.cur.data.as_ref().unwrap().data;
 
-    let ts = &f.ts[t.ts];
     let bx4 = t.b.x & 31;
     let by4 = t.b.y & 31;
     let ss_ver = (f.cur.p.layout == Rav1dPixelLayout::I420) as c_int;
@@ -2214,7 +1840,7 @@ pub(crate) fn rav1d_recon_b_inter<BD: BitDepth>(
                     read_coef_tree::<BD>(
                         f,
                         t,
-                        ts_c.as_deref_mut(),
+                        ts_c,
                         bs,
                         b,
                         inter.max_ytx,
@@ -2222,7 +1848,7 @@ pub(crate) fn rav1d_recon_b_inter<BD: BitDepth>(
                         tx_split,
                         x_off,
                         y_off,
-                        Some(y_dst + (x as usize * 4)),
+                        y_dst + (x as usize * 4),
                     );
                     t.b.x += ytx.w as c_int;
                     x += ytx.w as c_int;
@@ -2251,62 +1877,43 @@ pub(crate) fn rav1d_recon_b_inter<BD: BitDepth>(
                         x = init_x >> ss_hor;
                         t.b.x += init_x;
                         while x < cmp::min(cw4, init_x + 16 >> ss_hor) {
-                            let mut cf_guard;
-                            let cf;
-                            let eob;
-                            let mut txtp;
-                            if t.frame_thread.pass != 0 {
-                                let p = t.frame_thread.pass as usize & 1;
-                                let len = uvtx.h as u32 * 4 * uvtx.w as u32 * 4;
-                                let cf_idx = ts.frame_thread[p].cf.get_update(|i| i + len);
-                                cf_guard = f
-                                    .frame_thread
-                                    .cf
-                                    .mut_slice_as((cf_idx as usize.., ..len as usize));
-                                cf = &mut *cf_guard;
-                                let cbi_idx = ts.frame_thread[p].cbi_idx.get_update(|i| i + 1);
-                                let cbi = f.frame_thread.cbi[cbi_idx as usize].get();
-                                eob = cbi.eob().into();
-                                txtp = cbi.txtp();
-                            } else {
-                                let mut cf_ctx = 0;
-                                txtp = t.scratch.ac_txtp_map.txtp_map()
-                                    [((by4 + (y << ss_ver)) * 32 + bx4 + (x << ss_hor)) as usize];
-                                let a_ccoef = &f.a[t.a].ccoef[pl];
-                                let a_start = (cbx4 + x) as usize;
-                                let l_ccoef = &t.l.ccoef[pl];
-                                let l_start = (cby4 + y) as usize;
-                                eob = decode_coefs::<BD>(
-                                    f,
-                                    t.ts,
-                                    ts_c.as_deref_mut().unwrap(),
-                                    &mut t.scratch,
-                                    &mut t.cf,
-                                    &mut a_ccoef.index_mut((a_start.., ..uvtx.w as usize)),
-                                    &mut l_ccoef.index_mut((l_start.., ..uvtx.h as usize)),
-                                    b.uvtx,
-                                    bs,
-                                    b,
-                                    1 + pl,
-                                    CfSelect::Task,
-                                    &mut txtp,
-                                    &mut cf_ctx,
-                                );
-                                cf = t.cf.select_mut::<BD>();
-                                CaseSet::<16, true>::many(
-                                    [l_ccoef, a_ccoef],
-                                    [
-                                        cmp::min(uvtx.h as i32, f.bh - t.b.y + ss_ver >> ss_ver)
-                                            as usize,
-                                        cmp::min(uvtx.w as i32, f.bw - t.b.x + ss_hor >> ss_hor)
-                                            as usize,
-                                    ],
-                                    [(cby4 + y) as usize, (cbx4 + x) as usize],
-                                    |case, dir| {
-                                        case.set_disjoint(dir, cf_ctx);
-                                    },
-                                );
-                            }
+                            let mut cf_ctx = 0;
+                            let mut txtp = t.scratch.ac_txtp_map.txtp_map()
+                                [((by4 + (y << ss_ver)) * 32 + bx4 + (x << ss_hor)) as usize];
+                            let a_ccoef = &f.a[t.a].ccoef[pl];
+                            let a_start = (cbx4 + x) as usize;
+                            let l_ccoef = &t.l.ccoef[pl];
+                            let l_start = (cby4 + y) as usize;
+                            let eob = decode_coefs::<BD>(
+                                f,
+                                t.ts,
+                                ts_c,
+                                &mut t.scratch,
+                                &mut t.cf,
+                                &mut a_ccoef.index_mut((a_start.., ..uvtx.w as usize)),
+                                &mut l_ccoef.index_mut((l_start.., ..uvtx.h as usize)),
+                                b.uvtx,
+                                bs,
+                                b,
+                                None,
+                                1 + pl,
+                                &mut txtp,
+                                &mut cf_ctx,
+                            );
+                            let cf = t.cf.select_mut::<BD>();
+                            CaseSet::<16, true>::many(
+                                [l_ccoef, a_ccoef],
+                                [
+                                    cmp::min(uvtx.h as i32, f.bh - t.b.y + ss_ver >> ss_ver)
+                                        as usize,
+                                    cmp::min(uvtx.w as i32, f.bw - t.b.x + ss_hor >> ss_hor)
+                                        as usize,
+                                ],
+                                [(cby4 + y) as usize, (cbx4 + x) as usize],
+                                |case, dir| {
+                                    case.set_disjoint(dir, cf_ctx);
+                                },
+                            );
                             if eob >= 0 {
                                 f.dsp.itx.itxfm_add[b.uvtx as usize][txtp as usize].call::<BD>(
                                     uv_dst + 4 * x as usize,
@@ -2330,12 +1937,7 @@ pub(crate) fn rav1d_recon_b_inter<BD: BitDepth>(
     }
 }
 
-pub(crate) fn rav1d_filter_sbrow_deblock_cols<BD: BitDepth>(
-    c: &Rav1dContext,
-    f: &Rav1dFrameData,
-    _t: &mut Rav1dTaskContext,
-    sby: c_int,
-) {
+fn rav1d_filter_sbrow_deblock_cols<BD: BitDepth>(c: &Rav1dContext, f: &Rav1dFrameData, sby: c_int) {
     if !c.inloop_filters.contains(Rav1dInloopFilterType::DEBLOCK) {
         return;
     }
@@ -2358,12 +1960,7 @@ pub(crate) fn rav1d_filter_sbrow_deblock_cols<BD: BitDepth>(
     );
 }
 
-pub(crate) fn rav1d_filter_sbrow_deblock_rows<BD: BitDepth>(
-    c: &Rav1dContext,
-    f: &Rav1dFrameData,
-    _t: &mut Rav1dTaskContext,
-    sby: c_int,
-) {
+fn rav1d_filter_sbrow_deblock_rows<BD: BitDepth>(c: &Rav1dContext, f: &Rav1dFrameData, sby: c_int) {
     let y = sby * f.sb_step * 4;
     let p = f.cur.lf_offsets::<BD>(y);
     let seq_hdr = &**f.seq_hdr.as_ref().unwrap();
@@ -2378,11 +1975,11 @@ pub(crate) fn rav1d_filter_sbrow_deblock_rows<BD: BitDepth>(
     }
     if cdef != 0 || !f.lf.restore_planes.is_empty() {
         // Store loop filtered pixels required by CDEF / LR.
-        rav1d_copy_lpf::<BD>(c, f, p, sby);
+        rav1d_copy_lpf::<BD>(f, p, sby);
     }
 }
 
-pub(crate) fn rav1d_filter_sbrow_cdef<BD: BitDepth>(
+fn rav1d_filter_sbrow_cdef<BD: BitDepth>(
     c: &Rav1dContext,
     f: &Rav1dFrameData,
     tc: &mut Rav1dTaskContext,
@@ -2404,26 +2001,21 @@ pub(crate) fn rav1d_filter_sbrow_cdef<BD: BitDepth>(
             let ss_ver = f.cur.p.layout == Rav1dPixelLayout::I420 && i != 0;
             p[i] - ((8 * p[i].pixel_stride::<BD>()) >> ss_ver as u8)
         });
-        rav1d_cdef_brow::<BD>(c, tc, f, p_up, prev_mask, start - 2, start, true, sby);
+        rav1d_cdef_brow::<BD>(tc, f, p_up, prev_mask, start - 2, start);
     }
 
     let n_blks = sbsz - 2 * ((sby + 1) < f.sbh) as c_int;
     let end = cmp::min(start + n_blks, f.bh);
-    rav1d_cdef_brow::<BD>(c, tc, f, p, mask_offset, start, end, false, sby);
+    rav1d_cdef_brow::<BD>(tc, f, p, mask_offset, start, end);
 }
 
-pub(crate) fn rav1d_filter_sbrow_resize<BD: BitDepth>(
-    _c: &Rav1dContext,
-    f: &Rav1dFrameData,
-    _t: &mut Rav1dTaskContext,
-    sby: c_int,
-) {
+fn rav1d_filter_sbrow_resize<BD: BitDepth>(f: &Rav1dFrameData, sby: c_int) {
     let bd = BD::from_c(f.bitdepth_max);
 
     let sbsz = f.sb_step;
     let y = sby * sbsz * 4;
     let p = f.cur.lf_offsets::<BD>(y);
-    let sr_p = f.sr_cur.p.lf_offsets::<BD>(y);
+    let sr_p = f.sr_cur.lf_offsets::<BD>(y);
     let has_chroma = (f.cur.p.layout != Rav1dPixelLayout::I400) as usize;
     for pl in 0..1 + 2 * has_chroma {
         let ss_ver = (pl != 0 && f.cur.p.layout == Rav1dPixelLayout::I420) as c_int;
@@ -2434,7 +2026,7 @@ pub(crate) fn rav1d_filter_sbrow_resize<BD: BitDepth>(
         let src = src - (h_start as isize * src.pixel_stride::<BD>());
         let h_end = 4 * (sbsz - 2 * ((sby + 1) < f.sbh) as c_int) >> ss_ver;
         let ss_hor = (pl != 0 && f.cur.p.layout != Rav1dPixelLayout::I444) as c_int;
-        let dst_w = f.sr_cur.p.p.w + ss_hor >> ss_hor;
+        let dst_w = f.sr_cur.p.w + ss_hor >> ss_hor;
         let src_w = 4 * f.bw + ss_hor >> ss_hor;
         let img_h = f.cur.p.h - sbsz * 4 * sby + ss_ver >> ss_ver;
 
@@ -2451,12 +2043,7 @@ pub(crate) fn rav1d_filter_sbrow_resize<BD: BitDepth>(
     }
 }
 
-pub(crate) fn rav1d_filter_sbrow_lr<BD: BitDepth>(
-    c: &Rav1dContext,
-    f: &Rav1dFrameData,
-    _t: &mut Rav1dTaskContext,
-    sby: c_int,
-) {
+fn rav1d_filter_sbrow_lr<BD: BitDepth>(c: &Rav1dContext, f: &Rav1dFrameData, sby: c_int) {
     if !c
         .inloop_filters
         .contains(Rav1dInloopFilterType::RESTORATION)
@@ -2464,8 +2051,8 @@ pub(crate) fn rav1d_filter_sbrow_lr<BD: BitDepth>(
         return;
     }
     let y = sby * f.sb_step * 4;
-    let sr_p = f.sr_cur.p.lf_offsets::<BD>(y);
-    rav1d_lr_sbrow::<BD>(c, f, sr_p, sby);
+    let sr_p = f.sr_cur.lf_offsets::<BD>(y);
+    rav1d_lr_sbrow::<BD>(f, sr_p, sby);
 }
 
 pub(crate) fn rav1d_filter_sbrow<BD: BitDepth>(
@@ -2474,18 +2061,18 @@ pub(crate) fn rav1d_filter_sbrow<BD: BitDepth>(
     t: &mut Rav1dTaskContext,
     sby: c_int,
 ) {
-    rav1d_filter_sbrow_deblock_cols::<BD>(c, f, t, sby);
-    rav1d_filter_sbrow_deblock_rows::<BD>(c, f, t, sby);
+    rav1d_filter_sbrow_deblock_cols::<BD>(c, f, sby);
+    rav1d_filter_sbrow_deblock_rows::<BD>(c, f, sby);
     let seq_hdr = &**f.seq_hdr.as_ref().unwrap();
     if seq_hdr.cdef != 0 {
         rav1d_filter_sbrow_cdef::<BD>(c, f, t, sby);
     }
     let frame_hdr = &**f.frame_hdr.as_ref().unwrap();
     if frame_hdr.size.width[0] != frame_hdr.size.width[1] {
-        rav1d_filter_sbrow_resize::<BD>(c, f, t, sby);
+        rav1d_filter_sbrow_resize::<BD>(f, sby);
     }
     if !f.lf.restore_planes.is_empty() {
-        rav1d_filter_sbrow_lr::<BD>(c, f, t, sby);
+        rav1d_filter_sbrow_lr::<BD>(c, f, sby);
     }
 }
 
@@ -2532,20 +2119,12 @@ pub(crate) fn rav1d_backup_ipred_edge<BD: BitDepth>(f: &Rav1dFrameData, t: &mut 
 
 pub(crate) fn rav1d_copy_pal_block_y<BD: BitDepth>(
     t: &mut Rav1dTaskContext,
-    f: &Rav1dFrameData,
     bx4: usize,
     by4: usize,
     bw4: usize,
     bh4: usize,
 ) {
-    let pal = if t.frame_thread.pass != 0 {
-        let x = t.b.x as usize;
-        let y = t.b.y as usize;
-        let index = ((y >> 1) + (x & 1)) * (f.b4_stride as usize >> 1) + (x >> 1) + (y & 1);
-        &f.frame_thread.pal.index::<BD>(index)[0]
-    } else {
-        &t.scratch.pal.buf::<BD>()[0]
-    };
+    let pal = &t.scratch.pal.buf::<BD>()[0];
     let al_pal = t.al_pal.select_mut::<BD>();
     for al_pal in &mut al_pal[0][bx4..][..bw4] {
         al_pal[0] = *pal;
@@ -2557,20 +2136,12 @@ pub(crate) fn rav1d_copy_pal_block_y<BD: BitDepth>(
 
 pub(crate) fn rav1d_copy_pal_block_uv<BD: BitDepth>(
     t: &mut Rav1dTaskContext,
-    f: &Rav1dFrameData,
     bx4: usize,
     by4: usize,
     bw4: usize,
     bh4: usize,
 ) {
-    let pal = if t.frame_thread.pass != 0 {
-        let x = t.b.x as usize;
-        let y = t.b.y as usize;
-        let index = ((y >> 1) + (x & 1)) * (f.b4_stride as usize >> 1) + (x >> 1) + (y & 1);
-        &*f.frame_thread.pal.index::<BD>(index)
-    } else {
-        t.scratch.pal.buf::<BD>()
-    };
+    let pal = t.scratch.pal.buf::<BD>();
     // see aomedia bug 2183 for why we use luma coordinates here
     let al_pal = t.al_pal.select_mut::<BD>();
     for pl in 1..3 {
@@ -2689,13 +2260,7 @@ pub(crate) fn rav1d_read_pal_plane<BD: BitDepth>(
     let used_cache = &used_cache[..i];
 
     // parse new entries
-    let pal = if t.frame_thread.pass != 0 {
-        let pal_start = (((t.b.y >> 1) + (t.b.x & 1)) as isize * (f.b4_stride >> 1)
-            + ((t.b.x >> 1) + (t.b.y & 1)) as isize) as usize;
-        &mut f.frame_thread.pal.index_mut::<BD>(pal_start)[pli]
-    } else {
-        &mut t.scratch.pal.buf_mut::<BD>()[pli]
-    };
+    let pal = &mut t.scratch.pal.buf_mut::<BD>()[pli];
     let pal = &mut pal[..pal_sz];
     if i < pal.len() {
         let mut prev = rav1d_msac_decode_bools(&mut ts_c.msac, f.cur.p.bpc) as u16;
@@ -2754,14 +2319,7 @@ pub(crate) fn rav1d_read_pal_uv<BD: BitDepth>(
     let pal_sz = rav1d_read_pal_plane::<BD>(t, f, ts_c, true, sz_ctx, bx4, by4);
 
     // V pal coding
-    let pal = if t.frame_thread.pass != 0 {
-        &mut f.frame_thread.pal.index_mut::<BD>(
-            (((t.b.y >> 1) + (t.b.x & 1)) as isize * (f.b4_stride >> 1)
-                + ((t.b.x >> 1) + (t.b.y & 1)) as isize) as usize,
-        )[2]
-    } else {
-        &mut t.scratch.pal.buf_mut::<BD>()[2]
-    };
+    let pal = &mut t.scratch.pal.buf_mut::<BD>()[2];
     let pal = &mut pal[..pal_sz as usize];
     if rav1d_msac_decode_bool_equi(&mut ts_c.msac) {
         let bits = f.cur.p.bpc + rav1d_msac_decode_bools(&mut ts_c.msac, 2) as u8 - 4;

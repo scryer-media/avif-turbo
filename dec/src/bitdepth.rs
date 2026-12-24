@@ -109,18 +109,6 @@ impl BPC {
         debug_assert!(n % scale == 0.into());
         n / scale
     }
-
-    /// Converts a value in bytes to a value in coef units.
-    ///
-    /// `T` is generally meant to be `usize` or `isize`.
-    pub fn coef_stride<T>(&self, n: T) -> T
-    where
-        T: Copy + Eq + From<u8> + Div<Output = T> + Rem<Output = T>,
-    {
-        let scale = (self.bitdepth() / 4).into();
-        debug_assert!(n % scale == 0.into());
-        n / scale
-    }
 }
 
 pub trait BitDepth: Clone + Copy {

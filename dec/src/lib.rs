@@ -79,7 +79,6 @@ mod disjoint_mut;
 mod enum_map;
 mod env;
 mod error;
-mod extensions;
 mod ffi_safe;
 mod fg_apply;
 mod filmgrain;
@@ -91,7 +90,6 @@ mod intops;
 mod intra_edge;
 mod ipred;
 mod ipred_prepare;
-mod iter;
 mod itx;
 mod itx_1d;
 mod levels;
@@ -116,15 +114,11 @@ mod scan;
 mod settings;
 mod strided;
 mod tables;
-mod thread_task;
 mod with_offset;
 mod wrap_fn_ptr;
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Arc;
-use std::{cmp, mem, thread};
+use std::mem;
 
-use parking_lot::Mutex;
 pub use rust_api::*;
 
 #[cfg(feature = "bitdepth_16")]
@@ -133,30 +127,17 @@ use crate::bitdepth::BitDepth16;
 use crate::bitdepth::BitDepth8;
 use crate::cpu::rav1d_num_logical_processors;
 use crate::data::Data;
-use crate::decode::rav1d_decode_frame_exit;
 pub use crate::error::{Rav1dError, Rav1dResult};
-use crate::extensions::OptionError as _;
 use crate::headers::Rav1dFilmGrainData;
-use crate::internal::{
-    Rav1dBitDepthDSPContext, Rav1dContext, Rav1dContextFrameThread, Rav1dContextTaskThread,
-    Rav1dContextTaskType, Rav1dFrameContext, Rav1dState, Rav1dTaskContext,
-    Rav1dTaskContextTaskThread, TaskThreadData,
-};
+use crate::internal::{Rav1dBitDepthDSPContext, Rav1dContext, Rav1dDSPContext, Rav1dState};
 use crate::intops::clip;
-use crate::iter::wrapping_iter;
 use crate::obu::rav1d_parse_obus;
 use crate::picture::Rav1dPicture;
 use crate::settings::{Rav1dSettings, RAV1D_MAX_THREADS};
-use crate::thread_task::{rav1d_task_delayed_fg, rav1d_worker_task, FRAME_ERROR};
-
-struct NumThreads {
-    n_tc: u16,
-    n_fc: u16,
-}
 
 #[cold]
-fn get_num_threads(s: &Rav1dSettings) -> NumThreads {
-    let n_tc = if s.n_threads.get() != 0 {
+fn get_num_threads(s: &Rav1dSettings) -> u16 {
+    if s.n_threads.get() != 0 {
         s.n_threads.get() // TODO propagate `InRange`
     } else {
         clip(
@@ -164,22 +145,11 @@ fn get_num_threads(s: &Rav1dSettings) -> NumThreads {
             1,
             const { RAV1D_MAX_THREADS as u16 },
         )
-    };
-    let n_fc = if s.max_frame_delay.get() != 0 {
-        cmp::min(s.max_frame_delay.get(), n_tc) // TODO propagate `InRange`
-    } else {
-        cmp::min((n_tc as f64).sqrt().ceil() as u16, 8)
-    };
-    NumThreads { n_fc, n_tc }
+    }
 }
 
 #[cold]
-pub(crate) fn rav1d_get_frame_delay(s: &Rav1dSettings) -> u16 {
-    get_num_threads(s).n_fc
-}
-
-#[cold]
-pub(crate) fn rav1d_open(s: &Rav1dSettings) -> Rav1dResult<Arc<Rav1dContext>> {
+pub(crate) fn rav1d_open(s: &Rav1dSettings) -> Rav1dContext {
     // On 32-bit systems, extremely large frame sizes can cause overflows in
     // `rav1d_decode_frame` alloc size calculations. Prevent that from occuring
     // by enforcing a maximum frame size limit, chosen to roughly correspond to
@@ -191,89 +161,16 @@ pub(crate) fn rav1d_open(s: &Rav1dSettings) -> Rav1dResult<Arc<Rav1dContext>> {
             s.frame_size_limit
         };
 
-    let NumThreads { n_tc, n_fc } = get_num_threads(s);
-
-    let ttd = TaskThreadData {
-        cur: (n_fc as u32).into(),
-        reset_task_cur: AtomicU32::new(u32::MAX),
-        ..Default::default()
-    };
-    // TODO fallible allocation
-    let task_thread = Arc::new(ttd);
-
-    let fc = (0..n_fc)
-        .map(|i| {
-            let mut fc = Rav1dFrameContext::default(i.into());
-            fc.task_thread.finished = AtomicBool::new(true);
-            fc.task_thread.ttd = Arc::clone(&task_thread);
-            let f = fc.data.get_mut();
-            f.lf.last_sharpness = u8::MAX;
-            fc
-        })
-        // TODO fallible allocation
-        .collect();
-
-    let state = Mutex::new(Rav1dState {
-        frame_thread: Rav1dContextFrameThread {
-            out_delayed: if n_fc > 1 {
-                (0..n_fc).map(|_| Default::default()).collect()
-            } else {
-                Box::new([])
-            },
-            ..Default::default()
-        },
-        ..Default::default()
-    });
-
-    let tc = (0..n_tc)
-        .map(|n| {
-            let task_thread = Arc::clone(&task_thread);
-            let thread_data = Arc::new(Rav1dTaskContextTaskThread::new(task_thread));
-            let thread_data_copy = Arc::clone(&thread_data);
-            let task = if n_tc > 1 {
-                let handle = thread::Builder::new()
-                    // Don't set stack size like `dav1d` does.
-                    // See <https://github.com/memorysafety/rav1d/issues/889>.
-                    .name(format!("rav1d-worker-{n}"))
-                    .spawn(|| rav1d_worker_task(thread_data_copy))
-                    .unwrap();
-                Rav1dContextTaskType::Worker(handle)
-            } else {
-                Rav1dContextTaskType::Single(Mutex::new(Box::new(Rav1dTaskContext::new(
-                    thread_data_copy,
-                ))))
-            };
-            Rav1dContextTaskThread { task, thread_data }
-        })
-        // TODO fallible allocation
-        .collect();
-
-    let c = Rav1dContext {
+    Rav1dContext {
+        dsp: Rav1dDSPContext::get(),
+        n_threads: get_num_threads(s),
         apply_grain: s.apply_grain,
         operating_point: s.operating_point.get(), // TODO propagate `InRange`
         all_layers: s.all_layers,
         frame_size_limit,
         strict_std_compliance: s.strict_std_compliance,
         inloop_filters: s.inloop_filters,
-        fc,
-        task_thread,
-        state,
-        tc,
-        ..Default::default()
-    };
-
-    // TODO fallible allocation
-    let c = Arc::new(c);
-
-    for tc in c.tc.iter() {
-        if let Rav1dContextTaskType::Worker(handle) = &tc.task {
-            // Unpark each thread once we set its `thread_data.c`.
-            *tc.thread_data.c.lock() = Some(Arc::clone(&c));
-            handle.thread().unpark();
-        }
     }
-
-    Ok(c)
 }
 
 impl Rav1dFilmGrainData {
@@ -303,7 +200,7 @@ fn output_image(c: &Rav1dContext, state: &mut Rav1dState, out: &mut Rav1dPicture
     if !c.apply_grain || !r#in.p.has_grain() {
         *out = mem::take(&mut r#in.p);
     } else {
-        res = rav1d_apply_grain(c, out, &r#in.p);
+        res = rav1d_apply_grain(out, &r#in.p);
     }
     let _ = mem::take(r#in);
 
@@ -314,9 +211,6 @@ fn output_image(c: &Rav1dContext, state: &mut Rav1dState, out: &mut Rav1dPicture
 }
 
 fn output_picture_ready(c: &Rav1dContext, state: &mut Rav1dState, drain: bool) -> bool {
-    if state.cached_error.is_some() {
-        return true;
-    }
     if !c.all_layers && state.max_spatial_id != 0 {
         if state.out.p.data.is_some() && state.cache.p.data.is_some() {
             if state.max_spatial_id == state.cache.p.frame_hdr.as_ref().unwrap().spatial_id
@@ -338,61 +232,6 @@ fn output_picture_ready(c: &Rav1dContext, state: &mut Rav1dState, drain: bool) -
         }
     }
     state.out.p.data.is_some()
-}
-
-fn drain_picture(c: &Rav1dContext, state: &mut Rav1dState, out: &mut Rav1dPicture) -> Rav1dResult {
-    let mut drained = false;
-    for _ in 0..c.fc.len() {
-        let next = state.frame_thread.next;
-        let fc = &c.fc[next as usize];
-        let mut task_thread_lock = c.task_thread.lock.lock();
-        while !fc.task_thread.finished.load(Ordering::SeqCst) {
-            fc.task_thread.cond.wait(&mut task_thread_lock);
-        }
-        let out_delayed = &mut state.frame_thread.out_delayed[next as usize];
-        if out_delayed.p.data.is_some() || fc.task_thread.error.load(Ordering::SeqCst) != 0 {
-            let first = c.task_thread.first.load(Ordering::SeqCst);
-            if first as usize + 1 < c.fc.len() {
-                c.task_thread.first.fetch_add(1, Ordering::SeqCst);
-            } else {
-                c.task_thread.first.store(0, Ordering::SeqCst);
-            }
-            let _ = c.task_thread.reset_task_cur.compare_exchange(
-                first,
-                u32::MAX,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            );
-            let cur = c.task_thread.cur.get();
-            if cur != 0 && (cur as usize) < c.fc.len() {
-                c.task_thread.cur.set(cur - 1);
-            }
-            drained = true;
-        } else if drained {
-            break;
-        }
-        state.frame_thread.next = (state.frame_thread.next + 1) % c.fc.len() as u32;
-        drop(task_thread_lock);
-        mem::take(&mut *fc.task_thread.retval.try_lock().unwrap())
-            .err_or(())
-            .inspect_err(|_| {
-                let _ = mem::take(out_delayed);
-            })?;
-        if out_delayed.p.data.is_some() {
-            let progress = out_delayed.progress.as_ref().unwrap()[1].load(Ordering::Relaxed);
-            if progress != FRAME_ERROR {
-                state.out = out_delayed.clone();
-            }
-            let _ = mem::take(out_delayed);
-            if output_picture_ready(c, state, false) {
-                return output_image(c, state, out);
-            }
-        }
-    }
-    if output_picture_ready(c, state, true) {
-        return output_image(c, state, out);
-    }
-    Err(Rav1dError::TryAgain)
 }
 
 fn gen_picture(c: &Rav1dContext, state: &mut Rav1dState) -> Rav1dResult {
@@ -421,13 +260,15 @@ fn gen_picture(c: &Rav1dContext, state: &mut Rav1dState) -> Rav1dResult {
 }
 
 /// Takes `in_0` unless this returns an error.
-pub(crate) fn rav1d_send_data(c: &Rav1dContext, in_0: &mut Option<Data>) -> Rav1dResult {
-    let state = &mut *c.state.try_lock().unwrap();
+pub(crate) fn rav1d_send_data(
+    c: &Rav1dContext,
+    state: &mut Rav1dState,
+    in_0: &mut Option<Data>,
+) -> Rav1dResult {
     if let Some(data) = in_0 {
         if data.is_empty() {
             return Err(Rav1dError::InvalidArgument);
         }
-        state.drain = false;
     }
     if state.in_0.is_some() {
         return Err(Rav1dError::TryAgain);
@@ -440,112 +281,41 @@ pub(crate) fn rav1d_send_data(c: &Rav1dContext, in_0: &mut Option<Data>) -> Rav1
     res
 }
 
-pub(crate) fn rav1d_get_picture(c: &Rav1dContext, out: &mut Rav1dPicture) -> Rav1dResult {
-    let state = &mut *c.state.try_lock().unwrap();
-    let drain = mem::replace(&mut state.drain, true);
-    gen_picture(c, state)?;
-    mem::take(&mut state.cached_error).err_or(())?;
-    if output_picture_ready(c, state, c.fc.len() == 1) {
-        return output_image(c, state, out);
-    }
-    if c.fc.len() > 1 && drain {
-        return drain_picture(c, state, out);
-    }
-    Err(Rav1dError::TryAgain)
-}
-
-pub(crate) fn rav1d_apply_grain(
+pub(crate) fn rav1d_get_picture(
     c: &Rav1dContext,
+    state: &mut Rav1dState,
     out: &mut Rav1dPicture,
-    in_0: &Rav1dPicture,
 ) -> Rav1dResult {
-    if !in_0.has_grain() {
-        *out = in_0.clone();
-        return Ok(());
+    gen_picture(c, state)?;
+    if !output_picture_ready(c, state, true) {
+        return Err(Rav1dError::TryAgain);
     }
+    output_image(c, state, out)
+}
+
+/// Writes `in_0` with the film grain its header asks for to `out`.
+fn rav1d_apply_grain(out: &mut Rav1dPicture, in_0: &Rav1dPicture) -> Rav1dResult {
     *out = in_0.new_like(in_0.p.w)?;
-    {
-        if c.tc.len() > 1 {
-            rav1d_task_delayed_fg(c, out, in_0);
-        } else {
-            let bpc = out.p.bpc;
-            let dsp = Rav1dBitDepthDSPContext::get(bpc).unwrap();
-            let fg = &dsp.fg;
-            use fg_apply::rav1d_apply_grain;
-            match bpc {
-                #[cfg(feature = "bitdepth_8")]
-                8 => rav1d_apply_grain::<BitDepth8>(fg, out, in_0),
-                #[cfg(feature = "bitdepth_16")]
-                10 | 12 => rav1d_apply_grain::<BitDepth16>(fg, out, in_0),
-                _ => {}
-            }
-        }
-        return Ok(());
-    };
+    let bpc = out.p.bpc;
+    let dsp = Rav1dBitDepthDSPContext::get(bpc).ok_or(Rav1dError::UnsupportedBitstream)?;
+    let fg = &dsp.fg;
+    match bpc {
+        #[cfg(feature = "bitdepth_8")]
+        8 => fg_apply::rav1d_apply_grain::<BitDepth8>(fg, out, in_0),
+        #[cfg(feature = "bitdepth_16")]
+        10 | 12 => fg_apply::rav1d_apply_grain::<BitDepth16>(fg, out, in_0),
+        _ => {}
+    }
+    Ok(())
 }
 
-pub(crate) fn rav1d_flush(c: &Rav1dContext) {
-    let state = &mut *c.state.try_lock().unwrap();
-
-    let old_state = mem::take(state);
-    state.tiles = old_state.tiles;
-    state.n_tiles = old_state.n_tiles;
-    state.frame_thread = old_state.frame_thread;
-    state.operating_point_idc = old_state.operating_point_idc;
-    state.max_spatial_id = old_state.max_spatial_id;
-    state.new_temporal_unit = old_state.new_temporal_unit;
-
-    if c.fc.len() == 1 && c.tc.len() == 1 {
-        return;
-    }
-    c.flush.store(true, Ordering::SeqCst);
-    if c.tc.len() > 1 {
-        let mut task_thread_lock = c.task_thread.lock.lock();
-        for tc in c.tc.iter() {
-            while !tc.flushed() {
-                tc.thread_data.cond.wait(&mut task_thread_lock);
-            }
-        }
-        for fc in c.fc.iter() {
-            fc.task_thread.tasks.clear();
-        }
-        c.task_thread.first.store(0, Ordering::SeqCst);
-        c.task_thread.cur.set(c.fc.len() as u32);
-        c.task_thread
-            .reset_task_cur
-            .store(u32::MAX, Ordering::SeqCst);
-        c.task_thread.cond_signaled.store(0, Ordering::SeqCst);
-    }
-    if c.fc.len() > 1 {
-        for fc in wrapping_iter(c.fc.iter(), state.frame_thread.next as usize) {
-            let _ = rav1d_decode_frame_exit(c, fc, Err(Rav1dError::Other));
-            *fc.task_thread.retval.try_lock().unwrap() = None;
-            let out_delayed = &mut state.frame_thread.out_delayed[fc.index];
-            if out_delayed.p.frame_hdr.is_some() {
-                let _ = mem::take(out_delayed);
-            }
-        }
-        state.frame_thread.next = 0;
-    }
-    c.flush.store(false, Ordering::SeqCst);
-}
-
-#[cold]
-pub(crate) fn rav1d_close(c: &Rav1dContext) {
-    rav1d_flush(c);
-    c.tell_worker_threads_to_die();
-}
-
-impl Rav1dContext {
-    fn tell_worker_threads_to_die(&self) {
-        if self.tc.is_empty() {
-            return;
-        }
-        let ttd = &*self.task_thread;
-        let _task_thread_lock = ttd.lock.lock();
-        for tc in self.tc.iter() {
-            tc.thread_data.die.set(true);
-        }
-        ttd.cond.notify_all();
-    }
+/// Forgets the stream, but not the tiles of a frame that is not complete.
+pub(crate) fn rav1d_flush(state: &mut Rav1dState) {
+    state.seq_hdr = None;
+    state.frame_hdr = None;
+    state.content_light = None;
+    state.mastering_display = None;
+    state.in_0 = None;
+    state.out = Default::default();
+    state.cache = Default::default();
 }

@@ -70,7 +70,7 @@ fn generate_scaling<BD: BitDepth>(bd: BD, points: &[[u8; 2]]) -> BD::Scaling {
     scaling_array
 }
 
-pub(crate) fn rav1d_prep_grain<BD: BitDepth>(
+fn prep_grain<BD: BitDepth>(
     dsp: &Rav1dFilmGrainDSPContext,
     out: &mut Rav1dPicture,
     r#in: &Rav1dPicture,
@@ -119,7 +119,7 @@ pub(crate) fn rav1d_prep_grain<BD: BitDepth>(
     }
 }
 
-pub(crate) fn rav1d_apply_grain_row<BD: BitDepth>(
+fn apply_grain_row<BD: BitDepth>(
     dsp: &Rav1dFilmGrainDSPContext,
     out: &Rav1dPicture,
     r#in: &Rav1dPicture,
@@ -225,8 +225,8 @@ pub(crate) fn rav1d_apply_grain<BD: BitDepth>(
     let mut grain = Default::default();
     let rows = (out.p.h as usize + FG_BLOCK_SIZE - 1) / FG_BLOCK_SIZE;
 
-    rav1d_prep_grain::<BD>(dsp, out, r#in, &mut grain);
+    prep_grain::<BD>(dsp, out, r#in, &mut grain);
     for row in 0..rows {
-        rav1d_apply_grain_row::<BD>(dsp, out, r#in, &grain, row);
+        apply_grain_row::<BD>(dsp, out, r#in, &grain, row);
     }
 }

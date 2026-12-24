@@ -4,7 +4,6 @@ use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::ffi::c_int;
 use std::hint::assert_unchecked;
 use std::ptr::NonNull;
-use std::sync::atomic::AtomicU32;
 use std::sync::Arc;
 use std::{array, mem};
 
@@ -20,7 +19,6 @@ use crate::headers::{
     Rav1dContentLightLevel, Rav1dFrameHeader, Rav1dMasteringDisplay, Rav1dPixelLayout,
     Rav1dSequenceHeader,
 };
-use crate::internal::{Rav1dFrameContext, Rav1dFrameData};
 use crate::pixels::Pixels;
 use crate::strided::Strided;
 use crate::with_offset::WithOffset;
@@ -104,6 +102,14 @@ pub struct Rav1dPictureDataComponentInner {
     /// The stride of [`Self::ptr`] in [`u8`] bytes.
     stride: isize,
 }
+
+// SAFETY: `ptr` and `len` stand for a `&mut [u8]`, which is `Send`:
+// nothing else reads or writes the bytes while a `Self` is in use.
+unsafe impl Send for Rav1dPictureDataComponentInner {}
+
+// SAFETY: A `&Self` gives out the pointer but does not access the bytes.
+// `DisjointMut` does, and that needs its callers to keep to bytes of their own.
+unsafe impl Sync for Rav1dPictureDataComponentInner {}
 
 impl Rav1dPictureDataComponentInner {
     /// This is safe because `buf` is a `&mut` and thus unique,
@@ -360,7 +366,7 @@ pub struct Rav1dPicture {
 }
 
 impl Rav1dPicture {
-    fn new(
+    pub fn new(
         w: c_int,
         h: c_int,
         bpc: u8,
@@ -416,38 +422,10 @@ impl Rav1dPicture {
     }
 }
 
-#[derive(Clone, Default)]
-pub(crate) struct Rav1dThreadPicture {
+/// A picture that is ready for the caller.
+#[derive(Default)]
+pub(crate) struct Rav1dOutputPicture {
     pub p: Rav1dPicture,
     /// This is the first frame after a temporal delimiter.
     pub new_temporal_unit: bool,
-    /// `[0]`: block data (including segmentation map and motion vectors)
-    /// `[1]`: pixel data
-    pub progress: Option<Arc<[AtomicU32; 2]>>,
-}
-
-pub(crate) fn rav1d_thread_picture_alloc(
-    fc: &Box<[Rav1dFrameContext]>,
-    content_light: Option<Arc<Rav1dContentLightLevel>>,
-    mastering_display: Option<Arc<Rav1dMasteringDisplay>>,
-    new_temporal_unit: &mut bool,
-    f: &mut Rav1dFrameData,
-    bpc: u8,
-) -> Rav1dResult {
-    let have_frame_mt = fc.len() > 1;
-    let frame_hdr = &**f.frame_hdr.as_ref().unwrap();
-    f.sr_cur = Rav1dThreadPicture {
-        p: Rav1dPicture::new(
-            frame_hdr.size.width[1],
-            frame_hdr.size.height,
-            bpc,
-            f.seq_hdr.clone().unwrap(),
-            f.frame_hdr.clone(),
-            content_light,
-            mastering_display,
-        )?,
-        new_temporal_unit: mem::take(new_temporal_unit),
-        progress: have_frame_mt.then(Default::default),
-    };
-    Ok(())
 }

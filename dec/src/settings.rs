@@ -5,7 +5,6 @@ use bitflags::bitflags;
 use crate::in_range::InRange;
 
 pub const RAV1D_MAX_THREADS: usize = 256;
-pub const RAV1D_MAX_FRAME_DELAY: usize = 256;
 
 bitflags! {
     #[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -17,8 +16,8 @@ bitflags! {
 }
 
 pub(crate) struct Rav1dSettings {
+    /// 0 for one per logical processor.
     pub n_threads: InRange<u16, 0, { RAV1D_MAX_THREADS as _ }>,
-    pub max_frame_delay: InRange<u16, 0, { RAV1D_MAX_FRAME_DELAY as _ }>,
     pub apply_grain: bool,
     pub operating_point: InRange<u8, 0, 31>,
     pub all_layers: bool,
@@ -30,8 +29,7 @@ pub(crate) struct Rav1dSettings {
 impl Default for Rav1dSettings {
     fn default() -> Self {
         Self {
-            n_threads: InRange::new(0).unwrap(),
-            max_frame_delay: InRange::new(0).unwrap(),
+            n_threads: InRange::new(1).unwrap(),
             apply_grain: true,
             operating_point: InRange::new(0).unwrap(),
             all_layers: true,

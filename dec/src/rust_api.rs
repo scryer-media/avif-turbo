@@ -39,14 +39,12 @@ pub use crate::headers::{
     Rav1dPixelLayout as PixelLayout,
 };
 use crate::in_range::InRange;
-use crate::internal::Rav1dContext;
+use crate::internal::{Rav1dContext, Rav1dState};
 use crate::picture::Rav1dPicture;
 pub use crate::picture::RAV1D_PICTURE_ALIGNMENT as PICTURE_ALIGNMENT;
 pub use crate::settings::Rav1dInloopFilterType as InloopFilterType;
 use crate::settings::Rav1dSettings;
-use crate::{
-    rav1d_close, rav1d_flush, rav1d_get_frame_delay, rav1d_get_picture, rav1d_open, rav1d_send_data,
-};
+use crate::{rav1d_flush, rav1d_get_picture, rav1d_open, rav1d_send_data};
 
 /// Settings for creating a new [`Decoder`] instance.
 #[derive(Default)]
@@ -62,20 +60,16 @@ impl Settings {
         Self::default()
     }
 
+    /// Sets how many threads decode the tiles of a frame, one of which is the calling one.
+    ///
+    /// The default is 1, 0 is one per logical processor, and 256 is the most.
+    /// A frame never uses more threads than it has tiles.
     pub fn set_n_threads(&mut self, n_threads: u32) {
         self.inner.n_threads = InRange::new(n_threads.try_into().unwrap()).unwrap();
     }
 
     pub fn get_n_threads(&self) -> u32 {
         self.inner.n_threads.get() as u32
-    }
-
-    pub fn set_max_frame_delay(&mut self, max_frame_delay: u32) {
-        self.inner.max_frame_delay = InRange::new(max_frame_delay.try_into().unwrap()).unwrap();
-    }
-
-    pub fn get_max_frame_delay(&self) -> u32 {
-        self.inner.max_frame_delay.get() as u32
     }
 
     pub fn set_apply_grain(&mut self, apply_grain: bool) {
@@ -129,20 +123,18 @@ impl Settings {
 
 /// A `rav1d` decoder instance.
 pub struct Decoder {
-    ctx: Arc<Rav1dContext>,
+    ctx: Rav1dContext,
+    state: Rav1dState,
     pending_data: Option<Data>,
-    n_threads: InRange<u16, 0, 256>,
-    max_frame_delay: InRange<u16, 0, 256>,
 }
 
 impl Decoder {
     /// Creates a new [`Decoder`] instance with given [`Settings`].
     pub fn with_settings(settings: &Settings) -> Result<Self, Rav1dError> {
-        rav1d_open(&settings.inner).map(|ctx| Decoder {
-            ctx,
+        Ok(Self {
+            ctx: rav1d_open(&settings.inner),
+            state: Rav1dState::new(),
             pending_data: None,
-            n_threads: settings.inner.n_threads,
-            max_frame_delay: settings.inner.max_frame_delay,
         })
     }
 
@@ -153,11 +145,10 @@ impl Decoder {
 
     /// Flush the decoder.
     ///
-    /// This flushes all delayed frames in the decoder and clears the internal decoder state.
-    ///
-    /// All currently pending frames are available afterwards via [`Decoder::get_picture`].
+    /// This drops the headers, data and frames that the decoder holds,
+    /// so that a new stream can be sent to it.
     pub fn flush(&mut self) {
-        rav1d_flush(&self.ctx);
+        rav1d_flush(&mut self.state);
     }
 
     /// Send new AV1 data to the decoder.
@@ -190,7 +181,7 @@ impl Decoder {
         if self.pending_data.is_none() {
             return Ok(());
         }
-        rav1d_send_data(&self.ctx, &mut self.pending_data).inspect_err(|err| {
+        rav1d_send_data(&self.ctx, &mut self.state, &mut self.pending_data).inspect_err(|err| {
             if *err != Rav1dError::TryAgain {
                 self.pending_data = None;
             }
@@ -201,35 +192,13 @@ impl Decoder {
     ///
     /// If this returns `Err(`[`Rav1dError::TryAgain`]`)` then further data has to be sent to the decoder
     /// before further decoded frames become available.
-    ///
-    /// To make most use of frame threading this function should only be called once per submitted
-    /// input frame and not until it returns `Err(`[`Rav1dError::TryAgain`]`)`. Calling it in a loop should
-    /// only be done to drain all pending frames at the end.
     pub fn get_picture(&mut self) -> Result<Picture, Rav1dError> {
         let mut pic = Rav1dPicture::default();
-        rav1d_get_picture(&self.ctx, &mut pic)?;
+        rav1d_get_picture(&self.ctx, &mut self.state, &mut pic)?;
 
         Ok(Picture {
             inner: Arc::new(pic),
         })
-    }
-
-    /// Get the decoder delay.
-    pub fn get_frame_delay(&self) -> u32 {
-        // The only fields this actually needs from `Rav1dSettings`
-        // are n_threads and max_frame_delay so we just pass these in directly
-
-        rav1d_get_frame_delay(&Rav1dSettings {
-            n_threads: self.n_threads,
-            max_frame_delay: self.max_frame_delay,
-            ..Default::default()
-        }) as u32
-    }
-}
-
-impl Drop for Decoder {
-    fn drop(&mut self) {
-        rav1d_close(&self.ctx);
     }
 }
 

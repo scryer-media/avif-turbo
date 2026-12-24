@@ -36,14 +36,6 @@ impl<T: Atom> RelaxedAtomic<T> {
     }
 }
 
-impl<T: Atom + Copy> RelaxedAtomic<T> {
-    pub fn get_update(&self, f: impl Fn(T) -> T) -> T {
-        let old = self.get();
-        self.set(f(old));
-        old
-    }
-}
-
 impl<T: Atom> Clone for RelaxedAtomic<T> {
     fn clone(&self) -> Self {
         Self::new(self.get())

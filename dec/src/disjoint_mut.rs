@@ -271,10 +271,6 @@ impl<T: ?Sized + AsMutPtr> DisjointMut<T> {
         unsafe { (*self.inner.get()).len() }
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
     pub fn as_mut_slice(&self) -> *mut [<T as AsMutPtr>::Target] {
         // SAFETY: The inner cell is safe to access immutably. We never create a
         // mutable reference to the inner value.
@@ -952,15 +948,6 @@ mod debug {
 impl<V: Clone> DisjointMut<Vec<V>> {
     pub fn resize(&mut self, new_len: usize, value: V) {
         self.inner.get_mut().resize(new_len, value)
-    }
-}
-
-impl<V> DisjointMut<Vec<V>> {
-    pub fn resize_with<F>(&mut self, new_len: usize, f: F)
-    where
-        F: FnMut() -> V,
-    {
-        self.inner.get_mut().resize_with(new_len, f)
     }
 }
 

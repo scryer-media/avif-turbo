@@ -285,17 +285,6 @@ pub struct Av1BlockInter {
     pub tx_split1: u16,
 }
 
-pub enum Av1BlockIntraInter {
-    Intra(Av1BlockIntra),
-    Inter(Av1BlockInter),
-}
-
-impl Default for Av1BlockIntraInter {
-    fn default() -> Self {
-        Self::Intra(Default::default())
-    }
-}
-
 /// Within range `0..`[`SegmentId::COUNT`].
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SegmentId {
@@ -324,11 +313,7 @@ impl Display for SegmentId {
 
 #[derive(Default)]
 pub struct Av1Block {
-    pub bl: BlockLevel,
-    pub bs: u8,
-    pub bp: BlockPartition,
     pub seg_id: SegmentId,
     pub skip: u8,
     pub uvtx: TxfmSize,
-    pub ii: Av1BlockIntraInter,
 }

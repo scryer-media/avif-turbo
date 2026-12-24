@@ -9,7 +9,7 @@ use bitflags::bitflags;
 use crate::align::Align16;
 use crate::bitdepth::BitDepth;
 use crate::headers::{Rav1dPixelLayout, Rav1dRestorationType};
-use crate::internal::{Rav1dContext, Rav1dFrameData};
+use crate::internal::Rav1dFrameData;
 use crate::lf_mask::Av1RestorationUnit;
 use crate::looprestoration::{LooprestorationParams, LooprestorationParamsSgr, LrEdgeFlags};
 use crate::picture::Rav1dPictureDataComponentOffset;
@@ -28,7 +28,6 @@ bitflags! {
 }
 
 fn lr_stripe<BD: BitDepth>(
-    c: &Rav1dContext,
     f: &Rav1dFrameData,
     mut p: Rav1dPictureDataComponentOffset,
     left: &[[BD::Pixel; 4]; 128 + 8],
@@ -44,13 +43,12 @@ fn lr_stripe<BD: BitDepth>(
 
     let seq_hdr = &**f.seq_hdr.as_ref().unwrap();
     let chroma = (plane != 0) as c_int;
-    let ss_ver = chroma & (f.sr_cur.p.p.layout == Rav1dPixelLayout::I420) as c_int;
-    let stride: isize = f.sr_cur.p.stride[chroma as usize];
+    let ss_ver = chroma & (f.sr_cur.p.layout == Rav1dPixelLayout::I420) as c_int;
+    let stride: isize = f.sr_cur.stride[chroma as usize];
     let sby = y + (if y != 0 { 8 << ss_ver } else { 0 }) >> 6 - ss_ver + seq_hdr.sb128 as c_int;
-    let have_tt = (c.tc.len() > 1) as c_int;
     let lpf_stride = BD::pxstride(stride);
     let mut lpf_offset = f.lf.lr_lpf_line[plane as usize] as isize;
-    lpf_offset += (have_tt * (sby * (4 << seq_hdr.sb128) - 4)) as isize * lpf_stride + x as isize;
+    lpf_offset += x as isize;
     // The first stripe of the frame is shorter by 8 luma pixel rows.
     let mut stripe_h = cmp::min(64 - 8 * (y == 0) as c_int >> ss_ver, row_h - y);
 
@@ -139,7 +137,6 @@ fn backup_4xu<BD: BitDepth>(
 }
 
 fn lr_sbrow<BD: BitDepth>(
-    c: &Rav1dContext,
     f: &Rav1dFrameData,
     mut p: Rav1dPictureDataComponentOffset,
     y: c_int,
@@ -149,8 +146,8 @@ fn lr_sbrow<BD: BitDepth>(
     plane: c_int,
 ) {
     let chroma = (plane != 0) as c_int;
-    let ss_ver = chroma & (f.sr_cur.p.p.layout == Rav1dPixelLayout::I420) as c_int;
-    let ss_hor = chroma & (f.sr_cur.p.p.layout != Rav1dPixelLayout::I444) as c_int;
+    let ss_ver = chroma & (f.sr_cur.p.layout == Rav1dPixelLayout::I420) as c_int;
+    let ss_hor = chroma & (f.sr_cur.p.layout != Rav1dPixelLayout::I444) as c_int;
     let frame_hdr = &**f.frame_hdr.as_ref().unwrap();
     let unit_size_log2 = frame_hdr.restoration.unit_size[(plane != 0) as usize];
     let unit_size = (1 as c_int) << unit_size_log2;
@@ -204,7 +201,6 @@ fn lr_sbrow<BD: BitDepth>(
         }
         if restore {
             lr_stripe::<BD>(
-                c,
                 f,
                 p,
                 &pre_lr_border[!bit as usize],
@@ -227,7 +223,6 @@ fn lr_sbrow<BD: BitDepth>(
         edges &= !LrEdgeFlags::RIGHT;
         let unit_w = w - x;
         lr_stripe::<BD>(
-            c,
             f,
             p,
             &pre_lr_border[!bit as usize],
@@ -243,7 +238,6 @@ fn lr_sbrow<BD: BitDepth>(
 }
 
 pub(crate) fn rav1d_lr_sbrow<BD: BitDepth>(
-    c: &Rav1dContext,
     f: &Rav1dFrameData,
     dst: [Rav1dPictureDataComponentOffset; 3],
     sby: c_int,
@@ -253,13 +247,12 @@ pub(crate) fn rav1d_lr_sbrow<BD: BitDepth>(
     let not_last = ((sby + 1) < f.sbh) as c_int;
     let seq_hdr = &**f.seq_hdr.as_ref().unwrap();
     if restore_planes.contains(LrRestorePlanes::Y) {
-        let h = f.sr_cur.p.p.h;
-        let w = f.sr_cur.p.p.w;
+        let h = f.sr_cur.p.h;
+        let w = f.sr_cur.p.w;
         let next_row_y = (sby + 1) << 6 + seq_hdr.sb128;
         let row_h = cmp::min(next_row_y - 8 * not_last, h);
         let y_stripe = (sby << 6 + seq_hdr.sb128) - offset_y;
         lr_sbrow::<BD>(
-            c,
             f,
             dst[0] - (offset_y as isize * dst[0].pixel_stride::<BD>()),
             y_stripe,
@@ -270,17 +263,16 @@ pub(crate) fn rav1d_lr_sbrow<BD: BitDepth>(
         );
     }
     if restore_planes.intersects(LrRestorePlanes::UV) {
-        let ss_ver = (f.sr_cur.p.p.layout == Rav1dPixelLayout::I420) as c_int;
-        let ss_hor = (f.sr_cur.p.p.layout != Rav1dPixelLayout::I444) as c_int;
-        let h = f.sr_cur.p.p.h + ss_ver >> ss_ver;
-        let w = f.sr_cur.p.p.w + ss_hor >> ss_hor;
+        let ss_ver = (f.sr_cur.p.layout == Rav1dPixelLayout::I420) as c_int;
+        let ss_hor = (f.sr_cur.p.layout != Rav1dPixelLayout::I444) as c_int;
+        let h = f.sr_cur.p.h + ss_ver >> ss_ver;
+        let w = f.sr_cur.p.w + ss_hor >> ss_hor;
         let next_row_y = (sby + 1) << 6 - ss_ver + seq_hdr.sb128 as c_int;
         let row_h = cmp::min(next_row_y - (8 >> ss_ver) * not_last, h);
         let offset_uv = offset_y >> ss_ver;
         let y_stripe = (sby << 6 - ss_ver + seq_hdr.sb128 as c_int) - offset_uv;
         if restore_planes.contains(LrRestorePlanes::U) {
             lr_sbrow::<BD>(
-                c,
                 f,
                 dst[1] - (offset_uv as isize * dst[1].pixel_stride::<BD>()),
                 y_stripe,
@@ -292,7 +284,6 @@ pub(crate) fn rav1d_lr_sbrow<BD: BitDepth>(
         }
         if restore_planes.contains(LrRestorePlanes::V) {
             lr_sbrow::<BD>(
-                c,
                 f,
                 dst[2] - (offset_uv as isize * dst[2].pixel_stride::<BD>()),
                 y_stripe,

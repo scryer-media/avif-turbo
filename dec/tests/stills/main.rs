@@ -81,7 +81,6 @@ fn check(dir: &str, n_threads: u32) {
             for (apply_grain, expected) in expected {
                 let mut settings = Settings::new();
                 settings.set_n_threads(n_threads);
-                settings.set_max_frame_delay(1);
                 settings.set_apply_grain(apply_grain);
                 let actual = decode(&units[vector.unit], &settings).map(|p| picture_md5(&p));
                 if actual.as_deref() != Ok(expected) {
