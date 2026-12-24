@@ -752,6 +752,10 @@ mod test {
       .copied()
       .filter(|cpu| CDEF_FILTER_HBD_FNS[cpu.as_index()][0].is_some())
       .collect();
+    if CpuFeatureLevel::default().as_index() == 0 {
+      // The encoder is held to portable Rust: there is no tier to compare.
+      return;
+    }
     assert!(!tiers.is_empty(), "no 16-bit CDEF kernel on this machine");
     let mut state = 0x9e37_79b9_u32;
     let mut next = move || {
