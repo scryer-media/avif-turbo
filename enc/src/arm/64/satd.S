@@ -40,6 +40,11 @@
     zip2 \r1\().2d, \r2\().2d, \r3\().2d
 .endm
 
+.macro transpose_pairs r0, r1, r2, r3
+    trn1 \r0\().4s, \r2\().4s, \r3\().4s
+    trn2 \r1\().4s, \r2\().4s, \r3\().4s
+.endm
+
 .macro normalize_4
     add     w0, w0, 2
     lsr     w0, w0, 2
@@ -48,6 +53,12 @@
 .macro normalize_8
     add     w0, w0, 4
     lsr     w0, w0, 3
+.endm
+
+// As `normalize_8`, of half the sum
+.macro normalize_half_8
+    add     w0, w0, 2
+    lsr     w0, w0, 2
 .endm
 
 // x0: src: *const u8,
@@ -666,7 +677,12 @@ endfunc
     interleave_quads v\a3, v\a7, v\b3, v\b7
 .endm
 
-.macro HADAMARD_8X8_V \
+// Adds up the magnitudes of the coefficients of an 8x8 block of differences,
+// by twos: of a + b and a - b, the magnitudes add up to twice the larger of
+// those of a and b, which stands in for the last butterflies. Half of the sum
+// is left in the eight unsigned lanes of a0, each at most 32640 where the
+// differences are of 8 bits.
+.macro HALF_SATD_8X8 \
        a0 a1 a2 a3 a4 a5 a6 a7 \
        b0 b1 b2 b3 b4 b5 b6 b7
 
@@ -686,66 +702,48 @@ endfunc
     butterfly v\b1, v\b5, v\a1, v\a5
     butterfly v\b2, v\b6, v\a2, v\a6
     butterfly v\b3, v\b7, v\a3, v\a7
+
+    // Horizontal transform, of columns four apart, then two, then one. The
+    // order that the coefficients end up in does not matter.
+
+    interleave_quads v\a0, v\a1, v\b0, v\b1
+    interleave_quads v\a2, v\a3, v\b2, v\b3
+    interleave_quads v\a4, v\a5, v\b4, v\b5
+    interleave_quads v\a6, v\a7, v\b6, v\b7
+
+    butterfly v\b0, v\b1, v\a0, v\a1
+    butterfly v\b2, v\b3, v\a2, v\a3
+    butterfly v\b4, v\b5, v\a4, v\a5
+    butterfly v\b6, v\b7, v\a6, v\a7
+
+    transpose_pairs v\a0, v\a1, v\b0, v\b1
+    transpose_pairs v\a2, v\a3, v\b2, v\b3
+    transpose_pairs v\a4, v\a5, v\b4, v\b5
+    transpose_pairs v\a6, v\a7, v\b6, v\b7
+
+    butterfly v\b0, v\b1, v\a0, v\a1
+    butterfly v\b2, v\b3, v\a2, v\a3
+    butterfly v\b4, v\b5, v\a4, v\a5
+    butterfly v\b6, v\b7, v\a6, v\a7
+
+    abs   v\b0\().8h, v\b0\().8h
+    abs   v\b1\().8h, v\b1\().8h
+    abs   v\b2\().8h, v\b2\().8h
+    abs   v\b3\().8h, v\b3\().8h
+    abs   v\b4\().8h, v\b4\().8h
+    abs   v\b5\().8h, v\b5\().8h
+    abs   v\b6\().8h, v\b6\().8h
+    abs   v\b7\().8h, v\b7\().8h
+
+    umaxp v\a0\().8h, v\b0\().8h, v\b1\().8h
+    umaxp v\a1\().8h, v\b2\().8h, v\b3\().8h
+    umaxp v\a2\().8h, v\b4\().8h, v\b5\().8h
+    umaxp v\a3\().8h, v\b6\().8h, v\b7\().8h
+
+    add   v\a0\().8h, v\a0\().8h, v\a1\().8h
+    add   v\a2\().8h, v\a2\().8h, v\a3\().8h
+    add   v\a0\().8h, v\a0\().8h, v\a2\().8h
 .endm
-
-.macro SUM_HADAMARD_8X8 \
-       a0 a1 a2 a3 a4 a5 a6 a7 \
-       b0 b1 b2 b3 b4 b5 b6 b7
-
-    // absolute value of transform coefficients
-    abs  v\b0\().8h, v\b0\().8h
-    abs  v\b1\().8h, v\b1\().8h
-    abs  v\b2\().8h, v\b2\().8h
-    abs  v\b3\().8h, v\b3\().8h
-    abs  v\b4\().8h, v\b4\().8h
-    abs  v\b5\().8h, v\b5\().8h
-    abs  v\b6\().8h, v\b6\().8h
-    abs  v\b7\().8h, v\b7\().8h
-
-    // stage 1 sum
-    sxtl v\a0\().4s, v\b0\().4h
-    sxtl v\a1\().4s, v\b1\().4h
-    sxtl v\a2\().4s, v\b2\().4h
-    sxtl v\a3\().4s, v\b3\().4h
-    saddw2  v\a0\().4s, v\a0\().4s, v\b0\().8h
-    saddw2  v\a1\().4s, v\a1\().4s, v\b1\().8h
-    saddw2  v\a2\().4s, v\a2\().4s, v\b2\().8h
-    saddw2  v\a3\().4s, v\a3\().4s, v\b3\().8h
-    saddw   v\a0\().4s, v\a0\().4s, v\b4\().4h
-    saddw2  v\a1\().4s, v\a1\().4s, v\b4\().8h
-    saddw   v\a2\().4s, v\a2\().4s, v\b5\().4h
-    saddw2  v\a3\().4s, v\a3\().4s, v\b5\().8h
-    saddw   v\a0\().4s, v\a0\().4s, v\b6\().4h
-    saddw2  v\a1\().4s, v\a1\().4s, v\b6\().8h
-    saddw   v\a2\().4s, v\a2\().4s, v\b7\().4h
-    saddw2  v\a3\().4s, v\a3\().4s, v\b7\().8h
-
-    // stage 2 sum
-    add  v\a0\().4s, v\a0\().4s, v\a1\().4s
-    add  v\a2\().4s, v\a2\().4s, v\a3\().4s
-
-    // stage 3 sum
-    add  v0.4s, v\a0\().4s, v\a2\().4s
-    addv s0, v0.4s
-.endm
-
-.macro SATD_8X8 \
-       a0 a1 a2 a3 a4 a5 a6 a7 \
-       b0 b1 b2 b3 b4 b5 b6 b7
-
-    HADAMARD_8X8_H \
-    \a0, \a1, \a2, \a3, \a4, \a5, \a6, \a7, \
-    \b0, \b1, \b2, \b3, \b4, \b5, \b6, \b7
-
-    HADAMARD_8X8_V \
-    \a0, \a1, \a2, \a3, \a4, \a5, \a6, \a7, \
-    \b0, \b1, \b2, \b3, \b4, \b5, \b6, \b7
-
-    SUM_HADAMARD_8X8 \
-    \a0, \a1, \a2, \a3, \a4, \a5, \a6, \a7, \
-    \b0, \b1, \b2, \b3, \b4, \b5, \b6, \b7
-.endm
-
 
 function satd8x8_neon, export=1
     #define src         x0
@@ -771,10 +769,11 @@ L(satd_w8):
     load_rows 16, 17, 20, src, dst, src_stride, dst_stride
     load_rows 18, 19, 22, src, dst, src_stride, dst_stride
 
-    SATD_8X8 \
+    HALF_SATD_8X8 \
     0, 1, 4, 5, 16, 17, 18, 19, \
     2, 3, 6, 7, 20, 21, 22, 23
 
+    uaddlv s0, v0.8h
     fmov subtotal, s0
     add  total, subtotal, total
 
@@ -782,7 +781,7 @@ L(satd_w8):
     bne  L(satd_w8)
 
     mov  w0, total
-    normalize_8
+    normalize_half_8
     ret
 
     #undef src
@@ -794,169 +793,6 @@ L(satd_w8):
     #undef total
     #undef height
 endfunc
-
-.macro DOUBLE_HADAMARD_8X8 \
-       a0 a1 a2 a3 a4 a5 a6 a7 \
-       b0 b1 b2 b3 b4 b5 b6 b7 \
-       c0 c1 c2 c3 c4 c5 c6 c7
-
-    // Horizontal transform
-
-    butterfly v\b0, v\b1, v\a0, v\a1
-    butterfly v\b2, v\b3, v\a2, v\a3
-    butterfly v\b4, v\b5, v\a4, v\a5
-    butterfly v\b6, v\b7, v\a6, v\a7
-    butterfly v\a0, v\a1, v\c0, v\c1
-    butterfly v\a2, v\a3, v\c2, v\c3
-    butterfly v\a4, v\a5, v\c4, v\c5
-    butterfly v\a6, v\a7, v\c6, v\c7
-
-    interleave v\c0, v\c1, v\b0, v\b1
-    interleave v\c2, v\c3, v\b2, v\b3
-    interleave v\c4, v\c5, v\b4, v\b5
-    interleave v\c6, v\c7, v\b6, v\b7
-    interleave v\b0, v\b1, v\a0, v\a1
-    interleave v\b2, v\b3, v\a2, v\a3
-    interleave v\b4, v\b5, v\a4, v\a5
-    interleave v\b6, v\b7, v\a6, v\a7
-
-    butterfly v\a0, v\a2, v\c0, v\c2
-    butterfly v\a1, v\a3, v\c1, v\c3
-    butterfly v\a4, v\a6, v\c4, v\c6
-    butterfly v\a5, v\a7, v\c5, v\c7
-    butterfly v\c0, v\c2, v\b0, v\b2
-    butterfly v\c1, v\c3, v\b1, v\b3
-    butterfly v\c4, v\c6, v\b4, v\b6
-    butterfly v\c5, v\c7, v\b5, v\b7
-
-    interleave_pairs v\b0, v\b2, v\a0, v\a2
-    interleave_pairs v\b1, v\b3, v\a1, v\a3
-    interleave_pairs v\b4, v\b6, v\a4, v\a6
-    interleave_pairs v\b5, v\b7, v\a5, v\a7
-    interleave_pairs v\a0, v\a2, v\c0, v\c2
-    interleave_pairs v\a1, v\a3, v\c1, v\c3
-    interleave_pairs v\a4, v\a6, v\c4, v\c6
-    interleave_pairs v\a5, v\a7, v\c5, v\c7
-
-    butterfly v\c0, v\c4, v\b0, v\b4
-    butterfly v\c1, v\c5, v\b1, v\b5
-    butterfly v\c2, v\c6, v\b2, v\b6
-    butterfly v\c3, v\c7, v\b3, v\b7
-    butterfly v\b0, v\b4, v\a0, v\a4
-    butterfly v\b1, v\b5, v\a1, v\a5
-    butterfly v\b2, v\b6, v\a2, v\a6
-    butterfly v\b3, v\b7, v\a3, v\a7
-
-    interleave_quads v\a0, v\a4, v\c0, v\c4
-    interleave_quads v\a1, v\a5, v\c1, v\c5
-    interleave_quads v\a2, v\a6, v\c2, v\c6
-    interleave_quads v\a3, v\a7, v\c3, v\c7
-    interleave_quads v\c0, v\c4, v\b0, v\b4
-    interleave_quads v\c1, v\c5, v\b1, v\b5
-    interleave_quads v\c2, v\c6, v\b2, v\b6
-    interleave_quads v\c3, v\c7, v\b3, v\b7
-
-    // Vertical transform
-
-    butterfly v\b0, v\b1, v\a0, v\a1
-    butterfly v\b2, v\b3, v\a2, v\a3
-    butterfly v\b4, v\b5, v\a4, v\a5
-    butterfly v\b6, v\b7, v\a6, v\a7
-    butterfly v\a0, v\a1, v\c0, v\c1
-    butterfly v\a2, v\a3, v\c2, v\c3
-    butterfly v\a4, v\a5, v\c4, v\c5
-    butterfly v\a6, v\a7, v\c6, v\c7
-
-    butterfly v\c0, v\c2, v\b0, v\b2
-    butterfly v\c1, v\c3, v\b1, v\b3
-    butterfly v\c4, v\c6, v\b4, v\b6
-    butterfly v\c5, v\c7, v\b5, v\b7
-    butterfly v\b0, v\b2, v\a0, v\a2
-    butterfly v\b1, v\b3, v\a1, v\a3
-    butterfly v\b4, v\b6, v\a4, v\a6
-    butterfly v\b5, v\b7, v\a5, v\a7
-
-    butterfly v\a0, v\a4, v\c0, v\c4
-    butterfly v\a1, v\a5, v\c1, v\c5
-    butterfly v\a2, v\a6, v\c2, v\c6
-    butterfly v\a3, v\a7, v\c3, v\c7
-    butterfly v\c0, v\c4, v\b0, v\b4
-    butterfly v\c1, v\c5, v\b1, v\b5
-    butterfly v\c2, v\c6, v\b2, v\b6
-    butterfly v\c3, v\c7, v\b3, v\b7
-.endm
-
-.macro SUM_DOUBLE_HADAMARD_8X8 \
-       a0 a1 a2 a3 a4 a5 a6 a7 \
-       b0 b1 b2 b3 b4 b5 b6 b7 \
-       c0 c1 c2 c3 c4 c5 c6 c7
-
-    // absolute value of transform coefficients
-    abs  v\a0\().8h, v\a0\().8h
-    abs  v\a1\().8h, v\a1\().8h
-    abs  v\a2\().8h, v\a2\().8h
-    abs  v\a3\().8h, v\a3\().8h
-    abs  v\a4\().8h, v\a4\().8h
-    abs  v\a5\().8h, v\a5\().8h
-    abs  v\a6\().8h, v\a6\().8h
-    abs  v\a7\().8h, v\a7\().8h
-    abs  v\c0\().8h, v\c0\().8h
-    abs  v\c1\().8h, v\c1\().8h
-    abs  v\c2\().8h, v\c2\().8h
-    abs  v\c3\().8h, v\c3\().8h
-    abs  v\c4\().8h, v\c4\().8h
-    abs  v\c5\().8h, v\c5\().8h
-    abs  v\c6\().8h, v\c6\().8h
-    abs  v\c7\().8h, v\c7\().8h
-
-    // stage 1 sum
-    sxtl v\b0\().4s, v\a0\().4h
-    sxtl v\b1\().4s, v\a1\().4h
-    sxtl v\b2\().4s, v\a2\().4h
-    sxtl v\b3\().4s, v\a3\().4h
-    sxtl v\b4\().4s, v\a4\().4h
-    sxtl v\b5\().4s, v\a5\().4h
-    sxtl v\b6\().4s, v\a6\().4h
-    sxtl v\b7\().4s, v\a7\().4h
-    saddw2  v\b0\().4s, v\b0\().4s, v\a0\().8h
-    saddw2  v\b1\().4s, v\b1\().4s, v\a1\().8h
-    saddw2  v\b2\().4s, v\b2\().4s, v\a2\().8h
-    saddw2  v\b3\().4s, v\b3\().4s, v\a3\().8h
-    saddw2  v\b4\().4s, v\b4\().4s, v\a4\().8h
-    saddw2  v\b5\().4s, v\b5\().4s, v\a5\().8h
-    saddw2  v\b6\().4s, v\b6\().4s, v\a6\().8h
-    saddw2  v\b7\().4s, v\b7\().4s, v\a7\().8h
-    saddw   v\b0\().4s, v\b0\().4s, v\c0\().4h
-    saddw2  v\b1\().4s, v\b1\().4s, v\c0\().8h
-    saddw   v\b2\().4s, v\b2\().4s, v\c1\().4h
-    saddw2  v\b3\().4s, v\b3\().4s, v\c1\().8h
-    saddw   v\b4\().4s, v\b4\().4s, v\c2\().4h
-    saddw2  v\b5\().4s, v\b5\().4s, v\c2\().8h
-    saddw   v\b6\().4s, v\b6\().4s, v\c3\().4h
-    saddw2  v\b7\().4s, v\b7\().4s, v\c3\().8h
-    saddw   v\b0\().4s, v\b0\().4s, v\c4\().4h
-    saddw2  v\b1\().4s, v\b1\().4s, v\c4\().8h
-    saddw   v\b2\().4s, v\b2\().4s, v\c5\().4h
-    saddw2  v\b3\().4s, v\b3\().4s, v\c5\().8h
-    saddw   v\b4\().4s, v\b4\().4s, v\c6\().4h
-    saddw2  v\b5\().4s, v\b5\().4s, v\c6\().8h
-    saddw   v\b6\().4s, v\b6\().4s, v\c7\().4h
-    saddw2  v\b7\().4s, v\b7\().4s, v\c7\().8h
-
-    // stage 2 sum
-    add  v\b0\().4s, v\b0\().4s, v\b1\().4s
-    add  v\b2\().4s, v\b2\().4s, v\b3\().4s
-    add  v\b4\().4s, v\b4\().4s, v\b5\().4s
-    add  v\b6\().4s, v\b6\().4s, v\b7\().4s
-
-    // stage 3 sum
-    add  v\b0\().4s, v\b0\().4s, v\b2\().4s
-    add  v\b4\().4s, v\b4\().4s, v\b6\().4s
-
-    // stage 4 sum
-    add  v0.4s, v\b0\().4s, v\b4\().4s
-    addv s0, v0.4s
-.endm
 
 function satd16x8_neon, export=1
     #define src         x0
@@ -976,6 +812,7 @@ function satd16x8_neon, export=1
     sxtw w_ext, width
     mov  total, wzr
 
+    // The left half, spare, and the right half
     //  0,  1;   2,  3;  24, 25
     //  4,  5;   6,  7;  26, 27
     // 16, 17;  20, 21;  28, 29
@@ -987,16 +824,16 @@ L(satd_w16up):
     load_rows 16, 17, 20, src, dst, src_stride, dst_stride, 28, 29
     load_rows 18, 19, 22, src, dst, src_stride, dst_stride, 30, 31
 
-    DOUBLE_HADAMARD_8X8 \
+    HALF_SATD_8X8 \
      0,  1,  4,  5, 16, 17, 18, 19, \
-     2,  3,  6,  7, 20, 21, 22, 23, \
-    24, 25, 26, 27, 28, 29, 30, 31
+     2,  3,  6,  7, 20, 21, 22, 23
+    HALF_SATD_8X8 \
+    24, 25, 26, 27, 28, 29, 30, 31, \
+     2,  3,  6,  7, 20, 21, 22, 23
 
-    SUM_DOUBLE_HADAMARD_8X8 \
-     0,  1,  4,  5, 16, 17, 18, 19, \
-     2,  3,  6,  7, 20, 21, 22, 23, \
-    24, 25, 26, 27, 28, 29, 30, 31
-
+    // Two halves are at most 65280.
+    add  v0.8h, v0.8h, v24.8h
+    uaddlv s0, v0.8h
     fmov subtotal, s0
     add  total, subtotal, total
 
@@ -1016,7 +853,7 @@ L(satd_w16up):
     bne  L(satd_w16up)
 
     mov  w0, total
-    normalize_8
+    normalize_half_8
     ret
 
     #undef src
