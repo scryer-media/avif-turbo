@@ -24,8 +24,7 @@ use crate::headers::{
 };
 use crate::internal::{
     Rav1dBitDepthDSPContext, Rav1dContext, Rav1dFrameContextLf, Rav1dFrameData, Rav1dState,
-    Rav1dTaskContext, Rav1dTileGroup, Rav1dTileState, Rav1dTileStateContext, ScratchPal,
-    TileStateRef,
+    Rav1dTaskContext, Rav1dTileGroup, Rav1dTileState, Rav1dTileStateContext, TileStateRef,
 };
 use crate::intops::{clip, clip_u8};
 use crate::intra_edge::{EdgeFlags, EdgeIndex, IntraEdges};
@@ -43,7 +42,7 @@ use crate::msac::{
     rav1d_msac_decode_bool, rav1d_msac_decode_bool_adapt, rav1d_msac_decode_bool_equi,
     rav1d_msac_decode_bools, rav1d_msac_decode_subexp, rav1d_msac_decode_symbol_adapt16,
     rav1d_msac_decode_symbol_adapt4, rav1d_msac_decode_symbol_adapt8, rav1d_msac_decode_uniform,
-    MsacContext,
+    MsacContext, Reader,
 };
 use crate::pal::Rav1dPalDSPContext;
 use crate::picture::Rav1dPicture;
@@ -280,86 +279,108 @@ fn neg_deinterleave(diff: u8, r#ref: SegmentId, max: u8) -> u8 {
     }
 }
 
-fn order_palette(
-    pal_idx: &[u8],
-    stride: usize,
-    i: usize,
-    first: usize,
-    last: usize,
-    order: &mut [[u8; u8::BITS as usize]; 64],
-    ctx: &mut [u8; 64],
-) {
-    let mut have_top = i > first;
-
-    let mut offset = first + (i - first) * stride;
-
-    for ((ctx, order), j) in ctx
-        .iter_mut()
-        .zip(order.iter_mut())
-        .zip((last..=first).rev())
-    {
-        let have_left = j > 0;
-
-        assert!(have_left || have_top);
-
-        let mut mask = 0u8;
-        let mut o_idx = 0;
-        let mut add = |v: u8| {
-            assert!(v < u8::BITS as u8);
-            order[o_idx] = v;
-            o_idx += 1;
-            mask |= 1 << v;
-        };
-
-        if !have_left {
-            *ctx = 0;
-            add(pal_idx[offset - stride]);
-        } else if !have_top {
-            *ctx = 0;
-            add(pal_idx[offset - 1]);
+/// For the indices above (`t`), to the left (`l`) and above to the left (`tl`) of a pixel,
+/// at `t << 6 | l << 3 | tl`: the order in which the symbols of its colour map name the
+/// indices, 3 bits for each from the lowest on, and above these 24 bits the context.
+static PALETTE_ORDERS: [u32; 512] = {
+    let mut orders = [0; 512];
+    let mut at = 0;
+    while at < orders.len() {
+        let (t, l, tl) = (at >> 6, at >> 3 & 7, at & 7);
+        // Those that are near come first, and then the others from the lowest on.
+        let (ctx, near) = if t == l && t == tl {
+            (4, [t, t, t])
+        } else if t == l {
+            (3, [t, tl, tl])
+        } else if t == tl {
+            (2, [tl, l, l])
+        } else if l == tl {
+            (2, [tl, t, t])
+        } else if t < l {
+            (1, [t, l, tl])
         } else {
-            let l = pal_idx[offset - 1];
-            let t = pal_idx[offset - stride];
-            let tl = pal_idx[offset - (stride + 1)];
-            let same_t_l = t == l;
-            let same_t_tl = t == tl;
-            let same_l_tl = l == tl;
-            let same_all = same_t_l & same_t_tl & same_l_tl;
-
-            if same_all {
-                *ctx = 4;
-                add(t);
-            } else if same_t_l {
-                *ctx = 3;
-                add(t);
-                add(tl);
-            } else if same_t_tl | same_l_tl {
-                *ctx = 2;
-                add(tl);
-                add(if same_t_tl { l } else { t });
+            (1, [l, t, tl])
+        };
+        let mut order = ctx << 24;
+        let (mut named, mut n, mut i) = (0, 0, 0);
+        while i < near.len() + 8 {
+            let index = if i < near.len() {
+                near[i]
             } else {
-                *ctx = 1;
-                add(cmp::min(t, l));
-                add(cmp::max(t, l));
-                add(tl);
+                i - near.len()
+            };
+            if named & 1 << index == 0 {
+                named |= 1 << index;
+                order |= (index as u32) << (3 * n);
+                n += 1;
             }
+            i += 1;
         }
-        for bit in 0..u8::BITS as u8 {
-            if mask & (1 << bit) == 0 {
-                order[o_idx] = bit;
-                o_idx += 1;
-            }
-        }
-        assert!(o_idx == u8::BITS as usize);
-        have_top = true;
-        offset += stride - 1;
+        orders[at] = order;
+        at += 1;
     }
+    orders
+};
+
+/// Reads the colour map of a block, all but its first index, for a palette of `N` colours.
+///
+/// The rows of `idx` are `stride` apart, and `w` by `h` of it are read.
+#[inline(never)]
+fn read_color_map<const N: usize>(
+    msac: &mut Reader<'_>,
+    cdf: &mut [[u16; 8]; 5],
+    idx: &mut [u8],
+    stride: usize,
+    w: usize,
+    h: usize,
+) {
+    // By value, so that it is in registers.
+    let mut reader = *msac;
+    let mut read = |ctx: usize, order: u32| {
+        let cdf = &mut cdf[ctx];
+        let symbol = match N {
+            2 => reader.bool_adapt(cdf.first_chunk_mut().unwrap()) as u8,
+            3 => reader.symbol3(cdf.first_chunk_mut().unwrap()),
+            4 => reader.symbol4(cdf.first_chunk_mut().unwrap()),
+            5 => reader.symbol::<5>(cdf),
+            6 => reader.symbol::<6>(cdf),
+            7 => reader.symbol::<7>(cdf),
+            _ => reader.symbol::<8>(cdf),
+        };
+        (order >> (3 * symbol) & 7) as u8
+    };
+    let order = |t: u8, l: u8, tl: u8| {
+        PALETTE_ORDERS[(t as usize & 7) << 6 | (l as usize & 7) << 3 | tl as usize & 7]
+    };
+    let idx = &mut idx[..stride * h];
+    // top/left-to-bottom/right diagonals ("wave-front")
+    for i in 1..w + h - 1 {
+        let first = cmp::min(i, w - 1);
+        let last = (i + 1).saturating_sub(h);
+        let mut at = (i - first) * stride + first;
+        let mut inner = first + 1 - cmp::max(last, 1);
+        if first == i {
+            let l = idx[at - 1];
+            idx[at] = read(0, order(l, l, l));
+            at += stride - 1;
+            inner -= 1;
+        }
+        for _ in 0..inner {
+            let order = order(idx[at - stride], idx[at - 1], idx[at - stride - 1]);
+            idx[at] = read((order >> 24) as usize, order);
+            at += stride - 1;
+        }
+        if last == 0 {
+            let t = idx[at - stride];
+            idx[at] = read(0, order(t, t, t));
+        }
+    }
+    *msac = reader;
 }
 
 fn read_pal_indices(
     ts_c: &mut Rav1dTileStateContext,
     pal_dsp: &Rav1dPalDSPContext,
-    scratch_pal: &mut ScratchPal,
     pal_tmp: &mut [u8],
     pal_idx: Option<&mut [u8]>, // if None, use pal_tmp instead of pal_idx
     pal_sz: u8,
@@ -374,25 +395,20 @@ fn read_pal_indices(
 
     let stride = bw4 * 4;
     pal_tmp[0] = rav1d_msac_decode_uniform(&mut ts_c.msac, pal_sz as c_uint) as u8;
-    let color_map_cdf = &mut ts_c.cdf.m.color_map[pli][pal_sz as usize - 2];
-    let ScratchPal {
-        pal_order: order,
-        pal_ctx: ctx,
-    } = scratch_pal;
-    for i in 1..4 * (w4 + h4) - 1 {
-        // top/left-to-bottom/right diagonals ("wave-front")
-        let first = cmp::min(i, w4 * 4 - 1);
-        let last = (i + 1).checked_sub(h4 * 4).unwrap_or(0);
-        order_palette(pal_tmp, stride, i, first, last, order, ctx);
-        for (m, j) in (last..=first).rev().enumerate() {
-            let color_idx = rav1d_msac_decode_symbol_adapt8(
-                &mut ts_c.msac,
-                &mut color_map_cdf[ctx[m] as usize],
-                pal_sz as u8 - 1,
-            ) as usize;
-            pal_tmp[(i - j) * stride + j] = order[m][color_idx];
-        }
-    }
+    let cdf = &mut ts_c.cdf.m.color_map[pli][pal_sz as usize - 2];
+    let mut reader = ts_c.msac.reader();
+    let read = match pal_sz {
+        2 => read_color_map::<2>,
+        3 => read_color_map::<3>,
+        4 => read_color_map::<4>,
+        5 => read_color_map::<5>,
+        6 => read_color_map::<6>,
+        7 => read_color_map::<7>,
+        _ => read_color_map::<8>,
+    };
+    read(&mut reader, cdf, pal_tmp, stride, 4 * w4, 4 * h4);
+    let end = reader.end();
+    ts_c.msac.resume(end);
     // fill invisible edges and pack to 4-bit (2 pixels per byte)
     if bw4 > w4 {
         for y in 0..4 * h4 {
@@ -862,7 +878,6 @@ fn decode_b(
             read_pal_indices(
                 ts_c,
                 &c.dsp.pal,
-                scratch.levels_pal.pal_mut(),
                 &mut scratch.pal_idx_uv,
                 Some(&mut scratch.pal_idx_y),
                 pal_sz[0],
@@ -879,7 +894,6 @@ fn decode_b(
             read_pal_indices(
                 ts_c,
                 &c.dsp.pal,
-                scratch.levels_pal.pal_mut(),
                 &mut scratch.pal_idx_uv,
                 None,
                 pal_sz[1],

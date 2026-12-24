@@ -653,7 +653,7 @@ fn decode_coefs<BD: BitDepth>(
         let hi_cdf = &mut coef_cdf.br_tok[cmp::min(t_dim.ctx, 3) as usize][chroma];
 
         let lo_cdf = &mut coef_cdf.base_tok[t_dim.ctx as usize][chroma];
-        let levels = scratch.levels_pal.levels_mut();
+        let levels = &mut scratch.levels.0;
 
         let slw = cmp::min(t_dim.lw, TxfmSize::S32x32 as u8);
         let slh = cmp::min(t_dim.lh, TxfmSize::S32x32 as u8);

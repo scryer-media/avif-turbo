@@ -715,6 +715,37 @@ impl Reader<'_> {
         first as u8 + second as u8
     }
 
+    /// Like [`rav1d_msac_decode_symbol_adapt8`] with an `n_symbols` of `N - 1`:
+    /// reads one of `N` symbols, 4 to 8.
+    #[inline(always)]
+    pub fn symbol<const N: usize>(&mut self, cdf: &mut [u16; 8]) -> u8 {
+        const { assert!(4 <= N && N <= 8) };
+        let c = (self.dif >> READER_SHIFT) as u32;
+        // The bound before each symbol, and that after the last one.
+        let mut bounds = [0; 9];
+        bounds[0] = self.rng;
+        let mut symbol = 0;
+        for i in 1..N {
+            bounds[i] = self.bound(cdf[i - 1] as u32, (N - i) as u32);
+            symbol += (c < bounds[i]) as usize;
+        }
+        let [u, v] = [bounds[symbol], bounds[symbol + 1]];
+        self.renormalize(
+            self.dif.wrapping_sub((v as EcWin) << READER_SHIFT),
+            u.wrapping_sub(v),
+        );
+        if self.allow_update_cdf {
+            let count = cdf[N - 1];
+            let rate = (5 + (count >> 4)) & 15;
+            for (i, f) in cdf[..N - 1].iter_mut().enumerate() {
+                let up = f.wrapping_add((1_u16 << 15).wrapping_sub(*f) >> rate);
+                *f = select_unpredictable(i < symbol, up, *f - (*f >> rate));
+            }
+            cdf[N - 1] = count + (count < 32) as u16;
+        }
+        symbol as u8
+    }
+
     /// Reads what a token of 3 or more is, up to 15, with as many as 4 symbols of `cdf`.
     #[inline(always)]
     pub fn hi_tok(&mut self, cdf: &mut [u16; 4]) -> u8 {
@@ -969,13 +1000,29 @@ mod tests {
             cdfs.iter().map(|&[a, b, count, _]| [a, b, count]).collect()
         };
 
+        // With 5 to 8 symbols.
+        let mut longer: Vec<(usize, [u16; 8])> = (0..16)
+            .map(|i| {
+                let n = 5 + i % 4;
+                let mut f = [0; 8].map(|_| 1 + random.next((1 << 15) - 1) as u16);
+                f[..n - 1].sort_unstable_by(|a, b| b.cmp(a));
+                f[n - 1..].fill(0);
+                (n, f)
+            })
+            .collect();
+        let mut read_longer = longer.clone();
+        // Assembly may change what is after the count here too.
+        let used = |cdfs: &[(usize, [u16; 8])]| -> Vec<Vec<u16>> {
+            cdfs.iter().map(|(n, f)| f[..*n].to_vec()).collect()
+        };
+
         let mut calls = 0;
         while calls < len * 8 {
             let run = 1 + random.next(40);
             let mut reader = read.reader();
             for _ in 0..run {
                 let which = random.next(1 << 16);
-                let (want, got) = match random.next(6) {
+                let (want, got) = match random.next(7) {
                     0 => (
                         rav1d_msac_decode_bool_equi(&mut expected) as c_uint,
                         reader.bool_equi() as c_uint,
@@ -998,6 +1045,19 @@ mod tests {
                                 as c_uint,
                             reader.symbol3(&mut read_threes[i]) as c_uint,
                         )
+                    }
+                    5 => {
+                        let i = which % longer.len();
+                        let (n, f) = &mut longer[i];
+                        let want = rav1d_msac_decode_symbol_adapt8(&mut expected, f, *n as u8 - 1);
+                        let (_, f) = &mut read_longer[i];
+                        let got = match *n {
+                            5 => reader.symbol::<5>(f),
+                            6 => reader.symbol::<6>(f),
+                            7 => reader.symbol::<7>(f),
+                            _ => reader.symbol::<8>(f),
+                        };
+                        (want as c_uint, got as c_uint)
                     }
                     4 => {
                         let i = which % cdfs.len();
@@ -1034,6 +1094,7 @@ mod tests {
             assert_eq!(expected.rng, read.rng);
             assert_eq!((&cdfs, &twos), (&read_cdfs, &read_twos));
             assert_eq!(defined(&threes), defined(&read_threes));
+            assert_eq!(used(&longer), used(&read_longer));
             // And back: the two kinds of calls take turns.
             assert_eq!(
                 rav1d_msac_decode_bool_equi(&mut expected),

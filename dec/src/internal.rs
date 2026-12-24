@@ -617,26 +617,10 @@ impl ScratchEmuEdge {
     }
 }
 
+/// The levels of the coefficients of a block, with a border.
 #[derive(FromZeroes, FromBytes, AsBytes)]
 #[repr(C, align(64))]
-pub struct ScratchPal {
-    pub pal_order: [[u8; 8]; 64],
-    pub pal_ctx: [u8; 64],
-}
-
-#[derive(FromZeroes, FromBytes, AsBytes)]
-#[repr(C, align(64))]
-pub struct ScratchLevelsPal([u8; 32 * 34]);
-
-impl ScratchLevelsPal {
-    pub fn levels_mut(&mut self) -> &mut [u8; 32 * 34] {
-        &mut self.0
-    }
-
-    pub fn pal_mut(&mut self) -> &mut ScratchPal {
-        FromBytes::mut_from_prefix(&mut self.0).unwrap()
-    }
-}
+pub struct ScratchLevels(pub [u8; 32 * 34]);
 
 pub const SCRATCH_EDGE_LEN: usize = 257;
 
@@ -686,7 +670,7 @@ impl ScratchAcTxtpMap {
 
 #[derive(FromZeroes)]
 pub struct TaskContextScratch {
-    pub levels_pal: ScratchLevelsPal,
+    pub levels: ScratchLevels,
     pub ac_txtp_map: ScratchAcTxtpMap,
     pub pal_idx_y: [u8; 32 * 64],
     pub pal_idx_uv: [u8; 64 * 64], // also used as pre-pack scratch buffer
