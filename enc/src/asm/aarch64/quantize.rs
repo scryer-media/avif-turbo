@@ -65,26 +65,37 @@ pub(crate) fn quantize_ac<T: Coefficient>(
   _cpu: CpuFeatureLevel,
 ) -> u16 {
   let n = iscan.len();
-  assert!(n % 8 == 0 && n <= 1 << 15);
+  assert!(n % 8 == 0);
   assert!(coeffs.len() >= n && qcoeffs.len() >= n && scan.len() == n);
+  let mut open: OpenLevels = [0; 128];
+  assert!(n <= 8 * open.len());
   let dc = qcoeffs[0];
   // SAFETY: every load and store lies in the first `n` elements of slices
   // checked above to hold them.
-  let (eob, open) = unsafe {
+  let (eob, any_open) = unsafe {
     match <T::Pixel as Pixel>::type_enum() {
-      PixelType::U8 => quantize_ac_neon(
-        qc,
-        coeffs.as_ptr() as *const i16,
-        qcoeffs.as_mut_ptr() as *mut i16,
-        iscan.as_ptr(),
-        n,
-      ),
+      PixelType::U8 => {
+        let coeffs = coeffs.as_ptr() as *const i16;
+        let qcoeffs = qcoeffs.as_mut_ptr() as *mut i16;
+        let iscan = iscan.as_ptr();
+        qc.narrow()
+          .and_then(|narrow| {
+            let scale = qc.log_tx_scale;
+            quantize_ac_narrow_neon(
+              &narrow, scale, coeffs, qcoeffs, iscan, n, &mut open,
+            )
+          })
+          .unwrap_or_else(|| {
+            quantize_ac_neon(qc, coeffs, qcoeffs, iscan, n, &mut open)
+          })
+      }
       PixelType::U16 => quantize_ac_neon(
         qc,
         coeffs.as_ptr() as *const i32,
         qcoeffs.as_mut_ptr() as *mut i32,
         iscan.as_ptr(),
         n,
+        &mut open,
       ),
     }
   };
@@ -93,17 +104,96 @@ pub(crate) fn quantize_ac<T: Coefficient>(
     return u16::from(dc != T::cast_from(0));
   }
 
-  if open {
-    settle_open_levels(qc, coeffs, qcoeffs, scan, eob);
+  if any_open {
+    settle_open_levels(&mut open, qcoeffs, scan, iscan, eob);
   }
   eob
 }
 
+/// The lanes that are set, as the bits of a byte.
+#[inline(always)]
+unsafe fn lane_bits(mask: uint16x8_t) -> u8 {
+  const BITS: [u16; 8] = [1, 2, 4, 8, 16, 32, 64, 128];
+  vaddvq_u16(vandq_u16(mask, vld1q_u16(BITS.as_ptr()))) as u8
+}
+
+/// `quantize_ac_neon` in 16-bit lanes. Returns `None`, with nothing that
+/// matters written, when a scaled magnitude takes more than 16 bits.
+#[inline(always)]
+unsafe fn quantize_ac_narrow_neon(
+  qc: &NarrowQuant, log_tx_scale: usize, coeffs: *const i16,
+  qcoeffs: *mut i16, iscan: *const u16, n: usize, open: &mut OpenLevels,
+) -> Option<(u16, bool)> {
+  let deadzone = vdupq_n_u16(qc.deadzone);
+  let mut last = vdupq_n_u16(0);
+  let mut peak = vdupq_n_u16(0);
+  for i in (0..n).step_by(8) {
+    let abs = vreinterpretq_u16_s16(vabsq_s16(vld1q_s16(coeffs.add(i))));
+    let above = vcgeq_u16(abs, deadzone);
+    last = vmaxq_u16(last, vandq_u16(vld1q_u16(iscan.add(i)), above));
+    peak = vmaxq_u16(peak, abs);
+  }
+  // The DC coefficient has scan index zero and its own quantizer.
+  let last = vmaxvq_u16(last);
+  if last == 0 {
+    for i in (0..n).step_by(8) {
+      vst1q_s16(qcoeffs.add(i), vdupq_n_s16(0));
+    }
+    return Some((0, false));
+  }
+  if u32::from(vmaxvq_u16(peak)) << log_tx_scale > 0xffff {
+    return None;
+  }
+
+  let scale = vdupq_n_s16(log_tx_scale as i16);
+  let quant = vdupq_n_u16(qc.quant);
+  let reciprocal = vdupq_n_u16(qc.reciprocal);
+  let up0 = vdupq_n_u16(qc.up0);
+  let up1 = vdupq_n_u16(qc.up1);
+  let one = vdupq_n_u16(1);
+  let end = vdupq_n_u16(last);
+  let mut any_open = vdupq_n_u16(0);
+  for i in (0..n).step_by(8) {
+    let c = vld1q_s16(coeffs.add(i));
+    let sign = vshrq_n_s16::<15>(c);
+    let abs = vshlq_u16(vreinterpretq_u16_s16(vabsq_s16(c)), scale);
+    let inside = vcleq_u16(vld1q_u16(iscan.add(i)), end);
+
+    let trunc = vuzp2q_u16(
+      vreinterpretq_u16_u32(vmull_u16(
+        vget_low_u16(abs),
+        vget_low_u16(reciprocal),
+      )),
+      vreinterpretq_u16_u32(vmull_high_u16(abs, reciprocal)),
+    );
+    let rest = vmlsq_u16(abs, trunc, quant);
+    let short = vcgeq_u16(rest, quant);
+    let trunc = vsubq_u16(trunc, short);
+    let rest = vsubq_u16(rest, vandq_u16(short, quant));
+
+    let round0 = vcgeq_u16(rest, up0);
+    let round1 = vcgeq_u16(rest, up1);
+    let round = vbslq_u16(vcgtq_u16(trunc, one), round1, round0);
+    let hangs = vandq_u16(
+      vandq_u16(vceqq_u16(trunc, one), inside),
+      vbicq_u16(round1, round0),
+    );
+    any_open = vorrq_u16(any_open, hangs);
+    open[i / 8] = lane_bits(hangs);
+    let level =
+      vreinterpretq_s16_u16(vandq_u16(vsubq_u16(trunc, round), inside));
+    vst1q_s16(qcoeffs.add(i), vsubq_s16(veorq_s16(level, sign), sign));
+  }
+  Some((last + 1, vmaxvq_u16(any_open) != 0))
+}
+
 /// Returns the end of the block, zero when no AC coefficient reaches the
-/// dead zone, and whether some level hangs on the levels before it.
+/// dead zone, and whether some level hangs on the levels before it. Those are
+/// marked in `open`.
 #[inline(always)]
 unsafe fn quantize_ac_neon<C: Lanes>(
-  qc: &AcQuant, coeffs: *const C, qcoeffs: *mut C, iscan: *const u16, n: usize,
+  qc: &AcQuant, coeffs: *const C, qcoeffs: *mut C, iscan: *const u16,
+  n: usize, open: &mut OpenLevels,
 ) -> (u16, bool) {
   let deadzone = vdupq_n_s32(qc.deadzone);
   let mut last = vdupq_n_u16(0);
@@ -137,7 +227,7 @@ unsafe fn quantize_ac_neon<C: Lanes>(
   // Smaller magnitudes round to zero under the bias for a level of zero.
   let least = vdupq_n_u32(qc.quant - qc.offset0);
   let end = vdupq_n_u16(last);
-  let mut open = vdupq_n_u32(0);
+  let mut any_open = vdupq_n_u16(0);
   for i in (0..n).step_by(8) {
     let (c0, c1) = C::load(coeffs.add(i));
     let inside = vcleq_u16(vld1q_u16(iscan.add(i)), end);
@@ -157,7 +247,7 @@ unsafe fn quantize_ac_neon<C: Lanes>(
       C::store(qcoeffs.add(i), (zero, zero));
       continue;
     }
-    let mut level = |sign: int32x4_t, abs: uint32x4_t, coded: uint32x4_t| {
+    let level = |sign: int32x4_t, abs: uint32x4_t, coded: uint32x4_t| {
       // `divu_pair`
       let lo = vmlal_u32(add, vget_low_u32(abs), vget_low_u32(mul));
       let hi = vmlal_high_u32(add, abs, mul);
@@ -168,23 +258,26 @@ unsafe fn quantize_ac_neon<C: Lanes>(
       let up0 = vcgeq_u32(vaddq_u32(abs, offset0), next);
       let up1 = vcgeq_u32(vaddq_u32(abs, offset1), next);
       let up = vbslq_u32(vcgtq_u32(trunc, one), up1, up0);
-      open = vorrq_u32(
-        open,
-        vandq_u32(
-          vandq_u32(vceqq_u32(trunc, one), coded),
-          vbicq_u32(up1, up0),
-        ),
+      let hangs = vandq_u32(
+        vandq_u32(vceqq_u32(trunc, one), coded),
+        vbicq_u32(up1, up0),
       );
       let level = vandq_u32(vsubq_u32(trunc, up), coded);
-      vsubq_s32(veorq_s32(vreinterpretq_s32_u32(level), sign), sign)
+      let level =
+        vsubq_s32(veorq_s32(vreinterpretq_s32_u32(level), sign), sign);
+      (level, vreinterpretq_u16_u32(hangs))
     };
     let coded = vreinterpretq_s16_u16(coded);
     let coded0 = vreinterpretq_u32_s32(vmovl_s16(vget_low_s16(coded)));
     let coded1 = vreinterpretq_u32_s32(vmovl_high_s16(coded));
-    let levels = (level(s0, a0, coded0), level(s1, a1, coded1));
-    C::store(qcoeffs.add(i), levels);
+    let ((l0, open0), (l1, open1)) =
+      (level(s0, a0, coded0), level(s1, a1, coded1));
+    let hangs = vuzp1q_u16(open0, open1);
+    any_open = vorrq_u16(any_open, hangs);
+    open[i / 8] = lane_bits(hangs);
+    C::store(qcoeffs.add(i), (l0, l1));
   }
-  (last + 1, vmaxvq_u32(open) != 0)
+  (last + 1, vmaxvq_u16(any_open) != 0)
 }
 
 /// `crate::quantize::rust::dequantize` in a kernel where one runs.
@@ -210,6 +303,18 @@ pub fn dequantize<T: Coefficient>(
   // slices.
   unsafe {
     match <T::Pixel as Pixel>::type_enum() {
+      // The result is the low half of the product.
+      PixelType::U8 if log_tx_scale == 0 => {
+        let coeffs = coeffs.as_ptr() as *const i16;
+        let rcoeffs = rcoeffs.as_mut_ptr() as *mut i16;
+        let ac = vdupq_n_s16(quants[1] as i16);
+        let mut quant = vsetq_lane_s16::<0>(quants[0] as i16, ac);
+        for i in (0..n).step_by(8) {
+          let c = vld1q_s16(coeffs.add(i));
+          vst1q_s16(rcoeffs.add(i), vmulq_s16(c, quant));
+          quant = ac;
+        }
+      }
       PixelType::U8 => dequantize_neon(
         coeffs.as_ptr() as *const i16,
         rcoeffs.as_mut_ptr() as *mut i16,

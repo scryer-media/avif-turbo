@@ -627,6 +627,78 @@ mod kernel_test {
     assert!(raised > 0, "no level depended on the levels before it");
   }
 
+  /// Every magnitude under every quantizer of an 8-bit picture.
+  #[test]
+  fn quantize_kernel_matches_scalar_everywhere() {
+    for (tx_size, step) in
+      [(TxSize::TX_16X16, 7), (TxSize::TX_32X32, 11), (TxSize::TX_64X64, 13)]
+    {
+      let coded = crate::context::av1_get_coded_tx_size(tx_size).area();
+      for qindex in (0..=255).step_by(5) {
+        let mut qc = QuantizationContext::default();
+        qc.update(qindex, tx_size, 8, 0, 0);
+        for start in (0..=1 << 15).step_by(coded * step) {
+          let coeffs: Vec<i16> = (0..tx_size.area() as i32)
+            .map(|i| (-(start as i32) - i).max(-(1 << 15)) as i16)
+            .collect();
+          let run = |cpu| {
+            let mut levels = vec![0i16; coded];
+            let eob =
+              qc.quantize(&coeffs, &mut levels, tx_size, TxType::DCT_DCT, cpu);
+            (eob, levels)
+          };
+          let want = run(CpuFeatureLevel::RUST);
+          for &cpu in levels() {
+            assert_eq!(
+              run(cpu),
+              want,
+              "{cpu:?} {tx_size:?} q{qindex} {start}"
+            );
+          }
+        }
+      }
+    }
+  }
+
+  /// Blocks of ones and twos only, where long runs of ones make a level hang
+  /// on one far before it, and where many or few levels hang.
+  #[test]
+  fn quantize_kernel_settles_runs_of_ones() {
+    let mut rng = ChaChaRng::seed_from_u64(11);
+    let tx_size = TxSize::TX_16X16;
+    let mut qc = QuantizationContext::default();
+    qc.update(120, tx_size, 8, 0, 0);
+    let q = qc.ac_quant.get() as i16;
+    let hanging = 2 * q - qc.ac_offset1 as i16;
+    for round in 0..400 {
+      let coeffs: Vec<i16> = (0..256)
+        .map(|_| {
+          let v = match rng.random_range(0..200) {
+            0 => 0,
+            1 => 3 * q,
+            k if k < 2 + round / 4 => hanging,
+            _ => q,
+          };
+          if rng.random() {
+            -v
+          } else {
+            v
+          }
+        })
+        .collect();
+      let run = |cpu| {
+        let mut levels = vec![0i16; 256];
+        let eob =
+          qc.quantize(&coeffs, &mut levels, tx_size, TxType::DCT_DCT, cpu);
+        (eob, levels)
+      };
+      let want = run(CpuFeatureLevel::RUST);
+      for &cpu in levels() {
+        assert_eq!(run(cpu), want, "{cpu:?} round {round}");
+      }
+    }
+  }
+
   #[test]
   fn quantize_kernel_matches_scalar() {
     quantize_matches::<i16>(8, i16::MAX as i32);

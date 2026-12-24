@@ -111,27 +111,46 @@ pub(crate) fn quantize_ac<T: Coefficient>(
 ) -> u16 {
   assert!(cpu >= QUANTIZE_AC_LEVEL);
   let n = iscan.len();
-  assert!(n % 8 == 0 && n <= 1 << 15);
+  assert!(n % 8 == 0);
   assert!(coeffs.len() >= n && qcoeffs.len() >= n && scan.len() == n);
+  let mut open: OpenLevels = [0; 128];
+  assert!(n <= 8 * open.len());
   let dc = qcoeffs[0];
   let (src, dst, order) =
     (coeffs.as_ptr(), qcoeffs.as_mut_ptr(), iscan.as_ptr());
   // SAFETY: every load and store lies in the first `n` elements of slices
   // checked above to hold them, `T` is the type its pixel type names, and
   // the CPU has the features of the level each kernel is run at.
-  let (eob, open) = unsafe {
-    match (<T::Pixel as Pixel>::type_enum(), cpu >= CpuFeatureLevel::AVX2) {
-      (PixelType::U8, false) => {
-        quantize_ac_sse4(qc, src as *const i16, dst as *mut i16, order, n)
+  let (eob, any_open) = unsafe {
+    let open = &mut open;
+    let avx2 = cpu >= CpuFeatureLevel::AVX2;
+    match <T::Pixel as Pixel>::type_enum() {
+      PixelType::U8 => {
+        let (src, dst) = (src as *const i16, dst as *mut i16);
+        let scale = qc.log_tx_scale;
+        let narrow = match qc.narrow() {
+          // The AVX2 kernel takes sixteen at a time.
+          Some(narrow) if avx2 && n % 16 == 0 => {
+            quantize_ac_narrow_avx2(&narrow, scale, src, dst, order, n, open)
+          }
+          Some(narrow) => {
+            quantize_ac_narrow_sse4(&narrow, scale, src, dst, order, n, open)
+          }
+          None => None,
+        };
+        match narrow {
+          Some(done) => done,
+          None if avx2 => quantize_ac_avx2(qc, src, dst, order, n, open),
+          None => quantize_ac_sse4(qc, src, dst, order, n, open),
+        }
       }
-      (PixelType::U8, true) => {
-        quantize_ac_avx2(qc, src as *const i16, dst as *mut i16, order, n)
-      }
-      (PixelType::U16, false) => {
-        quantize_ac_sse4(qc, src as *const i32, dst as *mut i32, order, n)
-      }
-      (PixelType::U16, true) => {
-        quantize_ac_avx2(qc, src as *const i32, dst as *mut i32, order, n)
+      PixelType::U16 => {
+        let (src, dst) = (src as *const i32, dst as *mut i32);
+        if avx2 {
+          quantize_ac_avx2(qc, src, dst, order, n, open)
+        } else {
+          quantize_ac_sse4(qc, src, dst, order, n, open)
+        }
       }
     }
   };
@@ -139,8 +158,8 @@ pub(crate) fn quantize_ac<T: Coefficient>(
   if eob == 0 {
     return u16::from(dc != T::cast_from(0));
   }
-  if open {
-    settle_open_levels(qc, coeffs, qcoeffs, scan, eob);
+  if any_open {
+    settle_open_levels(&mut open, qcoeffs, scan, iscan, eob);
   }
   eob
 }
@@ -192,7 +211,8 @@ impl LevelSse4 {
 }
 
 /// Returns the end of the block, zero when no AC coefficient reaches the
-/// dead zone, and whether some level hangs on the levels before it.
+/// dead zone, and whether some level hangs on the levels before it. Those are
+/// marked in `open`.
 ///
 /// # Safety
 ///
@@ -200,7 +220,8 @@ impl LevelSse4 {
 /// CPU has SSE4.1.
 #[target_feature(enable = "sse4.1")]
 unsafe fn quantize_ac_sse4<C: Lanes>(
-  qc: &AcQuant, coeffs: *const C, qcoeffs: *mut C, iscan: *const u16, n: usize,
+  qc: &AcQuant, coeffs: *const C, qcoeffs: *mut C, iscan: *const u16,
+  n: usize, open: &mut OpenLevels,
 ) -> (u16, bool) {
   let zero = _mm_setzero_si128();
   let below = _mm_set1_epi32(qc.deadzone - 1);
@@ -238,7 +259,7 @@ unsafe fn quantize_ac_sse4<C: Lanes>(
   // Smaller magnitudes round to zero under the bias for a level of zero.
   let least = _mm_set1_epi32((qc.quant - qc.offset0) as i32);
   let end = _mm_set1_epi16(last as i16);
-  let mut open = zero;
+  let mut any_open = 0;
   for i in (0..n).step_by(8) {
     let (c0, c1) = C::load_sse4(coeffs.add(i));
     let (c0, c1) = (_mm_sll_epi32(c0, scale), _mm_sll_epi32(c1, scale));
@@ -257,10 +278,13 @@ unsafe fn quantize_ac_sse4<C: Lanes>(
       q.level(_mm_srai_epi32::<31>(c0), a0, _mm_unpacklo_epi16(coded, coded));
     let (l1, open1) =
       q.level(_mm_srai_epi32::<31>(c1), a1, _mm_unpackhi_epi16(coded, coded));
-    open = _mm_or_si128(open, _mm_or_si128(open0, open1));
+    let hangs = _mm_packs_epi16(_mm_packs_epi32(open0, open1), zero);
+    let hangs = _mm_movemask_epi8(hangs) as u8;
+    any_open |= hangs;
+    open[i / 8] = hangs;
     C::store_sse4(qcoeffs.add(i), l0, l1);
   }
-  (last + 1, _mm_testz_si128(open, open) == 0)
+  (last + 1, any_open != 0)
 }
 
 #[target_feature(enable = "avx2")]
@@ -277,7 +301,8 @@ unsafe fn ge_epu32_avx2(a: __m256i, b: __m256i) -> __m256i {
 /// CPU has AVX2.
 #[target_feature(enable = "avx2")]
 unsafe fn quantize_ac_avx2<C: Lanes>(
-  qc: &AcQuant, coeffs: *const C, qcoeffs: *mut C, iscan: *const u16, n: usize,
+  qc: &AcQuant, coeffs: *const C, qcoeffs: *mut C, iscan: *const u16,
+  n: usize, open: &mut OpenLevels,
 ) -> (u16, bool) {
   let zero = _mm256_setzero_si256();
   let below = _mm256_set1_epi32(qc.deadzone - 1);
@@ -316,7 +341,7 @@ unsafe fn quantize_ac_avx2<C: Lanes>(
   // Smaller magnitudes round to zero under the bias for a level of zero.
   let least = _mm256_set1_epi32((qc.quant - qc.offset0) as i32);
   let past = _mm256_set1_epi32(last + 1);
-  let mut open = zero;
+  let mut any_open = 0;
   for i in (0..n).step_by(8) {
     let c = _mm256_sll_epi32(C::load_avx2(coeffs.add(i)), scale);
     let abs = _mm256_abs_epi32(c);
@@ -343,13 +368,195 @@ unsafe fn quantize_ac_avx2<C: Lanes>(
       _mm256_and_si256(_mm256_cmpeq_epi32(trunc, one), coded),
       _mm256_andnot_si256(up0, up1),
     );
-    open = _mm256_or_si256(open, is_open);
+    let hangs = _mm256_movemask_ps(_mm256_castsi256_ps(is_open)) as u8;
+    any_open |= hangs;
+    open[i / 8] = hangs;
     let level = _mm256_and_si256(_mm256_sub_epi32(trunc, up), coded);
     let sign = _mm256_srai_epi32::<31>(c);
     let level = _mm256_sub_epi32(_mm256_xor_si256(level, sign), sign);
     C::store_avx2(qcoeffs.add(i), level);
   }
-  (last as u16 + 1, _mm256_testz_si256(open, open) == 0)
+  (last as u16 + 1, any_open != 0)
+}
+
+#[target_feature(enable = "sse4.1")]
+#[inline]
+unsafe fn ge_epu16_sse4(a: __m128i, b: __m128i) -> __m128i {
+  _mm_cmpeq_epi16(_mm_max_epu16(a, b), a)
+}
+
+/// The largest of eight unsigned lanes.
+#[target_feature(enable = "sse4.1")]
+#[inline]
+unsafe fn max_lane_epu16(v: __m128i) -> u16 {
+  // It is the smallest of the complement.
+  let v = _mm_minpos_epu16(_mm_xor_si128(v, _mm_set1_epi16(-1)));
+  !(_mm_cvtsi128_si32(v) as u16)
+}
+
+/// `quantize_ac_sse4` in 16-bit lanes. Returns `None`, with nothing that
+/// matters written, when a scaled magnitude takes more than 16 bits.
+///
+/// # Safety
+///
+/// The pointers are to `n` elements each, `n` is a multiple of eight, and the
+/// CPU has SSE4.1.
+#[target_feature(enable = "sse4.1")]
+unsafe fn quantize_ac_narrow_sse4(
+  qc: &NarrowQuant, log_tx_scale: usize, coeffs: *const i16,
+  qcoeffs: *mut i16, iscan: *const u16, n: usize, open: &mut OpenLevels,
+) -> Option<(u16, bool)> {
+  let zero = _mm_setzero_si128();
+  let deadzone = _mm_set1_epi16(qc.deadzone as i16);
+  let mut last = zero;
+  let mut peak = zero;
+  for i in (0..n).step_by(8) {
+    let abs = _mm_abs_epi16(_mm_loadu_si128(coeffs.add(i) as *const __m128i));
+    let order = _mm_loadu_si128(iscan.add(i) as *const __m128i);
+    let above = ge_epu16_sse4(abs, deadzone);
+    last = _mm_max_epu16(last, _mm_and_si128(order, above));
+    peak = _mm_max_epu16(peak, abs);
+  }
+  // The DC coefficient has scan index zero and its own quantizer.
+  let last = max_lane_epu16(last);
+  if last == 0 {
+    for i in (0..n).step_by(8) {
+      _mm_storeu_si128(qcoeffs.add(i) as *mut __m128i, zero);
+    }
+    return Some((0, false));
+  }
+  if u32::from(max_lane_epu16(peak)) << log_tx_scale > 0xffff {
+    return None;
+  }
+
+  let scale = _mm_cvtsi32_si128(log_tx_scale as i32);
+  let quant = _mm_set1_epi16(qc.quant as i16);
+  let reciprocal = _mm_set1_epi16(qc.reciprocal as i16);
+  let up0 = _mm_set1_epi16(qc.up0 as i16);
+  let up1 = _mm_set1_epi16(qc.up1 as i16);
+  let one = _mm_set1_epi16(1);
+  let end = _mm_set1_epi16(last as i16);
+  let mut any_open = 0;
+  for i in (0..n).step_by(8) {
+    let c = _mm_loadu_si128(coeffs.add(i) as *const __m128i);
+    let sign = _mm_srai_epi16::<15>(c);
+    let abs = _mm_sll_epi16(_mm_abs_epi16(c), scale);
+    let order = _mm_loadu_si128(iscan.add(i) as *const __m128i);
+    let inside = ge_epu16_sse4(end, order);
+
+    let trunc = _mm_mulhi_epu16(abs, reciprocal);
+    let rest = _mm_sub_epi16(abs, _mm_mullo_epi16(trunc, quant));
+    let short = ge_epu16_sse4(rest, quant);
+    let trunc = _mm_sub_epi16(trunc, short);
+    let rest = _mm_sub_epi16(rest, _mm_and_si128(short, quant));
+
+    let round0 = ge_epu16_sse4(rest, up0);
+    let round1 = ge_epu16_sse4(rest, up1);
+    // Quotients are below 2^15, as the quantizer is at least two.
+    let round = _mm_blendv_epi8(round0, round1, _mm_cmpgt_epi16(trunc, one));
+    let hangs = _mm_and_si128(
+      _mm_and_si128(_mm_cmpeq_epi16(trunc, one), inside),
+      _mm_andnot_si128(round0, round1),
+    );
+    let hangs = _mm_movemask_epi8(_mm_packs_epi16(hangs, zero)) as u8;
+    any_open |= hangs;
+    open[i / 8] = hangs;
+    let level = _mm_and_si128(_mm_sub_epi16(trunc, round), inside);
+    let level = _mm_sub_epi16(_mm_xor_si128(level, sign), sign);
+    _mm_storeu_si128(qcoeffs.add(i) as *mut __m128i, level);
+  }
+  Some((last + 1, any_open != 0))
+}
+
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn ge_epu16_avx2(a: __m256i, b: __m256i) -> __m256i {
+  _mm256_cmpeq_epi16(_mm256_max_epu16(a, b), a)
+}
+
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn max_half_epu16(v: __m256i) -> __m128i {
+  _mm_max_epu16(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v))
+}
+
+/// `quantize_ac_narrow_sse4`, sixteen at a time.
+///
+/// # Safety
+///
+/// The pointers are to `n` elements each, `n` is a multiple of sixteen, and
+/// the CPU has AVX2.
+#[target_feature(enable = "avx2")]
+unsafe fn quantize_ac_narrow_avx2(
+  qc: &NarrowQuant, log_tx_scale: usize, coeffs: *const i16,
+  qcoeffs: *mut i16, iscan: *const u16, n: usize, open: &mut OpenLevels,
+) -> Option<(u16, bool)> {
+  let zero = _mm256_setzero_si256();
+  let deadzone = _mm256_set1_epi16(qc.deadzone as i16);
+  let mut last = zero;
+  let mut peak = zero;
+  for i in (0..n).step_by(16) {
+    let c = _mm256_loadu_si256(coeffs.add(i) as *const __m256i);
+    let abs = _mm256_abs_epi16(c);
+    let order = _mm256_loadu_si256(iscan.add(i) as *const __m256i);
+    let above = ge_epu16_avx2(abs, deadzone);
+    last = _mm256_max_epu16(last, _mm256_and_si256(order, above));
+    peak = _mm256_max_epu16(peak, abs);
+  }
+  // The DC coefficient has scan index zero and its own quantizer.
+  let last = max_lane_epu16(max_half_epu16(last));
+  if last == 0 {
+    for i in (0..n).step_by(16) {
+      _mm256_storeu_si256(qcoeffs.add(i) as *mut __m256i, zero);
+    }
+    return Some((0, false));
+  }
+  if u32::from(max_lane_epu16(max_half_epu16(peak))) << log_tx_scale > 0xffff {
+    return None;
+  }
+
+  let scale = _mm_cvtsi32_si128(log_tx_scale as i32);
+  let quant = _mm256_set1_epi16(qc.quant as i16);
+  let reciprocal = _mm256_set1_epi16(qc.reciprocal as i16);
+  let up0 = _mm256_set1_epi16(qc.up0 as i16);
+  let up1 = _mm256_set1_epi16(qc.up1 as i16);
+  let one = _mm256_set1_epi16(1);
+  let end = _mm256_set1_epi16(last as i16);
+  let mut any_open = 0;
+  for i in (0..n).step_by(16) {
+    let c = _mm256_loadu_si256(coeffs.add(i) as *const __m256i);
+    let sign = _mm256_srai_epi16::<15>(c);
+    let abs = _mm256_sll_epi16(_mm256_abs_epi16(c), scale);
+    let order = _mm256_loadu_si256(iscan.add(i) as *const __m256i);
+    let inside = ge_epu16_avx2(end, order);
+
+    let trunc = _mm256_mulhi_epu16(abs, reciprocal);
+    let rest = _mm256_sub_epi16(abs, _mm256_mullo_epi16(trunc, quant));
+    let short = ge_epu16_avx2(rest, quant);
+    let trunc = _mm256_sub_epi16(trunc, short);
+    let rest = _mm256_sub_epi16(rest, _mm256_and_si256(short, quant));
+
+    let round0 = ge_epu16_avx2(rest, up0);
+    let round1 = ge_epu16_avx2(rest, up1);
+    // Quotients are below 2^15, as the quantizer is at least two.
+    let round =
+      _mm256_blendv_epi8(round0, round1, _mm256_cmpgt_epi16(trunc, one));
+    let hangs = _mm256_and_si256(
+      _mm256_and_si256(_mm256_cmpeq_epi16(trunc, one), inside),
+      _mm256_andnot_si256(round0, round1),
+    );
+    let hangs = _mm_movemask_epi8(_mm_packs_epi16(
+      _mm256_castsi256_si128(hangs),
+      _mm256_extracti128_si256::<1>(hangs),
+    ));
+    any_open |= hangs;
+    open[i / 8] = hangs as u8;
+    open[i / 8 + 1] = (hangs >> 8) as u8;
+    let level = _mm256_and_si256(_mm256_sub_epi16(trunc, round), inside);
+    let level = _mm256_sub_epi16(_mm256_xor_si256(level, sign), sign);
+    _mm256_storeu_si256(qcoeffs.add(i) as *mut __m256i, level);
+  }
+  Some((last + 1, any_open != 0))
 }
 
 /// `crate::quantize::rust::dequantize` in a kernel where one runs.
