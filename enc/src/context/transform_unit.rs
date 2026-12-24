@@ -907,8 +907,9 @@ mod coef_kernel_tests {
 
   /// The context kernel must run wherever this build carries one for the
   /// host CPU.
-  fn expect_ctx_kernel() -> bool {
-    cfg!(any(asm_neon, nasm_x86_64))
+  /// Held to portable Rust (`RAV1E_CPU_TARGET=rust`), none runs.
+  fn expect_ctx_kernel(cpu: CpuFeatureLevel) -> bool {
+    cfg!(any(asm_neon, nasm_x86_64)) && cpu.as_index() > 0
   }
 
   fn coeff_patterns<T: Coefficient>(
@@ -1061,7 +1062,7 @@ mod coef_kernel_tests {
               &mut raster,
               cpu,
             );
-            assert_eq!(ran, expect_ctx_kernel(), "{tx_size:?}");
+            assert_eq!(ran, expect_ctx_kernel(cpu), "{tx_size:?}");
             if !ran {
               break;
             }
@@ -1077,7 +1078,7 @@ mod coef_kernel_tests {
         }
       }
     }
-    if expect_ctx_kernel() {
+    if expect_ctx_kernel(cpu) {
       assert!(checked > 0);
     }
   }
