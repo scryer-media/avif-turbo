@@ -165,6 +165,14 @@ changes that lower its memory use on still pictures), under `enc/`, and
 - `encode_rgba8_rows` and `encode_planes_rows`: encode a picture whose rows
   are asked for a few at a time, so that the caller need not hold all of
   it. The files are those of `encode_rgba8` and `encode_planes`.
+- `RowEncoder`: encode a picture whose rows are handed over as they are made,
+  any number at a time, for a source that calls out with its rows. It takes
+  RGBA8, or RGB8 for a source without alpha, holds what `encode_rgba8_rows`
+  holds and writes the file of `encode_rgba8`.
+- Fixed: `encode_rgba8` and `encode_rgba8_reread` counted the opaque rows above
+  the first transparent pixel twice when they fitted the quantizer of a picture
+  with several rows of tiles, so that some translucent pictures had another
+  file than `encode_rgba8_rows` gives.
 - `encode_rgba8_reread`: as `encode_rgba8_rows`, but the rows are asked for
   two or three times, and at speeds 4 to 10 only the planes of the tiles being
   coded are held. `encode_planes_reread` does the same for planes. `encode_rgba8`
