@@ -254,15 +254,14 @@ pub struct ScreeningSettings {
   pub luma_window: f32,
   /// How many directional modes have their angle refined.
   pub turned_modes: usize,
-  /// Weighs the chosen luma mode with the transform type that goes with it
-  /// too, besides the DCT.
-  pub mode_transforms: bool,
-  /// Weighs it with a DCT along one direction only too, in blocks up to 8x8.
-  pub straight_transforms: bool,
-  /// Weighs it with every pair of DCT and ADST and with no transform too.
+  /// Weighs the chosen luma mode with every pair of DCT and ADST and with no
+  /// transform too. It is always weighed with the DCT, with the transform type
+  /// that goes with it and, in blocks up to 8x8, with a DCT along one
+  /// direction only.
   pub every_transform: bool,
   /// The share of its coefficients that a block must reach, counted to the
-  /// last one that is not zero, for those of the two settings above.
+  /// last one that is not zero, for a transform type to be weighed that is
+  /// neither the DCT nor the one that goes with the mode.
   pub min_coefficients: f32,
   /// An 8x8 block is tried as four of 4x4 when more luma coefficients than
   /// this are coded, counted in the same way. `None` never tries it.
@@ -305,8 +304,6 @@ impl Default for ScreeningSettings {
       luma_modes: 2,
       luma_window: 1.05,
       turned_modes: 1,
-      mode_transforms: true,
-      straight_transforms: true,
       every_transform: false,
       min_coefficients: 0.4,
       split_8x8: None,

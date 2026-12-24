@@ -763,7 +763,6 @@ fn decide_with<T: Pixel>(
     }
     if i == tries.len()
       && !more
-      && screening.mode_transforms
       && bsize != BlockSize::BLOCK_32X32
       && luma.is_some()
     {
@@ -776,10 +775,8 @@ fn decide_with<T: Pixel>(
       let natural = uv_intra_mode_to_tx_type_context(best.pred_mode_luma);
       let enough = f32::from(slot.units[0].eob)
         >= screening.min_coefficients * tx_size.area() as f32;
-      let straight = screening.straight_transforms
-        && enough
-        && !fi.use_reduced_tx_set
-        && bsize <= BlockSize::BLOCK_8X8;
+      let straight =
+        enough && !fi.use_reduced_tx_set && bsize <= BlockSize::BLOCK_8X8;
       let every = screening.every_transform && enough;
       for (wanted, tx) in [
         (true, natural),
