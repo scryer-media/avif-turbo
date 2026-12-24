@@ -3,7 +3,7 @@ use std::{array, cmp, slice};
 
 use strum::EnumCount;
 
-#[cfg(feature = "asm")]
+#[cfg(all(feature = "asm", any(target_arch = "x86_64", target_arch = "aarch64")))]
 use crate::bitdepth::bd_fn;
 #[cfg(all(feature = "asm", target_arch = "x86_64"))]
 use crate::bitdepth::bpc_fn;
@@ -348,7 +348,7 @@ fn inv_txfm_add_wht_wht_4x4_rust<BD: BitDepth>(
     }
 }
 
-#[cfg(feature = "asm")]
+#[cfg(all(feature = "asm", any(target_arch = "x86_64", target_arch = "aarch64")))]
 macro_rules! assign_itx_fn {
     ($c:ident, $BD:ty, $w:literal, $h:literal, $type:ident, $type_enum:ident, $ext:ident) => {{
         use paste::paste;

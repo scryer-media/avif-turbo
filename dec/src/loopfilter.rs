@@ -8,7 +8,7 @@ use strum::FromRepr;
 use crate::align::{Align16, AlignedVec2};
 #[cfg(debug_assertions)]
 use crate::asm_borrows::AsmBorrows;
-#[cfg(feature = "asm")]
+#[cfg(all(feature = "asm", any(target_arch = "x86_64", target_arch = "aarch64")))]
 use crate::bitdepth::bd_fn;
 use crate::bitdepth::{AsPrimitive, BitDepth, DynPixel};
 use crate::cpu::CpuFlags;
@@ -21,6 +21,9 @@ use crate::picture::{FFISafeRav1dPictureDataComponentOffset, Rav1dPictureDataCom
 use crate::strided::Strided as _;
 use crate::with_offset::WithOffset;
 use crate::wrap_fn_ptr::wrap_fn_ptr;
+
+#[cfg(all(feature = "asm", target_arch = "wasm32", target_feature = "simd128"))]
+mod simd128;
 
 wrap_fn_ptr!(pub unsafe extern "C" fn loopfilter_sb(
     dst_ptr: *mut DynPixel,
@@ -494,6 +497,10 @@ impl Rav1dLoopFilterDSPContext {
             #[cfg(target_arch = "aarch64")]
             {
                 return self.init_arm::<BD>(flags);
+            }
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            {
+                return self.init_wasm::<BD>(flags);
             }
         }
 

@@ -5,7 +5,7 @@ use std::hint::assert_unchecked;
 use std::ops::{Add, Shl, Shr};
 use std::{cmp, mem, ptr};
 
-#[cfg(feature = "asm")]
+#[cfg(all(feature = "asm", any(target_arch = "x86_64", target_arch = "aarch64")))]
 use crate::bitdepth::bd_fn;
 use crate::bitdepth::{AsPrimitive, BitDepth, DynEntry, DynPixel, DynScaling};
 use crate::cpu::CpuFlags;

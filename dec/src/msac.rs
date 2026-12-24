@@ -137,7 +137,9 @@ impl Default for Rav1dMsacDSPContext {
     }
 }
 
-pub type EcWin = usize;
+/// 64 bits everywhere, also where a pointer has 32: refilling is what takes time,
+/// and assembly, which knows the size, is only there for processors with 64 bits.
+pub type EcWin = u64;
 
 /// # Safety
 ///

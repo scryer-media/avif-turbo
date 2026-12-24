@@ -7,7 +7,11 @@ use bitflags::bitflags;
 
 use crate::const_fn::const_for;
 
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(not(any(
+    target_arch = "x86_64",
+    target_arch = "aarch64",
+    target_arch = "wasm32"
+)))]
 bitflags! {
     #[derive(Clone, Copy)]
     pub struct CpuFlags: c_uint {}
@@ -37,6 +41,14 @@ bitflags! {
     #[derive(Clone, Copy)]
     pub struct CpuFlags: c_uint {
         const NEON = 1 << 0;
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+bitflags! {
+    #[derive(Clone, Copy)]
+    pub struct CpuFlags: c_uint {
+        const SIMD128 = 1 << 0;
     }
 }
 
@@ -70,6 +82,8 @@ impl CpuFlags {
             CpuFlags::AVX512ICL,
             #[cfg(target_feature = "neon")]
             CpuFlags::NEON,
+            #[cfg(target_feature = "simd128")]
+            CpuFlags::SIMD128,
         ];
 
         let mut combined_flags = Self::empty();
@@ -86,7 +100,21 @@ impl CpuFlags {
 
     #[cfg(feature = "asm")]
     pub fn run_time_detect() -> Self {
+        #[cfg_attr(
+            not(any(
+                target_arch = "x86_64",
+                target_arch = "aarch64",
+                target_feature = "simd128"
+            )),
+            expect(unused_mut, reason = "there is nothing to detect")
+        )]
         let mut flags = Self::empty();
+
+        // A module that has this code does not load where it cannot run.
+        #[cfg(target_feature = "simd128")]
+        {
+            flags |= Self::SIMD128;
+        }
 
         #[cfg(target_arch = "x86_64")]
         {
@@ -174,6 +202,8 @@ const CPU_LEVELS: &[(&str, CpuFlags)] = &[
     ("avx512icl", CpuFlags::AVX512ICL),
     #[cfg(target_arch = "aarch64")]
     ("neon", CpuFlags::NEON),
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    ("simd128", CpuFlags::SIMD128),
 ];
 
 #[cfg(any(test, feature = "cpu-target"))]
@@ -240,7 +270,11 @@ pub(crate) fn rav1d_num_logical_processors() -> NonZero<usize> {
 #[cfg(all(
     test,
     feature = "asm",
-    any(target_arch = "x86_64", target_arch = "aarch64")
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_feature = "simd128"
+    )
 ))]
 mod tests {
     use super::*;
