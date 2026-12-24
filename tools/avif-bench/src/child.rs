@@ -2,7 +2,8 @@
 //!
 //! The input goes through the child's standard input: width, height and
 //! length as little-endian 64-bit numbers, then the bytes. What it measured
-//! comes back on its standard output as JSON.
+//! comes back on its standard output as a line of JSON, followed by what an
+//! encoder wrote.
 
 use std::{
     env,
@@ -15,7 +16,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    codec::{self, Implementation, Operation, Settings},
+    codec::{self, Encoded, Implementation, Operation, Settings},
     source::Input,
     usage,
 };
@@ -47,11 +48,68 @@ pub struct Sample {
     pub added_bytes: Option<u64>,
 }
 
-/// Measures one operation in a process of its own.
-pub fn run(request: &Request, input: &Input) -> Result<Sample, String> {
+/// The line of JSON.
+#[derive(Serialize, Deserialize)]
+struct Reply {
+    sample: Sample,
+    /// How the bytes after the line divide, when an encoder wrote some.
+    encoded: Option<Lengths>,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+struct Lengths {
+    color: usize,
+    alpha: Option<usize>,
+}
+
+/// Measures one operation in a process of its own. Also gives what an encoder
+/// wrote.
+pub fn run(request: &Request, input: &Input) -> Result<(Sample, Option<Encoded>), String> {
     let request = serde_json::to_string(request).map_err(|error| error.to_string())?;
-    let output = spawn(&request, input)?;
-    serde_json::from_slice(&output).map_err(|error| format!("unreadable measurement: {error}"))
+    read_reply(&spawn(&request, input)?)
+}
+
+fn write_reply(
+    output: &mut impl Write,
+    sample: Sample,
+    encoded: Option<&Encoded>,
+) -> Result<(), String> {
+    let reply = Reply {
+        sample,
+        encoded: encoded.map(|encoded| Lengths {
+            color: encoded.color.len(),
+            alpha: encoded.alpha.as_ref().map(Vec::len),
+        }),
+    };
+    let mut line = serde_json::to_vec(&reply).map_err(|error| error.to_string())?;
+    line.push(b'\n');
+    let encoded = encoded.into_iter();
+    let parts = encoded.flat_map(|encoded| [Some(&encoded.color), encoded.alpha.as_ref()]);
+    [&line]
+        .into_iter()
+        .chain(parts.flatten())
+        .try_for_each(|part| output.write_all(part))
+        .and_then(|()| output.flush())
+        .map_err(|error| error.to_string())
+}
+
+fn read_reply(output: &[u8]) -> Result<(Sample, Option<Encoded>), String> {
+    let end = output.iter().position(|&byte| byte == b'\n');
+    let (line, bytes) = output.split_at(end.unwrap_or(output.len()));
+    let reply: Reply =
+        serde_json::from_slice(line).map_err(|error| format!("unreadable measurement: {error}"))?;
+    let encoded = reply.encoded.map(|lengths| {
+        // After the line break.
+        let (color, alpha) = bytes.get(1..)?.split_at_checked(lengths.color)?;
+        (alpha.len() == lengths.alpha.unwrap_or(0)).then(|| Encoded {
+            color: color.to_vec(),
+            alpha: lengths.alpha.map(|_| alpha.to_vec()),
+        })
+    });
+    match encoded {
+        Some(None) => Err("the encoded image is incomplete".into()),
+        encoded => Ok((reply.sample, encoded.flatten())),
+    }
 }
 
 /// Decodes a file with this repository's decoder and with dav1d, in a process
@@ -133,8 +191,9 @@ pub fn main(args: &[String]) -> ExitCode {
         [argument] => serde_json::from_str(argument)
             .map_err(|error| error.to_string())
             .and_then(|request| measure(&request))
-            .and_then(|sample| serde_json::to_string(&sample).map_err(|error| error.to_string()))
-            .map(|sample| println!("{sample}")),
+            .and_then(|(sample, encoded)| {
+                write_reply(&mut io::stdout().lock(), sample, encoded.as_ref())
+            }),
         _ => Err("a child process takes one argument".into()),
     };
     match result {
@@ -150,7 +209,7 @@ fn nanoseconds(duration: Duration) -> u64 {
     u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
 }
 
-fn measure(request: &Request) -> Result<Sample, String> {
+fn measure(request: &Request) -> Result<(Sample, Option<Encoded>), String> {
     let input = read_input(&mut io::stdin().lock())?;
     let resident = usage::resident_memory();
     let cpu_before = usage::cpu_time();
@@ -166,7 +225,7 @@ fn measure(request: &Request) -> Result<Sample, String> {
     let peak = usage::peak_memory();
     let done = done.map_err(|error| error.to_string())?;
     let (width, height) = done.size();
-    Ok(Sample {
+    let sample = Sample {
         width,
         height,
         encoded_bytes: done.encoded_bytes(),
@@ -178,5 +237,43 @@ fn measure(request: &Request) -> Result<Sample, String> {
         added_bytes: peak
             .zip(resident)
             .map(|(peak, resident)| peak.saturating_sub(resident)),
-    })
+    };
+    Ok((sample, done.into_encoded()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hands_back_what_an_encoder_wrote() {
+        let sample = Sample {
+            width: 3,
+            height: 4,
+            encoded_bytes: Some(5),
+            wall_ns: 6,
+            cpu_ns: None,
+            peak_bytes: Some(7),
+            added_bytes: None,
+        };
+        // A line break in the data has to stay data.
+        let color = b"ab\ncd".to_vec();
+        for alpha in [None, Some(b"\nalpha".to_vec())] {
+            let encoded = Encoded {
+                color: color.clone(),
+                alpha: alpha.clone(),
+            };
+            let mut output = Vec::new();
+            write_reply(&mut output, sample.clone(), Some(&encoded)).expect("it is written");
+            let (read, encoded) = read_reply(&output).expect("it is read");
+            assert_eq!((read.width, read.wall_ns), (3, 6));
+            let encoded = encoded.expect("there is an encoded image");
+            assert_eq!((encoded.color, encoded.alpha), (color.clone(), alpha));
+            output.pop();
+            assert!(read_reply(&output).is_err());
+        }
+        let mut output = Vec::new();
+        write_reply(&mut output, sample, None).expect("it is written");
+        assert!(read_reply(&output).is_ok_and(|(_, encoded)| encoded.is_none()));
+    }
 }

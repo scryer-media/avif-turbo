@@ -11,7 +11,7 @@ use std::fmt;
 use rav1d::{Decoder, PixelLayout, PlanarImageComponent, Rav1dError};
 use rav1e::prelude::*;
 
-use super::Settings;
+use super::{Encoded, Settings, color::ycbcr};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
@@ -36,18 +36,6 @@ impl fmt::Display for Error {
             Error::Decode(error) => write!(f, "decoder: {error}"),
             Error::NoPicture => f.write_str("the AV1 data shows no picture"),
         }
-    }
-}
-
-/// The AV1 data of an encoded image.
-pub struct Encoded {
-    pub color: Vec<u8>,
-    pub alpha: Option<Vec<u8>>,
-}
-
-impl Encoded {
-    pub fn len(&self) -> usize {
-        self.color.len() + self.alpha.as_ref().map_or(0, Vec::len)
     }
 }
 
@@ -131,19 +119,6 @@ fn fill(plane: &mut Plane<u8>, pixels: &[[u8; 4]], width: usize, value: impl Fn(
             *sample = value(pixel);
         }
     }
-}
-
-/// Full-range BT.601.
-fn ycbcr(&[red, green, blue, _]: &[u8; 4]) -> [u8; 3] {
-    let [red, green, blue] = [red, green, blue].map(f32::from);
-    let luma = 0.299 * red + 0.587 * green + 0.114 * blue;
-    [
-        luma,
-        (blue - luma) / 1.772 + 128.0,
-        (red - luma) / 1.402 + 128.0,
-    ]
-    // The conversion saturates.
-    .map(|value| value.round() as u8)
 }
 
 fn finish(mut context: Context<u8>, frame: Frame<u8>) -> Result<Vec<u8>, Error> {
