@@ -1860,10 +1860,10 @@ fn rav1d_decode_frame_init(f: &mut Rav1dFrameData) -> Rav1dResult {
 
     // Several threads decode tiles far ahead of the filters.
     f.lf.by_sbrow = f.n_threads == 1;
-    let num_masks = if f.lf.by_sbrow {
-        2 * f.sb128w
-    } else {
-        num_sb128
+    let num_masks = match f.ring {
+        _ if f.lf.by_sbrow => 2 * f.sb128w,
+        Some(ring) => cmp::min(ring * f.sb128w, num_sb128),
+        None => num_sb128,
     };
     try_resize_with(&mut f.lf.mask, num_masks as usize, Default::default)?;
     // Without segments and changes from block to block there is one level for all blocks.
@@ -2227,6 +2227,7 @@ impl Schedule {
                         self.stop();
                         return Err(error);
                     }
+                    f.clear_next_masks(sby);
                     state = self.lock();
                     state.given += 1;
                     self.changed.notify_all();

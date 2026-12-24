@@ -58,6 +58,32 @@ pub struct Av1Filter {
     pub noskip_mask: [[RelaxedAtomic<u16>; 2]; 16],
 }
 
+impl Av1Filter {
+    /// Sets everything to what it is by default.
+    pub fn clear(&self) {
+        let Self {
+            filter_y,
+            filter_uv,
+            cdef_idx,
+            noskip_mask,
+        } = self;
+        filter_y
+            .iter()
+            .flatten()
+            .flatten()
+            .flatten()
+            .for_each(|it| it.set(0));
+        filter_uv
+            .iter()
+            .flatten()
+            .flatten()
+            .flatten()
+            .for_each(|it| it.set(0));
+        cdef_idx.iter().for_each(|it| it.set(0));
+        noskip_mask.iter().flatten().for_each(|it| it.set(0));
+    }
+}
+
 /// each struct describes one 128x128 area (1 or 4 SBs), post-superres-scaling
 #[derive(Default)]
 pub struct Av1Restoration {

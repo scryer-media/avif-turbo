@@ -300,10 +300,11 @@ pub struct Rav1dFrameContextLf {
     /// The first 4x4 row [`Self::level`] is for, not counting the row above it.
     /// It has no meaning with [`Self::same_levels`].
     pub level_start: c_int,
-    /// See [`Rav1dFrameData::mask_row`].
+    /// See [`Rav1dFrameData::mask_row`]. With [`Self::by_sbrow`] this is for two rows of
+    /// 128x128 blocks, and with [`Rav1dFrameData::ring`] for as many as that says.
+    /// Otherwise it is for the whole frame.
     pub mask: Vec<Av1Filter>,
-    /// Superblock rows are decoded and filtered in turn, so [`Self::mask`] is
-    /// for two rows of 128x128 blocks. Otherwise it is for the whole frame.
+    /// Superblock rows are decoded and filtered in turn.
     pub by_sbrow: bool,
     pub lr_mask: Vec<Av1Restoration>,
     pub lim_lut: Align16<Av1FilterLUT>,
@@ -435,8 +436,28 @@ impl Rav1dFrameData<'_> {
     /// Index in [`Rav1dFrameContextLf::mask`] of the first block of the row
     /// `sb128y` of 128x128 blocks.
     pub fn mask_row(&self, sb128y: c_int) -> c_int {
-        let row = if self.lf.by_sbrow { sb128y & 1 } else { sb128y };
+        let row = match self.ring {
+            _ if self.lf.by_sbrow => sb128y & 1,
+            Some(ring) => sb128y & ring - 1,
+            None => sb128y,
+        };
         row * self.sb128w
+    }
+
+    /// Clears the masks of the last superblock row that can be decoded once `sby` is given away.
+    ///
+    /// With a [`Self::ring`] there are as many rows of masks as it has superblock rows.
+    /// No thread uses these masks at that time: the row they were for before is at least
+    /// as far up as `sby - 1`, whose masks the filters read last for `sby`.
+    pub fn clear_next_masks(&self, sby: c_int) {
+        let Some(ring) = self.ring else { return };
+        let by = sby + ring - 1 << self.sb_shift;
+        if by & 31 == 0 && by < self.bh {
+            let start = self.mask_row(by >> 5) as usize;
+            for mask in &self.lf.mask[start..][..self.sb128w as usize] {
+                mask.clear();
+            }
+        }
     }
 
     /// Offsets in [`Rav1dFrameContextLf::cdef_line_buf`], in pixels, of two rows of each
