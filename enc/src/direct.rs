@@ -321,7 +321,10 @@ pub(crate) fn encode_superblock<T: Pixel, W: Writer>(
   let bsize = BlockSize::BLOCK_64X64;
   lay_out(fi, ts, settings, bsize, bo, &mut layout);
   let mut plan = Plan { settings, layout, coded: [[None; 64]; 2] };
+  // Most blocks are coded once, and their symbols need not be kept.
+  let held = cw.fc_log.hold(false);
   encode_partition(fi, ts, cw, w, bsize, bo, &mut plan, false);
+  cw.fc_log.hold(held);
 }
 
 /// The cost of what was coded at `bo` since `tell`.
@@ -353,6 +356,7 @@ fn code_cheaper<T: Pixel, W: Writer, C: Copy>(
     bool,
   ),
 ) -> bool {
+  let held = cw.fc_log.hold(true);
   let start =
     (cw.checkpoint(&bo, fi.sequence.chroma_sampling), w.checkpoint());
   let tell = w.tell_frac();
@@ -365,6 +369,9 @@ fn code_cheaper<T: Pixel, W: Writer, C: Copy>(
   if other_is_cheaper {
     cw.rollback(&start.0);
     w.rollback(&start.1);
+  }
+  cw.fc_log.hold(held);
+  if other_is_cheaper {
     code(ts, cw, w, other, false);
   }
   other_is_cheaper
@@ -525,6 +532,7 @@ fn code_block<T: Pixel, W: Writer>(
   cw: &mut ContextWriter, w: &mut Output<'_, W>, bsize: BlockSize,
   bo: TileBlockOffset, modes: Modes, again: bool,
 ) -> Coded {
+  cw.fc_log.keep();
   let start =
     (cw.checkpoint(&bo, fi.sequence.chroma_sampling), w.checkpoint());
   let mut record = again.then(|| ts.kept.spare());
@@ -547,6 +555,7 @@ fn code_block<T: Pixel, W: Writer>(
     // Nothing was left to code, which has a shorter way to say.
     cw.rollback(&start.0);
     w.rollback(&start.1);
+    cw.fc_log.settle();
     code_block_as(fi, ts, cw, w, bsize, bo, modes, true, None, None);
   }
   Coded { modes, skip: !has_coeff }

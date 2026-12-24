@@ -756,6 +756,8 @@ impl ContextWriter<'_> {
       self.bc.set_coeff_context(plane, bo, tx_size, xdec, ydec, 0);
       return false;
     }
+    // A block with coefficients is not coded again without.
+    self.fc_log.settle();
 
     let mut levels_buf = [MaybeUninit::uninit(); TX_PAD_2D];
     let levels = Self::zeroed_levels(&mut levels_buf, tx_size);

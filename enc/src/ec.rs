@@ -34,6 +34,9 @@ type ec_window = u64;
 /// to the stream.
 const DRAIN_AT: i16 = 23;
 
+/// The probability of a bit that is as likely set as not.
+const HALF: u16 = 16384;
+
 /// Public trait interface to a bitstream `Writer`: a `Counter` can be
 /// used to count bits for cost analysis without actually storing
 /// anything (using a new `WriterCounter` as a `Writer`), to record
@@ -118,6 +121,15 @@ pub trait StorageBackend {
   }
   /// Store partially-computed range code into given storage backend
   fn store(&mut self, fl: u16, fh: u16, nms: u16);
+  /// Store the range code of a bit that is as likely set as not
+  #[inline]
+  fn store_bit(&mut self, bit: bool) {
+    if bit {
+      self.store(HALF, 0, 1);
+    } else {
+      self.store(32768, HALF, 2);
+    }
+  }
   /// Return bit-length of encoded stream to date
   fn stream_bits(&mut self) -> usize;
   /// Backend implementation of checkpoint to pass through Writer interface
@@ -315,15 +327,15 @@ impl StorageBackend for WriterBase<WriterEncoder> {
   #[inline]
   fn store(&mut self, fl: u16, fh: u16, nms: u16) {
     let (l, r) = self.lr_compute(fl, fh, nms);
-    let d = r.leading_zeros();
-    // `low` holds `cnt + 26` bits, the carry included, so it has room for the
-    // shift by at most 15 bits as long as `cnt` is below `DRAIN_AT`.
-    self.s.low = (self.s.low + ec_window::from(l)) << d;
-    self.rng = r << d;
-    self.cnt += d as i16;
-    if self.cnt >= DRAIN_AT {
-      self.drain();
-    }
+    self.narrow(l, r);
+  }
+  #[inline]
+  fn store_bit(&mut self, bit: bool) {
+    // What `lr_compute` makes of the two halves
+    let upper = ((self.rng >> 8) << 7) + EC_MIN_PROB as u16;
+    let lower = self.rng - upper;
+    let (l, r) = if bit { (lower, upper) } else { (0, lower) };
+    self.narrow(l.into(), r);
   }
   #[inline]
   fn stream_bits(&mut self) -> usize {
@@ -417,6 +429,22 @@ impl<S> WriterBase<S> {
   }
 }
 
+impl<S> WriterBase<S>
+where
+  Self: StorageBackend,
+{
+  /// `Writer::symbol_with_update` for a symbol that may be taken back.
+  #[inline(never)]
+  fn logged_symbol_with_update<const CDF_LEN: usize>(
+    &mut self, s: u32, cdf: CDFOffset<CDF_LEN>, log: &mut CDFContextLog,
+    fc: &mut CDFContext,
+  ) {
+    let cdf = log.push(fc, cdf);
+    self.symbol(s, cdf);
+    update_cdf(cdf, s);
+  }
+}
+
 /// Replay implementation specific to the Recorder
 impl WriterBase<WriterRecorder> {
   /// Takes the recording out in a buffer of its exact length, and leaves the
@@ -441,16 +469,34 @@ impl WriterBase<WriterRecorder> {
 
 /// Done implementation specific to the Encoder
 impl WriterBase<WriterEncoder> {
+  /// Take the part of the range that starts at `l` and is `r` wide.
+  #[inline(always)]
+  fn narrow(&mut self, l: u32, r: u16) {
+    let d = r.leading_zeros();
+    // `low` holds `cnt + 26` bits, the carry included, so it has room for the
+    // shift by at most 15 bits as long as `cnt` is below `DRAIN_AT`.
+    self.s.low = (self.s.low + ec_window::from(l)) << d;
+    self.rng = r << d;
+    self.cnt += d as i16;
+    if self.cnt >= DRAIN_AT {
+      self.drain();
+    }
+  }
+
   /// Move the whole bytes of `low` to the stream. Each may hold a carry for
   /// the one before it.
-  #[inline]
+  // Called for one symbol in many, so that the others need no stack frame
+  #[inline(never)]
   fn drain(&mut self) {
-    while self.cnt >= 0 {
-      let below = self.cnt + 16;
-      self.s.precarry.push((self.s.low >> below) as u16);
-      self.s.low &= (1 << below) - 1;
-      self.cnt -= 8;
+    let WriterEncoder { precarry, low } = &mut self.s;
+    let mut cnt = self.cnt;
+    while cnt >= 0 {
+      let below = cnt + 16;
+      precarry.push((*low >> below) as u16);
+      *low &= (1 << below) - 1;
+      cnt -= 8;
     }
+    self.cnt = cnt;
   }
 
   /// Indicates that there are no more symbols to encode.  Flushes
@@ -499,6 +545,29 @@ impl WriterBase<WriterEncoder> {
   }
 }
 
+/// The two ends of the range of symbol `s`, and how many symbols start there.
+#[inline(always)]
+fn part_of<const CDF_LEN: usize>(
+  s: u32, cdf: &[u16; CDF_LEN],
+) -> (u16, u16, u16) {
+  debug_assert!(cdf[cdf.len() - 1] < (1 << EC_PROB_SHIFT));
+  let s = s as usize;
+  debug_assert!(s < cdf.len());
+  // The above is stricter than the following overflow check: s <= cdf.len()
+  let nms = cdf.len() - s;
+  let fl = if s > 0 {
+    // SAFETY: We asserted that s is less than the length of the cdf
+    unsafe { *cdf.get_unchecked(s - 1) }
+  } else {
+    32768
+  };
+  // SAFETY: We asserted that s is less than the length of the cdf
+  let fh = unsafe { *cdf.get_unchecked(s) };
+  debug_assert!((fh >> EC_PROB_SHIFT) <= (fl >> EC_PROB_SHIFT));
+  debug_assert!(fl <= 32768);
+  (fl, fh, nms as u16)
+}
+
 /// Generic/shared implementation for `Writer`s with `StorageBackend`s
 /// (ie, `Encoder`s and `Recorder`s)
 impl<S> Writer for WriterBase<S>
@@ -517,8 +586,9 @@ where
   ///
   /// - `val`: The value to encode (`false` or `true`).
   /// - `f`: The probability that the `val` is `true`, scaled by `32768`.
+  #[inline]
   fn bit(&mut self, bit: u16) {
-    self.bool(bit == 1, 16384);
+    self.store_bit(bit == 1);
   }
   // fake add bits
   #[inline]
@@ -548,22 +618,8 @@ where
   ///   The lower 6 bits of the last value hold the count.
   #[inline(always)]
   fn symbol<const CDF_LEN: usize>(&mut self, s: u32, cdf: &[u16; CDF_LEN]) {
-    debug_assert!(cdf[cdf.len() - 1] < (1 << EC_PROB_SHIFT));
-    let s = s as usize;
-    debug_assert!(s < cdf.len());
-    // The above is stricter than the following overflow check: s <= cdf.len()
-    let nms = cdf.len() - s;
-    let fl = if s > 0 {
-      // SAFETY: We asserted that s is less than the length of the cdf
-      unsafe { *cdf.get_unchecked(s - 1) }
-    } else {
-      32768
-    };
-    // SAFETY: We asserted that s is less than the length of the cdf
-    let fh = unsafe { *cdf.get_unchecked(s) };
-    debug_assert!((fh >> EC_PROB_SHIFT) <= (fl >> EC_PROB_SHIFT));
-    debug_assert!(fl <= 32768);
-    self.store(fl, fh, nms as u16);
+    let (fl, fh, nms) = part_of(s, cdf);
+    self.store(fl, fh, nms);
   }
   /// Encodes a symbol given a cumulative distribution function (CDF)
   /// table in Q15, then updates the CDF probabilities to reflect we've
@@ -579,10 +635,20 @@ where
     &mut self, s: u32, cdf: CDFOffset<CDF_LEN>, log: &mut CDFContextLog,
     fc: &mut CDFContext,
   ) {
-    let cdf = log.push(fc, cdf);
-    self.symbol(s, cdf);
-
-    update_cdf(cdf, s);
+    if self.counts_only() {
+      // What is only counted is always taken back.
+      let cdf = log.push(fc, cdf);
+      self.symbol(s, cdf);
+      update_cdf(cdf, s);
+    } else if log.keeps() {
+      self.logged_symbol_with_update(s, cdf, log, fc);
+    } else {
+      let cdf = log.pass(fc, cdf);
+      let (fl, fh, nms) = part_of(s, cdf);
+      update_cdf(cdf, s);
+      // At the end, for a call out of it to need no stack frame
+      self.store(fl, fh, nms);
+    }
   }
   /// Returns approximate cost for a symbol given a cumulative
   /// distribution function (CDF) table and current write state.
@@ -1082,6 +1148,24 @@ mod test {
 
   /// Recordings from one reused recorder replay to the bytes, and count the
   /// bits, of coding the same symbols directly.
+  #[test]
+  fn even_bits_are_symbols_of_even_odds() {
+    let cdf = [7296, 3819, 1716, 0];
+    let mut w = WriterEncoder::new();
+    let mut other = WriterEncoder::new();
+    for i in 0..4000_u32 {
+      let v = i.wrapping_mul(0x9e37_79b9) >> 28;
+      w.bit(v as u16 & 1);
+      other.symbol(v & 1, &[HALF, 0]);
+      if v & 2 != 0 {
+        w.symbol(v >> 2, &cdf);
+        other.symbol(v >> 2, &cdf);
+      }
+      assert_eq!(w.tell_frac(), other.tell_frac());
+    }
+    assert_eq!(w.done(), other.done());
+  }
+
   #[test]
   fn recordings_replay_to_the_same_bytes() {
     let cdfs: [[u16; 4]; 3] = [
