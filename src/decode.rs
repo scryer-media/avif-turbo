@@ -308,7 +308,7 @@ struct Layer {
 }
 
 impl Layer {
-    fn decode(image: Image<'_>, header: SequenceHeader) -> Result<Self, DecodeError> {
+    fn decode(image: Image<'_>, header: SequenceHeader, threads: u16) -> Result<Self, DecodeError> {
         let (tile_width, tile_height) = image
             .coded
             .first()
@@ -316,7 +316,7 @@ impl Layer {
         let stills = image
             .coded
             .iter()
-            .map(decode_av1)
+            .map(|still| decode_av1(still, threads))
             .collect::<Result<Vec<_>, _>>()?;
         for still in &stills {
             check_planes(&Planes::of(still)?, still.bit_depth(), &header)?;
@@ -369,10 +369,11 @@ fn check_planes(
     Ok(())
 }
 
-/// One AV1 still through the decoder, on this thread.
-fn decode_av1(image: &CodedImage<'_>) -> Result<Planar, DecodeError> {
+/// One AV1 still through the decoder.
+fn decode_av1(image: &CodedImage<'_>, threads: u16) -> Result<Planar, DecodeError> {
     let data = image.data.joined()?;
-    let picture = rav1d::decode_picture(&data, &settings_for(image)?).map_err(av1_failed)?;
+    let picture =
+        rav1d::decode_picture(&data, &settings_for(image, threads)?).map_err(av1_failed)?;
     if (picture.width(), picture.height()) != (image.width, image.height) {
         return Err(Malformed::ImageSize.into());
     }
@@ -380,9 +381,11 @@ fn decode_av1(image: &CodedImage<'_>) -> Result<Planar, DecodeError> {
 }
 
 /// The decoder's settings for a still of the size the container declares.
-fn settings_for(image: &CodedImage<'_>) -> Result<Settings, DecodeError> {
+fn settings_for(image: &CodedImage<'_>, threads: u16) -> Result<Settings, DecodeError> {
     let mut settings = Settings::new();
-    settings.set_n_threads(1).map_err(av1_failed)?;
+    // The decoder takes 0 for one per processor, and 256 at most.
+    let threads = threads.clamp(1, 256);
+    settings.set_n_threads(threads.into()).map_err(av1_failed)?;
     // The picture must be that size, so nothing larger is worth decoding.
     // The limit on the size was checked before this.
     let pixels = u64::from(image.width) * u64::from(image.height);

@@ -56,7 +56,7 @@ pub(crate) type ReconBInterFn = fn(
     &Av1BlockInter,
 ) -> ();
 
-pub(crate) type FilterSbrowFn = fn(&Rav1dFrameData, &mut Rav1dTaskContext, c_int) -> ();
+pub(crate) type FilterSbrowFn = fn(&Rav1dFrameData, c_int) -> ();
 
 pub(crate) type BackupIpredEdgeFn = fn(&Rav1dFrameData, &mut Rav1dTaskContext) -> ();
 
@@ -1938,7 +1938,9 @@ pub(crate) fn rav1d_recon_b_inter<BD: BitDepth>(
     }
 }
 
-fn rav1d_filter_sbrow_deblock_cols<BD: BitDepth>(f: &Rav1dFrameData, sby: c_int) {
+/// Filters the vertical edges of superblock row `sby`, which changes no other row.
+/// It can run as soon as all tiles have decoded that row.
+pub(crate) fn rav1d_filter_sbrow_deblock_cols<BD: BitDepth>(f: &Rav1dFrameData, sby: c_int) {
     if !f.has_deblocking() {
         return;
     }
@@ -1971,11 +1973,7 @@ fn rav1d_filter_sbrow_deblock_rows<BD: BitDepth>(f: &Rav1dFrameData, sby: c_int)
     }
 }
 
-fn rav1d_filter_sbrow_cdef<BD: BitDepth>(
-    f: &Rav1dFrameData,
-    tc: &mut Rav1dTaskContext,
-    sby: c_int,
-) {
+fn rav1d_filter_sbrow_cdef<BD: BitDepth>(f: &Rav1dFrameData, sby: c_int) {
     let sbsz = f.sb_step;
     let y = f.plane_row(sby * sbsz, 0) as c_int;
     let p = f.cur.lf_offsets::<BD>(y);
@@ -1988,12 +1986,12 @@ fn rav1d_filter_sbrow_cdef<BD: BitDepth>(
             let ss_ver = f.cur.p.layout == Rav1dPixelLayout::I420 && i != 0;
             p[i] - ((8 * p[i].pixel_stride::<BD>()) >> ss_ver as u8)
         });
-        rav1d_cdef_brow::<BD>(tc, f, p_up, prev_mask, start - 2, start);
+        rav1d_cdef_brow::<BD>(f, p_up, prev_mask, start - 2, start);
     }
 
     let n_blks = sbsz - 2 * ((sby + 1) < f.sbh) as c_int;
     let end = cmp::min(start + n_blks, f.bh);
-    rav1d_cdef_brow::<BD>(tc, f, p, mask_offset, start, end);
+    rav1d_cdef_brow::<BD>(f, p, mask_offset, start, end);
 }
 
 fn rav1d_filter_sbrow_resize<BD: BitDepth>(f: &Rav1dFrameData, sby: c_int) {
@@ -2036,15 +2034,13 @@ fn rav1d_filter_sbrow_lr<BD: BitDepth>(f: &Rav1dFrameData, sby: c_int) {
     rav1d_lr_sbrow::<BD>(f, sr_p, sby);
 }
 
-pub(crate) fn rav1d_filter_sbrow<BD: BitDepth>(
-    f: &Rav1dFrameData,
-    t: &mut Rav1dTaskContext,
-    sby: c_int,
-) {
-    rav1d_filter_sbrow_deblock_cols::<BD>(f, sby);
+/// Runs all filters but [`rav1d_filter_sbrow_deblock_cols`], which must be done.
+/// The superblock rows are filtered in order. This finishes `sby`
+/// but for its last 8 rows, and the last 8 rows above it.
+pub(crate) fn rav1d_filter_sbrow<BD: BitDepth>(f: &Rav1dFrameData, sby: c_int) {
     rav1d_filter_sbrow_deblock_rows::<BD>(f, sby);
     if f.has_cdef() {
-        rav1d_filter_sbrow_cdef::<BD>(f, t, sby);
+        rav1d_filter_sbrow_cdef::<BD>(f, sby);
     }
     let frame_hdr = &**f.frame_hdr.as_ref().unwrap();
     if frame_hdr.size.width[0] != frame_hdr.size.width[1] {
@@ -2064,7 +2060,7 @@ pub(crate) fn rav1d_backup_ipred_edge<BD: BitDepth>(f: &Rav1dFrameData, t: &mut 
     let y = &cur_data[0];
     let y = y.with_offset::<BD>()
         + x_off as usize * 4
-        + (f.plane_row(t.b.y + f.sb_step, 0) - 1) * y.pixel_stride::<BD>();
+        + (f.plane_row(t.b.y, 0) + 4 * f.sb_step as isize - 1) * y.pixel_stride::<BD>();
     let ipred_edge_off = f.ipred_edge_row(0, ts) + x_off as usize * 4;
     let n = 4 * (ts.tiling.col_end - x_off) as usize;
     BD::pixel_copy(
@@ -2078,7 +2074,8 @@ pub(crate) fn rav1d_backup_ipred_edge<BD: BitDepth>(f: &Rav1dFrameData, t: &mut 
         let ss_hor = (f.cur.p.layout != Rav1dPixelLayout::I444) as c_int;
 
         let uv_off = (x_off * 4 >> ss_hor) as isize
-            + (f.plane_row(t.b.y + f.sb_step, ss_ver) - 1) * BD::pxstride(f.cur.stride[1]);
+            + (f.plane_row(t.b.y, ss_ver) + (4 * f.sb_step >> ss_ver) as isize - 1)
+                * BD::pxstride(f.cur.stride[1]);
         for pl in 1..3 {
             let ipred_edge_off = f.ipred_edge_row(pl, ts) + (x_off as usize * 4 >> ss_hor);
             let n = 4 * (ts.tiling.col_end - x_off) as usize >> ss_hor;

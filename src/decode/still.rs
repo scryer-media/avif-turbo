@@ -33,6 +33,7 @@ pub struct Still<'a> {
     cicp: Cicp,
     matrix: Matrix,
     view: View,
+    threads: u16,
 }
 
 /// Reads the container of an AVIF still, without decoding the picture.
@@ -79,10 +80,26 @@ pub fn read(bytes: &[u8], max_pixels: u64) -> Result<Still<'_>, DecodeError> {
         cicp,
         matrix,
         view,
+        threads: 1,
     })
 }
 
 impl Still<'_> {
+    /// Decodes on up to `threads` threads, the caller's included, from 1, which
+    /// is the default and what 0 means too, to 256. The others are started for
+    /// each call that decodes and end with it.
+    ///
+    /// The pixels are the same for any number. The tiles of a picture are
+    /// decoded at the same time, and two more threads than there are tiles
+    /// find work in the filters and the conversion. The stills of a grid, and
+    /// colour and alpha, come one after the other. More than one thread takes
+    /// more memory, for the rows of about two rows of tiles.
+    #[must_use]
+    pub fn with_threads(mut self, threads: u16) -> Self {
+        self.threads = threads;
+        self
+    }
+
     /// The width in pixels, after the file's crop and rotation.
     pub fn width(&self) -> u32 {
         self.view.width as u32
@@ -148,8 +165,7 @@ impl Still<'_> {
     }
 
     /// Decodes the picture and keeps its planes, to convert it more than once
-    /// or to read the samples as they are stored. The caller's thread does the
-    /// work.
+    /// or to read the samples as they are stored.
     ///
     /// # Errors
     ///
@@ -161,12 +177,12 @@ impl Still<'_> {
             icc: owned(self.icc_profile()),
             exif: owned(self.exif()),
             xmp: owned(self.xmp()),
-            color: Layer::decode(self.file.color, self.color)?,
+            color: Layer::decode(self.file.color, self.color, self.threads)?,
             alpha: self
                 .file
                 .alpha
                 .zip(self.alpha)
-                .map(|(image, header)| Layer::decode(image, header))
+                .map(|(image, header)| Layer::decode(image, header, self.threads))
                 .transpose()?,
             alpha_premultiplied: self.file.premultiplied,
             cicp: self.cicp,
@@ -177,8 +193,7 @@ impl Still<'_> {
     }
 
     /// Decodes the picture into `out` as RGBA8, [`Self::rgba_len`] bytes, the
-    /// same as [`Picture::write_rgba`] writes. The caller's thread does the
-    /// work.
+    /// same as [`Picture::write_rgba`] writes.
     ///
     /// # Errors
     ///
@@ -190,7 +205,7 @@ impl Still<'_> {
 
     /// Decodes the picture into `out` as RGBA of 16-bit samples in native byte
     /// order, [`Self::rgba_len`] of them, the same as
-    /// [`Picture::write_rgba16`] writes. The caller's thread does the work.
+    /// [`Picture::write_rgba16`] writes.
     ///
     /// # Errors
     ///
@@ -202,7 +217,7 @@ impl Still<'_> {
 
     /// Decodes the picture and hands `take` its samples as the file stores
     /// them, a few rows of every plane at a time, so that the planes need not
-    /// be there in full. The caller's thread does the work.
+    /// be there in full. `take` is called on the caller's thread.
     ///
     /// The rows of the colour come first, from the top down and each once,
     /// then those of the alpha in the same way when there is any
@@ -214,8 +229,7 @@ impl Still<'_> {
     /// How many rows come at a time is up to the decoder and may change from
     /// one call to the next. It is mostly one superblock row, 64 or 128 rows
     /// of luma. A picture coded with intra block copy, super-resolution or film
-    /// grain is decoded in full first, as one decoded on several threads would
-    /// be (this crate uses one), and its rows then come in one call. Of a grid
+    /// grain is decoded in full first, and its rows then come in one call. Of a grid
     /// with tiles side by side, one row of tiles is held at a time. `take`
     /// need not tell these apart.
     ///
@@ -255,9 +269,21 @@ impl Still<'_> {
         mut take: impl FnMut(&CodedRows<'_>) -> Result<(), Stop>,
     ) -> Result<(), DecodeError> {
         let format = Format::color(&self.color, self.cicp.full_range);
-        bands::hand_out(&self.file.color, &self.color, format, &mut take)?;
+        bands::hand_out(
+            &self.file.color,
+            &self.color,
+            format,
+            self.threads,
+            &mut take,
+        )?;
         if let (Some(image), Some(header)) = (&self.file.alpha, &self.alpha) {
-            bands::hand_out(image, header, Format::alpha(header), &mut take)?;
+            bands::hand_out(
+                image,
+                header,
+                Format::alpha(header),
+                self.threads,
+                &mut take,
+            )?;
         }
         Ok(())
     }
@@ -272,7 +298,7 @@ impl Still<'_> {
         let image = &self.file.color;
         let mut canvas = Canvas::new(self.view, image.width as usize, out);
         let conversion = Conversion::of(self.color.bit_depth, self.cicp.full_range, self.matrix);
-        each_row(image, &self.color, |planes, y, at| {
+        each_row(image, &self.color, self.threads, |planes, y, at| {
             canvas.replace(at, |row| T::convert_row(planes, &conversion, y, row));
         })?;
         // The colour is all there, so the alpha can be multiplied in as it
@@ -280,7 +306,7 @@ impl Still<'_> {
         if let (Some(image), Some(header)) = (&self.file.alpha, &self.alpha) {
             let scale = AlphaScale::new(header.bit_depth, header.cicp.full_range);
             let adjust = adjustment(self.file.premultiplied, output);
-            each_row(image, header, |planes, y, at| {
+            each_row(image, header, self.threads, |planes, y, at| {
                 canvas.change(at, |row| {
                     planes.alpha_row(&scale, y, row);
                     if let Some(adjust) = adjust {
@@ -319,6 +345,7 @@ struct Span {
 fn each_row(
     image: &Image<'_>,
     header: &SequenceHeader,
+    threads: u16,
     mut convert: impl FnMut(&Planes<'_>, usize, Span),
 ) -> Result<(), DecodeError> {
     let (width, height) = (image.width as usize, image.height as usize);
@@ -332,7 +359,7 @@ fn each_row(
         let count = cells.partition_point(|&cell| image.cells[cell] == index);
         let (showing, others) = cells.split_at(count);
         cells = others;
-        stream(still, |rows| {
+        stream(still, threads, |rows| {
             let planes = Planes::of_rows(rows)?;
             check_planes(&planes, rows.bit_depth(), header)?;
             let first = rows.rows().start as usize;
@@ -361,11 +388,12 @@ fn each_row(
 /// that fails.
 pub(super) fn stream(
     still: &CodedImage<'_>,
+    threads: u16,
     mut give: impl FnMut(&Rows<'_>) -> Result<(), DecodeError>,
 ) -> Result<(), DecodeError> {
     let data = still.data.joined()?;
     let mut refused = None;
-    let result = rav1d::decode_rows(&data, &settings_for(still)?, &mut |rows| {
+    let result = rav1d::decode_rows(&data, &settings_for(still, threads)?, &mut |rows| {
         refused = if (rows.width(), rows.height()) == (still.width, still.height) {
             give(rows).err()
         } else {

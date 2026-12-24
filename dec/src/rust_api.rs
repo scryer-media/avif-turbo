@@ -66,10 +66,10 @@ impl Settings {
         Self::default()
     }
 
-    /// Sets how many threads decode the tiles of a frame, one of which is the calling one.
+    /// Sets how many threads decode a frame, one of which is the calling one.
     ///
     /// The default is 1, 0 is one per logical processor, and 256 is the most.
-    /// A frame never uses more threads than it has tiles.
+    /// A frame never uses more than two on top of one for each tile.
     ///
     /// Returns [`Rav1dError::InvalidArgument`], and changes nothing, for more than 256.
     pub fn set_n_threads(&mut self, n_threads: u32) -> Result<(), Rav1dError> {
@@ -198,10 +198,12 @@ pub(crate) type RowSink<'a> = dyn FnMut(&Rows<'_>) -> bool + 'a;
 /// Decodes the first picture of `data` and gives its rows to `sink`,
 /// from the top down, each of them once.
 ///
-/// The decoder keeps no more rows than it needs, so this takes much less memory
-/// than [`decode_picture`]. Only a picture with intra block copy,
-/// super-resolution or film grain, or one that is decoded on several threads,
-/// is held whole, and given to `sink` in one call.
+/// On one thread the decoder keeps no more rows than it needs, so this takes
+/// much less memory than [`decode_picture`]. On several it keeps the rows of
+/// one or two rows of tiles, or the whole picture if that is no larger.
+/// Only a picture with intra block copy, super-resolution or film grain
+/// is held whole on any number of threads and given to `sink` in one call.
+/// `sink` is called on the calling thread.
 ///
 /// When `sink` returns `false` it is not called again,
 /// and this returns [`Rav1dError::Stopped`].
@@ -225,7 +227,7 @@ pub struct Rows<'a> {
 }
 
 impl<'a> Rows<'a> {
-    /// The decoder must not write to `picture` while this exists.
+    /// The decoder must not write to `rows` of `picture` while this exists.
     /// `rows.start` is even, and so is `rows.end` unless it is the height.
     pub(crate) fn new(picture: &'a Rav1dPicture, rows: Range<c_int>, top: c_int) -> Self {
         Self { picture, rows, top }
@@ -275,10 +277,11 @@ impl<'a> Rows<'a> {
         let stride = self.stride(component) as usize;
         let data = &self.picture.data.as_ref().unwrap().data[component.as_index()];
         let guard = data.slice::<BitDepth8, _>(start as usize * stride..end as usize * stride);
-        // SAFETY: `Self` is only made between two superblock rows, or after the last one,
-        // on the only thread that decodes the picture. The caller has it by reference
-        // for the length of one call, and the decoder goes on when that call returns.
-        // So nothing writes to the picture as long as the slice is borrowed from `self`,
+        // SAFETY: `Self` is only made after the last write to its rows, by the
+        // thread that decodes the frame. The caller has it by reference for the length of one
+        // call, and only after it returns can other rows take their place in the planes.
+        // Until then other threads write to other rows, which are not in the slice.
+        // So nothing writes to the slice as long as it is borrowed from `self`,
         // and there is no safe public way to have a `&mut` to it.
         unsafe { guard.get_unchecked() }
     }

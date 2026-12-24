@@ -409,3 +409,42 @@ fn streams_of_another_encoder_are_the_same() {
     }
     assert!(count > 60, "only {count} streams");
 }
+
+/// Any number of threads gives the pixels that one does, and stops when asked.
+#[test]
+fn threads_do_not_change_the_pixels() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/streams");
+    let mut files = vec![(
+        "grid".into(),
+        tiled(2, 2, 130, ChromaSampling::Cs420, (120, 201)),
+    )];
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        let av1 = std::fs::read(&path).unwrap();
+        let header = SequenceHeader::find(&av1).unwrap();
+        let item = Item::av1(1, &av1, header.width, header.height);
+        let file = TestFile::single(item).build();
+        files.push((path.display().to_string(), file));
+    }
+    for (name, file) in files {
+        let still = read(&file, u64::MAX).unwrap();
+        let mut expected = vec![0; still.rgba_len()];
+        still
+            .write_rgba(&mut expected, AlphaOutput::Straight)
+            .unwrap();
+        let rows = rows_joined(&still, &name).unwrap();
+        let mut still = still;
+        for threads in [0, 2, 3, u16::MAX] {
+            still = still.with_threads(threads);
+            let mut actual = vec![1; still.rgba_len()];
+            still
+                .write_rgba(&mut actual, AlphaOutput::Straight)
+                .unwrap();
+            assert!(actual == expected, "{name}, {threads} threads");
+            let joined = rows_joined(&still, &name).unwrap();
+            assert!(joined == rows, "{name}, {threads} threads: other planes");
+            let stopped = still.decode_rows(|_| Err(Stop(threads.into())));
+            assert_eq!(stopped, Err(DecodeError::Stopped(Stop(threads.into()))));
+        }
+    }
+}

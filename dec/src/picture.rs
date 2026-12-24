@@ -416,7 +416,8 @@ impl Rav1dPicture {
     }
 
     /// Moves `n` rows of luma that start at row `from` to the top of the plane,
-    /// and the rows of chroma that go with them. Both numbers are even.
+    /// and the rows of chroma that go with them. Both numbers are even,
+    /// and `from` is not less than `n`.
     pub fn move_rows_to_top(&self, from: usize, n: usize) {
         let layout = self.p.layout;
         let n_planes = if layout == Rav1dPixelLayout::I400 {
@@ -431,7 +432,11 @@ impl Rav1dPicture {
             let ss_ver = (layout == Rav1dPixelLayout::I420 && i != 0) as u8;
             let stride = plane.stride().unsigned_abs();
             let [from, n] = [from, n].map(|rows| (rows >> ss_ver) * stride);
-            plane.0.index_mut(..).copy_within(from..from + n, 0);
+            // Other threads may be using the rest of the plane.
+            plane
+                .0
+                .index_mut(..n)
+                .copy_from_slice(&plane.0.index(from..from + n));
         }
     }
 

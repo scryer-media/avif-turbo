@@ -11,7 +11,7 @@ use crate::bitdepth::{BitDepth, BPC};
 use crate::cdef::CdefEdgeFlags;
 use crate::disjoint_mut::DisjointMut;
 use crate::headers::Rav1dPixelLayout;
-use crate::internal::{Rav1dFrameData, Rav1dTaskContext};
+use crate::internal::Rav1dFrameData;
 use crate::intops::ulog2;
 use crate::picture::Rav1dPictureDataComponentOffset;
 use crate::strided::Strided as _;
@@ -120,7 +120,6 @@ fn adjust_strength(strength: u8, var: c_uint) -> c_int {
 }
 
 pub(crate) fn rav1d_cdef_brow<BD: BitDepth>(
-    tc: &mut Rav1dTaskContext,
     f: &Rav1dFrameData,
     p: [Rav1dPictureDataComponentOffset; 3],
     lflvl_offset: i32,
@@ -162,7 +161,8 @@ pub(crate) fn rav1d_cdef_brow<BD: BitDepth>(
     let mut lr_bak = Align16([[[[0.into(); 2 /* x */]; 8 /* y */]; 3 /* plane */ ]; 2 /* idx */]);
 
     for by in (by_start..by_end).step_by(2) {
-        let tf = tc.top_pre_cdef_toggle != 0;
+        // The two sets of rows in `f.lf.cdef_line` take turns.
+        let tf = by & 2 != 0;
         let by_idx = (by & 30) >> 1;
         if by + 2 >= f.bh {
             edges.remove(CdefEdgeFlags::HAVE_BOTTOM);
@@ -327,7 +327,6 @@ pub(crate) fn rav1d_cdef_brow<BD: BitDepth>(
         ptrs[0] += 8 * ptrs[0].pixel_stride::<BD>();
         ptrs[1] += 8 * (ptrs[1].pixel_stride::<BD>() >> ss_ver);
         ptrs[2] += 8 * (ptrs[2].pixel_stride::<BD>() >> ss_ver);
-        tc.top_pre_cdef_toggle ^= 1 as c_int;
         edges.insert(CdefEdgeFlags::HAVE_TOP);
     }
 }

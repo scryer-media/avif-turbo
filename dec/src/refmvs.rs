@@ -31,7 +31,7 @@ pub struct RefMvsFrame {
     /// Number of [`RefMvsBlock`]s in a row of [`Self::r`].
     r_stride: usize,
     r: DisjointMut<AlignedVec64<RefMvsBlock>>,
-    n_tile_threads: usize,
+    n_threads: usize,
 }
 
 #[derive(Default)]
@@ -282,7 +282,7 @@ pub(crate) fn rav1d_refmvs_tile_sbrow_init(
     tile_row_idx: i32,
 ) -> RefmvsTile {
     // Tile rows only need rows of their own if they are decoded at the same time.
-    let tile_row_idx = if rf.n_tile_threads == 1 {
+    let tile_row_idx = if rf.n_threads == 1 {
         0
     } else {
         tile_row_idx as usize
@@ -321,9 +321,9 @@ pub(crate) fn rav1d_refmvs_init_frame(
     rf: &mut RefMvsFrame,
     seq_hdr: &Rav1dSequenceHeader,
     frm_hdr: &Rav1dFrameHeader,
-    n_tile_threads: usize,
+    n_threads: usize,
 ) -> Rav1dResult {
-    let n_tile_rows = if n_tile_threads > 1 {
+    let n_tile_rows = if n_threads > 1 {
         frm_hdr.tiling.rows as usize
     } else {
         1
@@ -333,6 +333,6 @@ pub(crate) fn rav1d_refmvs_init_frame(
     rf.iw4 = (frm_hdr.size.width[0] + 7 >> 3) << 1;
     rf.ih4 = (frm_hdr.size.height + 7 >> 3) << 1;
     rf.r_stride = ((frm_hdr.size.width[0] + 127 & !127) >> 2) as usize;
-    rf.n_tile_threads = n_tile_threads;
+    rf.n_threads = n_threads;
     rf.r.try_resize(35 * rf.r_stride * n_tile_rows, FromZeroes::new_zeroed())
 }

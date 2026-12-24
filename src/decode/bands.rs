@@ -174,6 +174,7 @@ pub(super) fn hand_out(
     image: &Image<'_>,
     header: &SequenceHeader,
     format: Format,
+    threads: u16,
     take: &mut Take<'_>,
 ) -> Result<(), DecodeError> {
     let columns = image.columns.max(1) as usize;
@@ -189,9 +190,9 @@ pub(super) fn hand_out(
         planes: Vec::new(),
     };
     if columns == 1 {
-        one_below_the_other(image, header, &picture, take)
+        one_below_the_other(image, header, &picture, threads, take)
     } else {
-        side_by_side(image, header, &picture, take)
+        side_by_side(image, header, &picture, threads, take)
     }
 }
 
@@ -201,12 +202,13 @@ fn one_below_the_other(
     image: &Image<'_>,
     header: &SequenceHeader,
     picture: &CodedRows<'_>,
+    threads: u16,
     take: &mut Take<'_>,
 ) -> Result<(), DecodeError> {
     let mut top = 0;
     for &cell in &image.cells {
         let still = image.coded.get(cell).ok_or(Av1Error::Planes)?;
-        stream(still, |rows| {
+        stream(still, threads, |rows| {
             check_planes(&Planes::of_rows(rows)?, rows.bit_depth(), header)?;
             let Range { start, end } = rows.rows();
             // The picture is cut from the grid.
@@ -236,6 +238,7 @@ fn side_by_side(
     image: &Image<'_>,
     header: &SequenceHeader,
     picture: &CodedRows<'_>,
+    threads: u16,
     take: &mut Take<'_>,
 ) -> Result<(), DecodeError> {
     let columns = image.columns as usize;
@@ -249,7 +252,7 @@ fn side_by_side(
         let cells = shown.iter().map(place).collect::<Result<Vec<_>, _>>()?;
         let mut decoded = Vec::with_capacity(stills.len());
         for &still in &stills {
-            let still = decode_av1(image.coded.get(still).ok_or(Av1Error::Planes)?)?;
+            let still = decode_av1(image.coded.get(still).ok_or(Av1Error::Planes)?, threads)?;
             check_planes(&Planes::of(&still)?, still.bit_depth(), header)?;
             decoded.push(still);
         }

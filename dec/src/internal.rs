@@ -35,9 +35,9 @@ use crate::pal::Rav1dPalDSPContext;
 use crate::picture::Rav1dPicture;
 use crate::recon::{
     rav1d_backup_ipred_edge, rav1d_copy_pal_block_uv, rav1d_copy_pal_block_y, rav1d_filter_sbrow,
-    rav1d_read_pal_plane, rav1d_read_pal_uv, rav1d_recon_b_inter, rav1d_recon_b_intra,
-    BackupIpredEdgeFn, CopyPalBlockFn, FilterSbrowFn, ReadPalPlaneFn, ReadPalUVFn, ReconBInterFn,
-    ReconBIntraFn,
+    rav1d_filter_sbrow_deblock_cols, rav1d_read_pal_plane, rav1d_read_pal_uv, rav1d_recon_b_inter,
+    rav1d_recon_b_intra, BackupIpredEdgeFn, CopyPalBlockFn, FilterSbrowFn, ReadPalPlaneFn,
+    ReadPalUVFn, ReconBInterFn, ReconBIntraFn,
 };
 use crate::refmvs::{RefMvsFrame, RefmvsTile};
 use crate::relaxed_atomic::RelaxedAtomic;
@@ -200,7 +200,7 @@ pub(crate) struct Rav1dState<'a> {
 pub(crate) struct Rav1dContext {
     pub dsp: &'static Rav1dDSPContext,
 
-    /// How many threads decode the tiles of a frame. At least 1.
+    /// The most threads that decode a frame. At least 1.
     pub n_threads: u16,
     pub apply_grain: bool,
     pub frame_size_limit: c_uint,
@@ -209,6 +209,7 @@ pub(crate) struct Rav1dContext {
 pub(crate) struct Rav1dFrameContextBdFn {
     pub recon_b_intra: ReconBIntraFn,
     pub recon_b_inter: ReconBInterFn,
+    pub deblock_cols: FilterSbrowFn,
     pub filter_sbrow: FilterSbrowFn,
     pub backup_ipred_edge: BackupIpredEdgeFn,
     pub copy_pal_block_y: CopyPalBlockFn,
@@ -222,6 +223,7 @@ impl Rav1dFrameContextBdFn {
         Self {
             recon_b_inter: rav1d_recon_b_inter::<BD>,
             recon_b_intra: rav1d_recon_b_intra::<BD>,
+            deblock_cols: rav1d_filter_sbrow_deblock_cols::<BD>,
             filter_sbrow: rav1d_filter_sbrow::<BD>,
             backup_ipred_edge: rav1d_backup_ipred_edge::<BD>,
             copy_pal_block_y: rav1d_copy_pal_block_y::<BD>,
@@ -287,17 +289,18 @@ impl TxLpfRightEdge {
 #[derive(Default)]
 pub struct Rav1dFrameContextLf {
     /// The filter levels of each 4x4 block, luma and chroma: see [`Rav1dFrameData::level_row`].
+    /// With [`Self::by_sbrow`] or [`Self::same_levels`] they are for one superblock
+    /// row and the row above it, which comes first.
     pub level: DisjointMut<AlignedVec2<u8>>,
     /// [`Self::level`] is the same for all blocks, and is not written for each of them.
     pub same_levels: bool,
-    /// The first 4x4 row [`Self::level`] is for, not counting the row above it,
-    /// which it starts with when [`Self::by_sbrow`] is set.
+    /// The first 4x4 row [`Self::level`] is for, not counting the row above it.
+    /// It has no meaning with [`Self::same_levels`].
     pub level_start: c_int,
     /// See [`Rav1dFrameData::mask_row`].
     pub mask: Vec<Av1Filter>,
-    /// Superblock rows are decoded and filtered in turn, so [`Self::level`] is
-    /// for one of them, and [`Self::mask`] for two rows of 128x128 blocks.
-    /// Otherwise both are for the whole frame.
+    /// Superblock rows are decoded and filtered in turn, so [`Self::mask`] is
+    /// for two rows of 128x128 blocks. Otherwise it is for the whole frame.
     pub by_sbrow: bool,
     pub lr_mask: Vec<Av1Restoration>,
     pub lim_lut: Align16<Av1FilterLUT>,
@@ -322,6 +325,10 @@ pub(crate) struct Rav1dFrameData<'a> {
     pub frame_hdr: Option<Arc<Rav1dFrameHeader>>,
     // during block coding / reconstruction
     pub cur: Rav1dPicture,
+    /// How many threads decode this frame.
+    pub n_threads: usize,
+    /// The rows of [`Self::cur`] are given away as they are finished.
+    pub gives_rows: bool,
     /// The planes of [`Self::cur`] have room for one superblock row and the 8
     /// rows of luma above it, which the filters still change. Finished rows are
     /// given away before the next superblock row takes their place.
@@ -330,6 +337,13 @@ pub(crate) struct Rav1dFrameData<'a> {
     /// It is 0 unless [`Self::windowed`] is set, and negative for the first
     /// superblock row, which has nothing above it.
     pub top: c_int,
+    /// With several threads, the planes of [`Self::cur`] may have room for only this
+    /// many superblock rows, a power of two, which they take in turn. Above the
+    /// first of them, 8 rows of luma are left for those that end the last one.
+    pub ring: Option<c_int>,
+    /// Which bits of a 4x4 row count in [`Self::plane_row`]:
+    /// all of them unless there is a [`Self::ring`].
+    pub row_mask: c_int,
     // after super-resolution upscaling
     pub sr_cur: Rav1dPicture,
     /// The segment of each 4x4 block, when the frame has segmentation.
@@ -396,12 +410,15 @@ impl Rav1dFrameData<'_> {
     /// in luma or in a plane that is subsampled by `ss_ver`.
     #[inline(always)]
     pub fn plane_row(&self, by: c_int, ss_ver: c_int) -> isize {
-        (4 * (by >> ss_ver) - (self.top >> ss_ver)) as isize
+        (4 * ((by & self.row_mask) >> ss_ver) - (self.top >> ss_ver)) as isize
     }
 
     /// The row of [`Rav1dFrameContextLf::level`] for the 4x4 row `by` of luma,
     /// or of a chroma plane that is subsampled by `ss_ver`.
     pub fn level_row(&self, by: c_int, ss_ver: c_int) -> usize {
+        if self.lf.same_levels {
+            return 1 + ((by & self.sb_step - 1) >> ss_ver) as usize;
+        }
         let lead = self.lf.by_sbrow as c_int;
         (lead + (by >> ss_ver) - (self.lf.level_start >> ss_ver)) as usize
     }
@@ -672,7 +689,6 @@ pub(crate) struct Rav1dTaskContext {
 
     /// Index into the relevant `Rav1dFrameData::lf.mask` array.
     pub lf_mask: Option<usize>,
-    pub top_pre_cdef_toggle: c_int,
     pub cur_sb_cdef_idx: usize, // index into `Rav1dFrameData::lf.mask.cdef_idx`
 }
 
@@ -689,7 +705,6 @@ impl Rav1dTaskContext {
             pal_sz_uv: Default::default(),
             scratch: FromZeroes::new_zeroed(),
             lf_mask: Default::default(),
-            top_pre_cdef_toggle: Default::default(),
             cur_sb_cdef_idx: Default::default(),
         };
         const { assert!(mem::size_of::<Rav1dTaskContext>() != 0) };

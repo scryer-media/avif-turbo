@@ -1,5 +1,6 @@
 use std::ffi::{c_int, c_uint};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::ops::Range;
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::{array, cmp, mem, thread};
 
 use strum::EnumCount;
@@ -1788,13 +1789,29 @@ fn rav1d_decode_tile_sbrow(
     Ok(())
 }
 
-/// How many threads decode the tiles of a frame.
-fn n_tile_threads(c: &Rav1dContext, tiling: &Rav1dFrameHeaderTiling) -> usize {
+/// How many threads decode a frame of `sbh` superblock rows:
+/// at most one for each tile, one for the filters and one that gives rows away.
+fn n_frame_threads(c: &Rav1dContext, tiling: &Rav1dFrameHeaderTiling, sbh: c_int) -> usize {
     let n_tiles = tiling.cols as usize * tiling.rows as usize;
-    cmp::min(c.n_threads.into(), n_tiles)
+    if n_tiles == 1 && sbh == 1 {
+        return 1;
+    }
+    cmp::min(c.n_threads.into(), n_tiles + 2)
 }
 
-fn rav1d_decode_frame_init(c: &Rav1dContext, f: &mut Rav1dFrameData) -> Rav1dResult {
+/// The least superblock rows the planes need for several threads: see [`Schedule`].
+fn ring_len(tiling: &Rav1dFrameHeaderTiling) -> c_int {
+    if tiling.cols == 1 && tiling.rows == 1 {
+        return 4;
+    }
+    let tallest = tiling.row_start_sb[..=tiling.rows as usize]
+        .windows(2)
+        .map(|rows| rows[1] - rows[0])
+        .max();
+    (u32::from(tallest.unwrap_or(0)) + 2).next_power_of_two() as c_int
+}
+
+fn rav1d_decode_frame_init(f: &mut Rav1dFrameData) -> Rav1dResult {
     try_resize_with(&mut f.lf.start_of_tile_row, f.sbh as usize, || 0)?;
 
     let frame_hdr = &**f.frame_hdr.as_ref().unwrap();
@@ -1810,7 +1827,7 @@ fn rav1d_decode_frame_init(c: &Rav1dContext, f: &mut Rav1dFrameData) -> Rav1dRes
 
     // One thread takes the tiles of a tile row in turn, one superblock row after the
     // other, and starts the next tile row when they are done.
-    let n_ts = if n_tile_threads(c, &frame_hdr.tiling) == 1 {
+    let n_ts = if f.n_threads == 1 {
         frame_hdr.tiling.cols.into()
     } else {
         frame_hdr.tiling.cols as usize * frame_hdr.tiling.rows as usize
@@ -1840,16 +1857,18 @@ fn rav1d_decode_frame_init(c: &Rav1dContext, f: &mut Rav1dFrameData) -> Rav1dRes
         ];
     }
 
-    // Several threads decode tiles all over the frame before any filter runs.
-    f.lf.by_sbrow = n_tile_threads(c, &frame_hdr.tiling) == 1;
+    // Several threads decode tiles far ahead of the filters.
+    f.lf.by_sbrow = f.n_threads == 1;
     let num_masks = if f.lf.by_sbrow {
         2 * f.sb128w
     } else {
         num_sb128
     };
     try_resize_with(&mut f.lf.mask, num_masks as usize, Default::default)?;
+    // Without segments and changes from block to block there is one level for all blocks.
+    f.lf.same_levels = !frame_hdr.segmentation.enabled && frame_hdr.delta.lf.present == 0;
     if f.has_deblocking() {
-        let level_rows = if f.lf.by_sbrow {
+        let level_rows = if f.lf.by_sbrow || f.lf.same_levels {
             1 + f.sb_step
         } else {
             f.sb128h * 32
@@ -1864,8 +1883,6 @@ fn rav1d_decode_frame_init(c: &Rav1dContext, f: &mut Rav1dFrameData) -> Rav1dRes
         rav1d_calc_eih(&mut f.lf.lim_lut.0, frame_hdr.loopfilter.sharpness);
     }
     rav1d_calc_lf_values(&mut f.lf.lvl, &frame_hdr, &[0, 0, 0, 0]);
-    // Without segments and changes from block to block there is one level for all blocks.
-    f.lf.same_levels = !frame_hdr.segmentation.enabled && frame_hdr.delta.lf.present == 0;
     if f.lf.same_levels {
         for level in f.lf.level.get_mut().as_mut_slice().chunks_exact_mut(4) {
             level.copy_from_slice(&f.lf.lvl[0]);
@@ -1899,8 +1916,7 @@ fn rav1d_decode_frame_init(c: &Rav1dContext, f: &mut Rav1dFrameData) -> Rav1dRes
     }
 
     // One row of pixels for each tile row that may be decoded at the same time.
-    let n_threads = n_tile_threads(c, &frame_hdr.tiling);
-    f.ipred_edge_rows = if n_threads > 1 {
+    f.ipred_edge_rows = if f.n_threads > 1 {
         frame_hdr.tiling.rows.into()
     } else {
         1
@@ -1912,7 +1928,7 @@ fn rav1d_decode_frame_init(c: &Rav1dContext, f: &mut Rav1dFrameData) -> Rav1dRes
 
     // init ref mvs
     if frame_hdr.allow_intrabc {
-        rav1d_refmvs_init_frame(&mut f.rf, seq_hdr, frame_hdr, n_threads)?;
+        rav1d_refmvs_init_frame(&mut f.rf, seq_hdr, frame_hdr, f.n_threads)?;
     }
 
     // setup dequant tables
@@ -2010,65 +2026,265 @@ fn start_tiles<'a>(
     }
 }
 
-/// Decodes one tile after the other until none is left or one is broken.
-fn decode_tiles(
-    c: &Rav1dContext,
-    t: &mut Rav1dTaskContext,
-    f: &Rav1dFrameData,
-    next_tile: &AtomicUsize,
-    failed: &AtomicBool,
-) {
-    let row_start_sb = &f.frame_hdr().tiling.row_start_sb;
-    loop {
-        t.ts = next_tile.fetch_add(1, Ordering::Relaxed);
-        let Some(ts) = f.ts.get(t.ts) else {
-            return;
-        };
-        let tile_row = ts.tiling.row as usize;
-        let sby_start = row_start_sb[tile_row] as c_int;
-        let sby_end = cmp::min(row_start_sb[tile_row + 1] as c_int, f.sbh);
-        for sby in sby_start..sby_end {
-            if failed.load(Ordering::Relaxed) {
-                return;
-            }
-            t.b.y = sby << f.sb_shift;
-            if rav1d_decode_tile_sbrow(c, t, f).is_err() {
-                failed.store(true, Ordering::Relaxed);
-                return;
-            }
+/// What several threads that decode a frame have done and what is left.
+///
+/// Each superblock row goes through the same steps:
+///
+/// 1. All tiles that cross it decode it, each after the superblock row above.
+///    Intra prediction takes the unfiltered pixels above from `f.ipred_edge`,
+///    and a frame that uses intra block copy has no filters, so this
+///    does not wait for them.
+/// 2. The thread that decodes the last of these filters the vertical edges,
+///    once the superblock row above is decoded too.
+/// 3. One thread runs the other filters, after those of the superblock row above.
+/// 4. The calling thread gives the rows away.
+///
+/// With [`Rav1dFrameData::ring`], a superblock row is decoded where an earlier one was,
+/// so tiles wait until that one is given away, and also the one below it,
+/// with which the last 8 rows go. No thread waits for a tile that nobody has taken:
+/// tiles are taken in order, and the ring has room for a whole row of them
+/// after all rows above are given away.
+struct Schedule {
+    state: Mutex<ScheduleState>,
+    changed: Condvar,
+}
+
+struct ScheduleState {
+    /// The first tile that no thread has taken.
+    next_tile: usize,
+    /// How many tiles have decoded each superblock row.
+    decoded: Vec<u16>,
+    /// Whether the vertical edges of each superblock row are filtered.
+    cols_done: Vec<bool>,
+    /// A thread is at step 3.
+    filtering: bool,
+    /// How many superblock rows are through step 3 and step 4.
+    filtered: c_int,
+    given: c_int,
+    /// How many threads have nothing to do at the moment.
+    idle: usize,
+    /// A tile is broken, no more rows are wanted, or a thread has panicked.
+    stopped: bool,
+}
+
+/// The superblock rows of a tile that are still to be decoded.
+struct TileRows {
+    tile: usize,
+    rows: Range<c_int>,
+}
+
+impl TileRows {
+    fn new(f: &Rav1dFrameData, tile: usize) -> Self {
+        let tile_row = f.ts[tile].tiling.row as usize;
+        let row_start_sb = &f.frame_hdr().tiling.row_start_sb;
+        let start = row_start_sb[tile_row] as c_int;
+        let end = cmp::min(row_start_sb[tile_row + 1] as c_int, f.sbh);
+        Self {
+            tile,
+            rows: start..end,
         }
     }
 }
 
-/// Decodes the tiles of a frame, and nothing more, on `n_threads` threads,
-/// one of which is the calling one.
-fn decode_tiles_on_threads(
+/// Lets the other threads end when one panics.
+struct StopOnPanic<'a>(&'a Schedule);
+
+impl Drop for StopOnPanic<'_> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            self.0.stop();
+        }
+    }
+}
+
+impl Schedule {
+    fn new(sbh: usize) -> Rav1dResult<Self> {
+        let (mut decoded, mut cols_done) = (Vec::new(), Vec::new());
+        try_resize_with(&mut decoded, sbh, || 0)?;
+        try_resize_with(&mut cols_done, sbh, || false)?;
+        Ok(Self {
+            state: Mutex::new(ScheduleState {
+                next_tile: 0,
+                decoded,
+                cols_done,
+                filtering: false,
+                filtered: 0,
+                given: 0,
+                idle: 0,
+                stopped: false,
+            }),
+            changed: Condvar::new(),
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, ScheduleState> {
+        // No step runs with the lock held, so the state is never half changed.
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn stop(&self) {
+        self.lock().stopped = true;
+        self.changed.notify_all();
+    }
+
+    /// Takes steps until the frame is done. The thread that has the `sink`
+    /// takes step 4, and tiles only if `may_take` is set. The others end sooner,
+    /// when there is nothing left for them.
+    fn run(
+        &self,
+        c: &Rav1dContext,
+        t: &mut Rav1dTaskContext,
+        f: &Rav1dFrameData,
+        may_take: bool,
+        mut sink: Option<Option<&mut RowSink<'_>>>,
+    ) -> Rav1dResult {
+        let _stop = StopOnPanic(self);
+        let bd_fn = f.bd_fn();
+        let cols = f.frame_hdr().tiling.cols.into();
+        let mut tile: Option<TileRows> = None;
+        let mut state = self.lock();
+        loop {
+            if state.stopped {
+                return Err(Rav1dError::InvalidArgument);
+            }
+
+            if let Some(sink) = &mut sink {
+                if state.given == f.sbh {
+                    return Ok(());
+                }
+                if state.given < state.filtered {
+                    let sby = state.given;
+                    drop(state);
+                    if let Err(error) = give_rows(f, sby, sink) {
+                        self.stop();
+                        return Err(error);
+                    }
+                    state = self.lock();
+                    state.given += 1;
+                    self.changed.notify_all();
+                    continue;
+                }
+            } else if state.filtered == f.sbh {
+                return Ok(());
+            }
+
+            if tile.is_none() && may_take && state.next_tile < f.ts.len() {
+                tile = Some(TileRows::new(f, state.next_tile));
+                state.next_tile += 1;
+            }
+            let next_row = tile.as_ref().map(|tile| tile.rows.start);
+            let next_row = next_row.filter(|&sby| match f.ring {
+                Some(ring) => sby + 2 <= state.given + ring,
+                None => true,
+            });
+
+            // A thread with a tile leaves the filters to one that has nothing to do.
+            if (next_row.is_none() || state.idle == 0)
+                && !state.filtering
+                && state.cols_done.get(state.filtered as usize) == Some(&true)
+            {
+                let sby = state.filtered;
+                state.filtering = true;
+                drop(state);
+                if f.ring.is_some_and(|ring| sby != 0 && sby & ring - 1 == 0) {
+                    f.cur.move_rows_to_top(4 * (f.row_mask + 1) as usize, 8);
+                }
+                (bd_fn.filter_sbrow)(f, sby);
+                state = self.lock();
+                state.filtering = false;
+                state.filtered += 1;
+                self.changed.notify_all();
+                continue;
+            }
+
+            if let (Some(sby), Some(rows)) = (next_row, &mut tile) {
+                drop(state);
+                t.ts = rows.tile;
+                t.b.y = sby << f.sb_shift;
+                if rav1d_decode_tile_sbrow(c, t, f).is_err() {
+                    self.stop();
+                    return Err(Rav1dError::InvalidArgument);
+                }
+                rows.rows.start += 1;
+                if rows.rows.is_empty() {
+                    tile = None;
+                }
+                state = self.lock();
+                state.decoded[sby as usize] += 1;
+                // The filter also needs what the tiles above say of their last blocks,
+                // so the row below may have waited for this one.
+                let whole = |sby: c_int| state.decoded.get(sby as usize) == Some(&cols);
+                let ready = [
+                    whole(sby) && (sby == 0 || whole(sby - 1)),
+                    whole(sby) && whole(sby + 1),
+                ];
+                for (sby, _) in (sby..).zip(ready).filter(|&(_, ready)| ready) {
+                    drop(state);
+                    (bd_fn.deblock_cols)(f, sby);
+                    state = self.lock();
+                    state.cols_done[sby as usize] = true;
+                    self.changed.notify_all();
+                }
+                continue;
+            }
+
+            state.idle += 1;
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+            state.idle -= 1;
+        }
+    }
+}
+
+/// Decodes a frame on [`Rav1dFrameData::n_threads`] threads, one of which is the calling one.
+fn decode_frame_on_threads(
     c: &Rav1dContext,
     t: &mut Rav1dTaskContext,
     f: &Rav1dFrameData,
-    n_threads: usize,
+    sink: Option<&mut RowSink<'_>>,
 ) -> Rav1dResult {
-    let next_tile = &AtomicUsize::new(0);
-    let failed = &AtomicBool::new(false);
+    let schedule = &Schedule::new(f.sbh as usize)?;
     thread::scope(|scope| {
-        for n in 1..n_threads {
+        let mut n_workers = 0;
+        for n in 1..f.n_threads {
+            // Without the memory or the thread to help, the others do all of it.
+            let Ok(mut t) = Rav1dTaskContext::new() else {
+                break;
+            };
             let worker = thread::Builder::new()
                 .name(format!("rav1d-worker-{n}"))
-                .spawn_scoped(scope, || {
-                    // Without the memory to help, the other threads take all tiles.
-                    if let Ok(mut t) = Rav1dTaskContext::new() {
-                        decode_tiles(c, &mut t, f, next_tile, failed);
-                    }
+                .spawn_scoped(scope, move || {
+                    // What went wrong is up to the calling thread.
+                    let _ = schedule.run(c, &mut t, f, true, None);
                 });
             if worker.is_err() {
-                // The threads there are take the tiles this one would have taken.
                 break;
             }
+            n_workers += 1;
         }
-        decode_tiles(c, t, f, next_tile, failed);
-    });
-    if failed.load(Ordering::Relaxed) {
-        return Err(Rav1dError::InvalidArgument);
+        // With a worker for each tile, the calling thread does better without one.
+        schedule.run(c, t, f, n_workers < f.ts.len(), Some(sink))
+    })
+}
+
+/// Gives the rows that are finished with superblock row `sby` to `sink`,
+/// if there is one that takes them in parts.
+fn give_rows(f: &Rav1dFrameData, sby: c_int, sink: &mut Option<&mut RowSink<'_>>) -> Rav1dResult {
+    let Some(sink) = sink.as_deref_mut().filter(|_| f.gives_rows) else {
+        return Ok(());
+    };
+    // The next superblock row still changes the last 8 rows.
+    let start = cmp::max(4 * sby * f.sb_step - 8, 0);
+    let end = if sby + 1 < f.sbh {
+        4 * (sby + 1) * f.sb_step - 8
+    } else {
+        f.cur.p.h
+    };
+    let top = 4 * sby * f.sb_step - f.plane_row(sby * f.sb_step, 0) as c_int;
+    if !sink(&Rows::new(&f.cur, start..end, top)) {
+        return Err(Rav1dError::Stopped);
     }
     Ok(())
 }
@@ -2090,19 +2306,9 @@ fn rav1d_decode_frame_main(
     let frame_hdr = f.frame_hdr.clone().unwrap();
     let tiling = &frame_hdr.tiling;
 
-    let n_threads = n_tile_threads(c, tiling);
-    if n_threads > 1 {
-        // The filters read rows that the tiles next to and below them write,
-        // so they wait until all tiles are there.
-        // The tiles do not need the filtered samples:
-        // `f.ipred_edge` holds the unfiltered ones that intra prediction reads,
-        // and a frame that uses intra block copy has no filters.
+    if f.n_threads > 1 {
         start_tiles(c, f, in_cdf, &tiles, 0);
-        decode_tiles_on_threads(c, t, f, n_threads)?;
-        for sby in 0..f.sbh {
-            (bd_fn.filter_sbrow)(f, t, sby);
-        }
-        return Ok(());
+        return decode_frame_on_threads(c, t, f, sink);
     }
 
     // no threading - we explicitly interleave tile/sbrow decoding
@@ -2120,19 +2326,9 @@ fn rav1d_decode_frame_main(
                 rav1d_decode_tile_sbrow(c, t, f).map_err(|()| Rav1dError::InvalidArgument)?;
             }
             // loopfilter + cdef + restoration
-            (bd_fn.filter_sbrow)(f, t, sby);
-            if let Some(sink) = sink.as_deref_mut().filter(|_| f.windowed) {
-                // The next superblock row still changes the last 8 rows.
-                let start = cmp::max(f.top, 0);
-                let end = if sby + 1 < f.sbh {
-                    f.top + 4 * f.sb_step
-                } else {
-                    f.cur.p.h
-                };
-                if !sink(&Rows::new(&f.cur, start..end, f.top)) {
-                    return Err(Rav1dError::Stopped);
-                }
-            }
+            (bd_fn.deblock_cols)(f, sby);
+            (bd_fn.filter_sbrow)(f, sby);
+            give_rows(f, sby, &mut sink)?;
         }
     }
 
@@ -2145,7 +2341,7 @@ fn rav1d_decode_frame(
     f: &mut Rav1dFrameData,
     sink: Option<&mut RowSink<'_>>,
 ) -> Rav1dResult {
-    rav1d_decode_frame_init(c, f)?;
+    rav1d_decode_frame_init(f)?;
     rav1d_decode_frame_main(c, t, f, sink)
 }
 
@@ -2155,13 +2351,10 @@ fn get_upscale_x0(in_w: c_int, out_w: c_int, step: c_int) -> c_int {
     x0 & 0x3fff
 }
 
-/// Whether the rows of a frame can be given away as they are finished,
-/// so that the planes need not hold all of them.
+/// Whether the rows of a frame can be given away as they are finished.
 fn can_give_rows(c: &Rav1dContext, frame_hdr: &Rav1dFrameHeader) -> bool {
-    // Several threads decode tiles all over the frame before any filter runs.
-    n_tile_threads(c, &frame_hdr.tiling) == 1
-        // Blocks are copied from anywhere above.
-        && !frame_hdr.allow_intrabc
+    // Blocks are copied from anywhere above, so the planes hold the whole frame.
+    !frame_hdr.allow_intrabc
         && frame_hdr.size.width[0] == frame_hdr.size.width[1]
         && !(c.apply_grain && frame_hdr.film_grain.has_grain())
 }
@@ -2191,12 +2384,31 @@ pub fn rav1d_submit_frame(
         ((ref_sz << 14) + (this_sz >> 1)) / this_sz
     }
 
+    f.bh = (frame_hdr.size.height + 7 >> 3) << 1;
+    f.sb_shift = 4 + seq_hdr.sb128 as c_int;
+    f.sb_step = 16 << seq_hdr.sb128;
+    f.sbh = f.bh + f.sb_step - 1 >> f.sb_shift;
+    f.n_threads = n_frame_threads(c, &frame_hdr.tiling, f.sbh);
+
     // allocate frame
-    f.windowed = sink.is_some() && can_give_rows(c, &frame_hdr);
+    f.gives_rows = sink.is_some() && can_give_rows(c, &frame_hdr);
+    f.windowed = f.gives_rows && f.n_threads == 1;
+    f.ring = (f.gives_rows && f.n_threads > 1)
+        .then(|| ring_len(&frame_hdr.tiling))
+        .filter(|&ring| ring < f.sbh);
+    f.row_mask = f.ring.map_or(-1, |ring| ring * f.sb_step - 1);
+    let held_rows = if f.windowed {
+        Some(8 + 4 * f.sb_step as usize)
+    } else if let Some(ring) = f.ring {
+        f.top = -8;
+        Some(8 + 4 * (ring * f.sb_step) as usize)
+    } else {
+        None
+    };
     f.sr_cur = Rav1dPicture::new(
         frame_hdr.size.width[1],
         frame_hdr.size.height,
-        f.windowed.then_some(8 + (64 << seq_hdr.sb128)),
+        held_rows,
         bpc,
         seq_hdr.clone(),
         Some(frame_hdr.clone()),
@@ -2221,12 +2433,8 @@ pub fn rav1d_submit_frame(
     f.w4 = frame_hdr.size.width[0] + 3 >> 2;
     f.h4 = frame_hdr.size.height + 3 >> 2;
     f.bw = (frame_hdr.size.width[0] + 7 >> 3) << 1;
-    f.bh = (frame_hdr.size.height + 7 >> 3) << 1;
     f.sb128w = f.bw + 31 >> 5;
     f.sb128h = f.bh + 31 >> 5;
-    f.sb_shift = 4 + seq_hdr.sb128 as c_int;
-    f.sb_step = 16 << seq_hdr.sb128;
-    f.sbh = f.bh + f.sb_step - 1 >> f.sb_shift;
     f.b4_stride = (f.bw + 31 & !31) as isize;
     f.bitdepth_max = (1 << f.cur.p.bpc) - 1;
 
@@ -2238,7 +2446,7 @@ pub fn rav1d_submit_frame(
 
     rav1d_decode_frame(c, &mut *Rav1dTaskContext::new()?, f, sink)?;
 
-    state.rows_given = f.windowed;
+    state.rows_given = f.gives_rows;
     state.out = Some(mem::take(&mut f.sr_cur));
     Ok(())
 }
