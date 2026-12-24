@@ -2,7 +2,11 @@
 
 use rav1e::prelude::SpeedSettings;
 
-use super::{screening::screening, slow, still::Format};
+use super::{
+    screening::screening,
+    slow,
+    still::{Format, StillRole},
+};
 
 /// `settings`, which are those of `speed` for any size, for a picture of this
 /// one.
@@ -17,8 +21,20 @@ pub(super) fn for_size(
     settings.screening =
         screening(speed, pixels, format).or_else(|| slow::screening(speed, pixels, format));
     settings.rate_weight = slow::rate_weight(speed, format);
+    settings.segment_slack = segment_slack(speed, format);
     super::direct::for_size(&mut settings, speed, pixels, format);
     settings
+}
+
+/// A block of a colour picture is coded with its neighbours' step when its own
+/// is this near. What names the step takes 1% to 2% of a file, and this saves
+/// some of that at the same score for no time.
+fn segment_slack(speed: u8, format: Format) -> f32 {
+    if speed >= 4 && matches!(format.role, StillRole::ColorPicture) {
+        1.05
+    } else {
+        1.
+    }
 }
 
 #[cfg(test)]

@@ -137,8 +137,66 @@ pub fn select_segment<T: Pixel>(
   sidx..=sidx
 }
 
+/// The segment of a block that is coded in one: the one its activity asks
+/// for, or the one that its neighbours predict, which takes the fewest bits,
+/// where the settings count that as near enough.
+pub(crate) fn pick_segment<T: Pixel>(
+  fi: &FrameInvariants<T>, ts: &TileStateMut<'_, T>, cw: &ContextWriter,
+  tile_bo: TileBlockOffset, bsize: BlockSize,
+) -> u8 {
+  let sidx = *select_segment(fi, ts, tile_bo, bsize, false).start();
+  let slack = f64::from(fi.config.speed_settings.segment_slack);
+  if slack <= 1. || !fi.enable_segmentation {
+    return sidx;
+  }
+  let predicted = cw.get_segment_pred(tile_bo, ts.segmentation.max_segment).0;
+  if predicted == sidx {
+    return sidx;
+  }
+  let scale =
+    spatiotemporal_scale(fi, ts.to_frame_block_offset(tile_bo), bsize);
+  if near_segment(&ts.segmentation.threshold, scale, predicted, slack) {
+    predicted
+  } else {
+    sidx
+  }
+}
+
+/// Whether a scale that is up to `slack` times as large or as small would be
+/// in the segment.
+fn near_segment(
+  threshold: &[DistortionScale; MAX_SEGMENTS - 1], s: DistortionScale,
+  segment: u8, slack: f64,
+) -> bool {
+  let of = |s: f64| threshold.partition_point(|&t| s < f64::from(t.0)) as u8;
+  let s = f64::from(s.0);
+  (of(s * slack)..=of(s / slack)).contains(&segment)
+}
+
 fn segment_idx_from_distortion(
   threshold: &[DistortionScale; MAX_SEGMENTS - 1], s: DistortionScale,
 ) -> u8 {
   threshold.partition_point(|&t| s.0 < t.0) as u8
+}
+
+#[cfg(test)]
+mod test {
+  use super::*;
+
+  #[test]
+  fn slack_reaches_the_next_segment_only_near_its_bound() {
+    let mut threshold = [DistortionScale(0); MAX_SEGMENTS - 1];
+    threshold[0] = DistortionScale(2000);
+    threshold[1] = DistortionScale(1000);
+    let near =
+      |s, segment| near_segment(&threshold, DistortionScale(s), segment, 1.1);
+    for (s, segments) in
+      [(2500, [0].as_slice()), (2100, &[0, 1]), (1900, &[0, 1]), (1500, &[1])]
+    {
+      let found: Vec<_> = (0..3).filter(|&i| near(s, i)).collect();
+      assert_eq!(found, segments, "{s}");
+      let own = segment_idx_from_distortion(&threshold, DistortionScale(s));
+      assert!(near(s, own));
+    }
+  }
 }

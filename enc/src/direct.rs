@@ -29,7 +29,7 @@ use crate::predict::{
   PredictionMode, RAV1E_INTRA_MODES,
 };
 use crate::rdo::*;
-use crate::segmentation::select_segment;
+use crate::segmentation::pick_segment;
 use crate::tiling::*;
 use crate::transform::{TxSize, TxType};
 use crate::util::*;
@@ -535,7 +535,7 @@ fn code_block_as<T: Pixel, W: Writer>(
   modes: Modes, skip: bool, kept: Option<&KeptBlock<T>>,
   record: Option<&mut KeptBlock<T>>, edges: Option<&mut BlockEdges<T>>,
 ) -> bool {
-  let sidx = *select_segment(fi, ts, bo, bsize, false).start();
+  let sidx = pick_segment(fi, ts, cw, bo, bsize);
   cw.bc.blocks.set_segmentation_idx(bo, bsize, sidx);
   encode_block_pre_cdef(&fi.sequence, ts, cw, w, bsize, bo, skip);
   let decision = PartitionParameters {

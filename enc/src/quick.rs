@@ -38,7 +38,7 @@ use crate::quantize::{
 use crate::rdo::{
   distortion_scale, spatiotemporal_scale, DistortionScale, PartitionParameters,
 };
-use crate::segmentation::select_segment;
+use crate::segmentation::pick_segment;
 use crate::tiling::*;
 use crate::transform::{
   forward_transform, inverse_transform_add, TxSize, TxType,
@@ -597,7 +597,7 @@ fn decide_with<T: Pixel>(
   // Choosing the levels takes something off the cost of rounded ones.
   let loose = if choose { budget * ROUNDED_EXCESS } else { budget };
 
-  let sidx = *select_segment(fi, ts, tile_bo, bsize, false).start();
+  let sidx = pick_segment(fi, ts, cw, tile_bo, bsize);
   cw.bc.blocks.set_segmentation_idx(tile_bo, bsize, sidx);
   cw.bc.set_palette(tile_bo, bsize, &best.palette);
   let qidx = get_qidx(fi, ts, cw, tile_bo);
