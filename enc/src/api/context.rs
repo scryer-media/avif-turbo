@@ -29,7 +29,6 @@ pub struct Context<T: Pixel> {
   pub(crate) inner: ContextInner<T>,
   pub(crate) config: EncoderConfig,
   pub(crate) pool: Option<Arc<rayon::ThreadPool>>,
-  pub(crate) is_flushing: bool,
 }
 
 impl<T: Pixel> Context<T> {
@@ -105,24 +104,7 @@ impl<T: Pixel> Context<T> {
   {
     let (frame, params) = frame.into();
 
-    if frame.is_none() {
-      if self.is_flushing {
-        return Ok(());
-      }
-      self.inner.limit = Some(self.inner.frame_count);
-      self.is_flushing = true;
-    } else if self.is_flushing || self.inner.frame_count > 0 {
-      return Err(EncoderStatus::EnoughData);
-    }
-
-    let inner = &mut self.inner;
-    let run = move || inner.send_frame(frame, params);
-
-    match &self.pool {
-      Some(pool) => pool.install(run),
-      None => run(),
-    }
-    Ok(())
+    self.inner.send_frame(frame, params)
   }
 
   /// Encodes the frame and returns the encoded data.
@@ -241,7 +223,7 @@ impl<T: Pixel> fmt::Debug for Context<T> {
         config: {:?}, \
         is_flushing: {}, \
       }}",
-      self.config, self.is_flushing,
+      self.config, self.inner.flushed,
     )
   }
 }

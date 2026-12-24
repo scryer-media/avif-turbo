@@ -23,6 +23,10 @@ changes that lower its memory use on still pictures), under `enc/`, and
   command-line tools and the 32-bit Arm, RISC-V, LoongArch and PowerPC code
   are removed, with the assembly only they used. Tiles still decode in
   parallel. The samples it returns for an intra frame are unchanged.
+- The encoder's video-only settings, statuses and packet fields are removed.
+  `EncoderConfig::reconstruction` is new: when off, the encoder skips the
+  filtering that only finishes the decoded picture and `Packet::rec` is
+  `None`. Planes no longer carry a motion-search margin.
 - The licence is `BSD-2-Clause AND BSD-3-Clause`. The still-picture encoder
   settings come from the ravif crate, whose `LICENSE-BSD-3-Clause` ships
   beside the BSD 2-Clause text.

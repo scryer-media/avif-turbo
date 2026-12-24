@@ -76,7 +76,6 @@ mod rate;
 mod recon_intra;
 mod scan_order;
 mod segmentation;
-mod stats;
 #[doc(hidden)]
 pub mod tiling;
 mod token_cdfs;
@@ -89,9 +88,7 @@ mod header;
 pub mod prelude {
   pub use crate::api::*;
   pub use crate::encoder::{Sequence, Tune};
-  pub use crate::frame::{
-    Frame, FrameParameters, FrameTypeOverride, Plane, PlaneConfig,
-  };
+  pub use crate::frame::{Frame, FrameParameters, Plane, PlaneConfig};
   pub use crate::partition::BlockSize;
   pub use crate::predict::PredictionMode;
   pub use crate::transform::TxType;
@@ -100,11 +97,8 @@ pub mod prelude {
 
 /// Basic data structures
 pub mod data {
-  pub use crate::api::{
-    ChromaticityPoint, EncoderStatus, FrameType, Packet, Rational,
-  };
+  pub use crate::api::{ChromaticityPoint, EncoderStatus, Packet, Rational};
   pub use crate::frame::{Frame, FrameParameters};
-  pub use crate::stats::EncoderStats;
   pub use crate::util::{CastFromPrimitive, Pixel, PixelType};
 }
 

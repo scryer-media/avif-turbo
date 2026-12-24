@@ -27,28 +27,18 @@ use bitstream_io::{BigEndian, BitWrite, BitWriter, LittleEndian};
 use std::io;
 
 #[allow(non_camel_case_types)]
-#[allow(unused)]
 pub enum ObuType {
   OBU_SEQUENCE_HEADER = 1,
-  OBU_TEMPORAL_DELIMITER = 2,
-  OBU_FRAME_HEADER = 3,
-  OBU_TILE_GROUP = 4,
   OBU_METADATA = 5,
   OBU_FRAME = 6,
-  OBU_REDUNDANT_FRAME_HEADER = 7,
-  OBU_TILE_LIST = 8,
-  OBU_PADDING = 15,
 }
 
 #[derive(Clone, Copy)]
 #[allow(non_camel_case_types)]
-#[allow(unused)]
 pub enum ObuMetaType {
   OBU_META_HDR_CLL = 1,
   OBU_META_HDR_MDCV = 2,
-  OBU_META_SCALABILITY = 3,
   OBU_META_ITUT_T35 = 4,
-  OBU_META_TIMECODE = 5,
 }
 
 impl ObuMetaType {
@@ -113,9 +103,7 @@ impl<W: io::Write> LEWriter for BitWriter<W, BigEndian> {
 
 pub trait UncompressedHeader {
   // Start of OBU Headers
-  fn write_obu_header(
-    &mut self, obu_type: ObuType, obu_extension: u32,
-  ) -> io::Result<()>;
+  fn write_obu_header(&mut self, obu_type: ObuType) -> io::Result<()>;
   fn write_sequence_metadata_obu(
     &mut self, obu_meta_type: ObuMetaType, seq: &Sequence,
   ) -> io::Result<()>;
@@ -156,19 +144,12 @@ pub trait UncompressedHeader {
 impl<W: io::Write> UncompressedHeader for BitWriter<W, BigEndian> {
   // Start of OBU Headers
   // Write OBU Header syntax
-  fn write_obu_header(
-    &mut self, obu_type: ObuType, obu_extension: u32,
-  ) -> io::Result<()> {
+  fn write_obu_header(&mut self, obu_type: ObuType) -> io::Result<()> {
     self.write_bit(false)?; // forbidden bit.
     self.write::<4, u8>(obu_type as u8)?;
-    self.write_bit(obu_extension != 0)?;
+    self.write_bit(false)?; // obu_extension_flag
     self.write_bit(true)?; // obu_has_payload_length_field
     self.write_bit(false)?; // reserved
-
-    if obu_extension != 0 {
-      unimplemented!();
-      //self.write(8, obu_extension & 0xFF)?; size += 8;
-    }
 
     Ok(())
   }
@@ -177,7 +158,7 @@ impl<W: io::Write> UncompressedHeader for BitWriter<W, BigEndian> {
     &mut self, obu_meta_type: ObuMetaType, seq: &Sequence,
   ) -> io::Result<()> {
     // header
-    self.write_obu_header(ObuType::OBU_METADATA, 0)?;
+    self.write_obu_header(ObuType::OBU_METADATA)?;
 
     // uleb128() - length
     // we use a constant value to avoid computing the OBU size every time
@@ -218,7 +199,7 @@ impl<W: io::Write> UncompressedHeader for BitWriter<W, BigEndian> {
   }
 
   fn write_t35_metadata_obu(&mut self, t35: &T35) -> io::Result<()> {
-    self.write_obu_header(ObuType::OBU_METADATA, 0)?;
+    self.write_obu_header(ObuType::OBU_METADATA)?;
 
     // metadata type + country code + optional extension + trailing bits
     self.write_uleb128(
@@ -266,12 +247,12 @@ impl<W: io::Write> UncompressedHeader for BitWriter<W, BigEndian> {
 
     let seq = &fi.sequence;
 
-    self.write_bit(seq.use_128x128_superblock)?;
-    self.write_bit(seq.enable_filter_intra)?;
-    self.write_bit(seq.enable_intra_edge_filter)?;
+    self.write_bit(false)?; // use_128x128_superblock
+    self.write_bit(false)?; // enable_filter_intra
+    self.write_bit(true)?; // enable_intra_edge_filter
 
     // A reduced still picture header leaves out every inter coding tool.
-    self.write_bit(seq.enable_superres)?;
+    self.write_bit(false)?; // enable_superres
     self.write_bit(seq.enable_cdef)?;
     self.write_bit(seq.enable_restoration)?;
 
@@ -335,7 +316,6 @@ impl<W: io::Write> UncompressedHeader for BitWriter<W, BigEndian> {
     Ok(())
   }
 
-  #[allow(unused)]
   fn write_frame_header_obu<T: Pixel>(
     &mut self, fi: &FrameInvariants<T>, fs: &FrameState<T>,
   ) -> io::Result<()> {
@@ -345,7 +325,6 @@ impl<W: io::Write> UncompressedHeader for BitWriter<W, BigEndian> {
     self.write_bit(true)?; // allow_screen_content_tools
     self.write_bit(true)?; // force_integer_mv
 
-    assert!(!fi.sequence.enable_superres);
     self.write_render_size(fi)?;
     self.write_bit(false)?; // allow_intrabc
 
@@ -370,29 +349,28 @@ impl<W: io::Write> UncompressedHeader for BitWriter<W, BigEndian> {
 
       let cols_ones = ti.tile_cols_log2 - ti.min_tile_cols_log2;
       for _ in 0..cols_ones {
-        self.write_bit(true);
+        self.write_bit(true)?;
       }
       if ti.tile_cols_log2 < ti.max_tile_cols_log2 {
-        self.write_bit(false);
+        self.write_bit(false)?;
       }
 
       let rows_ones = ti.tile_rows_log2 - ti.min_tile_rows_log2;
       for _ in 0..rows_ones {
-        self.write_bit(true);
+        self.write_bit(true)?;
       }
       if ti.tile_rows_log2 < ti.max_tile_rows_log2 {
-        self.write_bit(false);
+        self.write_bit(false)?;
       }
     } else {
       self.write_bit(false)?; // uniform_tile_spacing_flag
       let mut sofar = 0;
       let mut widest_tile_sb = 0;
       for _ in 0..ti.cols {
-        let max = (MAX_TILE_WIDTH
-          >> if fi.sequence.use_128x128_superblock { 7 } else { 6 })
-        .min(fi.sb_width - sofar) as u16;
+        let max = (MAX_TILE_WIDTH >> SUPERBLOCK_TO_PLANE_SHIFT)
+          .min(fi.sb_width - sofar) as u16;
         let this_sb_width = ti.tile_width_sb.min(fi.sb_width - sofar);
-        self.write_quniform(max, (this_sb_width - 1) as u16);
+        self.write_quniform(max, (this_sb_width - 1) as u16)?;
         sofar += this_sb_width;
         widest_tile_sb = widest_tile_sb.max(this_sb_width);
       }
@@ -406,11 +384,11 @@ impl<W: io::Write> UncompressedHeader for BitWriter<W, BigEndian> {
       let max_tile_height_sb = (max_tile_area_sb / widest_tile_sb).max(1);
 
       sofar = 0;
-      for i in 0..ti.rows {
+      for _ in 0..ti.rows {
         let max = max_tile_height_sb.min(fi.sb_height - sofar) as u16;
         let this_sb_height = ti.tile_height_sb.min(fi.sb_height - sofar);
 
-        self.write_quniform(max, (this_sb_height - 1) as u16);
+        self.write_quniform(max, (this_sb_height - 1) as u16)?;
         sofar += this_sb_height;
       }
     }
@@ -463,7 +441,7 @@ impl<W: io::Write> UncompressedHeader for BitWriter<W, BigEndian> {
     self.write_bit(fi.use_reduced_tx_set)?; // reduced tx
 
     if fi.sequence.film_grain_params_present {
-      if let Some(grain_params) = fi.film_grain_params() {
+      if let Some(grain_params) = fi.config.film_grain() {
         // Apply grain
         self.write_bit(true)?;
         self.write::<16, u16>(grain_params.random_seed)?;
@@ -501,10 +479,10 @@ impl<W: io::Write> UncompressedHeader for BitWriter<W, BigEndian> {
         self.write::<2, u8>(grain_params.scaling_shift - 8)?;
         self.write::<2, u8>(grain_params.ar_coeff_lag)?;
 
-        let mut num_pos_luma =
+        let num_pos_luma =
           (2 * grain_params.ar_coeff_lag * (grain_params.ar_coeff_lag + 1))
             as usize;
-        let mut num_pos_chroma;
+        let num_pos_chroma;
         if !grain_params.scaling_points_y.is_empty() {
           num_pos_chroma = num_pos_luma + 1;
           for i in 0..num_pos_luma {
@@ -564,8 +542,6 @@ impl<W: io::Write> UncompressedHeader for BitWriter<W, BigEndian> {
   fn write_max_frame_size<T: Pixel>(
     &mut self, fi: &FrameInvariants<T>,
   ) -> io::Result<()> {
-    // width_bits and height_bits will have to be moved to the sequence header OBU
-    // when we add support for it.
     let width = fi.width - 1;
     let height = fi.height - 1;
     let width_bits = log_in_base_2(width as u32) as u32 + 1;
@@ -657,9 +633,7 @@ impl<W: io::Write> UncompressedHeader for BitWriter<W, BigEndian> {
       }
       if use_lrf {
         // The Y shift value written here indicates shift up from superblock size
-        if !fi.sequence.use_128x128_superblock {
-          self.write::<1, u8>(u8::from(rs.planes[0].cfg.unit_size > 64))?;
-        }
+        self.write::<1, u8>(u8::from(rs.planes[0].cfg.unit_size > 64))?;
 
         if rs.planes[0].cfg.unit_size > 64 {
           self.write::<1, u8>(u8::from(rs.planes[0].cfg.unit_size > 128))?;
@@ -685,21 +659,14 @@ impl<W: io::Write> UncompressedHeader for BitWriter<W, BigEndian> {
 
     if segmentation.enabled {
       // Without a reference frame the map and the data are always coded.
-      assert!(segmentation.update_map);
-      assert!(segmentation.update_data);
-      for i in 0..8 {
-        for j in 0..SegLvl::SEG_LVL_MAX as usize {
-          self.write_bit(segmentation.features[i][j])?;
-          if segmentation.features[i][j] {
-            let bits = seg_feature_bits[j];
-            let data = segmentation.data[i][j];
-            if seg_feature_is_signed[j] {
-              self.write_signed_var(bits + 1, data)?;
-            } else {
-              self.write_var(bits, data)?;
-            }
-          }
+      for (i, &delta) in segmentation.qidx_delta.iter().enumerate() {
+        // The first of the eight features is the quantizer, the only one used.
+        let used = i <= segmentation.max_segment as usize;
+        self.write_bit(used)?;
+        if used {
+          self.write_signed_var(9, delta)?;
         }
+        self.write::<7, u8>(0)?;
       }
     }
     Ok(())

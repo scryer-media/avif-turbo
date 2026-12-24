@@ -71,15 +71,6 @@ pub enum InvalidConfig {
     /// The maximal supported value.
     max: u64,
   },
-  /// The configuration asks for more than one frame: the encoder only
-  /// produces still pictures.
-  #[error("only still pictures are supported")]
-  StillPictureRequired,
-
-  /// An option unsupported in still picture mode was enabled along with it.
-  #[error("invalid option {0} specified with still picture mode")]
-  InvalidOptionWithStillPicture(&'static str),
-
   /// The color configuration mismatches AV1 constraints.
   #[error("Mismatch in the color configuration")]
   ColorConfigurationMismatch,
@@ -202,7 +193,7 @@ impl Config {
     let config = (*inner.config).clone();
     let pool = self.new_thread_pool();
 
-    Ok(Context { is_flushing: false, inner, pool, config })
+    Ok(Context { inner, pool, config })
   }
 
   /// Validates the configuration.
@@ -215,9 +206,6 @@ impl Config {
 
     let config = &self.enc;
 
-    if !config.still_picture {
-      return Err(StillPictureRequired);
-    }
     if config.width < 1 || config.width > u16::MAX as usize {
       return Err(InvalidWidth(config.width));
     }
@@ -262,13 +250,6 @@ impl Config {
         actual: config.time_base.den,
         max: u32::MAX as u64,
       });
-    }
-
-    if config.enable_timing_info {
-      return Err(InvalidOptionWithStillPicture("enable_timing_info"));
-    }
-    if config.bitrate > 0 {
-      return Err(InvalidOptionWithStillPicture("bitrate"));
     }
 
     // <https://aomediacodec.github.io/av1-spec/#color-config-syntax>

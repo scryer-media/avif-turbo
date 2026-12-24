@@ -25,7 +25,6 @@ fn still<T: Pixel>(
     encoder.bit_depth = bit_depth;
     encoder.chroma_sampling = chroma_sampling;
     encoder.pixel_range = PixelRange::Full;
-    encoder.still_picture = true;
     encoder.quantizer = 60;
     encoder.tile_cols = tile_columns;
     let mut context: Context<T> = Config::new()

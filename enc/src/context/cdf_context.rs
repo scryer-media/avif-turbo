@@ -27,7 +27,6 @@ pub struct CDFContext {
   pub dc_sign_cdf: [[[u16; 2]; DC_SIGN_CONTEXTS]; PLANE_TYPES],
   pub eob_extra_cdf:
     [[[[u16; 2]; EOB_COEF_CONTEXTS]; PLANE_TYPES]; TxSize::TX_SIZES],
-  pub filter_intra_cdfs: [[u16; 2]; BlockSize::BLOCK_SIZES_ALL],
   pub lrf_sgrproj_cdf: [u16; 2],
   pub lrf_wiener_cdf: [u16; 2],
   pub palette_uv_mode_cdfs: [[u16; 2]; PALETTE_UV_MODE_CONTEXTS],
@@ -60,7 +59,6 @@ pub struct CDFContext {
   pub cfl_sign_cdf: [u16; CFL_JOINT_SIGNS],
   pub eob_flag_cdf128: [[[u16; 8]; 2]; PLANE_TYPES],
   pub spatial_segmentation_cdfs: [[u16; 8]; 3],
-  pub partition_w128_cdf: [[u16; 8]; PARTITION_TYPES],
 
   pub eob_flag_cdf256: [[[u16; 9]; 2]; PLANE_TYPES],
 
@@ -100,7 +98,6 @@ impl CDFContext {
     };
     CDFContext {
       partition_w8_cdf: default_partition_w8_cdf,
-      partition_w128_cdf: default_partition_w128_cdf,
       partition_cdf: default_partition_cdf,
       kf_y_cdf: default_kf_y_mode_cdf,
       uv_mode_cdf: default_uv_mode_cdf,
@@ -113,7 +110,6 @@ impl CDFContext {
       tx_size_cdf: default_tx_size_cdf,
       skip_cdfs: default_skip_cdfs,
       angle_delta_cdf: default_angle_delta_cdf,
-      filter_intra_cdfs: default_filter_intra_cdfs,
       palette_y_mode_cdfs: default_palette_y_mode_cdfs,
       palette_uv_mode_cdfs: default_palette_uv_mode_cdfs,
       spatial_segmentation_cdfs: default_spatial_pred_seg_tree_cdf,
@@ -170,7 +166,6 @@ impl CDFContext {
     }
 
     reset_2d!(self.partition_w8_cdf);
-    reset_2d!(self.partition_w128_cdf);
     reset_2d!(self.partition_cdf);
 
     reset_3d!(self.kf_y_cdf);
@@ -188,7 +183,6 @@ impl CDFContext {
 
     reset_2d!(self.skip_cdfs);
     reset_2d!(self.angle_delta_cdf);
-    reset_2d!(self.filter_intra_cdfs);
     reset_3d!(self.palette_y_mode_cdfs);
     reset_2d!(self.palette_uv_mode_cdfs);
     reset_2d!(self.spatial_segmentation_cdfs);

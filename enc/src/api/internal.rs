@@ -8,10 +8,8 @@
 // PATENTS file, you can obtain it at www.aomedia.org/license/patent.
 #![deny(missing_docs)]
 
-use crate::activity::ActivityMask;
-use crate::api::{
-  EncoderConfig, EncoderStatus, FrameType, Opaque, Packet, T35,
-};
+use crate::activity::fill_activity_scales;
+use crate::api::{EncoderConfig, EncoderStatus, Opaque, Packet, T35};
 use crate::color::ChromaSampling;
 use crate::encoder::*;
 use crate::frame::*;
@@ -28,10 +26,8 @@ struct PendingFrame<T: Pixel> {
 
 /// Encodes the one frame of a still picture.
 pub(crate) struct ContextInner<T: Pixel> {
-  /// Number of frames received, at most one.
-  pub(crate) frame_count: u64,
-  /// Number of frames to encode, known once the encoder is flushed.
-  pub(crate) limit: Option<u64>,
+  /// Whether the input has ended.
+  pub(crate) flushed: bool,
   pub(crate) config: Arc<EncoderConfig>,
   seq: Arc<Sequence>,
   pending: Option<PendingFrame<T>>,
@@ -40,8 +36,7 @@ pub(crate) struct ContextInner<T: Pixel> {
 impl<T: Pixel> ContextInner<T> {
   pub fn new(enc: &EncoderConfig) -> Self {
     ContextInner {
-      frame_count: 0,
-      limit: None,
+      flushed: false,
       config: Arc::new(enc.clone()),
       seq: Arc::new(Sequence::new(enc)),
       pending: None,
@@ -58,8 +53,14 @@ impl<T: Pixel> ContextInner<T> {
 
   pub fn send_frame(
     &mut self, frame: Option<Arc<Frame<T>>>, params: Option<FrameParameters>,
-  ) {
-    let Some(mut frame) = frame else { return };
+  ) -> Result<(), EncoderStatus> {
+    let Some(mut frame) = frame else {
+      self.flushed = true;
+      return Ok(());
+    };
+    if self.flushed || self.pending.is_some() {
+      return Err(EncoderStatus::EnoughData);
+    }
 
     let EncoderConfig { width, height, .. } = *self.config;
     let planes = self.planes();
@@ -75,36 +76,30 @@ impl<T: Pixel> ContextInner<T> {
       );
     }
 
-    let FrameParameters { opaque, t35_metadata, .. } =
-      params.unwrap_or_default();
-    self.frame_count += 1;
+    let FrameParameters { opaque, t35_metadata } = params.unwrap_or_default();
     self.pending = Some(PendingFrame { frame, opaque, t35_metadata });
+    Ok(())
   }
 
   pub fn receive_packet(&mut self) -> Result<Packet<T>, EncoderStatus> {
-    if self.limit.is_none() {
+    if !self.flushed {
       return Err(EncoderStatus::NeedMoreData);
     }
     let PendingFrame { frame, opaque, t35_metadata } =
       self.pending.take().ok_or(EncoderStatus::LimitReached)?;
 
-    let mut fi = FrameInvariants::new_key_frame(
-      self.config.clone(),
-      self.seq.clone(),
-      t35_metadata,
-    );
+    let mut fi = FrameInvariants::new(self.config.clone(), self.seq.clone());
     let mut fs = FrameState::new_with_frame(&fi, frame);
 
     let coded_data = &mut fi.coded_frame_data;
-    let log_isqrt_mean_scale = if self.config.tune == Tune::Psychovisual {
-      coded_data.activity_mask = ActivityMask::from_plane(&fs.input.planes[0]);
-      coded_data
-        .activity_mask
-        .fill_scales(self.seq.bit_depth, &mut coded_data.activity_scales);
-      coded_data.compute_activity_scores()
-    } else {
-      coded_data.compute_uniform_scores()
-    };
+    if self.config.tune == Tune::Psychovisual {
+      fill_activity_scales(
+        &fs.input.planes[0],
+        self.seq.bit_depth,
+        &mut coded_data.activity_scales,
+      );
+    }
+    let log_isqrt_mean_scale = coded_data.compute_distortion_scale();
 
     let qps = QuantizerParameters::new(
       self.config.quantizer as u8,
@@ -115,19 +110,12 @@ impl<T: Pixel> ContextInner<T> {
     fi.set_quantizers(&qps);
 
     let mut data = TEMPORAL_DELIMITER.to_vec();
-    data.extend(encode_frame(&mut fi, &mut fs));
-
-    let FrameState { mut rec, input, enc_stats, .. } = fs;
-    Arc::make_mut(&mut rec).pad(fi.width, fi.height, self.planes());
+    data.extend(encode_frame(&mut fi, &mut fs, &t35_metadata));
 
     Ok(Packet {
       data,
-      rec: Some(rec),
-      source: Some(input),
-      input_frameno: 0,
-      frame_type: FrameType::KEY,
+      rec: self.config.reconstruction.then_some(fs.rec),
       qp: fi.base_q_idx,
-      enc_stats,
       opaque,
     })
   }

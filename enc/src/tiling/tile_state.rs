@@ -15,8 +15,6 @@ use crate::frame::*;
 use crate::lrf::IntegralImageBuffer;
 use crate::predict::PredictionMode;
 use crate::quantize::*;
-use crate::rdo::*;
-use crate::stats::EncoderStats;
 use crate::util::*;
 use std::ops::{Index, IndexMut};
 use std::sync::Arc;
@@ -83,7 +81,6 @@ impl Default for CodedBlockInfo {
 #[derive(Debug, Clone)]
 pub struct MiTileState {
   mi_width: usize,
-  mi_height: usize,
   mi_block_info: Vec<CodedBlockInfo>,
 }
 
@@ -91,7 +88,6 @@ impl MiTileState {
   pub fn new(mi_width: usize, mi_height: usize) -> Self {
     MiTileState {
       mi_width,
-      mi_height,
       mi_block_info: vec![CodedBlockInfo::default(); mi_width * mi_height],
     }
   }
@@ -160,11 +156,8 @@ impl<'a, T: Pixel> TileStateMut<'a, T> {
         sb_width,
         sb_height,
       ),
-      coded_block_info: MiTileState::new(
-        width >> MI_SIZE_LOG2,
-        height >> MI_SIZE_LOG2,
-      ),
-      // `encode_tile` allocates this for the tile it encodes.
+      // `encode_tile` allocates these for the tile it encodes.
+      coded_block_info: MiTileState::new(0, 0),
       integral_buffer: IntegralImageBuffer::zeroed(0),
     }
   }

@@ -13,10 +13,10 @@ use std::ops::{Index, IndexMut};
 
 use crate::api::SGRComplexityLevel;
 use crate::color::ChromaSampling::Cs400;
-use crate::context::{MAX_PLANES, SB_SIZE};
+use crate::context::{MAX_PLANES, SB_SIZE, SUPERBLOCK_TO_PLANE_SHIFT};
 use crate::encoder::FrameInvariants;
 use crate::frame::{
-  AsRegion, Frame, Plane, PlaneConfig, PlaneOffset, PlaneSlice,
+  AsRegion, Frame, Plane, PlaneConfig, PlaneData, PlaneOffset, PlaneSlice,
 };
 use crate::tiling::{Area, PlaneRegion, PlaneRegionMut, Rect};
 use crate::util::{clamp, CastFromPrimitive, ILog, Pixel};
@@ -39,8 +39,6 @@ pub const RESTORE_SGRPROJ: u8 = 3;
 pub const WIENER_TAPS_MIN: [i8; 3] = [-5, -23, -17];
 pub const WIENER_TAPS_MID: [i8; 3] = [3, -7, 15];
 pub const WIENER_TAPS_MAX: [i8; 3] = [10, 8, 46];
-#[allow(unused)]
-pub const WIENER_TAPS_K: [i8; 3] = [1, 2, 3];
 pub const WIENER_BITS: usize = 7;
 
 pub const SGRPROJ_XQD_MIN: [i8; 2] = [-96, -32];
@@ -121,7 +119,6 @@ impl IntegralImageBuffer {
   }
 }
 
-#[allow(unused)] // Wiener coming soon!
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
 pub enum RestorationFilter {
   #[default]
@@ -1319,13 +1316,11 @@ impl RestorationState {
     let PlaneConfig { xdec, ydec, .. } = input.planes[1].cfg;
     // stripe size is decimated in 4:2:0 (and only 4:2:0)
     let stripe_uv_decimate = usize::from(xdec > 0 && ydec > 0);
-    let y_sb_log2 = if fi.sequence.use_128x128_superblock { 7 } else { 6 };
+    let y_sb_log2 = SUPERBLOCK_TO_PLANE_SHIFT;
     let uv_sb_h_log2 = y_sb_log2 - xdec;
     let uv_sb_v_log2 = y_sb_log2 - ydec;
 
-    let (lrf_y_shift, lrf_uv_shift) = if fi.sequence.enable_large_lru
-      && fi.sequence.enable_restoration
-    {
+    let (lrf_y_shift, lrf_uv_shift) = if fi.sequence.enable_restoration {
       assert!(
         fi.width > 1 && fi.height > 1,
         "Width and height must be higher than 1 for LRF setup"
@@ -1366,10 +1361,8 @@ impl RestorationState {
       };
       (lrf_base_shift, lrf_base_shift + lrf_chroma_shift)
     } else {
-      // Explicit request to tie LRU size to superblock size ==
-      // smallest possible LRU size
-      let lrf_y_shift = if fi.sequence.use_128x128_superblock { 1 } else { 2 };
-      (lrf_y_shift, lrf_y_shift + stripe_uv_decimate)
+      // The smallest units, as large as a superblock.
+      (2, 2 + stripe_uv_decimate)
     };
 
     let mut y_unit_size = 1 << (RESTORATION_TILESIZE_MAX_LOG2 - lrf_y_shift);
@@ -1505,10 +1498,16 @@ impl RestorationState {
       // the units the stripe filtered are copied back before the next
       // stripe starts.
       let cfg = out.planes[pli].cfg.clone();
-      let mut stripe_out =
-        Plane::<T>::new(cfg.width, 64 >> ydec, xdec, ydec, cfg.xpad, 0);
-      debug_assert_eq!(stripe_out.cfg.stride, cfg.stride);
-      debug_assert_eq!(stripe_out.cfg.xorigin, cfg.xorigin);
+      let mut stripe_out = Plane::<T> {
+        data: PlaneData::new(cfg.stride * (64 >> ydec)),
+        cfg: PlaneConfig {
+          height: 64 >> ydec,
+          alloc_height: 64 >> ydec,
+          ypad: 0,
+          yorigin: 0,
+          ..cfg.clone()
+        },
+      };
       // (x, width, rows) of each unit of the stripe filtered into
       // `stripe_out`.
       let mut filtered: Vec<(usize, usize, usize)> =

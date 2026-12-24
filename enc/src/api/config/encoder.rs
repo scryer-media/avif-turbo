@@ -16,9 +16,6 @@ use crate::encoder::Tune;
 
 use std::fmt;
 
-// Stands for "no maximum interval".
-pub(crate) const MAX_MAX_KEY_FRAME_INTERVAL: u64 = i32::MAX as u64 / 3;
-
 /// Encoder settings which impact the produced bitstream.
 #[derive(Clone, Debug)]
 pub struct EncoderConfig {
@@ -54,56 +51,16 @@ pub struct EncoderConfig {
   /// meets the rate limitations of the specified level.
   pub level_idx: Option<u8>,
 
-  /// Enable signaling timing info in the bitstream.
-  pub enable_timing_info: bool,
-
-  /// Still picture mode flag. Must be `true`, the default: the encoder only
-  /// produces still pictures.
-  pub still_picture: bool,
-
-  /// Flag to force all frames to be error resilient.
-  ///
-  /// Has no effect on a still picture.
-  pub error_resilient: bool,
-
-  /// Interval between switch frames (0 to disable)
-  ///
-  /// Has no effect on a still picture.
-  pub switch_frame_interval: u64,
-
   // encoder configuration
-  /// The *minimum* interval between two keyframes
-  ///
-  /// Has no effect on a still picture.
-  pub min_key_frame_interval: u64,
-  /// The *maximum* interval between two keyframes
-  ///
-  /// Has no effect on a still picture.
-  pub max_key_frame_interval: u64,
-  /// The number of temporal units over which to distribute the reservoir
-  /// usage.
-  ///
-  /// Has no effect on a still picture.
-  pub reservoir_frame_delay: Option<i32>,
-  /// Flag to enable low latency mode.
-  ///
-  /// Has no effect on a still picture.
-  pub low_latency: bool,
   /// The base quantizer to use.
   pub quantizer: usize,
   /// Search frame-level CDEF strengths and damping on the deblocked picture.
   pub cdef_search: bool,
-  /// Search and signal separate vertical and horizontal interpolation filters.
+  /// Whether the packet returns the decoded picture.
   ///
-  /// Has no effect on a still picture.
-  pub switchable_filters: bool,
-  /// The minimum allowed base quantizer to use in bitrate mode.
-  ///
-  /// Has no effect on a still picture: there is no bitrate mode.
-  pub min_quantizer: u8,
-  /// The target bitrate for the bitrate mode. Must be 0: a still picture is
-  /// encoded with a constant quantizer.
-  pub bitrate: i32,
+  /// The encoded bytes are the same without it, and the encoder then skips
+  /// the filter passes that only finish the decoded picture.
+  pub reconstruction: bool,
   /// Metric to tune the quality for.
   pub tune: Tune,
   /// Parameters for grain synthesis.
@@ -168,22 +125,9 @@ impl EncoderConfig {
 
       level_idx: None,
 
-      enable_timing_info: false,
-
-      still_picture: true,
-
-      error_resilient: false,
-      switch_frame_interval: 0,
-
-      min_key_frame_interval: 12,
-      max_key_frame_interval: 240,
-      min_quantizer: 0,
-      reservoir_frame_delay: None,
-      low_latency: false,
       quantizer: 100,
       cdef_search: false,
-      switchable_filters: false,
-      bitrate: 0,
+      reconstruction: true,
       tune: Tune::default(),
       film_grain_params: None,
       tile_cols: 0,
@@ -191,20 +135,6 @@ impl EncoderConfig {
       tiles: 0,
       speed_settings: SpeedSettings::from_preset(speed),
     }
-  }
-
-  /// Sets the minimum and maximum keyframe interval, handling special cases as needed.
-  pub fn set_key_frame_interval(
-    &mut self, min_interval: u64, max_interval: u64,
-  ) {
-    self.min_key_frame_interval = min_interval;
-
-    // Map an input value of 0 to an infinite interval
-    self.max_key_frame_interval = if max_interval == 0 {
-      MAX_MAX_KEY_FRAME_INTERVAL
-    } else {
-      max_interval
-    };
   }
 
   /// Returns the video frame rate computed from [`time_base`].
@@ -257,14 +187,13 @@ impl EncoderConfig {
       .unwrap_or(false)
   }
 
-  pub(crate) fn get_film_grain_at(
-    &self, timestamp: u64,
-  ) -> Option<&GrainTableSegment> {
-    self.film_grain_params.as_ref().and_then(|entries| {
-      entries.iter().find(|entry| {
-        timestamp >= entry.start_time && timestamp < entry.end_time
-      })
-    })
+  /// The film grain of the picture, which is shown at timestamp zero.
+  pub(crate) fn film_grain(&self) -> Option<&GrainTableSegment> {
+    self
+      .film_grain_params
+      .as_ref()?
+      .iter()
+      .find(|entry| entry.start_time == 0 && entry.end_time > 0)
   }
 }
 
@@ -276,7 +205,6 @@ impl fmt::Display for EncoderConfig {
       ("fast_deblock", self.speed_settings.fast_deblock.to_string()),
       ("cdef", self.speed_settings.cdef.to_string()),
       ("lrf", self.speed_settings.lrf.to_string()),
-      ("enable_timing_info", self.enable_timing_info.to_string()),
       (
         "min_block_size",
         self.speed_settings.partition.partition_range.min.to_string(),

@@ -10,7 +10,6 @@
 #![allow(non_upper_case_globals)]
 
 use crate::context::*;
-use crate::partition::*;
 use crate::transform::*;
 use crate::util::*;
 
@@ -293,13 +292,6 @@ pub const default_partition_cdf: [[u16; EXT_PARTITION_TYPES];
   [870, 1212, 1487, 31198, 31394, 31574, 31743, 31881, 32332],
 ]);
 
-pub const default_partition_w128_cdf: [[u16; 8]; PARTITION_TYPES] = cdf_2d([
-  [27899, 28219, 28529, 32484, 32539, 32619, 32639],
-  [6607, 6990, 8268, 32060, 32219, 32338, 32371],
-  [5429, 6676, 7122, 32027, 32227, 32531, 32582],
-  [711, 966, 1172, 32448, 32538, 32617, 32664],
-]);
-
 pub static default_intra_tx_1_cdf: [[[u16; 7]; INTRA_MODES];
   TX_SIZE_SQR_CONTEXTS] = cdf_3d([
   [
@@ -475,32 +467,6 @@ pub static default_palette_uv_mode_cdfs: [[u16; 2]; PALETTE_UV_MODE_CONTEXTS] =
 
 pub static default_skip_cdfs: [[u16; 2]; SKIP_CONTEXTS] =
   cdf_2d([[31671], [16515], [4576]]);
-
-pub static default_filter_intra_cdfs: [[u16; 2]; BlockSize::BLOCK_SIZES_ALL] =
-  cdf_2d([
-    [4621],
-    [6743],
-    [5893],
-    [7866],
-    [12551],
-    [9394],
-    [12408],
-    [14301],
-    [12756],
-    [22343],
-    [16384],
-    [16384],
-    [16384],
-    [16384],
-    [16384],
-    [16384],
-    [12770],
-    [10368],
-    [20229],
-    [18101],
-    [16384],
-    [16384],
-  ]);
 
 pub static default_switchable_restore_cdf: [u16; RESTORE_SWITCHABLE_TYPES] =
   cdf([9413, 22581]);

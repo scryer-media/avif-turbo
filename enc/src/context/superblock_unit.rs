@@ -10,7 +10,7 @@
 use super::*;
 
 pub const MAX_SB_SIZE_LOG2: usize = 7;
-const SB_SIZE_LOG2: usize = 6;
+pub const SB_SIZE_LOG2: usize = 6;
 pub const SB_SIZE: usize = 1 << SB_SIZE_LOG2;
 
 pub const MI_SIZE_LOG2: usize = 2;

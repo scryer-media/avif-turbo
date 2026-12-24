@@ -637,7 +637,7 @@ impl<'a, T: Pixel> Iterator for VertWindows<'a, T> {
       // SAFETY: We verified that we have enough data left to not go OOB.
       self.data = unsafe { self.data.add(self.plane_cfg.stride) };
       self.output_rect.y += 1;
-      self.remaining -= (n + 1);
+      self.remaining -= n + 1;
       Some(output)
     } else {
       None
@@ -673,7 +673,7 @@ impl<'a, T: Pixel> Iterator for HorzWindows<'a, T> {
       // SAFETY: We verified that we have enough data left to not go OOB.
       self.data = unsafe { self.data.add(1) };
       self.output_rect.x += 1;
-      self.remaining -= (n + 1);
+      self.remaining -= n + 1;
       Some(output)
     } else {
       None

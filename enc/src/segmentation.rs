@@ -24,33 +24,12 @@ pub fn segmentation_optimize<T: Pixel>(
   assert!(fi.enable_segmentation);
   fs.segmentation.enabled = true;
 
-  if fs.segmentation.enabled {
-    fs.segmentation.update_map = true;
+  // Avoid going into lossless mode by never bringing qidx below 1.
+  let offset_lower_limit = 1 - fi.base_q_idx as i16;
 
-    fs.segmentation.update_data = true;
-
-    // Avoid going into lossless mode by never bringing qidx below 1.
-    let offset_lower_limit = 1 - fi.base_q_idx as i16;
-
-    segmentation_optimize_inner(fi, fs, offset_lower_limit);
-
-    /* Figure out parameters */
-    fs.segmentation.preskip = false;
-    fs.segmentation.last_active_segid = 0;
-    for i in 0..MAX_SEGMENTS {
-      for j in 0..SegLvl::SEG_LVL_MAX as usize {
-        if fs.segmentation.features[i][j] {
-          fs.segmentation.last_active_segid = i as u8;
-          if j >= SegLvl::SEG_LVL_REF_FRAME as usize {
-            fs.segmentation.preskip = true;
-          }
-        }
-      }
-    }
-  }
+  segmentation_optimize_inner(fi, fs, offset_lower_limit);
 }
 
-// Select target quantizers for each segment by fitting to log(scale).
 fn segmentation_optimize_inner<T: Pixel>(
   fi: &FrameInvariants<T>, fs: &mut FrameState<T>, offset_lower_limit: i16,
 ) {
@@ -61,9 +40,8 @@ fn segmentation_optimize_inner<T: Pixel>(
   // Minimize the total distance from a small set of values to all scales.
   // Find k-means of log(spatiotemporal scale), k in 3..=8
   let c: ([_; 8], [_; 7], [_; 6], [_; 5], [_; 4], [_; 3]) = {
-    let spatiotemporal_scores = &fi.coded_frame_data.spatiotemporal_scores;
-    let mut log2_scale_q11 = Vec::with_capacity(spatiotemporal_scores.len());
-    log2_scale_q11.extend(spatiotemporal_scores.iter().map(|&s| s.blog16()));
+    let mut log2_scale_q11: Vec<_> =
+      fi.coded_frame_data.block_scales().map(|s| s.blog16()).collect();
     log2_scale_q11.sort_unstable();
     let l = &log2_scale_q11;
     (kmeans(l), kmeans(l), kmeans(l), kmeans(l), kmeans(l), kmeans(l))
@@ -123,14 +101,11 @@ fn segmentation_optimize_inner<T: Pixel>(
   };
 
   // Update the segmentation data
-  fs.segmentation.min_segment = 0;
   fs.segmentation.max_segment = seg_delta.len() as u8 - 1;
-  for (&delta, (features, data)) in seg_delta
-    .iter()
-    .zip(fs.segmentation.features.iter_mut().zip(&mut fs.segmentation.data))
+  for (&delta, segment) in
+    seg_delta.iter().zip(&mut fs.segmentation.qidx_delta)
   {
-    features[SegLvl::SEG_LVL_ALT_Q as usize] = true;
-    data[SegLvl::SEG_LVL_ALT_Q as usize] = delta.max(offset_lower_limit);
+    *segment = delta.max(offset_lower_limit);
   }
 
   fs.segmentation.update_threshold(fi.base_q_idx, fi.config.bit_depth);
@@ -147,16 +122,13 @@ pub fn select_segment<T: Pixel>(
 
   use crate::api::SegmentationLevel;
   if fi.config.speed_settings.segmentation == SegmentationLevel::Full {
-    return ts.segmentation.min_segment..=ts.segmentation.max_segment;
+    return 0..=ts.segmentation.max_segment;
   }
 
   let frame_bo = ts.to_frame_block_offset(tile_bo);
   let scale = spatiotemporal_scale(fi, frame_bo, bsize);
 
   let sidx = segment_idx_from_distortion(&ts.segmentation.threshold, scale);
-
-  // Avoid going into lossless mode by never bringing qidx below 1.
-  let sidx = sidx.max(ts.segmentation.min_segment);
 
   if fi.config.speed_settings.segmentation == SegmentationLevel::Complex {
     return sidx..=ts.segmentation.max_segment.min(sidx.saturating_add(1));

@@ -74,9 +74,7 @@ fn config(
         matrix_coefficients: MatrixCoefficients::BT601,
       },
     ),
-    still_picture: true,
     quantizer: quantizer.into(),
-    min_quantizer: quantizer,
     tune: Tune::Psychovisual,
     tiles,
     speed_settings: still_settings(speed, quantizer),
@@ -117,7 +115,17 @@ fn fill<T: Pixel>(frame: &mut Frame<T>, cfg: &EncoderConfig) {
   }
 }
 
+/// Encodes with and without the decoded picture. The bytes must not differ.
 fn encode_as<T: Pixel>(cfg: &EncoderConfig, threads: usize) -> Vec<u8> {
+  let cfg = &EncoderConfig { reconstruction: true, ..cfg.clone() };
+  let with = encode_once::<T>(cfg, threads);
+  let cfg = &EncoderConfig { reconstruction: false, ..cfg.clone() };
+  let without = encode_once::<T>(cfg, threads);
+  assert!(with == without, "the decoded picture changes the bytes: {cfg:?}");
+  with
+}
+
+fn encode_once<T: Pixel>(cfg: &EncoderConfig, threads: usize) -> Vec<u8> {
   let config =
     Config::new().with_encoder_config(cfg.clone()).with_threads(threads);
   let mut ctx: Context<T> = config.new_context().expect("valid settings");
@@ -129,10 +137,10 @@ fn encode_as<T: Pixel>(cfg: &EncoderConfig, threads: usize) -> Vec<u8> {
   loop {
     match ctx.receive_packet() {
       Ok(mut packet) => {
-        assert_eq!(packet.frame_type, FrameType::KEY);
+        assert_eq!(packet.rec.is_some(), cfg.reconstruction);
         av1.append(&mut packet.data);
       }
-      Err(EncoderStatus::Encoded | EncoderStatus::LimitReached) => break,
+      Err(EncoderStatus::LimitReached) => break,
       Err(err) => panic!("encode failed: {err}"),
     }
   }
@@ -336,22 +344,8 @@ fn optional_tool_bytes() {
     },
     (12704, 0x7cf3_2fd3_204c_ec3c),
   );
-  case(
-    "quantizer 0",
-    &|c| {
-      c.quantizer = 0;
-      c.min_quantizer = 0;
-    },
-    (33975, 0x9117_f0fa_0d2f_05c3),
-  );
-  case(
-    "quantizer 255",
-    &|c| {
-      c.quantizer = 255;
-      c.min_quantizer = 0;
-    },
-    (561, 0x96b4_b2a1_6b56_12c4),
-  );
+  case("quantizer 0", &|c| c.quantizer = 0, (33975, 0x9117_f0fa_0d2f_05c3));
+  case("quantizer 255", &|c| c.quantizer = 255, (561, 0x96b4_b2a1_6b56_12c4));
   case(
     "preset 0",
     &|c| c.speed_settings = SpeedSettings::from_preset(0),

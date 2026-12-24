@@ -70,8 +70,6 @@ pub enum PredictionMode {
   UV_CFL_PRED,
 }
 
-pub const PREDICTION_MODES: usize = 14;
-
 #[derive(Copy, Clone, Debug)]
 pub enum PredictionVariant {
   NONE,
