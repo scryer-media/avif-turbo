@@ -891,27 +891,41 @@ impl ContextWriter<'_> {
     &mut self, coeffs: &[T], scan: &[u16], w: &mut W, plane_type: usize,
     txb_ctx: TXB_CTX, orig_cul_level: u32,
   ) -> u32 {
-    // Loop to code all signs in the transform block,
-    // starting with the sign of DC (if applicable)
-    for (c, &pos) in scan.iter().enumerate() {
-      let v = coeffs[usize::from(pos)];
-      if v == T::cast_from(0) {
-        continue;
-      }
-
+    let base = T::cast_from(COEFF_BASE_RANGE + NUM_BASE_LEVELS);
+    let zero = T::cast_from(0);
+    // What a level is over the base goes in its own golomb code.
+    let write_rest = |w: &mut W, v: T| {
       let level = v.abs();
-      let sign = u32::from(v < T::cast_from(0));
-      if c == 0 {
-        let cdf = &self.fc.dc_sign_cdf[plane_type][txb_ctx.dc_sign_ctx];
-        symbol_with_update!(self, w, sign, cdf);
-      } else {
-        w.bit(sign as u16);
+      if level > base {
+        w.write_golomb(u32::cast_from(level - base) - 1);
       }
-      // save extra golomb codes for separate loop
-      if level > T::cast_from(COEFF_BASE_RANGE + NUM_BASE_LEVELS) {
-        w.write_golomb(u32::cast_from(
-          level - T::cast_from(COEFF_BASE_RANGE + NUM_BASE_LEVELS + 1),
-        ));
+    };
+
+    // The signs of the transform block, starting with that of DC.
+    let Some((&first, scan)) = scan.split_first() else {
+      return 0;
+    };
+    let dc = coeffs[usize::from(first)];
+    if dc != zero {
+      let cdf = &self.fc.dc_sign_cdf[plane_type][txb_ctx.dc_sign_ctx];
+      symbol_with_update!(self, w, u32::from(dc < zero), cdf);
+      write_rest(w, dc);
+    }
+
+    // Which levels are zero is hard to predict, so the others are gathered
+    // without a branch.
+    const GATHERED: usize = 64;
+    let mut gathered = [zero; GATHERED];
+    for scan in scan.chunks(GATHERED) {
+      let mut len = 0;
+      for &pos in scan {
+        let v = coeffs[usize::from(pos)];
+        gathered[len % GATHERED] = v;
+        len += usize::from(v != zero);
+      }
+      for &v in &gathered[..len] {
+        w.bit(u16::from(v < zero));
+        write_rest(w, v);
       }
     }
 
