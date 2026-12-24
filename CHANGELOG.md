@@ -17,6 +17,8 @@ changes that lower its memory use on still pictures), under `src/av1/enc/`, and
   `--cfg dav1fe_check_asm` where there were the features `asm`, `cpu-target`
   and `check_asm`.
 - The encoder's benchmarks and its `version` module are removed.
+- The view of a tile's blocks takes its pointer from the blocks of the frame,
+  not from the first of the tile.
 - The encoder in `src/av1/enc/` codes one still picture and nothing else: a single
   key frame. Rate control, two-pass, scene detection, lookahead, motion
   search and compensation, the command-line program and the C interface are

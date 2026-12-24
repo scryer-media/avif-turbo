@@ -506,6 +506,18 @@ impl FrameBlocks {
     self.rows = rows;
   }
 
+  pub(crate) const fn len(&self) -> usize {
+    self.blocks.len()
+  }
+
+  pub(crate) const fn as_ptr(&self) -> *const Block {
+    self.blocks.as_ptr()
+  }
+
+  pub(crate) const fn as_mut_ptr(&mut self) -> *mut Block {
+    self.blocks.as_mut_ptr()
+  }
+
   #[inline(always)]
   pub fn as_tile_blocks(&self) -> TileBlocks<'_> {
     TileBlocks::new(self, 0, 0, self.cols, self.rows)

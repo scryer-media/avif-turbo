@@ -47,8 +47,9 @@ pub struct TileBlocksMut<'a> {
 // common impl for TileBlocks and TileBlocksMut
 macro_rules! tile_blocks_common {
   // $name: TileBlocks or TileBlocksMut
+  // $as_ptr: as_ptr or as_mut_ptr
   // $opt_mut: nothing or mut
-  ($name:ident $(,$opt_mut:tt)?) => {
+  ($name:ident, $as_ptr:ident $(,$opt_mut:tt)?) => {
     impl<'a> $name<'a> {
 
       #[inline(always)]
@@ -60,15 +61,17 @@ macro_rules! tile_blocks_common {
         rows: usize,
       ) -> Self {
         // `cols` and `rows` of `FrameBlocks` are public, so the last row is
-        // checked through its bounds-checked indexing against the storage.
+        // checked against the storage.
         assert!(x.checked_add(cols).is_some_and(|end| end <= frame_blocks.cols));
         let end_row = y.checked_add(rows).expect("rows overflow");
-        assert!(end_row.checked_mul(frame_blocks.cols).is_some());
-        if rows > 0 {
-          let _ = &frame_blocks[end_row - 1];
-        }
+        let end = end_row.checked_mul(frame_blocks.cols);
+        assert!(end.is_some_and(|end| end <= frame_blocks.len()));
+        let origin = y * frame_blocks.cols + x;
+        assert!(x < frame_blocks.cols && origin < frame_blocks.len());
         Self {
-          data: & $($opt_mut)? frame_blocks[y][x],
+          // SAFETY: the asserts above put `origin` in the storage. The pointer
+          // is one to all of it, since the rows below are reached from here.
+          data: unsafe { frame_blocks.$as_ptr().add(origin) },
           x,
           y,
           cols,
@@ -86,8 +89,10 @@ macro_rules! tile_blocks_common {
         cols: usize,
         rows: usize,
       ) -> TileBlocks<'_> {
+        assert!(y < self.rows && x < self.cols);
         TileBlocks {
-          data: &self[y][x],
+          // SAFETY: the assert above keeps it in this view.
+          data: unsafe { self.data.add(y * self.frame_cols + x) },
           x: self.x+x,
           y: self.y+y,
           cols: cmp::min(cols, self.cols - x),
@@ -171,8 +176,8 @@ macro_rules! tile_blocks_common {
   }
 }
 
-tile_blocks_common!(TileBlocks);
-tile_blocks_common!(TileBlocksMut, mut);
+tile_blocks_common!(TileBlocks, as_ptr);
+tile_blocks_common!(TileBlocksMut, as_mut_ptr, mut);
 
 impl TileBlocksMut<'_> {
   #[inline(always)]
@@ -192,8 +197,10 @@ impl TileBlocksMut<'_> {
   pub fn subregion_mut(
     &mut self, x: usize, y: usize, cols: usize, rows: usize,
   ) -> TileBlocksMut<'_> {
+    assert!(y < self.rows && x < self.cols);
     TileBlocksMut {
-      data: &mut self[y][x],
+      // SAFETY: the assert above keeps it in this view.
+      data: unsafe { self.data.add(y * self.frame_cols + x) },
       x: self.x + x,
       y: self.y + y,
       cols: cmp::min(cols, self.cols - x),
