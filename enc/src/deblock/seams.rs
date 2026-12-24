@@ -15,6 +15,8 @@
 
 use super::*;
 use crate::frame::*;
+use crate::partition::BlockSize;
+use crate::transform::TxSize;
 
 /// The most samples a filter reads on one side of an edge.
 const fn reach(pli: usize) -> usize {
@@ -26,9 +28,29 @@ const fn reach(pli: usize) -> usize {
 }
 
 /// A tile's reconstruction next to its four sides, before the deblocking
-/// filter.
+/// filter, and the sizes of the blocks there.
 pub(crate) struct TileBorders<T: Pixel> {
   planes: Vec<PlaneBorders<T>>,
+  left: Vec<Sizes>,
+  right: Vec<Sizes>,
+  top: Vec<Sizes>,
+  bottom: Vec<Sizes>,
+}
+
+/// What the filter of an edge depends on in the blocks beside it.
+#[derive(Clone, Copy)]
+struct Sizes(BlockSize, TxSize);
+
+impl From<&Block> for Sizes {
+  fn from(block: &Block) -> Self {
+    Self(block.bsize, block.txsize)
+  }
+}
+
+impl From<Sizes> for Block {
+  fn from(Sizes(bsize, txsize): Sizes) -> Self {
+    Self { bsize, txsize, ..Default::default() }
+  }
 }
 
 /// The rows and columns in the order they have in the plane. Every one of
@@ -42,7 +64,9 @@ struct PlaneBorders<T: Pixel> {
 }
 
 impl<T: Pixel> TileBorders<T> {
-  pub fn new(rec: &Tile<'_, T>, planes: usize) -> Self {
+  /// The borders in the first `planes` planes. None are kept of a tile that
+  /// shares no edge, which asks for no planes.
+  pub fn new(rec: &Tile<'_, T>, blocks: &TileBlocks, planes: usize) -> Self {
     let borders = |(pli, plane): (usize, &PlaneRegion<'_, T>)| {
       let n = reach(pli);
       let &Rect { width, height, .. } = plane.rect();
@@ -68,8 +92,18 @@ impl<T: Pixel> TileBorders<T> {
         bottom: rows(height - n),
       }
     };
+    let (cols, rows) =
+      if planes > 0 { (blocks.cols(), blocks.rows()) } else { (0, 0) };
+    let column =
+      |x: usize| (0..rows).map(|y| Sizes::from(&blocks[y][x])).collect();
+    let row =
+      |y: usize| (0..cols).map(|x| Sizes::from(&blocks[y][x])).collect();
     Self {
       planes: rec.planes[..planes].iter().enumerate().map(borders).collect(),
+      left: column(0),
+      right: column(blocks.cols() - 1),
+      top: row(0),
+      bottom: row(blocks.rows() - 1),
     }
   }
 }
@@ -78,7 +112,7 @@ impl<T: Pixel> TileBorders<T> {
 /// `borders` are those of every tile, in raster order.
 pub(crate) fn tally_seams<T: Pixel>(
   fi: &FrameInvariants<T>, borders: &[TileBorders<T>], input: &Tile<T>,
-  blocks: &TileBlocks, tallies: &mut DeblockTallies,
+  tallies: &mut DeblockTallies,
 ) {
   let ti = &fi.sequence.tiling;
   let bd = fi.sequence.bit_depth;
@@ -100,16 +134,17 @@ pub(crate) fn tally_seams<T: Pixel>(
         let end = blocks.min(crop.div_ceil(MI_SIZE));
         (end + (1 << dec >> 1)) >> dec << dec
       };
-      let x1 = end(blocks.cols(), fi.width, xdec).min(x0 + tile_cols);
-      let y1 = end(blocks.rows(), fi.height, ydec).min(y0 + tile_rows);
+      let x1 = end(fi.w_in_b, fi.width, xdec).min(x0 + tile_cols);
+      let y1 = end(fi.h_in_b, fi.height, ydec).min(y0 + tile_rows);
       let mut tally =
         |bo: TileBlockOffset,
-         prev: &Block,
+         block: Sizes,
+         prev: Sizes,
          vertical: bool,
          copy: &dyn Fn(usize, &mut PlaneRegionMut<'_, T>)| {
           // Horizontal edges take the width of the transform here too, as they
           // do inside a tile.
-          let size = deblock_size(&blocks[bo], prev, src, pli, true);
+          let size = deblock_size(&block.into(), &prev.into(), src, pli, true);
           let half = size / 2;
           let po = bo.plane_offset(src.plane_cfg);
           let (x, y, width, height) = if vertical {
@@ -132,11 +167,15 @@ pub(crate) fn tally_seams<T: Pixel>(
         };
 
       if tile_x > 0 {
-        let left = &borders[index - 1].planes[pli].right;
+        let beside = &borders[index - 1];
+        let left = &beside.planes[pli].right;
         for y in (y0..y1).step_by(1 << ydec) {
           let bo = TileBlockOffset(BlockOffset { x: x0, y });
           let first = ((y - y0) >> ydec) * MI_SIZE;
-          tally(bo, deblock_left(blocks, bo, src), true, &|half, rec| {
+          // Subsampled chroma goes by the block at the odd row or column, as
+          // `deblock_left` and `deblock_up` do inside a tile.
+          let sizes = (tile.left[y - y0], beside.right[(y - y0) | ydec]);
+          tally(bo, sizes.0, sizes.1, true, &|half, rec| {
             for (i, out) in rec.rows_iter_mut().enumerate() {
               let at = (first + i) * n;
               let (before, after) = out.split_at_mut(half);
@@ -147,11 +186,13 @@ pub(crate) fn tally_seams<T: Pixel>(
         }
       }
       if tile_y > 0 {
-        let above = &borders[index - ti.cols].planes[pli].bottom;
+        let beside = &borders[index - ti.cols];
+        let above = &beside.planes[pli].bottom;
         for x in (x0..x1).step_by(1 << xdec) {
           let bo = TileBlockOffset(BlockOffset { x, y: y0 });
           let first = ((x - x0) >> xdec) * MI_SIZE;
-          tally(bo, deblock_up(blocks, bo, src), false, &|half, rec| {
+          let sizes = (tile.top[x - x0], beside.bottom[(x - x0) | xdec]);
+          tally(bo, sizes.0, sizes.1, false, &|half, rec| {
             for (i, out) in rec.rows_iter_mut().enumerate() {
               let (from, row) = if i < half {
                 (above, n - half + i)
@@ -236,13 +277,13 @@ mod test {
         Some(counted) => counted.add(&tile),
         None => counted = Some(tile),
       }
-      borders.push(TileBorders::new(&rec, planes));
+      borders.push(TileBorders::new(&rec, &ctx.tb.as_const(), planes));
     }
     let mut counted = counted.unwrap();
     let (input, blocks) = (fs.input.as_tile(), blocks.as_tile_blocks());
     let whole = tally_edges(&fi, &fs.rec.as_tile(), &input, &blocks);
     assert!(counted.0 != whole.0);
-    tally_seams(&fi, &borders, &input, &blocks, &mut counted);
+    tally_seams(&fi, &borders, &input, &mut counted);
     assert!(counted.0 == whole.0, "{chroma_sampling:?} {bit_depth}");
   }
 

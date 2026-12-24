@@ -180,6 +180,44 @@ impl TilingInfo {
       phantom: PhantomData,
     }
   }
+
+  /// The tiles of `fs` alone, for a frame whose blocks are not kept.
+  pub fn tile_states_mut<'a, T: Pixel>(
+    &self, fs: &'a mut FrameState<T>,
+  ) -> Vec<TileStateMut<'a, T>> {
+    let fs: *mut FrameState<T> = fs;
+    (0..self.tile_count())
+      // SAFETY: `fs` comes from a borrow that lasts as long as the views, and
+      // each tile is made once.
+      .map(|tile| unsafe { self.tile_state(fs, tile) })
+      .collect()
+  }
+
+  /// The view of one tile, by its place in raster order.
+  ///
+  /// # Safety
+  ///
+  /// `fs` is valid for `'a`, and borrowed by nothing but views made here.
+  /// While one view of a tile exists, no other is made of the same tile.
+  unsafe fn tile_state<'a, T: Pixel>(
+    &self, fs: *mut FrameState<T>, tile: usize,
+  ) -> TileStateMut<'a, T> {
+    // SAFETY: The caller keeps `fs` valid. Multiple tiles mutably access this
+    // struct. The dimensions must be configured correctly to ensure the tiles
+    // do not overlap.
+    let fs = unsafe { &mut *fs };
+    let sbo = PlaneSuperBlockOffset(SuperBlockOffset {
+      x: tile % self.cols * self.tile_width_sb,
+      y: tile / self.cols * self.tile_height_sb,
+    });
+    let x = sbo.0.x << self.sb_size_log2;
+    let y = sbo.0.y << self.sb_size_log2;
+    let tile_width = self.tile_width_sb << self.sb_size_log2;
+    let tile_height = self.tile_height_sb << self.sb_size_log2;
+    let width = tile_width.min(self.frame_width - x);
+    let height = tile_height.min(self.frame_height - y);
+    TileStateMut::new(fs, sbo, self.sb_size_log2, width, height)
+  }
 }
 
 /// Container for all tiled views
@@ -205,23 +243,9 @@ impl<'a, T: Pixel> Iterator for TileContextIterMut<'a, T> {
       let tile_col = self.next % self.ti.cols;
       let tile_row = self.next / self.ti.cols;
       let ctx = TileContextMut {
-        ts: {
-          // SAFETY: Multiple tiles mutably access this struct.
-          // The dimensions must be configured correctly to ensure
-          // the tiles do not overlap.
-          let fs = unsafe { &mut *self.fs };
-          let sbo = PlaneSuperBlockOffset(SuperBlockOffset {
-            x: tile_col * self.ti.tile_width_sb,
-            y: tile_row * self.ti.tile_height_sb,
-          });
-          let x = sbo.0.x << self.ti.sb_size_log2;
-          let y = sbo.0.y << self.ti.sb_size_log2;
-          let tile_width = self.ti.tile_width_sb << self.ti.sb_size_log2;
-          let tile_height = self.ti.tile_height_sb << self.ti.sb_size_log2;
-          let width = tile_width.min(self.ti.frame_width - x);
-          let height = tile_height.min(self.ti.frame_height - y);
-          TileStateMut::new(fs, sbo, self.ti.sb_size_log2, width, height)
-        },
+        // SAFETY: The iterator borrows the frame for as long as the views
+        // live, and `next` passes over every tile once.
+        ts: unsafe { self.ti.tile_state(self.fs, self.next) },
         tb: {
           // SAFETY: Multiple tiles mutably access this struct.
           // The dimensions must be configured correctly to ensure

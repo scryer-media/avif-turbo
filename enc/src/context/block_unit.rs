@@ -490,18 +490,22 @@ impl<'a> BlockContext<'a> {
 
 #[derive(Clone)]
 pub struct FrameBlocks {
-  blocks: Box<[Block]>,
+  blocks: Vec<Block>,
   pub cols: usize,
   pub rows: usize,
 }
 
 impl FrameBlocks {
   pub fn new(cols: usize, rows: usize) -> Self {
-    Self {
-      blocks: vec![Block::default(); cols * rows].into_boxed_slice(),
-      cols,
-      rows,
-    }
+    Self { blocks: vec![Block::default(); cols * rows], cols, rows }
+  }
+
+  /// Makes this what `new` gives, in the memory it has.
+  pub fn reset(&mut self, cols: usize, rows: usize) {
+    self.blocks.clear();
+    self.blocks.resize(cols * rows, Block::default());
+    self.cols = cols;
+    self.rows = rows;
   }
 
   #[inline(always)]

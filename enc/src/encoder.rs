@@ -2234,6 +2234,8 @@ fn encode_partition_topdown<T: Pixel, W: Writer>(
 /// they would be left behind wherever the allocator last put them.
 struct TileBuffers<T: Pixel> {
   coded_block_info: MiTileState,
+  /// The blocks, where nothing reads those of the whole frame.
+  blocks: FrameBlocks,
   kept: KeptBlocks<T>,
   coeff_costs: Option<Box<CoeffCosts>>,
   w_pre_cdef: WriterBase<WriterRecorder>,
@@ -2248,6 +2250,7 @@ impl<T: Pixel> Default for TileBuffers<T> {
   fn default() -> Self {
     TileBuffers {
       coded_block_info: MiTileState::new(0, 0),
+      blocks: FrameBlocks::new(0, 0),
       kept: KeptBlocks::default(),
       coeff_costs: None,
       // Room for a busy superblock. What a plain one leaves unused of it is
@@ -2285,7 +2288,6 @@ fn encode_tiles<T: Pixel>(
 ) -> Vec<Vec<u8>> {
   let planes =
     if fi.sequence.chroma_sampling == ChromaSampling::Cs400 { 1 } else { 3 };
-  let mut blocks = FrameBlocks::new(fi.w_in_b, fi.h_in_b);
   let ti = fi.sequence.tiling;
   let full_search = fi.cdef_search_method == CDEFSearchMethod::FullSearch;
 
@@ -2294,17 +2296,25 @@ fn encode_tiles<T: Pixel>(
   let kept = if full_search { ti.tile_count() } else { 0 };
   let mut cdfs = vec![CDFContext::new(fi.base_q_idx); kept];
 
-  let tile_contexts =
-    ti.tile_iter_mut(fs, &mut blocks).collect::<Vec<_>>().into_par_iter();
   // One tile decides the deblocking of the frame, so it can leave its
   // reconstruction deblocked.
   let one_tile = ti.tile_count() == 1;
   let keep_rec = fi.keeps_reconstruction();
+  // Only the filters of the whole frame read its blocks. Without them a tile
+  // has its own, for as long as it is coded.
+  let mut blocks = if keep_rec {
+    FrameBlocks::new(fi.w_in_b, fi.h_in_b)
+  } else {
+    FrameBlocks::new(0, 0)
+  };
   let mut tile_edges = Vec::new();
   let mut recordings = Vec::new();
   let pool = BufferPool::new();
   let mut tiles: Vec<Vec<u8>> = if full_search {
-    recordings = tile_contexts
+    recordings = ti
+      .tile_iter_mut(fs, &mut blocks)
+      .collect::<Vec<_>>()
+      .into_par_iter()
       .zip(&mut cdfs)
       .map(|(mut ctx, cdf)| {
         let mut queue = VecDeque::new();
@@ -2325,38 +2335,60 @@ fn encode_tiles<T: Pixel>(
       .collect();
     Vec::new()
   } else {
-    let (tiles, edges) = tile_contexts
-      .map(|ctx| {
-        let mut cdf = CDFContext::new(fi.base_q_idx);
-        let mut buffers = pool.take();
-        let mut own_rec = buffers.rec.take();
-        let stream = mem::take(&mut buffers.stream);
-        let (mut w, edges) = {
-          let mut ctx = ctx;
-          if !keep_rec {
-            let planes = ctx.ts.input.planes.each_ref().map(|p| &p.cfg);
-            let rect = ctx.ts.superblock_rect();
-            let rec = TileFrame::reusing(own_rec.take(), planes, rect);
-            ctx.ts.rec = own_rec.insert(rec).as_tile_mut();
-          }
-          encode_tile(
-            fi,
-            &mut ctx.ts,
-            &mut buffers,
-            &mut cdf,
-            &mut ctx.tb,
-            WriterEncoder::with_buffer(stream),
-            None,
-            keep_rec && !one_tile,
-          )
-        };
-        let tile = w.done();
-        buffers.rec = own_rec;
-        buffers.stream = w.into_buffer();
-        pool.give_back(buffers);
-        (tile, edges)
-      })
-      .unzip();
+    let code = |ts: TileStateMut<'_, T>, tb: Option<TileBlocksMut<'_>>| {
+      let mut cdf = CDFContext::new(fi.base_q_idx);
+      let mut buffers = pool.take();
+      let mut own_rec = buffers.rec.take();
+      let mut own_blocks =
+        mem::replace(&mut buffers.blocks, FrameBlocks::new(0, 0));
+      let w = WriterEncoder::with_buffer(mem::take(&mut buffers.stream));
+      let restore_rec = keep_rec && !one_tile;
+      let (mut w, edges) = if let Some(mut tb) = tb {
+        let mut ts = ts;
+        encode_tile(
+          fi,
+          &mut ts,
+          &mut buffers,
+          &mut cdf,
+          &mut tb,
+          w,
+          None,
+          restore_rec,
+        )
+      } else {
+        let mut ts = ts;
+        let planes = ts.input.planes.each_ref().map(|p| &p.cfg);
+        let rect = ts.superblock_rect();
+        let rec = TileFrame::reusing(own_rec.take(), planes, rect);
+        ts.rec = own_rec.insert(rec).as_tile_mut();
+        own_blocks.reset(ts.mi_width, ts.mi_height);
+        encode_tile(
+          fi,
+          &mut ts,
+          &mut buffers,
+          &mut cdf,
+          &mut own_blocks.as_tile_blocks_mut(),
+          w,
+          None,
+          restore_rec,
+        )
+      };
+      let tile = w.done();
+      buffers.rec = own_rec;
+      buffers.blocks = own_blocks;
+      buffers.stream = w.into_buffer();
+      pool.give_back(buffers);
+      (tile, edges)
+    };
+    let (tiles, edges) = if keep_rec {
+      ti.tile_iter_mut(fs, &mut blocks)
+        .collect::<Vec<_>>()
+        .into_par_iter()
+        .map(|ctx| code(ctx.ts, Some(ctx.tb)))
+        .unzip()
+    } else {
+      ti.tile_states_mut(fs).into_par_iter().map(|ts| code(ts, None)).unzip()
+    };
     tile_edges = edges;
     tiles
   };
@@ -2374,8 +2406,8 @@ fn encode_tiles<T: Pixel>(
   /* TODO: Don't apply if lossless */
   let levels = quantizer_deblock_levels(fi).unwrap_or_else(|| {
     let input = fs.input.as_tile();
-    let blocks = blocks.as_tile_blocks();
     let tallies = if full_search {
+      let blocks = blocks.as_tile_blocks();
       tally_edges(fi, &fs.rec.as_tile(), &input, &blocks)
     } else {
       // The edges inside the tiles are counted. Add those between them.
@@ -2385,7 +2417,7 @@ fn encode_tiles<T: Pixel>(
       let mut tallies = counted.next().unwrap();
       counted.for_each(|tile| tallies.add(&tile));
       if !one_tile {
-        tally_seams(fi, &borders, &input, &blocks, &mut tallies);
+        tally_seams(fi, &borders, &input, &mut tallies);
       }
       tallies
     };
@@ -2762,7 +2794,9 @@ fn encode_tile<'a, T: Pixel, W: Writer + StorageBackend>(
       let tallies =
         tally_edges(fi, &rec, &ts.input_tile, &cw.bc.blocks.as_const());
       let shared = fi.sequence.tiling.tile_count() > 1;
-      let borders = TileBorders::new(&rec, if shared { planes } else { 0 });
+      let blocks = cw.bc.blocks.as_const();
+      let borders =
+        TileBorders::new(&rec, &blocks, if shared { planes } else { 0 });
       (tallies.levels(planes), Some((tallies, borders)))
     }
   };
