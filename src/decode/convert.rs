@@ -1860,7 +1860,8 @@ mod tests {
     #[test]
     fn alpha_widens_to_the_whole_16_bit_range() {
         // Depth, full range or not, and samples with the alpha they stand for.
-        let cases: [(u8, bool, &[(i32, u16)]); 6] = [
+        type AlphaCase = (u8, bool, &'static [(i32, u16)]);
+        let cases: [AlphaCase; 6] = [
             (
                 8,
                 true,

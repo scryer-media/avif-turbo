@@ -790,7 +790,7 @@ impl CleanAperture {
     fn side(full: u32, length: (u32, u32), offset: (i32, u32)) -> Result<(u32, u32), DecodeError> {
         let bad = || DecodeError::from(Malformed::PropertyValue(CLAP));
         let cut = length.0.checked_div(length.1).ok_or_else(bad)?;
-        if length.0 % length.1 != 0 {
+        if !length.0.is_multiple_of(length.1) {
             return Err(Unsupported::FractionalCrop.into());
         }
         if offset.1 == 0 || cut == 0 {
