@@ -18,6 +18,8 @@
 //   cost tables.
 // - Loop restoration stops at speed 3, not 8.
 // - The search of a split is bounded by the cost of the whole block.
+// - Partitions are searched from the smallest block up to speed 3, and as
+//   halves of a 16x16 at speed 2.
 // - Speeds 8 to 10 decide blocks directly, down to 8x8, and run CDEF.
 
 //! Maps speed and quality to encoder settings.
@@ -50,11 +52,14 @@ pub(super) fn speed_settings(speed: u8, quantizer: u8) -> (SpeedSettings, usize)
     s.transform.reduced_tx_set = speed == 4 || speed >= 8;
     s.transform.tx_domain_rate = false;
     s.direct = super::direct::settings(speed);
-    s.partition.encode_bottomup = speed <= 2;
+    s.partition.encode_bottomup = speed <= 3;
+    if speed == 2 {
+        s.partition.non_square_partition_max_threshold = BlockSize::BLOCK_16X16;
+    }
     s.partition.bound_split_search = (4..=7).contains(&speed);
     s.transform.rdo_tx_decision = speed <= 4 && !quality_below_80;
-    s.transform.prune_tx_search = speed == 4;
-    s.transform.coeff_rate_tables = (4..=7).contains(&speed);
+    s.transform.prune_tx_search = speed <= 4;
+    s.transform.coeff_rate_tables = speed <= 7;
     s.cdef = quality_above_55;
     s.lrf = quality_above_55 && speed <= 3;
     s.sgr_complexity = if speed <= 2 {

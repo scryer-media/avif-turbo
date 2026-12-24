@@ -90,8 +90,8 @@ fn the_encoded_bytes_are_these() {
             90,
             EncodeOptions::new(1, 85),
             false,
-            1621,
-            "96daab2eab1eb5ca54d9d0f06a77e423860d9ff61d65d660789d83a59e10e786",
+            1623,
+            "ca26b0f5f2f4e9d50aaabe9e0c680dc36fe96cb0b829a1e5ab7e097ad1057e80",
         ),
         (
             200,
