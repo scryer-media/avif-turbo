@@ -125,8 +125,9 @@ fn dav1d_decodes_to_the_encoders_reconstruction() {
     for speed in [4, 6, 7, 9] {
         // The quality decides whether transforms are searched.
         for quality in [60, 85] {
-            // Less than a superblock, less than a block, and several tiles.
-            for (size, tiles) in [((61, 50), 1), ((5, 3), 1), ((200, 140), 4)] {
+            // Less than a superblock, less than a block, and several tiles in
+            // a picture larger than a thumbnail.
+            for (size, tiles) in [((61, 50), 1), ((5, 3), 1), ((240, 180), 4)] {
                 check::<u8>(size, tiles, speed, quality, rgba8);
                 check::<u8>(size, tiles, speed, quality, rgba8.alpha());
                 check::<u16>(size, tiles, speed, quality, deep(10, ChromaSampling::Cs420));
