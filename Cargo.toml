@@ -32,7 +32,11 @@ rayon = "1.12"
 # Fingerprints encoded files in tests; `pure` builds no C.
 blake3 = { version = "1.8", default-features = false, features = ["pure", "std"] }
 
-# An unoptimized AV1 codec is too slow to test with.
+# An unoptimized AV1 codec is too slow to test with, and so are the crates
+# its inner loops call into. The workspace's own crates keep the default.
+[profile.dev.package."*"]
+opt-level = 3
+
 [profile.dev.package.rav1e]
 opt-level = 3
 
