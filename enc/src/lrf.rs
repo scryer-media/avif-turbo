@@ -151,33 +151,6 @@ pub enum RestorationFilter {
   },
 }
 
-impl RestorationFilter {
-  pub const fn notequal(self, cmp: RestorationFilter) -> bool {
-    match self {
-      RestorationFilter::None => !matches!(cmp, RestorationFilter::None),
-      RestorationFilter::Sgrproj { set, xqd } => {
-        if let RestorationFilter::Sgrproj { set: set2, xqd: xqd2 } = cmp {
-          !(set == set2 && xqd[0] == xqd2[0] && xqd[1] == xqd2[1])
-        } else {
-          true
-        }
-      }
-      RestorationFilter::Wiener { coeffs } => {
-        if let RestorationFilter::Wiener { coeffs: coeffs2 } = cmp {
-          !(coeffs[0][0] == coeffs2[0][0]
-            && coeffs[0][1] == coeffs2[0][1]
-            && coeffs[0][2] == coeffs2[0][2]
-            && coeffs[1][0] == coeffs2[1][0]
-            && coeffs[1][1] == coeffs2[1][1]
-            && coeffs[1][2] == coeffs2[1][2])
-        } else {
-          true
-        }
-      }
-    }
-  }
-}
-
 pub(crate) mod rust {
   use crate::cpu_features::CpuFeatureLevel;
   use crate::frame::PlaneSlice;
@@ -1240,6 +1213,7 @@ pub(crate) fn sgrproj_unit_search<T: Pixel>(
     .solve(set, unit.w, unit.h);
   #[cfg(asm_neon)]
   crate::asm::aarch64::lrf::sgr_search_apply(
+    set,
     [xqd0, xqd1],
     fi.sequence.bit_depth,
     scratch,
@@ -1254,30 +1228,27 @@ fn sgrproj_unit_search_sums<T: Pixel>(
   set: u8, fi: &FrameInvariants<T>, input: &PlaneRegion<'_, T>, unit: &LrUnit,
   scratch: &mut LrScratch<T>,
 ) -> SgrprojSolveSums {
-  let mut sums = SgrprojSolveSums::default();
   #[cfg(asm_neon)]
-  crate::asm::aarch64::lrf::sgr_search_rows(
-    set,
-    fi.sequence.bit_depth,
-    scratch,
-    |y, cdef_row, f_r2, f_r1| {
-      let input_row = &input[y][..unit.w];
-      sums.add_line(cdef_row.iter().zip(input_row).zip(f_r2).zip(f_r1).map(
-        |(((&u, &i), &f2), &f1)| {
-          let u = i32::cast_from(u) << SGRPROJ_RST_BITS;
-          let s = (i32::cast_from(i) << SGRPROJ_RST_BITS) - u;
-          (s as i64, f1 as i64, f2 as i64)
-        },
-      ));
-    },
-  );
+  {
+    debug_assert_eq!(unit.w * unit.h, scratch.unit_size());
+    let sums = crate::asm::aarch64::lrf::sgr_search(
+      set,
+      fi.sequence.bit_depth,
+      input,
+      scratch,
+    );
+    // Each sum is under 2^53, so the line-by-line sums of `add_line` are as
+    // exact as these.
+    SgrprojSolveSums {
+      h: [[sums.f2_f2 as f64, sums.f1_f2 as f64], [0., sums.f1_f1 as f64]],
+      c: [sums.f2_s as f64, sums.f1_s as f64],
+    }
+  }
   #[cfg(not(asm_neon))]
   {
-    let _ = (set, fi, input, unit, scratch, &mut sums);
+    let _ = (set, fi, input, unit, scratch);
     unreachable!()
   }
-  #[allow(unreachable_code)]
-  sums
 }
 
 /// `wiener_stripe_filter` for one unit through the kernels, into `out`.

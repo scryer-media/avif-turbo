@@ -11,8 +11,9 @@
 // c3c3000b24cf59017a44506624ce7151ba4ec691, under the BSD 2-Clause License:
 // Copyright (c) 2018, VideoLAN and dav1d authors
 // Copyright (c) 2018, Two Orioles, LLC
-// Changed here: they work on a copy of the unit in scratch memory, and a sink
-// decides whether the outputs are applied or kept for the encoder's search.
+// Changed here: they work on a copy of the unit in scratch memory. The
+// encoder's search has a driver of its own over the same kernels, written
+// here.
 
 //! Loop restoration through the dav1d AArch64 kernels.
 //!
@@ -27,8 +28,9 @@ use crate::frame::Plane;
 use crate::lrf::{
   LrUnit, SGRPROJ_PARAMS_S, SGRPROJ_PRJ_BITS, SGRPROJ_RST_BITS,
 };
-use crate::tiling::PlaneRegionMut;
+use crate::tiling::{PlaneRegion, PlaneRegionMut};
 use crate::util::{CastFromPrimitive, Pixel};
+use std::arch::aarch64::*;
 use std::mem::size_of;
 
 const LR_HAVE_LEFT: i32 = 1 << 0;
@@ -288,13 +290,33 @@ const SCRATCH_ROWS_BELOW: usize = 2;
 
 /// Memory for the kernels: the call contract of one unit and the search's
 /// saved filter outputs. Each part grows to the largest unit it was used for
-/// and is reused for every later unit, so its contents outside the current unit are whatever an earlier unit left there; the
-/// kernels read only what `Contract::load` copies in, as they read dav1d's
-/// frame buffers.
+/// and is reused for every later unit, so its contents outside the current
+/// unit are whatever an earlier unit left there; the kernels read only what
+/// `Contract::load` copies in, as they read dav1d's frame buffers.
 pub(crate) struct LrScratch<T: Pixel> {
   c: Contract<T>,
+  sums: BoxSums,
+  /// The search's saved filter outputs for the unit and set `sgr_search` last
+  /// ran, at stride `FILTER_OUT_STRIDE`: radius 2 and radius 1. The output of
+  /// a radius the set does not use is stale.
   t5: Vec<i16>,
   t3: Vec<i16>,
+}
+
+/// The horizontal box sums of a unit of the encoder search, for the rows it
+/// is filtered from. They do not depend on the set, so every set shares them.
+#[derive(Default)]
+struct BoxSums {
+  sumsq3: Vec<i32>,
+  sum3: Vec<i16>,
+  sumsq5: Vec<i32>,
+  sum5: Vec<i16>,
+  /// The A and B rows made from them, four at `BUF_STRIDE`.
+  a: Vec<i32>,
+  b: Vec<i16>,
+  stride: usize,
+  /// Rows held from above the unit: two, or none at the top of the picture.
+  above: usize,
 }
 
 impl<T: Pixel> Default for LrScratch<T> {
@@ -308,6 +330,7 @@ impl<T: Pixel> Default for LrScratch<T> {
         h: 0,
         loaded: false,
       },
+      sums: BoxSums::default(),
       t5: Vec::new(),
       t3: Vec::new(),
     }
@@ -324,12 +347,9 @@ impl<T: Pixel> std::fmt::Debug for LrScratch<T> {
 }
 
 impl<T: Pixel> LrScratch<T> {
-  /// The search's saved filter outputs for the unit `sgr_search_rows` last
-  /// ran, row-major at stride `w`: the radius 2 output, then the radius 1
-  /// output, each zero when its strength is zero.
-  pub(crate) fn saved(&self) -> (&[i16], &[i16]) {
-    let n = self.c.w * self.c.h;
-    (&self.t5[..n], &self.t3[..n])
+  /// Pixels in the loaded unit.
+  pub(crate) fn unit_size(&self) -> usize {
+    self.c.w * self.c.h
   }
 }
 
@@ -545,88 +565,255 @@ pub(crate) fn sgr_filter<T: Pixel>(
   // dav1d lr_stripe: w0 = xqd[0], w1 = 128 - xqd[0] - xqd[1].
   let w0 = i32::from(xqd[0]);
   let w1 = (1 << SGRPROJ_PRJ_BITS) - i32::from(xqd[0]) - i32::from(xqd[1]);
-  let mut sink = Apply { w0, w1 };
-  run_sgr(c, set, bit_depth, &mut sink);
+  run_sgr(c, set, bit_depth, &Apply { w0, w1 });
   c.copy_out(out);
 }
 
-/// Loads one unit of the encoder search into `scratch` for
-/// `sgr_search_rows`, which runs every set on it without reloading.
+/// Padding after the last row of `BoxSums`: the kernels load up to 32
+/// elements ahead of the ones they use.
+const BOX_SUMS_PAD: usize = 32;
+
+/// Loads one unit of the encoder search into `scratch` for `sgr_search`,
+/// which runs every set on it without reloading. The unit must have no pixels
+/// right of it or below it inside the crop.
 pub(crate) fn sgr_search_load<T: Pixel>(
   bit_depth: usize, src: &Plane<T>, unit: &LrUnit, scratch: &mut LrScratch<T>,
 ) {
   assert!(unit_fits(unit) && (bit_depth == 8 || bit_depth == 10));
-  scratch.c.load(src, src, unit);
-}
+  let LrScratch { c, sums, .. } = scratch;
+  c.load(src, src, unit);
+  assert_eq!(c.edges & (LR_HAVE_RIGHT | LR_HAVE_BOTTOM), 0);
 
-/// Runs the self-guided filter of the unit `sgr_search_load` loaded without
-/// applying it, and saves dav1d's filter outputs in `scratch` (see
-/// `LrScratch::saved`). Those outputs are rav1e's `f - (u << SGRPROJ_RST_BITS)`.
-/// `rows` sees each row in order with its pixels and its saved outputs: the
-/// radius 2 output, then the radius 1 output, each zero when its strength is
-/// zero.
-pub(crate) fn sgr_search_rows<T: Pixel, F>(
-  set: u8, bit_depth: usize, scratch: &mut LrScratch<T>, rows: F,
-) where
-  F: FnMut(usize, &[T], &[i16], &[i16]),
-{
-  let LrScratch { c, t5, t3 } = scratch;
-  assert!(c.loaded, "sgr_search_rows needs a unit from sgr_search_load");
-  fit(t5, c.w * c.h, 0);
-  fit(t3, c.w * c.h, 0);
-  let mut sink = Collect {
-    y: 0,
-    tmp5: Aligned::new(),
-    tmp3: Aligned::new(),
-    t5: &mut t5[..],
-    t3: &mut t3[..],
-    rows,
-    _p: std::marker::PhantomData,
-  };
-  run_sgr(c, set, bit_depth, &mut sink);
-  debug_assert_eq!(sink.y, c.h);
-}
+  sums.above = if c.edges & LR_HAVE_TOP != 0 { 2 } else { 0 };
+  // The kernels write whole blocks of 8 for the `w + 2` sums of a row, and
+  // read them in blocks of 16.
+  sums.stride = (c.w + 2).next_multiple_of(16);
+  fit(&mut sums.a, BUF4, 0);
+  fit(&mut sums.b, BUF4, 0);
+  let rows = sums.above + c.h;
+  let len = rows * sums.stride + BOX_SUMS_PAD;
+  fit(&mut sums.sumsq3, len, 0);
+  fit(&mut sums.sum3, len, 0);
+  fit(&mut sums.sumsq5, len, 0);
+  fit(&mut sums.sum5, len, 0);
 
-/// Applies `xqd` to the unit `sgr_search_rows` last ran, from its saved
-/// filter outputs, into `out` (`w` by `h`): rav1e's
-/// `(w0 * f2 + w1 * (u << 4) + w2 * f1 + 1024) >> 11` with
-/// `w0 + w1 + w2 = 128`, written as `u + ((w0 * t5 + w2 * t3 + 1024) >> 11)`.
-pub(crate) fn sgr_search_apply<T: Pixel>(
-  xqd: [i8; 2], bit_depth: usize, scratch: &LrScratch<T>,
-  out: &mut PlaneRegionMut<'_, T>,
-) {
-  let c = &scratch.c;
-  assert!(c.loaded, "sgr_search_apply needs a unit from sgr_search_load");
-  let (t5, t3) = scratch.saved();
-  let w0 = i32::from(xqd[0]);
-  let w2 = (1 << SGRPROJ_PRJ_BITS) - i32::from(xqd[0]) - i32::from(xqd[1]);
-  let shift = SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS;
-  let round = 1 << (shift - 1);
-  let max = (1 << bit_depth) - 1;
-  let w = c.w;
-  for r in 0..c.h {
-    let t = r * w..(r + 1) * w;
-    for (((d, &u), &f5), &f3) in
-      out[r][..w].iter_mut().zip(c.row(r)).zip(&t5[t.clone()]).zip(&t3[t])
-    {
-      let v = (w0 * i32::from(f5) + w2 * i32::from(f3) + round) >> shift;
-      *d = T::cast_from((i32::cast_from(u) + v).clamp(0, max));
+  let sgr = Sgr::new(c, bit_depth);
+  let body = c.p() as *const T;
+  let above = c.lpf();
+  for row in 0..rows {
+    let at = row * sums.stride;
+    // SAFETY: `Contract` holds the rows above the unit at rows 0 and 1 of its
+    // buffer and the unit's own rows from `p`, each with the four columns to
+    // its left when there are any, which is where the kernel reads them given
+    // no `left`. The kernel writes `w + 2` sums rounded up to 8 to each
+    // output, which is at most `stride`, and row `row` ends inside `len`.
+    unsafe {
+      let src = if row < sums.above {
+        above.add(row * SCRATCH_STRIDE)
+      } else {
+        body.add((row - sums.above) * SCRATCH_STRIDE)
+      };
+      sgr.box35_row_h(
+        sums.sumsq3.as_mut_ptr().add(at),
+        sums.sum3.as_mut_ptr().add(at),
+        sums.sumsq5.as_mut_ptr().add(at),
+        sums.sum5.as_mut_ptr().add(at),
+        std::ptr::null(),
+        src,
+      );
     }
   }
 }
 
-fn run_sgr<T: Pixel, S: Sink<T>>(
-  c: &mut Contract<T>, set: u8, bit_depth: usize, sink: &mut S,
+/// The products `sgrproj_solve` sums over a unit. `s` is the source less the
+/// CDEF pixel, `f1` and `f2` the radius 1 and radius 2 outputs less the CDEF
+/// pixel, all at `SGRPROJ_RST_BITS` precision. The output of a radius the set
+/// does not use counts as zero.
+#[derive(Default)]
+pub(crate) struct SearchSums {
+  pub f2_f2: i64,
+  pub f1_f1: i64,
+  pub f1_f2: i64,
+  pub f2_s: i64,
+  pub f1_s: i64,
+}
+
+/// Runs the self-guided filter of the unit `sgr_search_load` loaded without
+/// applying it, saves dav1d's filter outputs in `scratch` for
+/// `sgr_search_apply`, and returns their sums against `input`. Those outputs
+/// are rav1e's `f - (u << SGRPROJ_RST_BITS)`.
+pub(crate) fn sgr_search<T: Pixel>(
+  set: u8, bit_depth: usize, input: &PlaneRegion<'_, T>,
+  scratch: &mut LrScratch<T>,
+) -> SearchSums {
+  let LrScratch { c, sums, t5, t3 } = scratch;
+  assert!(c.loaded, "sgr_search needs a unit from sgr_search_load");
+  // The kernels write two rows at a time.
+  let len = FILTER_OUT_STRIDE * c.h.next_multiple_of(2);
+  fit(t5, len, 0);
+  fit(t3, len, 0);
+  let [s0, s1] = SGRPROJ_PARAMS_S[set as usize];
+  let sgr = Sgr::new(c, bit_depth);
+  let src = c.p() as *const T;
+  // SAFETY: `sums` holds the unit's box sums and `src` its pixels, `h` rows
+  // of `w`. The outputs hold `h` rows of `FILTER_OUT_STRIDE`, rounded up
+  // to an even count, and `w` is at most that.
+  unsafe {
+    if s0 != 0 {
+      sgr.search_filter5(sums, src, c.h, s0, t5.as_mut_ptr());
+    }
+    if s1 != 0 {
+      sgr.search_filter3(sums, src, c.h, s1, t3.as_mut_ptr());
+    }
+  }
+
+  let mut total = SearchSums::default();
+  for y in 0..c.h {
+    let input = &input[y][..c.w];
+    let u = c.row(y);
+    let t = y * FILTER_OUT_STRIDE..y * FILTER_OUT_STRIDE + c.w;
+    let (t5, t3) = (&t5[t.clone()], &t3[t]);
+    match (s0 != 0, s1 != 0) {
+      (true, true) => add_sums::<T, true, true>(&mut total, input, u, t5, t3),
+      (true, _) => add_sums::<T, true, false>(&mut total, input, u, t5, t3),
+      _ => add_sums::<T, false, true>(&mut total, input, u, t5, t3),
+    }
+  }
+  total
+}
+
+/// Eight pixels widened to 16 bits.
+///
+/// # Safety
+///
+/// `p` must have eight pixels to read, and `T` must be `u8` or `u16`.
+#[inline(always)]
+unsafe fn load8<T: Pixel>(p: *const T) -> int16x8_t {
+  if size_of::<T>() == 1 {
+    vreinterpretq_s16_u16(vmovl_u8(vld1_u8(p as *const u8)))
+  } else {
+    vreinterpretq_s16_u16(vld1q_u16(p as *const u16))
+  }
+}
+
+/// Adds one row to the sums; `F2` and `F1` say which outputs the set uses.
+#[inline(always)]
+fn add_sums<T: Pixel, const F2: bool, const F1: bool>(
+  total: &mut SearchSums, input: &[T], u: &[T], t5: &[i16], t3: &[i16],
+) {
+  let w = u.len();
+  assert!(input.len() == w && t5.len() == w && t3.len() == w);
+  let vector = w & !7;
+  // SAFETY: Every load is eight elements at `x`, with `x + 8 <= w`, inside
+  // slices of `w` elements. NEON is part of the target's baseline. A pixel
+  // has at most 10 bits, so `s` fits 16 bits and no input is `i16::MIN`: two
+  // products of one lane pair fit 32 bits.
+  unsafe {
+    #[inline(always)]
+    unsafe fn mac(sum: int64x2_t, a: int16x8_t, b: int16x8_t) -> int64x2_t {
+      let p = vmull_s16(vget_low_s16(a), vget_low_s16(b));
+      vpadalq_s32(sum, vmlal_high_s16(p, a, b))
+    }
+    let mut sums = [vdupq_n_s64(0); 5];
+    for x in (0..vector).step_by(8) {
+      let i = load8(input.as_ptr().add(x));
+      let u = load8(u.as_ptr().add(x));
+      let s = vshlq_n_s16::<{ SGRPROJ_RST_BITS as i32 }>(vsubq_s16(i, u));
+      let f2 = vld1q_s16(t5.as_ptr().add(x));
+      let f1 = vld1q_s16(t3.as_ptr().add(x));
+      if F2 {
+        sums[0] = mac(sums[0], f2, f2);
+        sums[3] = mac(sums[3], f2, s);
+      }
+      if F1 {
+        sums[1] = mac(sums[1], f1, f1);
+        sums[4] = mac(sums[4], f1, s);
+      }
+      if F1 && F2 {
+        sums[2] = mac(sums[2], f1, f2);
+      }
+    }
+    total.f2_f2 += vaddvq_s64(sums[0]);
+    total.f1_f1 += vaddvq_s64(sums[1]);
+    total.f1_f2 += vaddvq_s64(sums[2]);
+    total.f2_s += vaddvq_s64(sums[3]);
+    total.f1_s += vaddvq_s64(sums[4]);
+  }
+  for x in vector..w {
+    let s = i32::cast_from(input[x]) - i32::cast_from(u[x]);
+    let s = i64::from(s << SGRPROJ_RST_BITS);
+    let f2 = if F2 { i64::from(t5[x]) } else { 0 };
+    let f1 = if F1 { i64::from(t3[x]) } else { 0 };
+    total.f2_f2 += f2 * f2;
+    total.f1_f1 += f1 * f1;
+    total.f1_f2 += f1 * f2;
+    total.f2_s += f2 * s;
+    total.f1_s += f1 * s;
+  }
+}
+
+/// Applies `xqd` to the unit and set `sgr_search` last ran, from its saved
+/// filter outputs, into `out` (`w` by `h`): rav1e's
+/// `(w0 * f2 + w1 * (u << 4) + w2 * f1 + 1024) >> 11` with
+/// `w0 + w1 + w2 = 128`, written as `u + ((w0 * t5 + w2 * t3 + 1024) >> 11)`.
+pub(crate) fn sgr_search_apply<T: Pixel>(
+  set: u8, xqd: [i8; 2], bit_depth: usize, scratch: &LrScratch<T>,
+  out: &mut PlaneRegionMut<'_, T>,
+) {
+  const SHIFT: i32 = (SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS) as i32;
+  let LrScratch { c, t5, t3, .. } = scratch;
+  assert!(c.loaded, "sgr_search_apply needs a unit from sgr_search_load");
+  // The output of a radius the set does not use counts as zero.
+  let [s0, s1] = SGRPROJ_PARAMS_S[set as usize];
+  let w2 = (1 << SGRPROJ_PRJ_BITS) - i16::from(xqd[0]) - i16::from(xqd[1]);
+  let w0 = if s0 != 0 { i16::from(xqd[0]) } else { 0 };
+  let w2 = if s1 != 0 { w2 } else { 0 };
+  let max = (1i16 << bit_depth) - 1;
+  let w = c.w;
+  let vector = w & !7;
+  for r in 0..c.h {
+    let t = r * FILTER_OUT_STRIDE..r * FILTER_OUT_STRIDE + w;
+    let (t5, t3) = (&t5[t.clone()], &t3[t]);
+    let u = c.row(r);
+    let out = &mut out[r][..w];
+    // SAFETY: Every load and store is eight elements at `x`, with
+    // `x + 8 <= w`, inside slices of `w` elements, and `T` is `u8` or `u16`.
+    // The weights are under 2^8 and the outputs under 2^15, so the sums fit 32
+    // bits, and shifted by 11 they fit 16 with a 10-bit pixel added.
+    unsafe {
+      for x in (0..vector).step_by(8) {
+        let f2 = vld1q_s16(t5.as_ptr().add(x));
+        let f1 = vld1q_s16(t3.as_ptr().add(x));
+        let lo = vmull_n_s16(vget_low_s16(f2), w0);
+        let lo = vmlal_n_s16(lo, vget_low_s16(f1), w2);
+        let hi = vmull_high_n_s16(f2, w0);
+        let hi = vmlal_high_n_s16(hi, f1, w2);
+        let v = vrshrn_high_n_s32::<SHIFT>(vrshrn_n_s32::<SHIFT>(lo), hi);
+        let v = vaddq_s16(v, load8(u.as_ptr().add(x)));
+        let to = out.as_mut_ptr().add(x);
+        if size_of::<T>() == 1 {
+          vst1_u8(to as *mut u8, vqmovun_s16(v));
+        } else {
+          let v = vminq_s16(vmaxq_s16(v, vdupq_n_s16(0)), vdupq_n_s16(max));
+          vst1q_u16(to as *mut u16, vreinterpretq_u16_s16(v));
+        }
+      }
+    }
+    for x in vector..w {
+      let v = i32::from(w0) * i32::from(t5[x])
+        + i32::from(w2) * i32::from(t3[x])
+        + (1 << (SHIFT - 1));
+      let v = i32::cast_from(u[x]) + (v >> SHIFT);
+      out[x] = T::cast_from(v.clamp(0, i32::from(max)));
+    }
+  }
+}
+
+fn run_sgr<T: Pixel>(
+  c: &mut Contract<T>, set: u8, bit_depth: usize, sink: &Apply,
 ) {
   let [s0, s1] = SGRPROJ_PARAMS_S[set as usize];
-  let sgr = Sgr::<T> {
-    fns: if size_of::<T>() == 1 { &SGR_8BPC } else { &SGR_16BPC },
-    stride: SCRATCH_STRIDE as isize,
-    w: c.w as i32,
-    edges: c.edges,
-    bitdepth_max: (1 << bit_depth) - 1,
-    _p: std::marker::PhantomData,
-  };
+  let sgr = Sgr::new(c, bit_depth);
   let dst = c.p();
   let left = c.left.as_ptr();
   let lpf = c.lpf();
@@ -655,6 +842,17 @@ struct Sgr<T: Pixel> {
 }
 
 impl<T: Pixel> Sgr<T> {
+  fn new(c: &Contract<T>, bit_depth: usize) -> Self {
+    Sgr {
+      fns: if size_of::<T>() == 1 { &SGR_8BPC } else { &SGR_16BPC },
+      stride: SCRATCH_STRIDE as isize,
+      w: c.w as i32,
+      edges: c.edges,
+      bitdepth_max: (1 << bit_depth) - 1,
+      _p: std::marker::PhantomData,
+    }
+  }
+
   fn byte_stride(&self) -> isize {
     self.stride * size_of::<T>() as isize
   }
@@ -748,28 +946,111 @@ impl<T: Pixel> Sgr<T> {
   }
 }
 
+impl BoxSums {
+  /// The first `N` rows of A and of B.
+  fn ab<const N: usize>(&mut self) -> ([*mut i32; N], [*mut i16; N]) {
+    assert!(N * BUF_STRIDE <= self.a.len() && self.a.len() == self.b.len());
+    let (a, b) = (self.a.as_mut_ptr(), self.b.as_mut_ptr());
+    (
+      std::array::from_fn(|i| a.wrapping_add(i * BUF_STRIDE)),
+      std::array::from_fn(|i| b.wrapping_add(i * BUF_STRIDE)),
+    )
+  }
+
+  /// The rows of the `N` by `N` box centred on row `y` of a unit of `h` rows.
+  /// Outside the rows held, the nearest one stands in.
+  ///
+  /// # Safety
+  ///
+  /// `sumsq` and `sum` must point to the rows of `sgr_search_load` for this
+  /// unit. The pointers are for reading only.
+  unsafe fn window<const N: usize>(
+    &self, sumsq: &[i32], sum: &[i16], y: isize, h: usize,
+  ) -> ([*mut i32; N], [*mut i16; N]) {
+    let above = self.above as isize;
+    let at = |i: usize| {
+      let row = y + i as isize - (N / 2) as isize;
+      (row.clamp(-above, h as isize - 1) + above) as usize * self.stride
+    };
+    (
+      std::array::from_fn(|i| sumsq.as_ptr().add(at(i)) as *mut i32),
+      std::array::from_fn(|i| sum.as_ptr().add(at(i)) as *mut i16),
+    )
+  }
+}
+
+impl<T: Pixel> Sgr<T> {
+  /// Radius 2 outputs of a unit of the encoder search, from its box sums.
+  ///
+  /// # Safety
+  ///
+  /// `sums` must hold the unit, `src` its `h` rows of pixels at the stride of
+  /// the scratch buffer, and `out` `h` rows rounded up to an even count.
+  unsafe fn search_filter5(
+    &self, sums: &mut BoxSums, src: *const T, h: usize, s: u32, out: *mut i16,
+  ) {
+    let (mut a, mut b) = sums.ab::<2>();
+    let sums = &*sums;
+    let vert = |y: isize, a: *mut i32, b: *mut i16| {
+      let (mut sq, mut sum) = sums.window::<5>(&sums.sumsq5, &sums.sum5, y, h);
+      self.box5_vert(&mut sq, &mut sum, a, b, s);
+    };
+    vert(-1, a[1], b[1]);
+    for y in (0..h).step_by(2) {
+      rotate(&mut a, &mut b, 2);
+      vert(y as isize + 1, a[1], b[1]);
+      (self.fns.finish_filter2_2rows)(
+        out.add(y * FILTER_OUT_STRIDE),
+        src.add(y * SCRATCH_STRIDE) as *const u8,
+        self.byte_stride(),
+        a.as_mut_ptr(),
+        b.as_mut_ptr(),
+        self.w,
+        (h - y).min(2) as i32,
+      );
+    }
+  }
+
+  /// Radius 1 outputs, as `search_filter5`.
+  ///
+  /// # Safety
+  ///
+  /// As `search_filter5`.
+  unsafe fn search_filter3(
+    &self, sums: &mut BoxSums, src: *const T, h: usize, s: u32, out: *mut i16,
+  ) {
+    let (mut a, mut b) = sums.ab::<4>();
+    let sums = &*sums;
+    let vert = |y: isize, a: *mut i32, b: *mut i16| {
+      let (mut sq, mut sum) = sums.window::<3>(&sums.sumsq3, &sums.sum3, y, h);
+      self.box3_vert(&mut sq, &mut sum, a, b, s);
+    };
+    vert(-1, a[2], b[2]);
+    vert(0, a[3], b[3]);
+    for y in (0..h).step_by(2) {
+      a.rotate_left(2);
+      b.rotate_left(2);
+      // The last row of an odd unit needs only the first of these; the kernel
+      // reads both, and what it makes of the second is not used.
+      vert(y as isize + 1, a[2], b[2]);
+      vert(y as isize + 2, a[3], b[3]);
+      (self.fns.finish_filter1_2rows)(
+        out.add(y * FILTER_OUT_STRIDE),
+        src.add(y * SCRATCH_STRIDE) as *const u8,
+        self.byte_stride(),
+        a.as_mut_ptr(),
+        b.as_mut_ptr(),
+        self.w,
+        (h - y).min(2) as i32,
+      );
+    }
+  }
+}
+
 // dav1d: rotate_neon
 fn rotate<A, B>(a: &mut [A], b: &mut [B], n: usize) {
   a[..n].rotate_left(1);
   b[..n].rotate_left(1);
-}
-
-/// What a driver does with the box filter outputs at each output row.
-trait Sink<T: Pixel> {
-  unsafe fn finish1(
-    &mut self, sgr: &Sgr<T>, dst: *mut T, a: &mut [*mut i32; 3],
-    b: &mut [*mut i16; 3],
-  );
-  unsafe fn finish2(
-    &mut self, sgr: &Sgr<T>, dst: *mut T, a: &mut [*mut i32; 2],
-    b: &mut [*mut i16; 2], h: i32,
-  );
-  #[allow(clippy::too_many_arguments)]
-  unsafe fn finish_mix(
-    &mut self, sgr: &Sgr<T>, dst: *mut T, a5: &mut [*mut i32; 2],
-    b5: &mut [*mut i16; 2], a3: &mut [*mut i32; 4], b3: &mut [*mut i16; 4],
-    h: i32,
-  );
 }
 
 /// The filter: dav1d's in-place weighting.
@@ -778,9 +1059,9 @@ struct Apply {
   w1: i32,
 }
 
-impl<T: Pixel> Sink<T> for Apply {
-  unsafe fn finish1(
-    &mut self, sgr: &Sgr<T>, dst: *mut T, a: &mut [*mut i32; 3],
+impl Apply {
+  unsafe fn finish1<T: Pixel>(
+    &self, sgr: &Sgr<T>, dst: *mut T, a: &mut [*mut i32; 3],
     b: &mut [*mut i16; 3],
   ) {
     (sgr.fns.finish_weighted1)(
@@ -793,8 +1074,8 @@ impl<T: Pixel> Sink<T> for Apply {
     );
   }
 
-  unsafe fn finish2(
-    &mut self, sgr: &Sgr<T>, dst: *mut T, a: &mut [*mut i32; 2],
+  unsafe fn finish2<T: Pixel>(
+    &self, sgr: &Sgr<T>, dst: *mut T, a: &mut [*mut i32; 2],
     b: &mut [*mut i16; 2], h: i32,
   ) {
     (sgr.fns.finish_weighted2)(
@@ -809,8 +1090,8 @@ impl<T: Pixel> Sink<T> for Apply {
     );
   }
 
-  unsafe fn finish_mix(
-    &mut self, sgr: &Sgr<T>, dst: *mut T, a5: &mut [*mut i32; 2],
+  unsafe fn finish_mix<T: Pixel>(
+    &self, sgr: &Sgr<T>, dst: *mut T, a5: &mut [*mut i32; 2],
     b5: &mut [*mut i16; 2], a3: &mut [*mut i32; 4], b3: &mut [*mut i16; 4],
     h: i32,
   ) {
@@ -848,119 +1129,9 @@ impl<T: Pixel> Sink<T> for Apply {
   }
 }
 
-/// The encoder search: dav1d's filter outputs per row, the unit unchanged.
-struct Collect<'a, T: Pixel, F> {
-  y: usize,
-  tmp5: Aligned<i16, { 2 * FILTER_OUT_STRIDE }>,
-  tmp3: Aligned<i16, { 2 * FILTER_OUT_STRIDE }>,
-  /// Saved outputs of the whole unit at stride `w`.
-  t5: &'a mut [i16],
-  t3: &'a mut [i16],
-  rows: F,
-  _p: std::marker::PhantomData<T>,
-}
-
-impl<T: Pixel, F> Collect<'_, T, F>
-where
-  F: FnMut(usize, &[T], &[i16], &[i16]),
-{
-  unsafe fn emit(
-    &mut self, sgr: &Sgr<T>, dst: *mut T, h: i32, r5: bool, r3: bool,
-  ) {
-    let w = sgr.w as usize;
-    for r in 0..h as usize {
-      let u =
-        std::slice::from_raw_parts(dst.offset(r as isize * sgr.stride), w);
-      let t = r * FILTER_OUT_STRIDE..r * FILTER_OUT_STRIDE + w;
-      let to = self.y * w..(self.y + 1) * w;
-      let t5 = &mut self.t5[to.clone()];
-      if r5 {
-        t5.copy_from_slice(&self.tmp5.0[t.clone()]);
-      } else {
-        t5.fill(0);
-      }
-      let t3 = &mut self.t3[to];
-      if r3 {
-        t3.copy_from_slice(&self.tmp3.0[t]);
-      } else {
-        t3.fill(0);
-      }
-      (self.rows)(self.y, u, t5, t3);
-      self.y += 1;
-    }
-  }
-}
-
-impl<T: Pixel, F> Sink<T> for Collect<'_, T, F>
-where
-  F: FnMut(usize, &[T], &[i16], &[i16]),
-{
-  unsafe fn finish1(
-    &mut self, sgr: &Sgr<T>, dst: *mut T, a: &mut [*mut i32; 3],
-    b: &mut [*mut i16; 3],
-  ) {
-    // The two-row kernel always reads a fourth row of A and B; with h = 1
-    // it only feeds the second output row, which is discarded.
-    let mut a4 = [a[0], a[1], a[2], a[2]];
-    let mut b4 = [b[0], b[1], b[2], b[2]];
-    (sgr.fns.finish_filter1_2rows)(
-      self.tmp3.0.as_mut_ptr(),
-      dst as *const u8,
-      sgr.byte_stride(),
-      a4.as_mut_ptr(),
-      b4.as_mut_ptr(),
-      sgr.w,
-      1,
-    );
-    self.emit(sgr, dst, 1, false, true);
-  }
-
-  unsafe fn finish2(
-    &mut self, sgr: &Sgr<T>, dst: *mut T, a: &mut [*mut i32; 2],
-    b: &mut [*mut i16; 2], h: i32,
-  ) {
-    (sgr.fns.finish_filter2_2rows)(
-      self.tmp5.0.as_mut_ptr(),
-      dst as *const u8,
-      sgr.byte_stride(),
-      a.as_mut_ptr(),
-      b.as_mut_ptr(),
-      sgr.w,
-      h,
-    );
-    self.emit(sgr, dst, h, true, false);
-  }
-
-  unsafe fn finish_mix(
-    &mut self, sgr: &Sgr<T>, dst: *mut T, a5: &mut [*mut i32; 2],
-    b5: &mut [*mut i16; 2], a3: &mut [*mut i32; 4], b3: &mut [*mut i16; 4],
-    h: i32,
-  ) {
-    (sgr.fns.finish_filter2_2rows)(
-      self.tmp5.0.as_mut_ptr(),
-      dst as *const u8,
-      sgr.byte_stride(),
-      a5.as_mut_ptr(),
-      b5.as_mut_ptr(),
-      sgr.w,
-      h,
-    );
-    (sgr.fns.finish_filter1_2rows)(
-      self.tmp3.0.as_mut_ptr(),
-      dst as *const u8,
-      sgr.byte_stride(),
-      a3.as_mut_ptr(),
-      b3.as_mut_ptr(),
-      sgr.w,
-      h,
-    );
-    self.emit(sgr, dst, h, true, true);
-  }
-}
-
 // dav1d: sgr_finish1_neon
-unsafe fn sgr_finish1<T: Pixel, S: Sink<T>>(
-  sgr: &Sgr<T>, sink: &mut S, dst: &mut *mut T, a: &mut [*mut i32; 3],
+unsafe fn sgr_finish1<T: Pixel>(
+  sgr: &Sgr<T>, sink: &Apply, dst: &mut *mut T, a: &mut [*mut i32; 3],
   b: &mut [*mut i16; 3],
 ) {
   sink.finish1(sgr, *dst, a, b);
@@ -969,8 +1140,8 @@ unsafe fn sgr_finish1<T: Pixel, S: Sink<T>>(
 }
 
 // dav1d: sgr_finish2_neon
-unsafe fn sgr_finish2<T: Pixel, S: Sink<T>>(
-  sgr: &Sgr<T>, sink: &mut S, dst: &mut *mut T, a: &mut [*mut i32; 2],
+unsafe fn sgr_finish2<T: Pixel>(
+  sgr: &Sgr<T>, sink: &Apply, dst: &mut *mut T, a: &mut [*mut i32; 2],
   b: &mut [*mut i16; 2], h: i32,
 ) {
   sink.finish2(sgr, *dst, a, b, h);
@@ -980,8 +1151,8 @@ unsafe fn sgr_finish2<T: Pixel, S: Sink<T>>(
 
 // dav1d: sgr_finish_mix_neon
 #[allow(clippy::too_many_arguments)]
-unsafe fn sgr_finish_mix<T: Pixel, S: Sink<T>>(
-  sgr: &Sgr<T>, sink: &mut S, dst: &mut *mut T, a5: &mut [*mut i32; 2],
+unsafe fn sgr_finish_mix<T: Pixel>(
+  sgr: &Sgr<T>, sink: &Apply, dst: &mut *mut T, a5: &mut [*mut i32; 2],
   b5: &mut [*mut i16; 2], a3: &mut [*mut i32; 4], b3: &mut [*mut i16; 4],
   h: i32,
 ) {
@@ -1028,8 +1199,8 @@ enum Tail {
 }
 
 // dav1d: sgr_filter_3x3_neon
-unsafe fn sgr_filter_3x3<T: Pixel, S: Sink<T>>(
-  sgr: &Sgr<T>, sink: &mut S, mut dst: *mut T, mut left: *const Left<T>,
+unsafe fn sgr_filter_3x3<T: Pixel>(
+  sgr: &Sgr<T>, sink: &Apply, mut dst: *mut T, mut left: *const Left<T>,
   mut lpf: *const T, mut h: i32, s1: u32,
 ) {
   let stride = sgr.stride;
@@ -1208,8 +1379,8 @@ unsafe fn sgr_filter_3x3<T: Pixel, S: Sink<T>>(
 }
 
 // dav1d: sgr_filter_5x5_neon
-unsafe fn sgr_filter_5x5<T: Pixel, S: Sink<T>>(
-  sgr: &Sgr<T>, sink: &mut S, mut dst: *mut T, mut left: *const Left<T>,
+unsafe fn sgr_filter_5x5<T: Pixel>(
+  sgr: &Sgr<T>, sink: &Apply, mut dst: *mut T, mut left: *const Left<T>,
   mut lpf: *const T, mut h: i32, s0: u32,
 ) {
   let stride = sgr.stride;
@@ -1408,8 +1579,8 @@ unsafe fn sgr_filter_5x5<T: Pixel, S: Sink<T>>(
 
 // dav1d: sgr_filter_mix_neon
 #[allow(clippy::too_many_arguments)]
-unsafe fn sgr_filter_mix<T: Pixel, S: Sink<T>>(
-  sgr: &Sgr<T>, sink: &mut S, mut dst: *mut T, mut left: *const Left<T>,
+unsafe fn sgr_filter_mix<T: Pixel>(
+  sgr: &Sgr<T>, sink: &Apply, mut dst: *mut T, mut left: *const Left<T>,
   mut lpf: *const T, mut h: i32, s0: u32, s1: u32,
 ) {
   let stride = sgr.stride;
