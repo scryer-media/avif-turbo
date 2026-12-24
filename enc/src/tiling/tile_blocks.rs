@@ -264,7 +264,6 @@ impl TileBlocksMut<'_> {
   #[inline(always)]
   pub fn set_cdef(&mut self, sbo: TileSuperBlockOffset, cdef_index: u8) {
     let bo = sbo.block_offset(0, 0).0;
-    // Checkme: Is 16 still the right block unit for 128x128 superblocks?
     let bw = cmp::min(bo.x + MIB_SIZE, self.cols);
     let bh = cmp::min(bo.y + MIB_SIZE, self.rows);
     for y in bo.y..bh {

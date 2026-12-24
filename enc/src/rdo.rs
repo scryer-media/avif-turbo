@@ -19,7 +19,6 @@ use crate::api::*;
 use crate::cdef::*;
 use crate::context::*;
 use crate::cpu_features::CpuFeatureLevel;
-use crate::deblock::*;
 use crate::dist::*;
 use crate::ec::{Writer, WriterCounter, OD_BITRES};
 use crate::encode_block_with_modes;
@@ -127,7 +126,6 @@ pub fn estimate_rate(qindex: u8, ts: TxSize, fast_distortion: u64) -> u64 {
   (y0 + (((fast_distortion as i64 - x0) * slope) >> 8)).max(0) as u64
 }
 
-#[allow(unused)]
 pub fn cdef_dist_wxh<T: Pixel, F: Fn(Area, BlockSize) -> DistortionScale>(
   src1: &PlaneRegion<'_, T>, src2: &PlaneRegion<'_, T>, w: usize, h: usize,
   bit_depth: usize, compute_bias: F, cpu: CpuFeatureLevel,
@@ -739,7 +737,6 @@ fn luma_chroma_mode_rdo<T: Pixel>(
         tx_type,
         rdo_type,
         need_recon_pixel,
-        None,
       );
 
       let rate = wr.tell_frac() - tell;
@@ -867,7 +864,6 @@ pub fn rdo_mode_decision<T: Pixel>(
           best.tx_type,
           rdo_type,
           true, // For CFL, luma should be always reconstructed.
-          None,
         );
 
         let rate = wr.tell_frac() - tell;
@@ -961,22 +957,14 @@ fn intra_frame_rdo_mode_decision<T: Pixel>(
           tx_size,
           fi.sequence.bit_depth,
           None,
-          fi.sequence.enable_intra_edge_filter,
           IntraParam::None,
         )
       };
 
-      let ief_params = if fi.sequence.enable_intra_edge_filter {
-        let above_block_info = ts.above_block_info(tile_bo, 0, 0);
-        let left_block_info = ts.left_block_info(tile_bo, 0, 0);
-        Some(IntraEdgeFilterParameters::new(
-          0,
-          above_block_info,
-          left_block_info,
-        ))
-      } else {
-        None
-      };
+      let above_block_info = ts.above_block_info(tile_bo, 0, 0);
+      let left_block_info = ts.left_block_info(tile_bo, 0, 0);
+      let ief_params =
+        IntraEdgeFilterParameters::new(0, above_block_info, left_block_info);
 
       let mut satds_all = [0; INTRA_MODES];
       for &luma_mode in modes.iter().skip(num_modes_rdo / 2) {
@@ -992,7 +980,7 @@ fn intra_frame_rdo_mode_decision<T: Pixel>(
           fi.sequence.bit_depth,
           &[0i16; 2],
           IntraParam::None,
-          if luma_mode.is_directional() { ief_params } else { None },
+          luma_mode.is_directional().then_some(ief_params),
           &edge_buf,
           fi.cpu_feature_level,
         );
@@ -1128,7 +1116,6 @@ pub fn rdo_cfl_alpha<T: Pixel>(
         uv_tx_size,
         fi.sequence.bit_depth,
         Some(PredictionMode::UV_CFL_PRED),
-        fi.sequence.enable_intra_edge_filter,
         IntraParam::None,
       );
       let mut alpha_cost = |alpha: i16| -> u64 {
@@ -1393,7 +1380,6 @@ fn rdo_partition_simple<T: Pixel, W: Writer>(
         offset,
         &mode_decision,
         rdo_type,
-        None,
       );
       child_modes.push(mode_decision);
     } else {
@@ -1494,10 +1480,8 @@ pub(crate) fn frame_loop_plane_error<T: Pixel>(
   fi: &FrameInvariants<T>, blocks: &TileBlocks<'_>, test: &Frame<T>,
   src: &Tile<'_, T>, pli: usize,
 ) -> u64 {
-  let sb_w_blocks =
-    if fi.sequence.use_128x128_superblock { 16 } else { 8 } * sb_w;
-  let sb_h_blocks =
-    if fi.sequence.use_128x128_superblock { 16 } else { 8 } * sb_h;
+  let sb_w_blocks = 8 * sb_w;
+  let sb_h_blocks = 8 * sb_h;
   // Each direction block is 8x8 in y, potentially smaller if subsampled in chroma
   // accumulating in-frame and unpadded
   let mut err = Distortion::zero();
@@ -1559,7 +1543,6 @@ pub(crate) fn frame_loop_plane_error<T: Pixel>(
 pub fn rdo_loop_decision<T: Pixel, W: Writer>(
   base_sbo: TileSuperBlockOffset, fi: &FrameInvariants<T>,
   ts: &mut TileStateMut<'_, T>, cw: &mut ContextWriter, w: &mut W,
-  deblock_p: bool,
 ) {
   let planes = if fi.sequence.chroma_sampling == ChromaSampling::Cs400 {
     1
@@ -1731,7 +1714,7 @@ pub fn rdo_loop_decision<T: Pixel, W: Writer>(
   // without recomputing the entire stack.  Construct
   // largest-LRU-sized frames for each, accounting for padding
   // required by deblocking, cdef and [optionally] LR.
-  let mut rec_subset = ts
+  let rec_subset = ts
     .rec
     .subregion(Area::BlockRect {
       bo: base_sbo.block_offset(0, 0).0,
@@ -1750,38 +1733,6 @@ pub fn rdo_loop_decision<T: Pixel, W: Writer>(
       height: (pixel_h + 7) >> 3 << 3,
     })
     .home();
-
-  if deblock_p {
-    // Find a good deblocking filter solution for the passed in area.
-    // This is not RDO of deblocking itself, merely a solution to get
-    // better results from CDEF/LRF RDO.
-    let deblock_levels = deblock_filter_optimize(
-      fi,
-      &rec_subset.as_tile(),
-      &src_subset,
-      &tileblocks_subset.as_const(),
-      crop_w,
-      crop_h,
-    );
-
-    // Deblock the contents of our reconstruction copy.
-    if deblock_levels[0] != 0 || deblock_levels[1] != 0 {
-      // copy ts.deblock because we need to set some of our own values here
-      let mut deblock_copy = *ts.deblock;
-      deblock_copy.levels = deblock_levels;
-
-      // finally, deblock the temp frame
-      deblock_filter_frame(
-        &deblock_copy,
-        &mut rec_subset.as_tile_mut(),
-        &tileblocks_subset.as_const(),
-        crop_w,
-        crop_h,
-        fi.sequence.bit_depth,
-        planes,
-      );
-    }
-  }
 
   let mut cdef_work =
     if !cdef_skip_all { Some(rec_subset.clone()) } else { None };
@@ -1864,8 +1815,7 @@ pub fn rdo_loop_decision<T: Pixel, W: Writer>(
             // apply LRF if any
             for pli in 0..planes {
               // We need the cropped-to-visible-frame area of this SB
-              let wh =
-                if fi.sequence.use_128x128_superblock { 128 } else { 64 };
+              let wh = 1 << SUPERBLOCK_TO_PLANE_SHIFT;
               let PlaneConfig { xdec, ydec, .. } = cdef_ref.planes[pli].cfg;
               let vis_width = (wh >> xdec).min(
                 (crop_w >> xdec)

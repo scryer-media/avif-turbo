@@ -518,7 +518,6 @@ pub fn get_intra_edges<'a, T: Pixel>(
   tx_size: TxSize,
   bit_depth: usize,
   opt_mode: Option<PredictionMode>,
-  enable_intra_edge_filter: bool,
   intra_param: IntraParam,
 ) -> IntraEdge<'a, T> {
   let mut init_left: usize = 0;
@@ -569,8 +568,7 @@ pub fn get_intra_edges<'a, T: Pixel>(
       needs_top = (!dc_or_cfl || y != 0) || (p_angle != 90 && p_angle < 180);
       needs_topright = mode.is_directional() && p_angle < 90;
       needs_bottomleft = mode.is_directional() && p_angle > 180;
-      needs_topleft_filter =
-        enable_intra_edge_filter && p_angle > 90 && p_angle < 180;
+      needs_topleft_filter = p_angle > 90 && p_angle < 180;
     }
 
     let rect_w =

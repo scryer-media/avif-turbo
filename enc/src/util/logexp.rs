@@ -173,24 +173,6 @@ pub const fn blog64(n: i64) -> i64 {
   q57(ipart) + z
 }
 
-/// Polynomial approximation of a binary exponential.
-/// Q10 input, Q0 output.
-#[allow(unused)]
-pub const fn bexp32_q10(z: i32) -> u32 {
-  let ipart = z >> 10;
-  let mut n = ((z & ((1 << 10) - 1)) << 4) as u32;
-  n = ({
-    n * (((n * (((n * (((n * 3548) >> 15) + 6817)) >> 15) + 15823)) >> 15)
-      + 22708)
-  } >> 15)
-    + 16384;
-  if 14 - ipart > 0 {
-    (n + (1 << (13 - ipart))) >> (14 - ipart)
-  } else {
-    n << (ipart - 14)
-  }
-}
-
 /// Polynomial approximation of a binary logarithm.
 /// Q0 input, Q11 output.
 pub const fn blog32_q11(w: u32) -> i32 {
@@ -213,6 +195,23 @@ pub const fn blog32_q11(w: u32) -> i32 {
 #[cfg(test)]
 mod test {
   use super::*;
+
+  /// Polynomial approximation of a binary exponential.
+  /// Q10 input, Q0 output.
+  const fn bexp32_q10(z: i32) -> u32 {
+    let ipart = z >> 10;
+    let mut n = ((z & ((1 << 10) - 1)) << 4) as u32;
+    n = ({
+      n * (((n * (((n * (((n * 3548) >> 15) + 6817)) >> 15) + 15823)) >> 15)
+        + 22708)
+    } >> 15)
+      + 16384;
+    if 14 - ipart > 0 {
+      (n + (1 << (13 - ipart))) >> (14 - ipart)
+    } else {
+      n << (ipart - 14)
+    }
+  }
 
   #[test]
   fn blog64_vectors() {

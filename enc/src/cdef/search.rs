@@ -244,9 +244,6 @@ pub(crate) fn search_frame_cdef<T: Pixel>(
   fi: &FrameInvariants<T>, deblocked: &Frame<T>, source: &Frame<T>,
   blocks: &mut FrameBlocks,
 ) -> CdefDecision {
-  // A 128×128 superblock signals an index for each of its four 64×64 units.
-  // Split measurement, index storage and filter application by unit before enabling it.
-  debug_assert!(!fi.sequence.use_128x128_superblock);
   let sb_cols = blocks.cols.div_ceil(MIB_SIZE);
   let sb_rows = blocks.rows.div_ceil(MIB_SIZE);
   let measured: Vec<_> = (0..sb_cols * sb_rows)

@@ -76,7 +76,6 @@ mod rate;
 mod recon_intra;
 mod scan_order;
 mod segmentation;
-mod stats;
 #[doc(hidden)]
 pub mod tiling;
 mod token_cdfs;
@@ -100,7 +99,6 @@ pub mod prelude {
 pub mod data {
   pub use crate::api::{ChromaticityPoint, EncoderStatus, Packet, Rational};
   pub use crate::frame::{Frame, FrameParameters};
-  pub use crate::stats::EncoderStats;
   pub use crate::util::{CastFromPrimitive, Pixel, PixelType};
 }
 

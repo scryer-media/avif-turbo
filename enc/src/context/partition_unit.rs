@@ -42,10 +42,10 @@ pub const CFL_ALPHA_CONTEXTS: usize = 6;
 pub const CFL_ALPHABET_SIZE: usize = 16;
 
 pub const PARTITION_PLOFFSET: usize = 4;
-pub const PARTITION_BLOCK_SIZES: usize = 4 + 1;
-const PARTITION_CONTEXTS_PRIMARY: usize =
+/// 8x8 to 64x64
+pub const PARTITION_BLOCK_SIZES: usize = 4;
+pub const PARTITION_CONTEXTS: usize =
   PARTITION_BLOCK_SIZES * PARTITION_PLOFFSET;
-pub const PARTITION_CONTEXTS: usize = PARTITION_CONTEXTS_PRIMARY;
 pub const PARTITION_TYPES: usize = 4;
 pub const EXT_PARTITION_TYPES: usize = 10;
 
@@ -283,11 +283,8 @@ impl ContextWriter<'_> {
       if ctx < PARTITION_TYPES {
         let cdf = &self.fc.partition_w8_cdf[ctx];
         symbol_with_update!(self, w, p as u32, cdf);
-      } else if ctx < 4 * PARTITION_TYPES {
-        let cdf = &self.fc.partition_cdf[ctx - PARTITION_TYPES];
-        symbol_with_update!(self, w, p as u32, cdf);
       } else {
-        let cdf = &self.fc.partition_w128_cdf[ctx - 4 * PARTITION_TYPES];
+        let cdf = &self.fc.partition_cdf[ctx - PARTITION_TYPES];
         symbol_with_update!(self, w, p as u32, cdf);
       }
     } else if !has_rows && has_cols {
@@ -304,16 +301,8 @@ impl ContextWriter<'_> {
           partition_cdf,
           bsize,
         );
-      } else if ctx < 4 * PARTITION_TYPES {
-        let partition_cdf = &self.fc.partition_cdf[ctx - PARTITION_TYPES];
-        ContextWriter::partition_gather_vert_alike(
-          &mut cdf,
-          partition_cdf,
-          bsize,
-        );
       } else {
-        let partition_cdf =
-          &self.fc.partition_w128_cdf[ctx - 4 * PARTITION_TYPES];
+        let partition_cdf = &self.fc.partition_cdf[ctx - PARTITION_TYPES];
         ContextWriter::partition_gather_vert_alike(
           &mut cdf,
           partition_cdf,
@@ -335,16 +324,8 @@ impl ContextWriter<'_> {
           partition_cdf,
           bsize,
         );
-      } else if ctx < 4 * PARTITION_TYPES {
-        let partition_cdf = &self.fc.partition_cdf[ctx - PARTITION_TYPES];
-        ContextWriter::partition_gather_horz_alike(
-          &mut cdf,
-          partition_cdf,
-          bsize,
-        );
       } else {
-        let partition_cdf =
-          &self.fc.partition_w128_cdf[ctx - 4 * PARTITION_TYPES];
+        let partition_cdf = &self.fc.partition_cdf[ctx - PARTITION_TYPES];
         ContextWriter::partition_gather_horz_alike(
           &mut cdf,
           partition_cdf,

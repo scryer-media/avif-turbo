@@ -181,14 +181,13 @@ impl EncoderConfig {
       .unwrap_or(false)
   }
 
-  pub(crate) fn get_film_grain_at(
-    &self, timestamp: u64,
-  ) -> Option<&GrainTableSegment> {
-    self.film_grain_params.as_ref().and_then(|entries| {
-      entries.iter().find(|entry| {
-        timestamp >= entry.start_time && timestamp < entry.end_time
-      })
-    })
+  /// The film grain of the picture, which is shown at timestamp zero.
+  pub(crate) fn film_grain(&self) -> Option<&GrainTableSegment> {
+    self
+      .film_grain_params
+      .as_ref()?
+      .iter()
+      .find(|entry| entry.start_time == 0 && entry.end_time > 0)
   }
 }
 

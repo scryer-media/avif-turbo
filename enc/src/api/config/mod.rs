@@ -193,7 +193,7 @@ impl Config {
     let config = (*inner.config).clone();
     let pool = self.new_thread_pool();
 
-    Ok(Context { is_flushing: false, inner, pool, config })
+    Ok(Context { inner, pool, config })
   }
 
   /// Validates the configuration.

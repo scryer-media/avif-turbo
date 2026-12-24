@@ -9,7 +9,6 @@
 #![deny(missing_docs)]
 
 use crate::frame::*;
-use crate::stats::EncoderStats;
 use crate::util::Pixel;
 
 use std::any::Any;
@@ -98,7 +97,7 @@ pub enum EncoderStatus {
   /// [`Context::receive_packet()`]: struct.Context.html#method.receive_packet
   #[error("need more data")]
   NeedMoreData,
-  /// There are enough frames in the queue.
+  /// The encoder does not take any more frames.
   ///
   /// May be emitted by [`Context::send_frame()`] when trying to send a second
   /// frame, or a frame after the encoder has been flushed.
@@ -129,8 +128,6 @@ pub struct Packet<T: Pixel> {
   pub source: Option<Arc<Frame<T>>>,
   /// QP selected for the frame.
   pub qp: u8,
-  /// Block-level encoding stats for the frame
-  pub enc_stats: EncoderStats,
   /// Optional user-provided opaque data
   pub opaque: Option<Opaque>,
 }

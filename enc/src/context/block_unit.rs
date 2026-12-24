@@ -572,13 +572,6 @@ impl ContextWriter<'_> {
     );
   }
 
-  pub fn write_use_filter_intra<W: Writer>(
-    &mut self, w: &mut W, enable: bool, block_size: BlockSize,
-  ) {
-    let cdf = &self.fc.filter_intra_cdfs[block_size as usize];
-    symbol_with_update!(self, w, enable as u32, cdf);
-  }
-
   /// # Panics
   ///
   /// - If called with `enable: true` (not yet implemented

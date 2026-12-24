@@ -355,9 +355,9 @@ pub mod test {
       chroma_sampling,
       ..Default::default()
     });
-    let mut sequence = Sequence::new(&config);
-    // These tests are all assuming SB-sized LRUs, so set that.
-    sequence.enable_large_lru = false;
+    // These tests assume restoration units the size of a superblock, which the
+    // default quantizer selects.
+    let sequence = Sequence::new(&config);
     let frame_rate = config.frame_rate();
     let fi = FrameInvariants::new(config, Arc::new(sequence));
     let fs = FrameState::new(&fi);

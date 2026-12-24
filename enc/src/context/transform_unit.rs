@@ -207,25 +207,6 @@ pub enum TxClass {
   TX_CLASS_VERT = 2,
 }
 
-#[derive(Copy, Clone, PartialEq, Eq)]
-pub enum SegLvl {
-  SEG_LVL_ALT_Q = 0,      /* Use alternate Quantizer .... */
-  SEG_LVL_ALT_LF_Y_V = 1, /* Use alternate loop filter value on y plane vertical */
-  SEG_LVL_ALT_LF_Y_H = 2, /* Use alternate loop filter value on y plane horizontal */
-  SEG_LVL_ALT_LF_U = 3,   /* Use alternate loop filter value on u plane */
-  SEG_LVL_ALT_LF_V = 4,   /* Use alternate loop filter value on v plane */
-  SEG_LVL_REF_FRAME = 5,  /* Optional Segment reference frame */
-  SEG_LVL_SKIP = 6,       /* Optional Segment (0,0) + skip mode */
-  SEG_LVL_GLOBALMV = 7,
-  SEG_LVL_MAX = 8,
-}
-
-pub const seg_feature_bits: [u32; SegLvl::SEG_LVL_MAX as usize] =
-  [8, 6, 6, 6, 6, 3, 0, 0];
-
-pub const seg_feature_is_signed: [bool; SegLvl::SEG_LVL_MAX as usize] =
-  [true, true, true, true, true, false, false, false];
-
 use crate::context::TxClass::*;
 
 pub static tx_type_to_class: [TxClass; TX_TYPES] = [
