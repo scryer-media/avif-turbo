@@ -1,6 +1,6 @@
-use std::cmp;
 use std::ffi::c_int;
 use std::sync::RwLock;
+use std::{array, cmp};
 
 use zerocopy::FromBytes;
 
@@ -75,23 +75,57 @@ fn add_to_mask(mask: &[RelaxedAtomic<u16>; 2], bits: u32, half: usize) {
     }
 }
 
-/// The masks of an edge from bit `start` on, one for each filter size.
-///
-/// The size is that of the smaller transform next to the edge,
-/// `tx` on one side and `neighbors` on the other.
+/// Bit 0 and bit 1 of each of `sizes`, of which there are at most 32 and none is above 2.
 #[inline]
-fn edge_masks<const N: usize>(neighbors: &[u8], tx: u8, start: usize) -> [u32; N] {
-    let tx = cmp::min(tx, N as u8 - 1);
-    let mut masks = [0; N];
-    for (i, &neighbor) in neighbors.iter().enumerate() {
-        // Every mask is written, not only the one for this size, so that the masks stay in
-        // registers: reading back what was just stored a part at a time is slow.
-        let size = cmp::min(tx, neighbor);
-        for (mask_size, mask) in masks.iter_mut().enumerate() {
-            *mask |= u32::from(size == mask_size as u8) << (start + i);
+fn size_bits(sizes: &[u8]) -> [u32; 2] {
+    // The bits of 8 bytes, 8 bits apart, end up next to each other in the top byte.
+    let gather = |bytes: u64| {
+        ((bytes & 0x0101_0101_0101_0101).wrapping_mul(0x0102_0408_1020_4080) >> 56) as u32
+    };
+    let of_bytes = |bytes: u64| [gather(bytes), gather(bytes >> 1)];
+    match *sizes {
+        [a] => of_bytes(a.into()),
+        [a, b] => of_bytes(u16::from_le_bytes([a, b]).into()),
+        [a, b, c, d] => of_bytes(u32::from_le_bytes([a, b, c, d]).into()),
+        _ => {
+            let mut bits = [0; 2];
+            for (i, sizes) in sizes.chunks(8).enumerate() {
+                let bytes = match <[u8; 8]>::try_from(sizes) {
+                    Ok(bytes) => u64::from_le_bytes(bytes),
+                    // At the edge of the picture a block can end anywhere.
+                    Err(_) => sizes
+                        .iter()
+                        .rev()
+                        .fold(0, |bytes, &size| bytes << 8 | u64::from(size)),
+                };
+                for (bits, new) in bits.iter_mut().zip(of_bytes(bytes)) {
+                    *bits |= new << (8 * i);
+                }
+            }
+            bits
         }
     }
-    masks
+}
+
+/// The masks of an edge from bit `start` on, one for each of `N` filter sizes, 2 or 3.
+///
+/// The size is that of the smaller transform next to the edge,
+/// `tx` on one side and `neighbors` on the other. All are less than `N`.
+#[inline]
+fn edge_masks<const N: usize>(neighbors: &[u8], tx: u8, start: usize) -> [u32; N] {
+    const { assert!(N == 2 || N == 3) };
+    debug_assert!(neighbors
+        .iter()
+        .chain([&tx])
+        .all(|&size| usize::from(size) < N));
+    let all = ((1u64 << neighbors.len()) - 1) as u32;
+    let [one, two] = size_bits(neighbors);
+    let masks = match tx {
+        0 => [all, 0, 0],
+        1 => [all & !(one | two), one | two, 0],
+        _ => [all & !(one | two), one, two],
+    };
+    array::from_fn(|size| masks[size] << start)
 }
 
 #[inline]
@@ -411,5 +445,44 @@ pub(crate) fn rav1d_calc_lf_values(
             chroma(lf.level_u, lf_delta[2], segd.delta_lf_u),
             chroma(lf.level_v, lf_delta[3], segd.delta_lf_v),
         ];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// [`edge_masks`], an entry at a time.
+    fn one_at_a_time<const N: usize>(neighbors: &[u8], tx: u8, start: usize) -> [u32; N] {
+        let mut masks = [0; N];
+        for (i, &neighbor) in neighbors.iter().enumerate() {
+            masks[usize::from(cmp::min(tx, neighbor))] |= 1 << (start + i);
+        }
+        masks
+    }
+
+    #[test]
+    fn edge_masks_have_the_smaller_transform() {
+        let mut seed = 1u32;
+        for len in 1..=32 {
+            for start in 0..=32 - len {
+                for _ in 0..4 {
+                    let sizes: [u8; 32] = array::from_fn(|_| {
+                        seed = seed.wrapping_mul(0x915f_77f5).wrapping_add(1);
+                        (seed >> 24) as u8
+                    });
+                    let luma = &sizes.map(|size| size % 3)[..len];
+                    for tx in 0..3 {
+                        let expected = one_at_a_time::<3>(luma, tx, start);
+                        assert_eq!(edge_masks(luma, tx, start), expected, "{luma:?} {tx}");
+                    }
+                    let chroma = &sizes.map(|size| size % 2)[..len];
+                    for tx in 0..2 {
+                        let expected = one_at_a_time::<2>(chroma, tx, start);
+                        assert_eq!(edge_masks(chroma, tx, start), expected, "{chroma:?} {tx}");
+                    }
+                }
+            }
+        }
     }
 }

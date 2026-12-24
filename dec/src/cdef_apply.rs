@@ -89,8 +89,8 @@ fn backup_left<BD: BitDepth>(
     // The rows are taken as one slice, so that they are checked together.
     let stride = src.pixel_stride::<BD>() as usize;
     let src = (src - 2usize).slice::<BD>((rows - 1) * stride + 2);
-    for (dst, src) in dst[..rows].iter_mut().zip(src.chunks(stride)) {
-        *dst = [src[0], src[1]];
+    for (y, dst) in dst[..rows].iter_mut().enumerate() {
+        *dst = [src[y * stride], src[y * stride + 1]];
     }
 }
 

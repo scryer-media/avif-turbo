@@ -167,7 +167,7 @@ impl_MergeInt!(u32, u16);
 impl_MergeInt!(u64, u32);
 impl_MergeInt!(u128, u64);
 
-#[inline]
+#[inline(always)]
 fn get_skip_ctx(
     t_dim: &TxfmInfo,
     bs: BlockSize,
@@ -186,6 +186,7 @@ fn get_skip_ctx(
             dir[..N] != [0x40; N]
         }
 
+        #[inline(always)]
         fn cdir(dir: &[u8]) -> u8 {
             let cdir = match dir.len() {
                 1 => merge_ctx::<1>(dir),
