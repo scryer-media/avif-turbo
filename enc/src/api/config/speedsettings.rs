@@ -81,6 +81,12 @@ pub struct DirectSettings {
   ///
   /// Higher is slower.
   pub close_layouts: u16,
+
+  /// How many levels flatter the quantizer matrices of chroma are at 4:4:4
+  /// than those of a searched picture.
+  ///
+  /// Higher keeps saturated colours closer to the source.
+  pub flatter_chroma: u8,
 }
 
 impl Default for SpeedSettings {

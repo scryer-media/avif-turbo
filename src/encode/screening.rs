@@ -95,7 +95,7 @@ pub(super) fn screening(speed: u8, pixels: usize, format: Format) -> Option<Scre
 /// each plane, and with the DC of chroma as fine as that of luma. An alpha
 /// plane is not looked at, so it keeps an even step.
 pub(super) fn weighted_quantizer(speed: u8, role: StillRole) -> bool {
-    (4..=7).contains(&speed) && matches!(role, StillRole::ColorPicture)
+    speed >= 4 && matches!(role, StillRole::ColorPicture)
 }
 
 /// How much finer the quantizer of a weighted still is, by the quantizer its

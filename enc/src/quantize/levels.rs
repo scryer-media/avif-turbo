@@ -60,11 +60,12 @@ const fn level_444_chroma(qindex: u8) -> u8 {
 /// 0.04 points of SSIMULACRA2, and more would take it from luma.
 const FLATTER_CHROMA: u8 = 2;
 
-/// The matrix levels of Y, U and V.
+/// The matrix levels of Y, U and V, with those of chroma at 4:4:4 another
+/// `flatter` levels flatter.
 // libaom: av1_set_quantizer
 pub(crate) fn quant_matrix_levels(
   base_q_idx: u8, ac_delta_q: [i8; 3], chroma_sampling: ChromaSampling,
-  enabled: bool,
+  flatter: u8, enabled: bool,
 ) -> [u8; 3] {
   if !enabled {
     return [QM_LEVEL_FLAT; 3];
@@ -72,7 +73,11 @@ pub(crate) fn quant_matrix_levels(
   let [y, u, v] =
     ac_delta_q.map(|delta| base_q_idx.saturating_add_signed(delta));
   if chroma_sampling == ChromaSampling::Cs444 {
-    let chroma = |qindex| level_444_chroma(qindex) + FLATTER_CHROMA;
+    let chroma = |qindex| {
+      (level_444_chroma(qindex) + FLATTER_CHROMA)
+        .saturating_add(flatter)
+        .min(QM_LEVEL_FLAT)
+    };
     [level(y), chroma(u), chroma(v)]
   } else {
     [level(y), level(u), level(v)]
@@ -93,7 +98,8 @@ mod test {
       (240, [0, 1, 127], [5, 4, 4]),
       (255, [0, -128, 0], [4, 8, 4]),
     ] {
-      let levels = |sampling, on| quant_matrix_levels(q, delta, sampling, on);
+      let levels =
+        |sampling, on| quant_matrix_levels(q, delta, sampling, 2, on);
       assert_eq!(levels(ChromaSampling::Cs420, true), expected, "q {q}");
       assert_eq!(levels(ChromaSampling::Cs420, false), [15; 3]);
       assert_eq!(levels(ChromaSampling::Cs444, false), [15; 3]);
@@ -110,8 +116,13 @@ mod test {
       (88, [0, 0, 1], [9, 5, 4]),
       (255, [0; 3], [4, 4, 4]),
     ] {
-      let levels = quant_matrix_levels(q, delta, ChromaSampling::Cs444, true);
-      assert_eq!(levels, expected, "q {q}");
+      let levels = |flatter| {
+        quant_matrix_levels(q, delta, ChromaSampling::Cs444, flatter, true)
+      };
+      assert_eq!(levels(0), expected, "q {q}");
+      let [y, u, v] = expected;
+      assert_eq!(levels(2), [y, u + 2, v + 2], "q {q}");
+      assert_eq!(levels(u8::MAX), [y, 15, 15], "q {q}");
     }
   }
 }

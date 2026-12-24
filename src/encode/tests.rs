@@ -462,13 +462,15 @@ fn description_tiff(text: &[u8]) -> Vec<u8> {
 /// quality used below. The cards carry 5 bits of noise per channel, so
 /// these sit well under what a photograph reaches. A card of a few pixels
 /// whose alpha leaves only one or two opaque reaches less at quality 60.
-/// Quality 85 is used at speed 4, whose quantization matrices spend less on
-/// such noise.
+/// Quality 85 is used at speed 4 and quality 60 at speed 10. Their
+/// quantization matrices spend less on such noise: at speed 10 and quality
+/// 60 a card takes half the bytes it takes without them. At equal size it
+/// scores better with them by SSIMULACRA 2 and Butteraugli.
 fn least_psnr(quality: u8, few_opaque_pixels: bool) -> f64 {
     match (quality, few_opaque_pixels) {
         (85, _) => 30.0,
         (75, _) => 28.0,
-        (60, false) => 27.0,
+        (60, false) => 26.0,
         (60, true) => 23.0,
         _ => unreachable!("no bound for quality {quality}"),
     }
@@ -817,7 +819,7 @@ fn speeds_use_these_settings() {
                 "Simple",
                 "false",
                 "false",
-                "Some(DirectSettings { fewer_modes: false, flat: 800, close_layouts: 10 })",
+                "Some(DirectSettings { fewer_modes: false, flat: 800, close_layouts: 10, flatter_chroma: 2 })",
             ],
         ),
     ];

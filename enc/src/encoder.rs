@@ -456,6 +456,7 @@ impl<T: Pixel> FrameInvariants<T> {
       self.base_q_idx,
       self.ac_delta_q,
       self.sequence.chroma_sampling,
+      self.config.speed_settings.direct.map_or(0, |d| d.flatter_chroma),
       self.config.quant_matrices,
     );
     self.lambda =
