@@ -259,6 +259,9 @@ pub struct ScreeningSettings {
   /// that goes with it and, in blocks up to 8x8, with a DCT along one
   /// direction only.
   pub every_transform: bool,
+  /// Gives up a luma mode or transform type when the sum of its coefficients
+  /// is not within this factor of the least of those before it.
+  pub transform_window: Option<f32>,
   /// The share of its coefficients that a block must reach, counted to the
   /// last one that is not zero, for a transform type to be weighed that is
   /// neither the DCT nor the one that goes with the mode.
@@ -306,6 +309,7 @@ impl Default for ScreeningSettings {
       luma_window: 1.05,
       turned_modes: 1,
       every_transform: false,
+      transform_window: None,
       min_coefficients: 0.4,
       split_8x8: None,
       few_4x4_modes: false,

@@ -5,7 +5,7 @@ use rav1e::prelude::{ChromaSampling, ScreeningSettings};
 
 use super::still::{Format, StillRole};
 
-/// The most pixels of a picture whose 8x8 blocks speeds 5 and 6 try to split:
+/// The most pixels of a picture whose 8x8 blocks speeds 4 to 6 try to split:
 /// a poster 500 samples wide is one.
 ///
 /// Blocks of 4x4 save posters 250 and 500 samples wide 6% and 3%, and larger
@@ -22,28 +22,20 @@ pub(super) fn screening(speed: u8, pixels: usize, format: Format) -> Option<Scre
     let mut s = match speed {
         4 => ScreeningSettings {
             luma_modes: 4,
-            luma_window: 1.12,
+            luma_window: 1.2,
             turned_modes: 2,
             every_transform: true,
             min_coefficients: 0.,
             chroma_modes: 3,
             more_chroma_modes: true,
-            split_8x8: Some(16),
             level_choice: 0.5,
-            flat_16x16: 0.02,
-            contrast: 4.,
+            flat_16x16: 0.,
+            contrast: f32::INFINITY,
             ..common
         },
         5 => ScreeningSettings {
-            luma_modes: 3,
-            luma_window: 1.12,
-            turned_modes: 2,
-            every_transform: true,
-            chroma_modes: 2,
             more_chroma_modes: true,
             level_choice: 0.5,
-            flat_16x16: 0.02,
-            contrast: 4.,
             ..common
         },
         6 => common,
@@ -55,11 +47,13 @@ pub(super) fn screening(speed: u8, pixels: usize, format: Format) -> Option<Scre
         _ => return None,
     };
     match speed {
-        5 if pixels <= SPLIT_PIXELS => {
+        4 if pixels <= SPLIT_PIXELS => {
             s.split_8x8 = Some(16);
-            s.level_choice = 0.;
+            s.luma_window = 1.12;
+            s.transform_window = Some(1.15);
+            s.contrast = 8.;
         }
-        6 if pixels <= SPLIT_PIXELS => {
+        5 | 6 if pixels <= SPLIT_PIXELS => {
             s.split_8x8 = Some(20);
             s.few_4x4_modes = true;
             s.every_transform = true;
@@ -78,6 +72,7 @@ pub(super) fn screening(speed: u8, pixels: usize, format: Format) -> Option<Scre
         s.min_coefficients = 0.;
         s.split_8x8 = Some(0);
         s.few_4x4_modes = false;
+        s.transform_window = None;
         s.contrast = 1.;
         s.excess_weight = 16.;
     } else if matches!(

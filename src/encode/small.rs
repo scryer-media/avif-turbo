@@ -42,7 +42,7 @@ mod tests {
         for speed in 4..=7 {
             assert!(split(speed, 250, 375));
             assert_eq!(split(speed, 500, 750), speed <= 6);
-            assert_eq!(split(speed, 2000, 3000), speed == 4);
+            assert!(!split(speed, 2000, 3000));
         }
         assert!(!split(3, 250, 375));
         assert!(!split(8, 250, 375));

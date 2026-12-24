@@ -446,10 +446,11 @@ fn optional_tool_bytes() {
         split_8x8: Some(4),
         few_4x4_modes: true,
         level_choice: 0.5,
+        transform_window: Some(1.15),
         ..Default::default()
       });
     },
-    (10575, 0xe332_9475_ed14_1584),
+    (10551, 0xc28b_e4e1_d1c2_35fe),
   );
   case(
     "screened search, 4:2:0 10-bit",

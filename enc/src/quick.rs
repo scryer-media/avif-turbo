@@ -331,11 +331,15 @@ fn take_residual<T: Pixel>(
 /// Transforms and quantizes the residual of one unit, counts its bits, and
 /// gives its error, weighted by the square of `scale`. Nothing is
 /// reconstructed.
+///
+/// With `least`, the least sum of the coefficients so far, a transform that
+/// is outside the window of the settings is given up with an endless error.
 fn weigh_unit<T: Pixel>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
   cw: &mut ContextWriter, w: &mut impl Writer, at: &Place,
   mode: PredictionMode, residual: &[i16; MAX_AREA], tx_type: TxType, qidx: u8,
   scale: f32, choose_levels: bool, unit: &mut Unit<T>,
+  least: Option<&mut f32>,
 ) -> f64 {
   let tx_size = at.tx_size;
   let area = tx_size.area();
@@ -358,6 +362,14 @@ fn weigh_unit<T: Pixel>(
   // SAFETY: forward_transform initialized coeffs
   let coeffs = unsafe { slice_assume_init_mut(coeffs) };
   let screening = fi.config.speed_settings.screening.unwrap_or_default();
+  if let (Some(least), Some(window)) = (least, screening.transform_window) {
+    let sizes = coeffs[..coded].iter().map(|&c| i32::cast_from(c).abs());
+    let sum = sizes.sum::<i32>() as f32;
+    if sum > *least * window {
+      return f64::INFINITY;
+    }
+    *least = least.min(sum);
+  }
   let qcoeffs = &mut unit.qcoeffs.data[..coded];
   qcoeffs.fill(T::Coeff::cast_from(0));
   let matrix = matrix_of(fi, at, tx_type);
@@ -698,6 +710,7 @@ fn decide_with<T: Pixel>(
   // The mode whose prediction is in place, and whose residual is at hand.
   let mut in_place = None;
   let mut more = false;
+  let mut least = f32::INFINITY;
   let tries = ranked
     .iter()
     .take(screening.luma_modes.clamp(1, MAX_LUMA_TRIES))
@@ -749,6 +762,7 @@ fn decide_with<T: Pixel>(
       scale,
       false,
       &mut spare[0],
+      Some(&mut least),
     );
     rate += w.tell_frac() - none;
     cw.rollback(checkpoint);
@@ -846,6 +860,7 @@ fn decide_with<T: Pixel>(
       scale,
       true,
       &mut slot.units[0],
+      None,
     );
     luma_rate += w.tell_frac() - none;
     cw.rollback(checkpoint);
@@ -1027,6 +1042,7 @@ fn decide_with<T: Pixel>(
           * root(fi.dist_scale[p]),
         false,
         &mut spare[p - 1],
+        None,
       );
     }
     rate += w.tell_frac() - none;
@@ -1086,6 +1102,7 @@ fn decide_with<T: Pixel>(
             * root(fi.dist_scale[p]),
           true,
           &mut slot.units[p],
+          None,
         );
       }
       rate += w.tell_frac() - none;
