@@ -42,10 +42,17 @@ compare encode, whose reference is libaom:
                     the program that scores (default: ssimulacra2 in PATH)
 
 curve, which encodes each image once at each of several qualities; --json,
---threads, --speed and --ssimulacra2 are as above:
+--threads and --ssimulacra2 are as above:
 
-  --levels A,B,...  the qualities, four or more to compare the result
-                    (default 60,70,75,80,85,90)
+  --encoder NAME    dav1fe (the default) or libaom
+  --speed S         on the scale of the encoder: --speed or --cpu-used above
+                    (default 6)
+  --levels A,B,...  the qualities on the scale of the encoder, --quality or
+                    --cq-level above; four or more to compare the result
+                    (default 60,70,75,80,85,90, or 13,18,22,26,30,34)
+  --tiles-of A.json libaom only: the tiles each image had in this file of
+                    curve, which needs as many levels
+  --tiles CxR       libaom only: these tiles for every image
 
 curve-compare, which takes two files of curve: how much more or less B takes
 than A at equal score";
@@ -108,8 +115,8 @@ impl Options {
                 "--tiles" if compare_encode => {
                     options.settings.tiles_log2 = args
                         .next()
-                        .and_then(|value| tiles_log2(&value))
-                        .ok_or("--tiles takes two powers of two up to 64, such as 4x2")?;
+                        .ok_or_else(|| "--tiles takes a value".to_owned())
+                        .and_then(|value| tiles_log2(&value))?;
                     options.match_tiles = false;
                 }
                 "--ssimulacra2" if compare_encode => {
@@ -139,13 +146,16 @@ impl Options {
     }
 }
 
-fn tiles_log2(value: &str) -> Option<[u8; 2]> {
+/// Columns and rows of tiles as powers of two, from such as `4x2`.
+pub fn tiles_log2(value: &str) -> Result<[u8; 2], String> {
     let log2 = |count: &str| {
         let count: u8 = count.parse().ok()?;
         (count.is_power_of_two() && count <= 64).then(|| count.trailing_zeros() as u8)
     };
-    let (columns, rows) = value.split_once('x')?;
-    Some([log2(columns)?, log2(rows)?])
+    value
+        .split_once('x')
+        .and_then(|(columns, rows)| Some([log2(columns)?, log2(rows)?]))
+        .ok_or_else(|| "--tiles takes two powers of two up to 64, such as 4x2".into())
 }
 
 #[cfg(test)]

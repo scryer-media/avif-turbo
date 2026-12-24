@@ -66,6 +66,10 @@
 //! CPU times, at equal score; [`delta`] says how. Each point is one run: the
 //! sizes and scores are exact, the CPU times are as good as the machine is
 //! idle.
+//!
+//! With `--encoder libaom` the points are libaom's. `--tiles-of` gives it the
+//! tiles this repository's encoder chose in an earlier run, the best quality of
+//! the one paired with the best of the other, and so on down.
 
 mod child;
 mod codec;

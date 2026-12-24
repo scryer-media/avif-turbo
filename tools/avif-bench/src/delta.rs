@@ -118,7 +118,8 @@ pub fn run(first: &Path, second: &Path) -> Result<(), Error> {
     Ok(())
 }
 
-fn read(path: &Path) -> Result<Document, Error> {
+/// Reads a file `curve` wrote.
+pub fn read(path: &Path) -> Result<Document, Error> {
     let unreadable = |reason: String| Error::Unreadable {
         file: path.display().to_string(),
         reason,
