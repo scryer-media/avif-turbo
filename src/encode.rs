@@ -212,7 +212,7 @@ pub fn encode_rgba8_rows<E: From<EncodeError>>(
 /// `fill` is asked for all rows from the top down, at most 64 at a time, and
 /// then for all of them again: twice when the picture is opaque, else three
 /// times. It has to give the same pixels each time; when it does not, the file
-/// is that of no one picture. At speeds 1 and 2 with a quality above 55, and for
+/// is that of no one picture. At speed 1 with a quality above 55, and for
 /// a picture with one row of tiles, all planes are held and the rows asked for
 /// once.
 ///
@@ -344,7 +344,7 @@ pub fn encode_planes_rows<E: From<EncodeError>>(
 /// It has to give the same samples both times; when it does not, the file is
 /// that of no one picture.
 ///
-/// At speeds 1 and 2 with a quality above 55, for a picture with one row of
+/// At speed 1 with a quality above 55, for a picture with one row of
 /// tiles, and for some sizes of 4:2:2 with alpha, all planes are held and the
 /// rows asked for once, with every plane.
 ///

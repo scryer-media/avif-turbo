@@ -39,6 +39,10 @@ pub struct SpeedSettings {
   /// Full search is at least twice as slow.
   pub segmentation: SegmentationLevel,
 
+  /// How much the rate of a choice counts against its distortion, as a
+  /// factor of what the quantizer asks for.
+  pub rate_weight: f32,
+
   // NOTE: put enums and basic type fields above
   /// Speed settings related to partition decision
   pub partition: PartitionSpeedSettings,
@@ -93,6 +97,7 @@ impl Default for SpeedSettings {
       lru_on_skip: true,
       sgr_complexity: SGRComplexityLevel::Full,
       segmentation: SegmentationLevel::Complex,
+      rate_weight: 1.,
       partition: PartitionSpeedSettings {
         non_square_partition_max_threshold: BlockSize::BLOCK_64X64,
         partition_range: PartitionRange::new(

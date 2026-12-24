@@ -16,7 +16,7 @@
 //   search are gone from the encoder, and from here with them.
 // - The transform search is pruned, and the rate of coefficients comes from
 //   cost tables.
-// - Loop restoration stops at speed 2, not 8.
+// - Loop restoration stops at speed 1, not 8.
 // - Halves of a 16x16 are searched at speed 2.
 // - Speeds 8 to 10 decide blocks directly, down to 8x8, and run CDEF.
 // - Speeds 3 to 7 screen the modes and blocks up to 32x32 of a picture.
@@ -56,18 +56,18 @@ pub(super) fn speed_settings(speed: u8, quantizer: u8) -> (SpeedSettings, usize)
     if speed == 2 {
         s.partition.non_square_partition_max_threshold = BlockSize::BLOCK_16X16;
     }
-    s.transform.rdo_tx_decision = speed <= 2 && !quality_below_80;
+    s.transform.rdo_tx_decision = speed == 2 || speed < 2 && !quality_below_80;
     s.transform.prune_tx_search = speed <= 2;
     s.transform.coeff_rate_tables = speed <= 7;
     s.cdef = quality_above_55;
-    s.lrf = quality_above_55 && speed <= 2;
+    s.lrf = quality_above_55 && speed <= 1;
     s.sgr_complexity = if speed <= 2 {
         SGRComplexityLevel::Full
     } else {
         SGRComplexityLevel::Reduced
     };
     s.prediction.fine_directional_intra = speed <= 6;
-    s.prediction.prediction_modes = if speed <= 1 {
+    s.prediction.prediction_modes = if speed <= 2 {
         PredictionModesSetting::ComplexAll
     } else {
         PredictionModesSetting::Simple
@@ -75,7 +75,7 @@ pub(super) fn speed_settings(speed: u8, quantizer: u8) -> (SpeedSettings, usize)
     let (min, max) = match speed {
         0 => (4, 64.min(max_block)),
         1 if quality_above_55 => (4, 64.min(max_block)),
-        2 if quality_above_55 => (4, 32.min(max_block)),
+        2 => (4, 64),
         1..=4 => (4, 16),
         _ => (8, 16),
     };

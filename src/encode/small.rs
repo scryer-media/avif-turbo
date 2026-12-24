@@ -16,6 +16,7 @@ pub(super) fn for_size(
     let pixels = width * height;
     settings.screening =
         screening(speed, pixels, format).or_else(|| slow::screening(speed, pixels, format));
+    settings.rate_weight = slow::rate_weight(speed, format);
     super::direct::for_size(&mut settings, speed, pixels, format);
     settings
 }

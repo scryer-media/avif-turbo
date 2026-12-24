@@ -440,8 +440,9 @@ impl<T: Pixel> FrameInvariants<T> {
       self.config.speed_settings.direct.map_or(0, |d| d.flatter_chroma),
       self.config.quant_matrices,
     );
-    self.lambda =
-      qps.lambda * ((1 << (2 * (self.sequence.bit_depth - 8))) as f64);
+    self.lambda = qps.lambda
+      * f64::from(self.config.speed_settings.rate_weight)
+      * ((1 << (2 * (self.sequence.bit_depth - 8))) as f64);
     self.dist_scale = qps.dist_scale.map(DistortionScale::from);
 
     self.pick_strength_from_q(qps);
