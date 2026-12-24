@@ -49,7 +49,7 @@ pub struct TileStateMut<'a, T: Pixel> {
   pub mi_height: usize,
   pub width: usize,
   pub height: usize,
-  pub input: &'a Frame<T>,     // the whole frame
+  pub input: &'a Picture<T>,   // the whole frame
   pub input_tile: Tile<'a, T>, // the current tile
   pub deblock: &'a DeblockState,
   pub rec: TileMut<'a, T>,
@@ -146,7 +146,7 @@ impl<'a, T: Pixel> TileStateMut<'a, T> {
       width,
       height,
       input: &fs.input,
-      input_tile: Tile::new(&fs.input, luma_rect),
+      input_tile: fs.input.tile(luma_rect),
       deblock: &fs.deblock,
       rec: TileMut::new(Arc::make_mut(&mut fs.rec), luma_rect),
       qc: Default::default(),

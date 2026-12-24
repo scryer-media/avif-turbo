@@ -1519,8 +1519,8 @@ pub struct RestorationState {
 }
 
 impl RestorationState {
-  pub fn new<T: Pixel>(fi: &FrameInvariants<T>, input: &Frame<T>) -> Self {
-    let PlaneConfig { xdec, ydec, .. } = input.planes[1].cfg;
+  pub fn new<T: Pixel>(fi: &FrameInvariants<T>, chroma: &PlaneConfig) -> Self {
+    let &PlaneConfig { xdec, ydec, .. } = chroma;
     // stripe size is decimated in 4:2:0 (and only 4:2:0)
     let stripe_uv_decimate = usize::from(xdec > 0 && ydec > 0);
     let y_sb_log2 = SUPERBLOCK_TO_PLANE_SHIFT;

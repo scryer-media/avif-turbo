@@ -89,7 +89,9 @@ mod header;
 pub mod prelude {
   pub use crate::api::*;
   pub use crate::encoder::{Sequence, Tune};
-  pub use crate::frame::{Frame, FrameParameters, Plane, PlaneConfig};
+  pub use crate::frame::{
+    Frame, FrameParameters, InterleavedFrame, Plane, PlaneConfig,
+  };
   pub use crate::partition::BlockSize;
   pub use crate::predict::PredictionMode;
   pub use crate::transform::TxType;

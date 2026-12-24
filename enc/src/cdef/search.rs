@@ -63,7 +63,7 @@ impl StrengthErrors {
 }
 
 fn measure_block<T: Pixel>(
-  fi: &FrameInvariants<T>, input: &Frame<T>, source: &Frame<T>,
+  fi: &FrameInvariants<T>, input: &Frame<T>, source: &Picture<T>,
   frame_blocks: &FrameBlocks, sbo: TileSuperBlockOffset,
 ) -> Option<MeasuredBlock> {
   let bo = sbo.block_offset(0, 0).0;
@@ -83,7 +83,7 @@ fn measure_block<T: Pixel>(
     width: cols * MI_SIZE,
     height: rows * MI_SIZE,
   };
-  let src = Tile::new(source, rect).home();
+  let src = source.tile(rect).home();
   let mut filtered = Frame::new_with_padding(
     rect.width,
     rect.height,
@@ -241,7 +241,7 @@ fn select_damping(
 }
 
 pub(crate) fn search_frame_cdef<T: Pixel>(
-  fi: &FrameInvariants<T>, deblocked: &Frame<T>, source: &Frame<T>,
+  fi: &FrameInvariants<T>, deblocked: &Frame<T>, source: &Picture<T>,
   blocks: &mut FrameBlocks,
 ) -> CdefDecision {
   let sb_cols = blocks.cols.div_ceil(MIB_SIZE);

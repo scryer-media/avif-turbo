@@ -174,10 +174,10 @@ impl Sequence {
   }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct FrameState<T: Pixel> {
   pub sb_size_log2: usize,
-  pub input: Arc<Frame<T>>,
+  pub input: Picture<T>,
   /// The reconstruction, or an empty frame when each tile's is dropped with
   /// the tile.
   pub rec: Arc<Frame<T>>,
@@ -189,23 +189,20 @@ pub struct FrameState<T: Pixel> {
 
 impl<T: Pixel> FrameState<T> {
   pub fn new(fi: &FrameInvariants<T>) -> Self {
-    FrameState::new_with_frame(
-      fi,
-      Arc::new(Frame::new(fi.width, fi.height, fi.sequence.chroma_sampling)),
-    )
+    let chroma_sampling = fi.sequence.chroma_sampling;
+    let frame = Frame::new(fi.width, fi.height, chroma_sampling);
+    FrameState::with_picture(fi, Picture::from(Arc::new(frame)))
   }
 
-  pub fn new_with_frame(
-    fi: &FrameInvariants<T>, frame: Arc<Frame<T>>,
-  ) -> Self {
-    let rs = RestorationState::new(fi, &frame);
-    let PlaneConfig { width, height, .. } = frame.planes[0].cfg;
+  pub fn with_picture(fi: &FrameInvariants<T>, input: Picture<T>) -> Self {
+    let rs = RestorationState::new(fi, &input.planes[1].cfg);
+    let PlaneConfig { width, height, .. } = input.planes[0].cfg;
     let (rec_width, rec_height) =
       if fi.keeps_reconstruction() { (width, height) } else { (0, 0) };
 
     Self {
       sb_size_log2: fi.sb_size_log2(),
-      input: frame,
+      input,
       rec: Arc::new(Frame::new(
         rec_width,
         rec_height,

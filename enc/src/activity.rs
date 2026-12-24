@@ -7,7 +7,6 @@
 // Media Patent License 1.0 was not distributed with this source code in the
 // PATENTS file, you can obtain it at www.aomedia.org/license/patent.
 
-use crate::frame::*;
 use crate::rdo::DistortionScale;
 use crate::tiling::*;
 use crate::util::*;
@@ -15,22 +14,11 @@ use itertools::izip;
 
 /// Fills in the activity scale of every 8x8 block of the luma plane.
 pub fn fill_activity_scales<T: Pixel>(
-  luma_plane: &Plane<T>, bit_depth: usize,
+  luma: &PlaneRegion<'_, T>, bit_depth: usize,
   activity_scales: &mut [DistortionScale],
 ) {
-  let PlaneConfig { width, height, .. } = luma_plane.cfg;
-
-  // Width and height are padded to 8×8 block size.
-  let w_in_imp_b = width.align_power_of_two_and_shift(3);
-  let h_in_imp_b = height.align_power_of_two_and_shift(3);
-
-  let aligned_luma = Rect {
-    x: 0_isize,
-    y: 0_isize,
-    width: w_in_imp_b << 3,
-    height: h_in_imp_b << 3,
-  };
-  let luma = PlaneRegion::new(luma_plane, aligned_luma);
+  // The plane is padded to a whole number of blocks.
+  let w_in_imp_b = luma.rect().width >> 3;
 
   for (y, row) in activity_scales.chunks_exact_mut(w_in_imp_b).enumerate() {
     for (x, scale) in row.iter_mut().enumerate() {

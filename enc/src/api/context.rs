@@ -107,6 +107,25 @@ impl<T: Pixel> Context<T> {
     self.inner.send_frame(frame, params)
   }
 
+  /// Sends a 4:4:4 picture for encoding, as [`send_frame`] does a frame.
+  ///
+  /// # Errors
+  ///
+  /// Those of [`send_frame`].
+  ///
+  /// # Panics
+  ///
+  /// If the configured size is not that of the picture, or the configured
+  /// layout is not 4:4:4.
+  ///
+  /// [`send_frame`]: #method.send_frame
+  #[inline]
+  pub fn send_interleaved(
+    &mut self, frame: InterleavedFrame<T>,
+  ) -> Result<(), EncoderStatus> {
+    self.inner.send_interleaved(frame)
+  }
+
   /// Encodes the frame and returns the encoded data.
   ///
   /// This method is where the main encoding work is done.

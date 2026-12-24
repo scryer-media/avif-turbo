@@ -206,7 +206,7 @@ mod test {
       }
       Arc::new(frame)
     };
-    let mut fs = FrameState::new_with_frame(&fi, frame());
+    let mut fs = FrameState::with_picture(&fi, Picture::from(frame()));
     fs.rec = frame();
 
     let sizes = [
