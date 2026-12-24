@@ -1547,15 +1547,23 @@ fn encode_partition_bottomup<T: Pixel, W: Writer>(
   rdo_output
 }
 
+/// `block_output` is what a search one level up decided for this block, and
+/// `current` whether everything coded since is what that search coded, so
+/// that the neighbours are still the ones it saw.
+///
+/// Returns whether the block was coded exactly as that search coded it.
 fn encode_partition_topdown<T: Pixel, W: Writer>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
   cw: &mut ContextWriter, w_pre_cdef: &mut W, w_post_cdef: &mut W,
   bsize: BlockSize, tile_bo: TileBlockOffset,
-  block_output: &Option<PartitionGroupParameters>,
-) {
+  block_output: &Option<PartitionGroupParameters>, current: bool,
+) -> bool {
   if tile_bo.0.x >= ts.mi_width || tile_bo.0.y >= ts.mi_height {
-    return;
+    return false;
   }
+  // Without an earlier decision, the one for this block is made below.
+  let current = current || block_output.is_none();
+  let mut as_decided = false;
   let is_square = bsize.is_sqr();
   let rdo_type = RDOType::PixelDistRealRate;
   let hbs = bsize.width_mi() / 2;
@@ -1634,11 +1642,21 @@ fn encode_partition_topdown<T: Pixel, W: Writer>(
       cw.bc.blocks.set_segmentation_idx(tile_bo, bsize, part_decision.sidx);
       cw.bc.set_palette(tile_bo, bsize, &part_decision.palette);
 
-      // NOTE: Cannot avoid calling rdo_tx_size_type() here again,
-      // because, with top-down partition RDO, the neighboring contexts
-      // of current partition can change, i.e. neighboring partitions can split down more.
-      let (tx_size, tx_type) =
-        rdo_tx_size_type(fi, ts, cw, bsize, tile_bo, mode_luma, skip);
+      // With top-down partition RDO, the neighboring contexts of the current
+      // partition can change after its decision, i.e. neighboring partitions
+      // can split down more. The transform is then decided again.
+      let (tx_size, tx_type) = if current {
+        let decided = (part_decision.tx_size, part_decision.tx_type);
+        debug_assert_eq!(
+          decided,
+          rdo_tx_size_type(fi, ts, cw, bsize, tile_bo, mode_luma, skip)
+        );
+        decided
+      } else {
+        rdo_tx_size_type(fi, ts, cw, bsize, tile_bo, mode_luma, skip)
+      };
+      // The search codes a block without coefficients as skipped.
+      as_decided = current && part_decision.has_coeff;
 
       // FIXME: every final block that has gone through the RDO decision process is encoded twice
       cdef_coded = encode_block_pre_cdef(
@@ -1673,9 +1691,10 @@ fn encode_partition_topdown<T: Pixel, W: Writer>(
         debug_assert!(can_split && !must_split);
 
         // The optimal prediction modes for each split block is known from an rdo_partition_decision() call
+        let mut current = true;
         for mode in rdo_output.part_modes {
           // Each block is subjected to a new splitting decision
-          encode_partition_topdown(
+          current = encode_partition_topdown(
             fi,
             ts,
             cw,
@@ -1688,6 +1707,7 @@ fn encode_partition_topdown<T: Pixel, W: Writer>(
               part_type: PartitionType::PARTITION_NONE,
               part_modes: [mode][..].try_into().unwrap(),
             }),
+            current,
           );
         }
       } else {
@@ -1721,6 +1741,7 @@ fn encode_partition_topdown<T: Pixel, W: Writer>(
             subsize,
             offset,
             &None,
+            true,
           );
         });
       }
@@ -1735,6 +1756,7 @@ fn encode_partition_topdown<T: Pixel, W: Writer>(
   {
     cw.bc.update_partition_context(tile_bo, subsize, bsize);
   }
+  as_decided
 }
 
 fn encode_tile_group<T: Pixel>(
@@ -2128,6 +2150,7 @@ fn encode_tile<'a, T: Pixel, W: Writer + StorageBackend>(
           BlockSize::BLOCK_64X64,
           tile_bo,
           &None,
+          true,
         );
       }
 

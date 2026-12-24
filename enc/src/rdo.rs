@@ -688,6 +688,12 @@ pub fn rdo_tx_size_type<T: Pixel>(
   (best_tx_size, best_tx_type)
 }
 
+/// Transform decisions already made for one block, by luma mode and segment.
+///
+/// The transform search predicts without an angle delta, so its answer is the
+/// same for every delta of a mode. A block with a palette is not kept.
+type TxDecisions = ArrayVec<(PredictionMode, u8, (TxSize, TxType)), 16>;
+
 #[inline]
 fn luma_chroma_mode_rdo<T: Pixel>(
   luma_mode: PredictionMode, palette: &PaletteInfo, fi: &FrameInvariants<T>,
@@ -695,6 +701,7 @@ fn luma_chroma_mode_rdo<T: Pixel>(
   cw: &mut ContextWriter, rdo_type: RDOType,
   cw_checkpoint: &ContextWriterCheckpoint, best: &mut PartitionParameters,
   mode_set_chroma: &[PredictionMode], angle_delta: AngleDelta,
+  tx_decisions: &mut TxDecisions,
 ) {
   let PlaneConfig { xdec, ydec, .. } = ts.input.planes[1].cfg;
 
@@ -712,8 +719,20 @@ fn luma_chroma_mode_rdo<T: Pixel>(
   for sidx in select_segment(fi, ts, tile_bo, bsize, skip) {
     cw.bc.blocks.set_segmentation_idx(tile_bo, bsize, sidx);
 
-    let (tx_size, tx_type) =
-      rdo_tx_size_type(fi, ts, cw, bsize, tile_bo, luma_mode, skip);
+    let known = tx_decisions
+      .iter()
+      .find(|d| palette.size[0] == 0 && d.0 == luma_mode && d.1 == sidx);
+    let (tx_size, tx_type) = if let Some(&(_, _, decision)) = known {
+      decision
+    } else {
+      let decision =
+        rdo_tx_size_type(fi, ts, cw, bsize, tile_bo, luma_mode, skip);
+      if palette.size[0] == 0 {
+        // When full, the decision is only made again.
+        let _ = tx_decisions.try_push((luma_mode, sidx, decision));
+      }
+      decision
+    };
     for &chroma_mode in mode_set_chroma.iter() {
       let wr = &mut WriterCounter::new();
       let tell = wr.tell_frac();
@@ -980,6 +999,7 @@ fn search_palette_luma<T: Pixel>(
       best,
       &chroma_mode,
       angle_delta,
+      &mut TxDecisions::new(),
     );
     best.rd_cost < before
   });
@@ -1160,6 +1180,7 @@ fn intra_frame_rdo_mode_decision<T: Pixel>(
 
   debug_assert!(num_modes_rdo >= 1);
 
+  let mut tx_decisions = TxDecisions::new();
   modes.iter().take(num_modes_rdo).for_each(|&luma_mode| {
     let mut mode_set_chroma = ArrayVec::<_, 2>::new();
     mode_set_chroma.push(luma_mode);
@@ -1179,6 +1200,7 @@ fn intra_frame_rdo_mode_decision<T: Pixel>(
       &mut best,
       &mode_set_chroma,
       AngleDelta::default(),
+      &mut tx_decisions,
     );
   });
 
@@ -1206,6 +1228,7 @@ fn intra_frame_rdo_mode_decision<T: Pixel>(
           &mut best,
           &mode_set_chroma,
           AngleDelta { y, uv },
+          &mut tx_decisions,
         );
       }
       best.angle_delta
