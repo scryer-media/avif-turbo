@@ -71,7 +71,11 @@ impl<T: Pixel> InterleavedFrame<T> {
     // The planes take less than the source did. An allocator that moves the
     // samples to give the rest back may break their alignment.
     samples.truncate(len);
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(
+      target_vendor = "apple",
+      target_os = "linux",
+      target_os = "android"
+    ))]
     release_spare(&mut samples);
     samples.shrink_to_fit();
     let aligned = Self::alignment_offset(&samples).unwrap_or(start);
@@ -137,12 +141,25 @@ impl<T: Pixel> InterleavedFrame<T> {
 }
 
 /// Tells the system that what is in the memory past the end of `samples` is no
-/// longer needed.
+/// longer needed, where there is a way to say so of memory that stays with the
+/// allocator.
 ///
-/// The allocator of macOS keeps the tail of a buffer that shrinks for later,
-/// and until then its pages count as used.
-#[cfg(target_vendor = "apple")]
+/// To shrink the vector is not enough. The allocator of macOS leaves the
+/// buffer where it is and keeps the pages of its tail. That of glibc unmaps the
+/// tail of a buffer that has a mapping of its own, but a program that has freed
+/// a large buffer before gets the next ones from the heap, where the tail stays
+/// as free memory whose pages are still in use.
+#[cfg(any(
+  target_vendor = "apple",
+  target_os = "linux",
+  target_os = "android"
+))]
 fn release_spare<T: Pixel>(samples: &mut Vec<T>) {
+  #[cfg(target_vendor = "apple")]
+  const UNUSED: libc::c_int = libc::MADV_FREE_REUSABLE;
+  #[cfg(not(target_vendor = "apple"))]
+  const UNUSED: libc::c_int = libc::MADV_DONTNEED;
+
   // SAFETY: `sysconf` only reads a constant of the system.
   let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
   if !page.is_power_of_two() {
@@ -154,12 +171,17 @@ fn release_spare<T: Pixel>(samples: &mut Vec<T>) {
   let skipped = (ptr as usize).wrapping_neg() & (page - 1);
   let len = bytes.saturating_sub(skipped) & !(page - 1);
   if len != 0 {
-    // SAFETY: these are whole pages of the spare capacity of the vector, which
-    // it alone refers to. The call may change what is in them, and nothing
-    // reads that: it is uninitialized memory. They stay mapped and writable.
-    // Whether the call succeeds makes no difference to the samples.
+    // SAFETY: these are whole pages, and all of them are inside the spare
+    // capacity of the vector. So they are part of one live allocation, which
+    // the vector alone refers to: whatever the allocator is, it has nothing of
+    // its own in there, neither its records nor other blocks. The call may
+    // change what is in the pages (they read as zeros afterwards on Linux),
+    // and nothing relies on that: it is uninitialized memory. The pages stay
+    // mapped and writable, and the allocation stays as large as it was, so it
+    // is shrunk and freed like any other. If the call fails they are as they
+    // were, which makes no difference to the samples.
     unsafe {
-      libc::madvise(ptr.add(skipped).cast(), len, libc::MADV_FREE_REUSABLE);
+      libc::madvise(ptr.add(skipped).cast(), len, UNUSED);
     }
   }
 }
@@ -234,6 +256,31 @@ mod tests {
       for (out, px) in plane.iter_mut().zip(source.chunks_exact(4)) {
         *out = px[i];
       }
+    }
+  }
+
+  #[cfg(any(
+    target_vendor = "apple",
+    target_os = "linux",
+    target_os = "android"
+  ))]
+  #[test]
+  fn releasing_what_is_spare_leaves_the_samples() {
+    // Lengths on both sides of a page, down to no whole page to release
+    for (len, capacity) in
+      [(0, 0), (0, 100_000), (1, 100), (16_384, 200_000), (70_001, 300_000)]
+    {
+      let mut samples = Vec::<u16>::with_capacity(capacity);
+      samples.resize(capacity, 0xabcd);
+      samples.truncate(len);
+      release_spare(&mut samples);
+      assert!(samples.capacity() >= capacity);
+      assert_eq!(samples, vec![0xabcd; len]);
+      samples.resize(capacity, 7);
+      assert!(samples[len..].iter().all(|&sample| sample == 7));
+      samples.truncate(len);
+      samples.shrink_to_fit();
+      assert_eq!(samples, vec![0xabcd; len]);
     }
   }
 
