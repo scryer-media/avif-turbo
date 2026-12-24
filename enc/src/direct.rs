@@ -17,6 +17,7 @@
 
 use crate::api::DirectSettings;
 use crate::context::*;
+use crate::cpu_features::CpuFeatureLevel;
 use crate::ec::*;
 use crate::encoder::*;
 use crate::frame::*;
@@ -41,6 +42,10 @@ const LAYOUT_MODES: [PredictionMode; 4] = [
   PredictionMode::H_PRED,
   PredictionMode::SMOOTH_PRED,
 ];
+
+/// What `get_intra_edges` is asked for where no mode reads past the ends of
+/// the two sides, nor the corner between them.
+const BOTH_SIDES: Option<PredictionMode> = Some(PredictionMode::SMOOTH_PRED);
 
 /// The bits a block takes for more than its coefficients, as far as the
 /// layout is concerned.
@@ -135,37 +140,92 @@ fn bit_cost<T: Pixel>(
   (fi.lambda / scale.max(1e-6)).sqrt() as f32
 }
 
-/// The transformed difference that `mode` leaves of the block at `bo`.
-#[allow(clippy::too_many_arguments)]
-fn difference<T: Pixel>(
-  fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>, plane: usize,
-  bo: TileBlockOffset, tx_size: TxSize, edge: &IntraEdge<'_, T>,
-  mode: PredictionMode, param: IntraParam, ac: &[i16],
-  ief: IntraEdgeFilterParameters,
-) -> u32 {
-  let PlaneConfig { xdec, ydec, .. } = ts.input.planes[plane].cfg;
-  let tile_rect = ts.tile_rect().decimated(xdec, ydec);
-  let area = Area::BlockStartingAt { bo: bo.0 };
-  let mut rec = ts.rec.planes[plane].subregion_mut(area);
-  mode.predict_intra(
-    tile_rect,
-    &mut rec,
-    tx_size,
-    fi.sequence.bit_depth,
-    ac,
-    param,
-    mode.is_directional().then_some(ief),
-    edge,
-    fi.cpu_feature_level,
-  );
-  crate::dist::get_satd(
-    &ts.input_tile.planes[plane].subregion(area),
-    &rec.as_const(),
-    tx_size.width(),
-    tx_size.height(),
-    fi.sequence.bit_depth,
-    fi.cpu_feature_level,
-  )
+/// One plane of a block whose modes are compared.
+struct Trials<'a, T: Pixel> {
+  source: PlaneRegion<'a, T>,
+  rec: PlaneRegionMut<'a, T>,
+  tile_rect: TileRect,
+  tx_size: TxSize,
+  bit_depth: usize,
+  cpu: CpuFeatureLevel,
+}
+
+impl<'a, T: Pixel> Trials<'a, T> {
+  fn new(
+    fi: &FrameInvariants<T>, ts: &'a mut TileStateMut<'_, T>, plane: usize,
+    bo: TileBlockOffset, tx_size: TxSize,
+  ) -> Self {
+    let PlaneConfig { xdec, ydec, .. } = ts.input.planes[plane].cfg;
+    let tile_rect = ts.tile_rect().decimated(xdec, ydec);
+    let area = Area::BlockStartingAt { bo: bo.0 };
+    Trials {
+      source: ts.input_tile.planes[plane].subregion(area),
+      rec: ts.rec.planes[plane].subregion_mut(area),
+      tile_rect,
+      tx_size,
+      bit_depth: fi.sequence.bit_depth,
+      cpu: fi.cpu_feature_level,
+    }
+  }
+
+  /// The transformed difference that `mode` leaves of the block.
+  fn difference(
+    &mut self, edge: &IntraEdge<'_, T>, mode: PredictionMode,
+    param: IntraParam, ac: &[i16], ief: IntraEdgeFilterParameters,
+  ) -> u32 {
+    mode.predict_intra(
+      self.tile_rect,
+      &mut self.rec,
+      self.tx_size,
+      self.bit_depth,
+      ac,
+      param,
+      mode.is_directional().then_some(ief),
+      edge,
+      self.cpu,
+    );
+    crate::dist::get_satd(
+      &self.source,
+      &self.rec.as_const(),
+      self.tx_size.width(),
+      self.tx_size.height(),
+      self.bit_depth,
+      self.cpu,
+    )
+  }
+}
+
+/// The sum of the products of `ac`, the luma part of a chroma block, with
+/// itself, and with what `source` differs from `mean` by, or 0 without one.
+fn products<T: Pixel>(
+  ac: &[i16], width: usize, bit_depth: usize,
+  source: Option<(&PlaneRegion<'_, T>, u16)>,
+) -> i64 {
+  // Up to 10 bits, a row of 32 products of 14 bit magnitudes is within the
+  // 32 bits that the vector instructions multiply and add in.
+  fn row(ac: &[i16], other: impl Iterator<Item = i16>, narrow: bool) -> i64 {
+    let pairs =
+      ac.iter().zip(other).map(|(&a, b)| i32::from(a) * i32::from(b));
+    if narrow {
+      i64::from(pairs.sum::<i32>())
+    } else {
+      pairs.map(i64::from).sum()
+    }
+  }
+  debug_assert!(width <= 32);
+  let narrow = bit_depth <= 10;
+  let rows = ac.chunks_exact(width);
+  match source {
+    None => rows.map(|ac| row(ac, ac.iter().copied(), narrow)).sum(),
+    Some((source, mean)) => rows
+      .zip(source.rows_iter())
+      .map(|(ac, source)| {
+        let mean = mean as i16;
+        let source = source[..width].iter();
+        row(ac, source.map(|&s| i16::cast_from(s) - mean), narrow)
+      })
+      .sum(),
+  }
 }
 
 /// Lays out the block at `bo` and returns its cost.
@@ -198,24 +258,15 @@ fn lay_out<T: Pixel>(
       bo.plane_offset(source.plane_cfg),
       tx_size,
       fi.sequence.bit_depth,
-      None,
+      BOTH_SIDES,
       IntraParam::None,
     );
     let ief = IntraEdgeFilterParameters::new(0, None, None);
+    let mut trials = Trials::new(fi, ts, 0, bo, tx_size);
     let mut best = u32::MAX;
     for &mode in &LAYOUT_MODES {
-      best = best.min(difference(
-        fi,
-        ts,
-        0,
-        bo,
-        tx_size,
-        &edge,
-        mode,
-        IntraParam::None,
-        &[],
-        ief,
-      ));
+      let param = IntraParam::None;
+      best = best.min(trials.difference(&edge, mode, param, &[], ief));
     }
     let area = (bsize.width() * bsize.height()) as f32;
     whole = best as f32 + bit * BLOCK_BITS;
@@ -579,10 +630,10 @@ fn pick_luma<T: Pixel>(
     ts.above_block_info(bo, 0, 0),
     ts.left_block_info(bo, 0, 0),
   );
-  let cost = |ts: &mut TileStateMut<'_, T>, mode: PredictionMode, delta| {
+  let mut trials = Trials::new(fi, ts, 0, bo, tx_size);
+  let mut cost = |mode: PredictionMode, delta| {
     let param = IntraParam::AngleDelta(delta);
-    let left =
-      difference(fi, ts, 0, bo, tx_size, &edge, mode, param, &[], ief);
+    let left = trials.difference(&edge, mode, param, &[], ief);
     let bits = (total / f32::from(probs[mode as usize].max(1))).log2();
     left as f32 + bit * bits
   };
@@ -603,12 +654,12 @@ fn pick_luma<T: Pixel>(
   let modes: &[_] =
     if settings.fewer_modes { &COARSE } else { RAV1E_INTRA_MODES };
   for &mode in modes {
-    let cost = cost(ts, mode, 0);
+    let cost = cost(mode, 0);
     found = consider(cost, mode, 0);
   }
   if settings.fewer_modes {
     for &mode in finer(found.1 .0) {
-      let cost = cost(ts, mode, 0);
+      let cost = cost(mode, 0);
       found = consider(cost, mode, 0);
     }
   }
@@ -616,7 +667,7 @@ fn pick_luma<T: Pixel>(
     for at in [2, 1] {
       let (mode, center) = found.1;
       for delta in [center - at, center + at] {
-        let cost = cost(ts, mode, delta);
+        let cost = cost(mode, delta);
         found = consider(cost, mode, delta);
       }
     }
@@ -651,7 +702,14 @@ fn pick_chroma<T: Pixel>(
   } else {
     &[]
   };
-  let energy: i64 = ac.iter().map(|&a| i64::from(a) * i64::from(a)).sum();
+  let energy = products::<T>(ac, uv_bsize.width(), bit_depth, None);
+
+  let sides =
+    if luma.0.is_directional() || luma.0 == PredictionMode::PAETH_PRED {
+      None
+    } else {
+      BOTH_SIDES
+    };
 
   let mut alphas = [0_i16; 2];
   // Luma's mode, no mode, and luma itself.
@@ -669,7 +727,7 @@ fn pick_chroma<T: Pixel>(
       bo.plane_offset(rec.plane_cfg),
       tx_size,
       bit_depth,
-      None,
+      sides,
       IntraParam::None,
     );
     let ief = IntraEdgeFilterParameters::new(
@@ -677,39 +735,24 @@ fn pick_chroma<T: Pixel>(
       ts.above_block_info(bo, xdec, ydec),
       ts.left_block_info(bo, xdec, ydec),
     );
+    let mut trials = Trials::new(fi, ts, p, bo, tx_size);
     if luma.0 != PredictionMode::DC_PRED {
       let param = IntraParam::AngleDelta(luma.1);
-      costs[0] +=
-        difference(fi, ts, p, bo, tx_size, &edge, luma.0, param, &[], ief)
-          as f32;
+      costs[0] += trials.difference(&edge, luma.0, param, &[], ief) as f32;
     }
     let dc = PredictionMode::DC_PRED;
     let param = IntraParam::None;
-    costs[1] +=
-      difference(fi, ts, p, bo, tx_size, &edge, dc, param, &[], ief) as f32;
+    costs[1] += trials.difference(&edge, dc, param, &[], ief) as f32;
     if energy > 0 {
       // The least squares fit of what DC leaves to the shape of luma.
-      let source = ts.input_tile.planes[p].subregion(area);
-      let rec = ts.rec.planes[p].subregion(area);
-      let mean = i64::from(u16::cast_from(rec[0][0]));
-      let fit: i64 = ac
-        .chunks_exact(uv_bsize.width())
-        .zip(source.rows_iter())
-        .map(|(ac, row)| {
-          ac.iter()
-            .zip(row)
-            .map(|(&a, &s)| {
-              i64::from(a) * (i64::from(u16::cast_from(s)) - mean)
-            })
-            .sum::<i64>()
-        })
-        .sum();
+      let mean = u16::cast_from(trials.rec[0][0]);
+      let source = Some((&trials.source, mean));
+      let fit = products(ac, uv_bsize.width(), bit_depth, source);
       let alpha = (fit as f64 * 64.0 / energy as f64).round();
       alphas[p - 1] = alpha.clamp(-16.0, 16.0) as i16;
       let param = IntraParam::Alpha(alphas[p - 1]);
       let mode = PredictionMode::UV_CFL_PRED;
-      costs[2] +=
-        difference(fi, ts, p, bo, tx_size, &edge, mode, param, ac, ief) as f32;
+      costs[2] += trials.difference(&edge, mode, param, ac, ief) as f32;
     }
   }
   if luma.0 == PredictionMode::DC_PRED {
@@ -731,4 +774,52 @@ fn pick_chroma<T: Pixel>(
     CFLParams::default()
   };
   (best, cfl)
+}
+
+#[cfg(test)]
+mod test {
+  use super::*;
+  use crate::frame::{AsRegion, Plane};
+
+  /// The sums are those of 64 bit products, at the ends of the range too.
+  fn sums_are_exact<T: Pixel>(bit_depth: usize) {
+    let top = (1_i32 << bit_depth) - 1;
+    for width in [4, 8, 16, 32] {
+      for case in 0..3 {
+        let sample = |x: usize, y: usize| match case {
+          0 => (x + y) as i32 % 2 * top,
+          1 => (x * 37 + y * 101) as i32 & top,
+          _ => top,
+        };
+        let mut plane = Plane::<T>::new(width, 32, 0, 0, 0, 0);
+        for (y, row) in plane.as_region_mut().rows_iter_mut().enumerate() {
+          for (x, s) in row.iter_mut().enumerate() {
+            *s = T::cast_from(sample(x, y));
+          }
+        }
+        let ac: Vec<i16> = (0..width * 32)
+          .map(|i| 8 * sample(i % width, i / width) - 8 * (top * (case % 2)))
+          .map(|ac| ac as i16)
+          .collect();
+        for mean in [0, top / 2, top] {
+          let fit: i64 = (0..ac.len())
+            .map(|i| (i64::from(ac[i]), sample(i % width, i / width) - mean))
+            .map(|(ac, d)| ac * i64::from(d))
+            .sum();
+          let source = plane.as_region();
+          let source = Some((&source, mean as u16));
+          assert_eq!(fit, products(&ac, width, bit_depth, source));
+        }
+        let energy: i64 = ac.iter().map(|&a| i64::from(a).pow(2)).sum();
+        assert_eq!(energy, products::<T>(&ac, width, bit_depth, None));
+      }
+    }
+  }
+
+  #[test]
+  fn chroma_sums_are_exact() {
+    sums_are_exact::<u8>(8);
+    sums_are_exact::<u16>(10);
+    sums_are_exact::<u16>(12);
+  }
 }

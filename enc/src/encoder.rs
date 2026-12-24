@@ -560,10 +560,14 @@ fn diff<T: Pixel>(
     for ((l, s1), s2) in
       dst.chunks_exact_mut(W).zip(src1.rows_iter()).zip(src2.rows_iter())
     {
-      let (s1, s2) = (&s1[..W], &s2[..W]);
-      for i in 0..W {
-        l[i].write(i16::cast_from(s1[i]) - i16::cast_from(s2[i]));
-      }
+      // Only once a whole row is read is it written, so the compiler need not
+      // show that the rows do not overlap to use vectors.
+      let s1: &[T; W] = s1[..W].try_into().unwrap();
+      let s2: &[T; W] = s2[..W].try_into().unwrap();
+      let row: [_; W] = std::array::from_fn(|i| {
+        MaybeUninit::new(i16::cast_from(s1[i]) - i16::cast_from(s2[i]))
+      });
+      l.copy_from_slice(&row);
     }
   }
 
