@@ -10,7 +10,7 @@ use super::still::{Format, StillRole};
 ///
 /// Blocks of 4x4 save posters 250 and 500 samples wide 6% and 3%, and larger
 /// pictures about 1%, for up to twice the time.
-const SPLIT_PIXELS: usize = 512 * 768;
+pub(super) const SPLIT_PIXELS: usize = 512 * 768;
 
 /// The same for speed 7: a poster 250 samples wide is one.
 const FAST_SPLIT_PIXELS: usize = 400 * 300;
@@ -91,7 +91,7 @@ pub(super) fn screening(speed: u8, pixels: usize, format: Format) -> Option<Scre
 /// each plane, and with the DC of chroma as fine as that of luma. An alpha
 /// plane is not looked at, so it keeps an even step.
 pub(super) fn weighted_quantizer(speed: u8, role: StillRole) -> bool {
-    speed >= 4 && matches!(role, StillRole::ColorPicture)
+    speed >= 3 && matches!(role, StillRole::ColorPicture)
 }
 
 /// How much finer the quantizer of a weighted still is, by the quantizer its
@@ -133,9 +133,10 @@ const FINER_FASTEST: [Finer; 10] = [
 
 type Finer = (f32, [f32; 3]);
 
-/// What each speed from 4 on adds to that: at quality 50, at 75, and from 80
+/// What each speed from 3 on adds to that: at quality 50, at 75, and from 80
 /// on.
-const FINER_AT: [[f32; 3]; 7] = [
+const FINER_AT: [[f32; 3]; 8] = [
+    [-0.7, -0.7, 0.5],
     [-0.7, -0.7, 0.5],
     [-1., -1., -1.5],
     [0., 0., 0.],
@@ -159,7 +160,7 @@ fn fitted_quantizer(quantizer: u8, texture: Texture, speed: u8) -> u8 {
     };
     let ((from, a), (to, b)) = (between[0], between[1]);
     let at = |i: usize| a[i] + (b[i] - a[i]) * (q - from) / (to - from);
-    let [low, middle, high] = FINER_AT[usize::from(speed.clamp(4, 10) - 4)];
+    let [low, middle, high] = FINER_AT[usize::from(speed.clamp(3, 10) - 3)];
     let more = high
         + (middle - high) * ((q - 121.) / 7.).clamp(0., 1.)
         + (low - middle) * ((q - 128.) / 31.).clamp(0., 1.);
@@ -175,6 +176,7 @@ pub(super) fn quantizer_fit(speed: u8, role: StillRole) -> Option<QuantizerFit> 
         return None;
     }
     Some(match speed {
+        3 => |quantizer, texture| fitted_quantizer(quantizer, texture, 3),
         4 => |quantizer, texture| fitted_quantizer(quantizer, texture, 4),
         5 => |quantizer, texture| fitted_quantizer(quantizer, texture, 5),
         6 => |quantizer, texture| fitted_quantizer(quantizer, texture, 6),
@@ -187,7 +189,7 @@ pub(super) fn quantizer_fit(speed: u8, role: StillRole) -> Option<QuantizerFit> 
 
 /// The quantizer to encode with, before it is fitted to the picture.
 pub(super) fn base_quantizer(quantizer: u8, speed: u8, role: StillRole) -> u8 {
-    if (4..=7).contains(&speed) && matches!(role, StillRole::AlphaPlane) {
+    if (3..=7).contains(&speed) && matches!(role, StillRole::AlphaPlane) {
         let q = f32::from(quantizer);
         return (q - FINER_MASK.min(q / 2.)).round() as u8;
     }
@@ -201,7 +203,7 @@ mod tests {
 
     #[test]
     fn a_fitted_quantizer_keeps_the_order_of_qualities() {
-        for speed in 4..=10 {
+        for speed in 3..=10 {
             for (rough, smooth) in [(0., 0.), (1., 0.), (0., 1.), (0.5, 0.5)] {
                 let texture = Texture { rough, smooth };
                 let fitted = (0..=255).map(|q| fitted_quantizer(q, texture, speed));

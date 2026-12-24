@@ -539,7 +539,7 @@ fn sequence_headers_describe_the_picture() {
 }
 
 /// Each speed's filter choices show in the sequence header: above quality
-/// 55, CDEF runs at every speed and loop restoration up to speed 3; at 55 or
+/// 55, CDEF runs at every speed and loop restoration up to speed 2; at 55 or
 /// below neither runs. A side under 32 pixels turns both off.
 #[test]
 fn speed_and_quality_choose_the_loop_filters() {
@@ -547,7 +547,8 @@ fn speed_and_quality_choose_the_loop_filters() {
     let rgba = test_card(w, h, 2);
     let cases = [
         // (speed, quality, CDEF, loop restoration)
-        (3, 85, true, true),
+        (2, 85, true, true),
+        (3, 85, true, false),
         (4, 85, true, false),
         (9, 85, true, false),
         (10, 85, true, false),

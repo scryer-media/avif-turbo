@@ -52,7 +52,7 @@
 //! - A caller that has all of the picture in a buffer gains nothing from the
 //!   functions that ask for rows. It gives the buffer to [`encode_rgba8`], which
 //!   converts an opaque picture inside it.
-//! - At speeds 1 to 3 with a quality above 55, and for a picture with one row of
+//! - At speeds 1 and 2 with a quality above 55, and for a picture with one row of
 //!   tiles, the functions that read twice read once and take the memory of those
 //!   that do.
 //!

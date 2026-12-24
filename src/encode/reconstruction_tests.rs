@@ -135,7 +135,7 @@ fn dav1d_decodes_to_the_encoders_reconstruction() {
         chroma_sampling,
         ..rgba8
     };
-    for speed in [2, 4, 5, 6, 7, 8, 9, 10] {
+    for speed in [2, 3, 4, 5, 6, 7, 8, 9, 10] {
         // The quality decides whether transforms are searched.
         for quality in [60, 85] {
             // Less than a superblock, less than a block, and several tiles in

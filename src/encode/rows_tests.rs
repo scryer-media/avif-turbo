@@ -120,17 +120,16 @@ fn rows_of_tiles_give_the_file_of_the_whole_picture() {
     }
 }
 
-/// Speeds 1 to 3 search the loop filters once all of the picture is there, but
-/// not at a low quality, which has none.
+/// Speed 3 takes larger tiles, so only a large picture has rows of them.
 #[test]
-fn slow_speeds_read_again_at_a_low_quality() {
+fn speed_3_reads_again() {
     let (width, height) = (1024, 2112);
     let rgba = [90, 120, 150, 255].repeat((width * height) as usize);
-    for (quality, expected) in [(55, 2), (56, 1)] {
+    for quality in [55, 56] {
         let options = EncodeOptions::new(3, quality);
         let (file, passes) = rereading(&rgba, width, height, &options);
         assert!(file == by_rows(&rgba, width, height, &options));
-        assert_eq!(passes, expected, "quality {quality}");
+        assert_eq!(passes, 2, "quality {quality}");
     }
 }
 

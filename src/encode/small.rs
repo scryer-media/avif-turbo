@@ -2,7 +2,7 @@
 
 use rav1e::prelude::SpeedSettings;
 
-use super::{screening::screening, still::Format};
+use super::{screening::screening, slow, still::Format};
 
 /// `settings`, which are those of `speed` for any size, for a picture of this
 /// one.
@@ -13,8 +13,10 @@ pub(super) fn for_size(
     height: usize,
     format: Format,
 ) -> SpeedSettings {
-    settings.screening = screening(speed, width * height, format);
-    super::direct::for_size(&mut settings, speed, width * height, format);
+    let pixels = width * height;
+    settings.screening =
+        screening(speed, pixels, format).or_else(|| slow::screening(speed, pixels, format));
+    super::direct::for_size(&mut settings, speed, pixels, format);
     settings
 }
 
@@ -33,36 +35,36 @@ mod tests {
     }
 
     #[test]
-    fn small_pictures_are_split_to_4x4() {
+    fn small_pictures_are_split_to_4x4_and_large_ones_at_speed_3() {
         let split = |speed, width, height| {
             settings(speed, width, height)
                 .screening
                 .is_some_and(|s| s.split_8x8.is_some())
         };
-        for speed in 4..=7 {
+        for speed in 3..=7 {
             assert!(split(speed, 250, 375));
             assert_eq!(split(speed, 500, 750), speed <= 6);
-            assert!(!split(speed, 2000, 3000));
+            assert_eq!(split(speed, 2000, 3000), speed == 3);
         }
-        assert!(!split(3, 250, 375));
+        assert!(!split(2, 250, 375));
         assert!(!split(8, 250, 375));
     }
 
     #[test]
-    fn subsampled_chroma_is_split_to_4x4_at_speed_4_only() {
+    fn subsampled_chroma_is_split_to_4x4_up_to_speed_4_only() {
         for chroma_sampling in [ChromaSampling::Cs420, ChromaSampling::Cs422] {
             let format = Format {
                 chroma_sampling,
                 ..Format::RGBA8
             };
-            for speed in 4..=7 {
+            for speed in 3..=7 {
                 let split = |width, height| {
                     let (settings, _) = speed_settings(speed, quality_to_quantizer(85.));
                     for_size(settings, speed, width, height, format)
                         .screening
                         .is_some_and(|s| s.split_8x8.is_some())
                 };
-                assert_eq!(split(250, 375), speed == 4);
+                assert_eq!(split(250, 375), speed <= 4);
                 assert!(!split(2000, 3000));
             }
         }

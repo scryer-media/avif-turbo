@@ -16,16 +16,16 @@
 //   search are gone from the encoder, and from here with them.
 // - The transform search is pruned, and the rate of coefficients comes from
 //   cost tables.
-// - Loop restoration stops at speed 3, not 8.
+// - Loop restoration stops at speed 2, not 8.
 // - Halves of a 16x16 are searched at speed 2.
 // - Speeds 8 to 10 decide blocks directly, down to 8x8, and run CDEF.
-// - Speeds 4 to 7 screen the modes and blocks up to 32x32 of a picture.
+// - Speeds 3 to 7 screen the modes and blocks up to 32x32 of a picture.
 
 //! Maps speed and quality to encoder settings.
 
 use rav1e::prelude::*;
 
-use super::{screening::screening, still::Format};
+use super::{screening::screening, slow, still::Format};
 
 /// The quantizer for a quality from 1 to 100.
 pub(super) fn quality_to_quantizer(quality: f32) -> u8 {
@@ -56,11 +56,11 @@ pub(super) fn speed_settings(speed: u8, quantizer: u8) -> (SpeedSettings, usize)
     if speed == 2 {
         s.partition.non_square_partition_max_threshold = BlockSize::BLOCK_16X16;
     }
-    s.transform.rdo_tx_decision = speed <= 3 && !quality_below_80;
-    s.transform.prune_tx_search = speed <= 3;
+    s.transform.rdo_tx_decision = speed <= 2 && !quality_below_80;
+    s.transform.prune_tx_search = speed <= 2;
     s.transform.coeff_rate_tables = speed <= 7;
     s.cdef = quality_above_55;
-    s.lrf = quality_above_55 && speed <= 3;
+    s.lrf = quality_above_55 && speed <= 2;
     s.sgr_complexity = if speed <= 2 {
         SGRComplexityLevel::Full
     } else {
@@ -86,7 +86,8 @@ pub(super) fn speed_settings(speed: u8, quantizer: u8) -> (SpeedSettings, usize)
         32 => BlockSize::BLOCK_32X32,
         _ => BlockSize::BLOCK_64X64,
     };
-    s.screening = screening(speed, usize::MAX, Format::RGBA8);
+    s.screening = screening(speed, usize::MAX, Format::RGBA8)
+        .or_else(|| slow::screening(speed, usize::MAX, Format::RGBA8));
     let (min, max) = if s.screening.is_some() {
         (8, 32)
     } else {
