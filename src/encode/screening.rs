@@ -64,6 +64,12 @@ pub(super) fn screening(speed: u8, pixels: usize, format: Format) -> Option<Scre
         }
         _ => {}
     }
+    // Smaller transforms follow an edge or a texture that the mode of the block
+    // still predicts. What they cost also tells which blocks not to divide.
+    if matches!(speed, 6 | 7) && pixels <= SPLIT_PIXELS {
+        s.split_transforms = Some(16);
+        s.divide_within = 1.;
+    }
     if matches!(format.role, StillRole::AlphaPlane) {
         // A mask is flat but for its edges, and an error at an edge shows
         // against every background: all its blocks may be split, and an
@@ -71,6 +77,8 @@ pub(super) fn screening(speed: u8, pixels: usize, format: Format) -> Option<Scre
         s.every_transform = true;
         s.min_coefficients = 0.;
         s.split_8x8 = Some(0);
+        s.split_transforms = None;
+        s.divide_within = f32::INFINITY;
         s.few_4x4_modes = false;
         s.transform_window = None;
         s.contrast = 1.;

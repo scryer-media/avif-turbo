@@ -361,7 +361,11 @@ impl<T: Pixel> FrameInvariants<T> {
     let use_reduced_tx_set = config.speed_settings.transform.reduced_tx_set;
     let use_tx_domain_distortion = config.tune == Tune::Psnr
       && config.speed_settings.transform.tx_domain_distortion;
-    let tx_mode_select = config.speed_settings.transform.rdo_tx_decision;
+    let tx_mode_select = config.speed_settings.transform.rdo_tx_decision
+      || config
+        .speed_settings
+        .screening
+        .is_some_and(|s| s.split_transforms.is_some());
     let use_tx_domain_rate = config.speed_settings.transform.tx_domain_rate;
 
     let w_in_b = 2 * config.width.align_power_of_two_and_shift(3); // MiCols, ((width+7)/8)<<3 >> MI_SIZE_LOG2
@@ -1775,7 +1779,8 @@ fn encode_partition_bottomup<T: Pixel, W: Writer>(
   let must_split =
     is_square && (bsize > fi.partition_range.max || !has_cols || !has_rows);
 
-  let split_8x8 = fi.config.speed_settings.screening.and_then(|s| s.split_8x8);
+  let screening = fi.config.speed_settings.screening;
+  let split_8x8 = screening.and_then(|s| s.split_8x8);
   let min = if split_8x8.is_some() {
     BlockSize::BLOCK_4X4
   } else {
@@ -1824,9 +1829,13 @@ fn encode_partition_bottomup<T: Pixel, W: Writer>(
     }
 
     if quick && bsize == BlockSize::BLOCK_8X8 && can_split {
-      can_split = ts.quick.as_ref().is_some_and(|q| {
-        split_8x8.is_none_or(|most| q.luma_eob(bsize) > most)
-      });
+      can_split = match (&ts.quick, &screening) {
+        (Some(q), Some(screening)) => {
+          q.may_divide(screening)
+            && split_8x8.is_none_or(|most| q.luma_eob(bsize) > most)
+        }
+        _ => false,
+      };
     }
 
     rd_cost = mode_decision.rd_cost + cost;

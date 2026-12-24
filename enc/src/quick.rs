@@ -18,7 +18,7 @@
 use arrayvec::ArrayVec;
 use std::mem::MaybeUninit;
 
-use crate::api::ChromaSampling;
+use crate::api::{ChromaSampling, ScreeningSettings};
 use crate::context::*;
 use crate::dist::get_satd;
 use crate::ec::{Writer, WriterCounter, OD_BITRES};
@@ -89,10 +89,24 @@ impl<T: Pixel> Unit<T> {
   }
 }
 
+/// One of the transform blocks of a luma block that has several.
+#[derive(Copy, Clone)]
+struct Part {
+  eob: u16,
+  tx_type: TxType,
+}
+
+/// The most transform blocks that the luma of a block is divided into.
+const MAX_PARTS: usize = 4;
+
 /// The choice made last for a block of one size.
 struct Slot<T: Pixel> {
   bo: Option<TileBlockOffset>,
   mode: PredictionMode,
+  /// The transform blocks of luma, where there are several. Their
+  /// coefficients follow each other in the first unit, whose samples are
+  /// those of the whole block, and whose end is the sum of theirs.
+  parts: [Part; MAX_PARTS],
   units: [Box<Unit<T>>; 3],
 }
 
@@ -100,6 +114,9 @@ struct Slot<T: Pixel> {
 pub(crate) struct QuickState<T: Pixel> {
   slots: [Slot<T>; 4],
   spare: [Box<Unit<T>>; 2],
+  /// What the luma of the last block costs in several transform blocks, as
+  /// a share of what it costs in one. Zero where that was not tried.
+  divided_cost: f64,
 }
 
 impl<T: Pixel> std::fmt::Debug for QuickState<T> {
@@ -113,11 +130,13 @@ impl<T: Pixel> QuickState<T> {
     let slot = || Slot {
       mode: PredictionMode::DC_PRED,
       bo: None,
+      parts: [Part { eob: 0, tx_type: TxType::DCT_DCT }; MAX_PARTS],
       units: [Unit::new(), Unit::new(), Unit::new()],
     };
     Box::new(QuickState {
       slots: std::array::from_fn(|_| slot()),
       spare: [Unit::new(), Unit::new()],
+      divided_cost: 0.,
     })
   }
 
@@ -125,6 +144,11 @@ impl<T: Pixel> QuickState<T> {
   /// block of this size has.
   pub fn luma_eob(&self, bsize: BlockSize) -> u16 {
     slot_of(bsize).map_or(0, |i| self.slots[i].units[0].eob)
+  }
+
+  /// Whether the block that a choice was made for last may be worth dividing.
+  pub fn may_divide(&self, screening: &ScreeningSettings) -> bool {
+    self.divided_cost <= f64::from(screening.divide_within)
   }
 
   /// Forgets the choice for a block.
@@ -590,6 +614,7 @@ fn decide_with<T: Pixel>(
   let parent = state.slots[0].mode;
   let slot = &mut state.slots[slot_of(bsize).unwrap()];
   let spare = &mut state.spare;
+  state.divided_cost = 0.;
   slot.bo = None;
   let mut best =
     PartitionParameters { rd_cost: budget, ..PartitionParameters::default() };
@@ -611,11 +636,24 @@ fn decide_with<T: Pixel>(
     cw.write_partition(w, tile_bo, PartitionType::PARTITION_NONE, bsize);
   }
   encode_block_pre_cdef(&fi.sequence, ts, cw, w, bsize, tile_bo, false);
-  let common = w.tell_frac();
+  let mut common = w.tell_frac();
   cw.rollback(checkpoint);
 
   // Luma: rank.
   let tx_size = max_txsize_rect_lookup[bsize as usize];
+  // The same for a block with several transform blocks.
+  let mut common_in_parts = common;
+  if fi.tx_mode_select && bsize > BlockSize::BLOCK_4X4 {
+    let mut size_bits = |tx_size| {
+      let w = &mut WriterCounter::new();
+      let none = w.tell_frac();
+      cw.write_tx_size_intra(w, tile_bo, bsize, tx_size);
+      cw.rollback(checkpoint);
+      w.tell_frac() - none
+    };
+    common += size_bits(tx_size);
+    common_in_parts += size_bits(sub_tx_size_map[tx_size as usize]);
+  }
   let at = Place { bo: tile_bo, bsize, plane: 0, tx_size, xdec: 0, ydec: 0 };
   let mode_cost: [u32; INTRA_MODES] = {
     let cdf = cw.get_cdf_intra_mode_kf(tile_bo);
@@ -866,7 +904,13 @@ fn decide_with<T: Pixel>(
     cw.rollback(checkpoint);
     limit = weighted_cost(fi, luma_rate, luma_distortion);
   }
-  if limit >= budget {
+  // Parts are predicted from what is coded of those before them.
+  let in_parts = fi.tx_mode_select
+    && matches!(tx_size.area(), 32..=256)
+    && screening.split_transforms.is_some_and(|most| {
+      usize::from(slot.units[0].eob) * 64 > usize::from(most) * tx_size.area()
+    });
+  if limit >= if in_parts { loose } else { budget } {
     return best;
   }
   best.tx_size = tx_size;
@@ -878,6 +922,56 @@ fn decide_with<T: Pixel>(
   }
   reconstruct_unit(fi, ts, &at, best.tx_type, qidx, &slot.units[0]);
   keep_samples(ts, &at, &mut slot.units[0]);
+
+  if in_parts {
+    let (mode, delta) = (best.pred_mode_luma, best.angle_delta.y);
+    let mut rate = common_in_parts + eighths(mode_cost[mode as usize]);
+    if mode.is_directional() {
+      rate += eighths(angle_cost(cw, bsize, mode, delta));
+    }
+    let part_size = sub_tx_size_map[tx_size as usize];
+    // Past the cost of the whole, the parts only tell whether to divide.
+    let within = f64::from(screening.divide_within);
+    let excess = if bsize == BlockSize::BLOCK_8X8 && within.is_finite() {
+      within.max(1.)
+    } else {
+      1.
+    };
+    let weighed = weigh_parts(
+      fi,
+      ts,
+      cw,
+      &best,
+      Place { tx_size: part_size, ..at },
+      qidx,
+      scale,
+      choose,
+      rate,
+      limit * excess,
+      spare,
+      &mut slot.parts,
+    );
+    cw.rollback(checkpoint);
+    let cost = weighed.map_or(f64::INFINITY, |(rate, distortion)| {
+      weighted_cost(fi, rate, distortion)
+    });
+    state.divided_cost = cost / limit;
+    let weighed = weighed.filter(|_| cost < limit);
+    if let Some((rate, distortion)) = weighed {
+      luma_rate = rate;
+      luma_distortion = distortion;
+      limit = weighted_cost(fi, rate, distortion);
+      std::mem::swap(&mut spare[0], &mut slot.units[0]);
+      best.tx_size = part_size;
+      best.has_coeff = slot.units[0].eob != 0;
+      keep_samples(ts, &at, &mut slot.units[0]);
+    } else {
+      put_samples(ts, &at, &slot.units[0]);
+    }
+    if limit >= budget {
+      return best;
+    }
+  }
 
   if fi.sequence.chroma_sampling == ChromaSampling::Cs400 {
     best.rd_cost = limit;
@@ -1131,6 +1225,121 @@ fn decide_with<T: Pixel>(
   best
 }
 
+/// The place of each transform block of the luma of a block, in the order they
+/// are coded in, with its column and row.
+fn parts_of(
+  bo: TileBlockOffset, bsize: BlockSize, tx_size: TxSize,
+) -> impl Iterator<Item = (TileBlockOffset, usize, usize)> {
+  let columns = bsize.width() / tx_size.width();
+  let rows = bsize.height() / tx_size.height();
+  (0..rows * columns).map(move |i| {
+    let (x, y) = (i % columns, i / columns);
+    let bo = TileBlockOffset(BlockOffset {
+      x: bo.0.x + x * tx_size.width_mi(),
+      y: bo.0.y + y * tx_size.height_mi(),
+    });
+    (bo, x, y)
+  })
+}
+
+/// Weighs the luma of the block at `at` in the mode of `best`, in transform
+/// blocks of the size at `at`. Each is predicted from those before it, and has
+/// the best transform type for itself, of the DCT, the one that goes with the
+/// mode and that of the whole block.
+///
+/// Puts the coefficients into the first of `units`, and leaves the samples in
+/// the reconstruction. Gives the rate, with `rate` for what comes before the
+/// coefficients, and the error, unless the cost reaches `limit`. The caller
+/// rolls `cw` back.
+fn weigh_parts<T: Pixel>(
+  fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
+  cw: &mut ContextWriter, best: &PartitionParameters, at: Place, qidx: u8,
+  scale: f32, choose_levels: bool, mut rate: u32, limit: f64,
+  units: &mut [Box<Unit<T>>; 2], parts: &mut [Part; MAX_PARTS],
+) -> Option<(u32, f64)> {
+  let [all, unit] = units;
+  let Place { bo, bsize, tx_size, .. } = at;
+  let area = tx_size.area();
+  let mode = best.pred_mode_luma;
+  let param = IntraParam::AngleDelta(best.angle_delta.y);
+  let depth = fi.sequence.bit_depth;
+  ts.qc.update(qidx, tx_size, depth, fi.dc_delta_q[0], fi.ac_delta_q[0]);
+  let filter = edge_filter(ts, &at, mode);
+  let mut types = ArrayVec::<TxType, 3>::new();
+  let natural = uv_intra_mode_to_tx_type_context(mode);
+  for tx_type in [TxType::DCT_DCT, natural, best.tx_type] {
+    if !types.contains(&tx_type) {
+      types.push(tx_type);
+    }
+  }
+  let mut distortion = 0.;
+  let mut residual = Aligned::new([0i16; MAX_AREA]);
+  all.eob = 0;
+  for (i, (part_bo, x, y)) in parts_of(bo, bsize, tx_size).enumerate() {
+    let at = Place { bo: part_bo, ..at };
+    let mut edge_buf = Aligned::uninit_array();
+    let rec = ts.rec.planes[0].as_const();
+    let edge = get_intra_edges(
+      &mut edge_buf,
+      &rec,
+      bo,
+      x,
+      y,
+      bsize,
+      part_bo.plane_offset(rec.plane_cfg),
+      tx_size,
+      depth,
+      Some(mode),
+      param,
+    );
+    predict(fi, ts, &at, mode, param, &[], filter, &edge);
+    take_residual(ts, &at, &mut residual.data);
+    let before = cw.checkpoint(&bo, fi.sequence.chroma_sampling);
+    let mut weigh = |cw: &mut ContextWriter, tx_type, choose_levels| {
+      let w = &mut WriterCounter::new();
+      let none = w.tell_frac();
+      let error = weigh_unit(
+        fi,
+        ts,
+        cw,
+        w,
+        &at,
+        mode,
+        &residual.data,
+        tx_type,
+        qidx,
+        scale,
+        choose_levels,
+        unit,
+        None,
+      );
+      (w.tell_frac() - none, error)
+    };
+    let mut least = (f64::INFINITY, TxType::DCT_DCT);
+    for &tx_type in &types {
+      let (bits, error) = weigh(cw, tx_type, false);
+      cw.rollback(&before);
+      let cost = weighted_cost(fi, bits, error);
+      if cost < least.0 {
+        least = (cost, tx_type);
+      }
+    }
+    let tx_type = least.1;
+    let (bits, error) = weigh(cw, tx_type, choose_levels);
+    rate += bits;
+    distortion += error;
+    if weighted_cost(fi, rate, distortion) >= limit {
+      return None;
+    }
+    all.qcoeffs.data[i * area..][..area]
+      .copy_from_slice(&unit.qcoeffs.data[..area]);
+    all.eob += unit.eob;
+    parts[i] = Part { eob: unit.eob, tx_type };
+    reconstruct_unit(fi, ts, &at, tx_type, qidx, unit);
+  }
+  Some((rate, distortion))
+}
+
 fn finish<T: Pixel>(
   cw: &mut ContextWriter, best: &mut PartitionParameters, slot: &mut Slot<T>,
   tile_bo: TileBlockOffset, bsize: BlockSize,
@@ -1223,20 +1432,34 @@ pub(crate) fn code<T: Pixel, W: Writer>(
     } else {
       uv_intra_mode_to_tx_type_context(pred)
     };
-    let at = Place { bo: tile_bo, bsize, plane, tx_size, xdec, ydec };
+    // The samples of a block are kept whole.
+    let whole = if plane == 0 {
+      max_txsize_rect_lookup[bsize as usize]
+    } else {
+      tx_size
+    };
+    let at = Place { bo: tile_bo, bsize, plane, tx_size: whole, xdec, ydec };
     let unit = &slot.units[plane];
     put_samples(ts, &at, unit);
-    if !skip {
-      let coded = av1_get_coded_tx_size(tx_size).area();
+    if skip {
+      continue;
+    }
+    let one = [Part { eob: unit.eob, tx_type }];
+    let parts = if tx_size == whole { &one[..] } else { &slot.parts };
+    let area = av1_get_coded_tx_size(tx_size).area();
+    let places = parts_of(tile_bo, bsize, tx_size);
+    for ((part, qcoeffs), (bo, ..)) in
+      parts.iter().zip(unit.qcoeffs.data.chunks_exact(area)).zip(places)
+    {
       cw.write_coeffs_lv_map(
         w,
         plane,
-        tile_bo,
-        &unit.qcoeffs.data[..coded],
-        unit.eob,
+        bo,
+        qcoeffs,
+        part.eob,
         pred,
         tx_size,
-        tx_type,
+        part.tx_type,
         bsize.subsampled_size(xdec, ydec).unwrap(),
         xdec,
         ydec,

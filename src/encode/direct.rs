@@ -2,7 +2,10 @@
 
 use rav1e::prelude::*;
 
-use super::still::Format;
+use super::{
+    screening::{SPLIT_PIXELS, screening},
+    still::Format,
+};
 
 /// The most pixels of a thumbnail, which speed 8 searches as speed 7 searches
 /// a larger picture. A poster 250 samples wide is one.
@@ -43,7 +46,7 @@ pub(super) fn for_size(settings: &mut SpeedSettings, speed: u8, pixels: usize, f
         return;
     }
     settings.direct = None;
-    settings.screening = super::screening::screening(7, usize::MAX, format);
+    settings.screening = screening(7, SPLIT_PIXELS, format);
     settings.partition.partition_range =
         PartitionRange::new(BlockSize::BLOCK_8X8, BlockSize::BLOCK_32X32);
     settings.transform.reduced_tx_set = false;
@@ -71,7 +74,7 @@ mod tests {
         for quality in [40., 70., 85.] {
             assert_eq!(
                 settings(8, quality, 250, 375),
-                settings(7, quality, 1000, 1500)
+                settings(7, quality, 500, 750)
             );
         }
         for (speed, width, direct) in [
