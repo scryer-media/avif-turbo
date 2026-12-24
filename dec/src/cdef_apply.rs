@@ -2,6 +2,7 @@
 
 use std::cmp;
 use std::ffi::{c_int, c_uint};
+use std::hint::select_unpredictable;
 
 use bitflags::bitflags;
 
@@ -84,8 +85,7 @@ fn backup_left<BD: BitDepth>(
     // The rows are taken as one slice, so that they are checked together.
     let stride = src.pixel_stride::<BD>() as usize;
     let src = (src - 2usize).slice::<BD>((rows - 1) * stride + 2);
-    for (y, dst) in dst[..rows].iter_mut().enumerate() {
-        let src = &src[y * stride..][..2];
+    for (dst, src) in dst[..rows].iter_mut().zip(src.chunks(stride)) {
         *dst = [src[0], src[1]];
     }
 }
@@ -114,17 +114,9 @@ fn backup2x8<BD: BitDepth>(
 }
 
 fn adjust_strength(strength: u8, var: c_uint) -> c_int {
-    if var == 0 {
-        return 0;
-    }
-
-    let i = if var >> 6 != 0 {
-        cmp::min(ulog2(var >> 6), 12 as c_int)
-    } else {
-        0
-    };
-
-    strength as c_int * (4 + i) + 8 >> 4
+    // The variance is different for each block, and a branch on it is hard to predict.
+    let i = cmp::min(ulog2(var >> 6 | 1), 12);
+    select_unpredictable(var == 0, 0, strength as c_int * (4 + i) + 8 >> 4)
 }
 
 pub(crate) fn rav1d_cdef_brow<BD: BitDepth>(
