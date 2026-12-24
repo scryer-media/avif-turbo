@@ -316,6 +316,41 @@ const CASES: &[Case] = &[
         ..SCENE
     },
     Case {
+        name: "lossless-400-12",
+        layout: Layout::I400,
+        bit_depth: 12,
+        size: (75, 53),
+        tools: LOSSLESS,
+        shows: &[IS_LOSSLESS],
+        ..SCENE
+    },
+    Case {
+        name: "lossless-420-12",
+        bit_depth: 12,
+        size: (75, 53),
+        tools: LOSSLESS,
+        shows: &[IS_LOSSLESS],
+        ..SCENE
+    },
+    Case {
+        name: "lossless-422-12",
+        layout: Layout::I422,
+        bit_depth: 12,
+        size: (75, 53),
+        tools: LOSSLESS,
+        shows: &[IS_LOSSLESS],
+        ..SCENE
+    },
+    Case {
+        name: "lossless-444-12",
+        layout: Layout::I444,
+        bit_depth: 12,
+        size: (75, 53),
+        tools: LOSSLESS,
+        shows: &[IS_LOSSLESS],
+        ..SCENE
+    },
+    Case {
         name: "lossless-rgb-8",
         subject: Subject::Ramps,
         layout: Layout::I444,
@@ -365,6 +400,29 @@ const CASES: &[Case] = &[
         shows: &[HAS_PALETTE, HAS_CHROMA_PALETTE],
         ..PAGE
     },
+    Case {
+        name: "palette-400-12",
+        layout: Layout::I400,
+        bit_depth: 12,
+        tools: PALETTE,
+        shows: &[HAS_PALETTE],
+        ..PAGE
+    },
+    Case {
+        name: "palette-420-12",
+        bit_depth: 12,
+        tools: PALETTE,
+        shows: &[HAS_PALETTE, HAS_CHROMA_PALETTE],
+        ..PAGE
+    },
+    Case {
+        name: "palette-444-12",
+        layout: Layout::I444,
+        bit_depth: 12,
+        tools: PALETTE,
+        shows: &[HAS_PALETTE, HAS_CHROMA_PALETTE],
+        ..PAGE
+    },
     // Intra block copy
     Case {
         name: "block-copy-400-10",
@@ -391,6 +449,37 @@ const CASES: &[Case] = &[
     Case {
         name: "block-copy-444-8",
         layout: Layout::I444,
+        tools: BLOCK_COPY,
+        shows: &[HAS_BLOCK_COPY],
+        ..PAGE
+    },
+    Case {
+        name: "block-copy-400-12",
+        layout: Layout::I400,
+        bit_depth: 12,
+        tools: BLOCK_COPY,
+        shows: &[HAS_BLOCK_COPY],
+        ..PAGE
+    },
+    Case {
+        name: "block-copy-420-12",
+        bit_depth: 12,
+        tools: BLOCK_COPY,
+        shows: &[HAS_BLOCK_COPY],
+        ..PAGE
+    },
+    Case {
+        name: "block-copy-422-12",
+        layout: Layout::I422,
+        bit_depth: 12,
+        tools: BLOCK_COPY,
+        shows: &[HAS_BLOCK_COPY],
+        ..PAGE
+    },
+    Case {
+        name: "block-copy-444-12",
+        layout: Layout::I444,
+        bit_depth: 12,
         tools: BLOCK_COPY,
         shows: &[HAS_BLOCK_COPY],
         ..PAGE
@@ -427,6 +516,29 @@ const CASES: &[Case] = &[
         name: "chroma-from-luma-444-10",
         layout: Layout::I444,
         bit_depth: 10,
+        tools: FROM_LUMA,
+        shows: &[HAS_FROM_LUMA],
+        ..SCENE
+    },
+    Case {
+        name: "chroma-from-luma-420-12",
+        bit_depth: 12,
+        tools: FROM_LUMA,
+        shows: &[HAS_FROM_LUMA],
+        ..SCENE
+    },
+    Case {
+        name: "chroma-from-luma-422-12",
+        layout: Layout::I422,
+        bit_depth: 12,
+        tools: FROM_LUMA,
+        shows: &[HAS_FROM_LUMA],
+        ..SCENE
+    },
+    Case {
+        name: "chroma-from-luma-444-12",
+        layout: Layout::I444,
+        bit_depth: 12,
         tools: FROM_LUMA,
         shows: &[HAS_FROM_LUMA],
         ..SCENE
@@ -484,6 +596,45 @@ const CASES: &[Case] = &[
         ..SCENE
     },
     Case {
+        name: "restoration-400-12",
+        layout: Layout::I400,
+        bit_depth: 12,
+        size: (331, 269),
+        cq_level: 20,
+        tools: RESTORATION,
+        shows: &[HAS_WIENER],
+        ..SCENE
+    },
+    Case {
+        name: "restoration-420-12",
+        bit_depth: 12,
+        size: (331, 269),
+        cq_level: 30,
+        tools: RESTORATION,
+        shows: &[HAS_SELF_GUIDED],
+        ..SCENE
+    },
+    Case {
+        name: "restoration-422-12",
+        layout: Layout::I422,
+        bit_depth: 12,
+        size: (331, 269),
+        cq_level: 30,
+        tools: RESTORATION,
+        shows: &[HAS_SELF_GUIDED],
+        ..SCENE
+    },
+    Case {
+        name: "restoration-444-12",
+        layout: Layout::I444,
+        bit_depth: 12,
+        size: (331, 269),
+        cq_level: 20,
+        tools: RESTORATION,
+        shows: &[HAS_WIENER],
+        ..SCENE
+    },
+    Case {
         name: "cdef-420-8",
         tools: CDEF,
         shows: &[HAS_CDEF],
@@ -531,6 +682,37 @@ const CASES: &[Case] = &[
         layout: Layout::I444,
         tools: grain(11),
         shows: &[HAS_GRAIN, HAS_CHROMA_GRAIN],
+        ..SCENE
+    },
+    Case {
+        name: "grain-400-12",
+        layout: Layout::I400,
+        bit_depth: 12,
+        tools: grain(5),
+        shows: &[HAS_GRAIN, HAS_LUMA_GRAIN],
+        ..SCENE
+    },
+    Case {
+        name: "grain-420-12",
+        bit_depth: 12,
+        tools: grain(11),
+        shows: &[HAS_GRAIN, HAS_LUMA_GRAIN, HAS_CHROMA_GRAIN],
+        ..SCENE
+    },
+    Case {
+        name: "grain-422-12",
+        layout: Layout::I422,
+        bit_depth: 12,
+        tools: grain(4),
+        shows: &[HAS_GRAIN, HAS_LUMA_GRAIN, HAS_CHROMA_GRAIN],
+        ..SCENE
+    },
+    Case {
+        name: "grain-444-12",
+        layout: Layout::I444,
+        bit_depth: 12,
+        tools: grain(12),
+        shows: &[HAS_GRAIN, HAS_LUMA_GRAIN, HAS_CHROMA_GRAIN],
         ..SCENE
     },
     // Quantizers
@@ -682,7 +864,11 @@ impl Case {
                 let at = (0..rows).flat_map(|y| (0..columns).map(move |x| (x, y)));
                 at.map(|(x, y)| {
                     let sample = self.subject.sample(x << across, y << down)[plane];
-                    (sample >> (10 - self.bit_depth)) as u16
+                    let sample = match self.bit_depth {
+                        12 => sample << 2 | sample >> 8,
+                        depth => sample >> (10 - depth),
+                    };
+                    sample as u16
                 })
                 .collect()
             })
@@ -699,7 +885,8 @@ impl Case {
             layout: self.layout,
             samples: match self.bit_depth {
                 8 => Samples::Eight(&narrow),
-                _ => Samples::Ten(&wide),
+                10 => Samples::Ten(&wide),
+                _ => Samples::Twelve(&wide),
             },
             color: self.color,
         };

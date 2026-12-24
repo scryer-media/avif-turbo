@@ -216,7 +216,7 @@ int aom_oracle_shim_encode(const OracleInput *const in, uint8_t **const data,
     config.g_h = in->height;
     config.g_limit = 1; /* writes the still-picture sequence header */
     config.g_threads = in->threads;
-    config.g_profile = wide_chroma ? 2 : full_chroma;
+    config.g_profile = wide_chroma || in->bit_depth == 12 ? 2 : full_chroma;
     config.g_bit_depth = (aom_bit_depth_t) in->bit_depth;
     config.g_input_bit_depth = in->bit_depth;
     config.monochrome = in->layout == 0;

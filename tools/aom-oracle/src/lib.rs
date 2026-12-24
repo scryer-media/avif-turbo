@@ -106,6 +106,8 @@ pub enum Samples<'a> {
     Eight(&'a [&'a [u8]]),
     /// 10 bits a sample, in the low bits.
     Ten(&'a [&'a [u16]]),
+    /// 12 bits a sample, in the low bits.
+    Twelve(&'a [&'a [u16]]),
 }
 
 /// The colour description written to the sequence header, as the numbers the
@@ -285,7 +287,7 @@ pub enum Error {
     Size,
     /// The planes are not those of the size and layout.
     Planes,
-    /// A 10-bit sample is larger than 1023.
+    /// A 10-bit sample is larger than 1023, or a 12-bit one than 4095.
     Sample,
     /// One of the [`Options`] or [`Tools`] is out of its range.
     Options,
@@ -305,7 +307,7 @@ impl fmt::Display for Error {
             }
             Error::Size => "a side is not 1 to 65,536 samples",
             Error::Planes => "the planes do not fit the size and layout",
-            Error::Sample => "a sample has more than 10 bits",
+            Error::Sample => "a sample is larger than its bit depth allows",
             Error::Options => "an encoder setting is out of range",
             Error::OutOfMemory => "libaom ran out of memory",
             Error::Refused => "libaom refused the settings",
@@ -364,15 +366,22 @@ fn check(picture: &Picture<'_>, options: &Options) -> Result<(), Error> {
         .ok_or(Error::Size)?;
     let fits = match picture.samples {
         Samples::Eight(planes) => planes.iter().map(|plane| plane.len()).eq(sizes),
-        Samples::Ten(planes) => planes.iter().map(|plane| plane.len()).eq(sizes),
+        Samples::Ten(planes) | Samples::Twelve(planes) => {
+            planes.iter().map(|plane| plane.len()).eq(sizes)
+        }
     };
     if !fits {
         return Err(Error::Planes);
     }
-    if let Samples::Ten(planes) = picture.samples
+    let most = match picture.samples {
+        Samples::Eight(_) => None,
+        Samples::Ten(planes) => Some((planes, 1023)),
+        Samples::Twelve(planes) => Some((planes, 4095)),
+    };
+    if let Some((planes, most)) = most
         && planes
             .iter()
-            .any(|plane| plane.iter().any(|&sample| sample > 1023))
+            .any(|plane| plane.iter().any(|&sample| sample > most))
     {
         return Err(Error::Sample);
     }
@@ -558,6 +567,12 @@ mod library {
                     *plane = samples.as_ptr().cast();
                 }
                 10
+            }
+            Samples::Twelve(samples) => {
+                for (plane, samples) in planes.iter_mut().zip(samples) {
+                    *plane = samples.as_ptr().cast();
+                }
+                12
             }
         };
         let input = RawInput {
