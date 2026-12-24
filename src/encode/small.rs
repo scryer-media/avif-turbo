@@ -14,6 +14,7 @@ pub(super) fn for_size(
     format: Format,
 ) -> SpeedSettings {
     settings.screening = screening(speed, width * height, format);
+    super::direct::for_size(&mut settings, speed, width * height, format);
     settings
 }
 

@@ -49,7 +49,7 @@ const BOTH_SIDES: Option<PredictionMode> = Some(PredictionMode::SMOOTH_PRED);
 
 /// The bits a block takes for more than its coefficients, as far as the
 /// layout is concerned.
-const BLOCK_BITS: f32 = 5.0;
+const BLOCK_BITS: f32 = 10.0;
 
 /// Which blocks of a superblock are split, for each size from 8x8 up, with a
 /// bit for each 8x8 that a block starts at. A block says so whether or not

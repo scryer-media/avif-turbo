@@ -118,12 +118,12 @@ fn the_encoded_bytes_are_these() {
             "63fdb5a604d44fbd7bcb39db8b3d50f19a7bf83356f750fcbdef5f81a7f6b36a",
         ),
         (
-            200,
-            300,
+            520,
+            780,
             EncodeOptions::new(8, 80),
             false,
-            2959,
-            "f6ef0532f53f5aaa241d5a0dc4c8bbf42d732c65b68bb6d71cf024c23bc9d0db",
+            15344,
+            "9c22d5523c9dcd45ca2c6dcc95a27f8b119c8a99b63f98b81cb04a3a5111935c",
         ),
         (
             200,
@@ -138,8 +138,8 @@ fn the_encoded_bytes_are_these() {
             780,
             EncodeOptions::new(10, 60).with_exif(tiff),
             true,
-            42225,
-            "e8aa6a85f0b0372cd71ed7fc35ef1842f362e1ba631bda06daa3b0fafe38eca6",
+            44439,
+            "0cc4861cc525100d0b247e9010f9816684f0542b59b06343ab1d7e26ac7e3e65",
         ),
     ];
     let mut wrong = Vec::new();
