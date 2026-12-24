@@ -683,6 +683,10 @@ fn settings_fields(s: &SpeedSettings) -> Vec<(&'static str, String)> {
             format!("{:?}", s.transform.prune_tx_search),
         ),
         (
+            "coeff_rate_tables",
+            format!("{:?}", s.transform.coeff_rate_tables),
+        ),
+        (
             "prediction_modes",
             format!("{:?}", s.prediction.prediction_modes),
         ),
@@ -697,7 +701,7 @@ fn settings_fields(s: &SpeedSettings) -> Vec<(&'static str, String)> {
 /// per-speed setting changes the output, so it must change this table too.
 #[test]
 fn speeds_use_these_settings() {
-    let cases: [(u8, u8, usize, [&str; 16]); 3] = [
+    let cases: [(u8, u8, usize, [&str; 17]); 3] = [
         (
             4,
             85,
@@ -715,6 +719,7 @@ fn speeds_use_these_settings() {
                 "true",
                 "true",
                 "false",
+                "true",
                 "true",
                 "true",
                 "Simple",
@@ -740,6 +745,7 @@ fn speeds_use_these_settings() {
                 "false",
                 "false",
                 "false",
+                "true",
                 "Simple",
                 "true",
             ],
@@ -763,6 +769,7 @@ fn speeds_use_these_settings() {
                 "false",
                 "false",
                 "false",
+                "true",
                 "Simple",
                 "false",
             ],
