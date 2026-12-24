@@ -21,6 +21,7 @@ use rav1e::bench::encoder::*;
 use rav1e::bench::partition::*;
 use rav1e::bench::predict::*;
 use rav1e::bench::rdo::*;
+use rav1e::bench::tiling::MiTileState;
 use rav1e::bench::transform::*;
 
 use crate::plane::plane;
@@ -65,6 +66,7 @@ fn write_b_bench(b: &mut Bencher, tx_size: TxSize, qindex: usize) {
     let sbx = 0;
     let sby = 0;
     let ac = &[0i16; 32 * 32];
+    ts.coded_block_info = MiTileState::new(ts.mi_width, ts.mi_height);
 
     b.iter(|| {
       for &mode in RAV1E_INTRA_MODES {

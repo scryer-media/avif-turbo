@@ -19,7 +19,6 @@ use arrayvec::*;
 use bitstream_io::{BigEndian, BitWrite, BitWriter};
 use rayon::iter::*;
 
-use crate::activity::*;
 use crate::api::*;
 use crate::cdef::*;
 use crate::context::*;
@@ -317,9 +316,6 @@ pub struct CodedFrameData {
   pub distortion_scale: DistortionScale,
   /// Pre-computed `activity_scale`.
   pub activity_scales: Box<[DistortionScale]>,
-  pub activity_mask: ActivityMask,
-  /// Combined metric of activity and distortion
-  pub spatiotemporal_scores: Box<[DistortionScale]>,
 }
 
 impl CodedFrameData {
@@ -338,32 +334,19 @@ impl CodedFrameData {
         w_in_imp_b * h_in_imp_b
       ]
       .into_boxed_slice(),
-      activity_mask: Default::default(),
-      spatiotemporal_scores: Default::default(),
     }
   }
 
   // Assumes that we have already computed activity scales
   // Returns -0.5 log2(mean(scale))
-  pub fn compute_activity_scores(&mut self) -> i64 {
-    let mut scores = self.activity_scales.clone();
-    let inv_mean = DistortionScale::inv_mean(&scores);
-    for score in scores.iter_mut() {
-      *score *= inv_mean;
-    }
-    self.distortion_scale = inv_mean;
-    self.spatiotemporal_scores = scores;
-    inv_mean.blog64() >> 1
+  pub fn compute_distortion_scale(&mut self) -> i64 {
+    self.distortion_scale = DistortionScale::inv_mean(&self.activity_scales);
+    self.distortion_scale.blog64() >> 1
   }
 
-  // Weighs all blocks alike.
-  // Returns -0.5 log2(mean(scale))
-  pub fn compute_uniform_scores(&mut self) -> i64 {
-    let inv_mean = DistortionScale::inv_mean(&[DistortionScale::default()]);
-    self.distortion_scale = inv_mean;
-    self.spatiotemporal_scores =
-      vec![inv_mean; self.w_in_imp_b * self.h_in_imp_b].into_boxed_slice();
-    inv_mean.blog64() >> 1
+  /// Combined weight of activity and distortion of every 8x8 block.
+  pub fn block_scales(&self) -> impl Iterator<Item = DistortionScale> + '_ {
+    self.activity_scales.iter().map(|&scale| scale * self.distortion_scale)
   }
 }
 
@@ -1615,6 +1598,10 @@ fn encode_tile_group<T: Pixel>(
     .zip(cdfs.iter_mut())
     .collect::<Vec<_>>()
     .into_par_iter();
+  // One tile decides the deblocking of the frame, so it can leave its
+  // reconstruction deblocked.
+  let one_tile = ti.tile_count() == 1;
+  let mut tile_levels = None;
   let mut recordings = Vec::new();
   let mut tiles: Vec<Vec<u8>> = if full_search {
     recordings = tile_contexts
@@ -1627,45 +1614,57 @@ fn encode_tile_group<T: Pixel>(
           &mut ctx.tb,
           WriterRecorder::new(),
           Some(&mut queue),
+          false,
         );
         queue
       })
       .collect();
     Vec::new()
   } else {
-    tile_contexts
+    let (tiles, levels): (_, Vec<_>) = tile_contexts
       .map(|(mut ctx, cdf)| {
-        encode_tile(
+        let (mut w, levels) = encode_tile(
           fi,
           &mut ctx.ts,
           cdf,
           &mut ctx.tb,
           WriterEncoder::new(),
           None,
-        )
-        .done()
+          !one_tile,
+        );
+        (w.done(), levels)
       })
-      .collect()
+      .unzip();
+    tile_levels = levels.first().copied().filter(|_| one_tile);
+    tiles
   };
+
+  // The loop filters finish the reconstruction. The bytes depend on that only
+  // where a search over the whole frame reads the result.
+  let filter_frame = fi.config.reconstruction
+    || (full_search && fi.sequence.enable_restoration);
+  let deblock = fi.config.reconstruction || full_search;
 
   /* Frame deblocking operates over a single large tile wrapping the
    * frame rather than the frame itself so that deblocking is
    * available inside RDO when needed */
   /* TODO: Don't apply if lossless */
-  let levels = fs.apply_tile_state_mut(|ts| {
-    let rec = &mut ts.rec;
-    deblock_filter_optimize(
-      fi,
-      &rec.as_const(),
-      &ts.input.as_tile(),
-      &blocks.as_tile_blocks(),
-      fi.width,
-      fi.height,
-    )
+  let levels = tile_levels.unwrap_or_else(|| {
+    fs.apply_tile_state_mut(|ts| {
+      let rec = &mut ts.rec;
+      deblock_filter_optimize(
+        fi,
+        &rec.as_const(),
+        &ts.input.as_tile(),
+        &blocks.as_tile_blocks(),
+        fi.width,
+        fi.height,
+      )
+    })
   });
   fs.deblock.levels = levels;
 
-  if fs.deblock.levels[0] != 0 || fs.deblock.levels[1] != 0 {
+  if deblock && tile_levels.is_none() && (levels[0] != 0 || levels[1] != 0) {
     fs.apply_tile_state_mut(|ts| {
       let rec = &mut ts.rec;
       deblock_filter_frame(
@@ -1689,7 +1688,9 @@ fn encode_tile_group<T: Pixel>(
     fi.cdef_uv_strengths = decision.uv_strengths;
   }
 
-  if fi.sequence.enable_cdef || fi.sequence.enable_restoration {
+  if filter_frame
+    && (fi.sequence.enable_cdef || fi.sequence.enable_restoration)
+  {
     // Until the loop filters are better pipelined, we'll need to keep
     // around a copy of both the deblocked and cdeffed frame.
     let deblocked_frame = (*fs.rec).clone();
@@ -1730,7 +1731,7 @@ fn encode_tile_group<T: Pixel>(
           );
         });
     }
-    if fi.sequence.enable_restoration {
+    if fi.config.reconstruction && fi.sequence.enable_restoration {
       fs.restoration.lrf_filter_frame(
         Arc::get_mut(&mut fs.rec).unwrap(),
         &deblocked_frame,
@@ -1876,13 +1877,21 @@ fn replay_tile<'a, T: Pixel, W: Writer + StorageBackend>(
   }
 }
 
+/// Codes one tile, and returns the writer and the deblocking levels that suit
+/// the tile.
+///
+/// With `deferred` the loop filters are left to the caller, together with the
+/// queue of superblocks to write. Otherwise the tile's reconstruction ends up
+/// deblocked with the returned levels, or as it was before the filter when
+/// `restore_rec` is set.
 fn encode_tile<'a, T: Pixel, W: Writer + StorageBackend>(
   fi: &FrameInvariants<T>, ts: &'a mut TileStateMut<'_, T>,
   fc: &'a mut CDFContext, blocks: &'a mut TileBlocksMut<'a>, mut w: W,
-  deferred: Option<&mut VecDeque<SBSQueueEntry>>,
-) -> W {
+  deferred: Option<&mut VecDeque<SBSQueueEntry>>, restore_rec: bool,
+) -> (W, [u8; MAX_PLANES + 1]) {
   // The tile's working buffers live only while it encodes, so tiles that
   // wait for a thread hold none.
+  ts.coded_block_info = MiTileState::new(ts.mi_width, ts.mi_height);
   if deferred.is_none() {
     ts.integral_buffer = IntegralImageBuffer::zeroed(SOLVE_IMAGE_SIZE);
   }
@@ -1963,9 +1972,11 @@ fn encode_tile<'a, T: Pixel, W: Writer + StorageBackend>(
     }
   }
 
+  ts.coded_block_info = MiTileState::new(0, 0);
+
   if let Some(queue) = deferred {
     *queue = sbs_q;
-    return w;
+    return (w, ts.deblock.levels);
   }
 
   // Solve deblocking for just this tile
@@ -1981,15 +1992,11 @@ fn encode_tile<'a, T: Pixel, W: Writer + StorageBackend>(
 
   if deblock_levels[0] != 0 || deblock_levels[1] != 0 {
     // copy reconstruction to a temp frame to restore it later
-    let rec_copy = if planes == 3 {
-      vec![
-        ts.rec.planes[0].scratch_copy(),
-        ts.rec.planes[1].scratch_copy(),
-        ts.rec.planes[2].scratch_copy(),
-      ]
-    } else {
-      vec![ts.rec.planes[0].scratch_copy()]
-    };
+    let rec_copy: Vec<_> = ts.rec.planes[..planes]
+      .iter()
+      .filter(|_| restore_rec)
+      .map(|plane| plane.scratch_copy())
+      .collect();
 
     // copy ts.deblock because we need to set some of our own values here
     let mut deblock_copy = *ts.deblock;
@@ -2010,9 +2017,7 @@ fn encode_tile<'a, T: Pixel, W: Writer + StorageBackend>(
     code_recorded_superblocks(fi, ts, &mut cw, &mut w, sbs_q);
 
     // copy original reference back in
-    for pli in 0..planes {
-      let dst = &mut ts.rec.planes[pli];
-      let src = &rec_copy[pli];
+    for (dst, src) in ts.rec.planes.iter_mut().zip(&rec_copy) {
       for (dst_row, src_row) in dst.rows_iter_mut().zip(src.rows_iter()) {
         for (out, input) in dst_row.iter_mut().zip(src_row) {
           *out = *input;
@@ -2025,7 +2030,7 @@ fn encode_tile<'a, T: Pixel, W: Writer + StorageBackend>(
   }
 
   ts.integral_buffer = IntegralImageBuffer::zeroed(0);
-  w
+  (w, deblock_levels)
 }
 
 /// # Panics

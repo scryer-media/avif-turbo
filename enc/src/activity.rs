@@ -13,51 +13,35 @@ use crate::tiling::*;
 use crate::util::*;
 use itertools::izip;
 
-#[derive(Debug, Default, Clone)]
-pub struct ActivityMask {
-  variances: Box<[u32]>,
-}
+/// Fills in the activity scale of every 8x8 block of the luma plane.
+pub fn fill_activity_scales<T: Pixel>(
+  luma_plane: &Plane<T>, bit_depth: usize,
+  activity_scales: &mut [DistortionScale],
+) {
+  let PlaneConfig { width, height, .. } = luma_plane.cfg;
 
-impl ActivityMask {
-  pub fn from_plane<T: Pixel>(luma_plane: &Plane<T>) -> ActivityMask {
-    let PlaneConfig { width, height, .. } = luma_plane.cfg;
+  // Width and height are padded to 8×8 block size.
+  let w_in_imp_b = width.align_power_of_two_and_shift(3);
+  let h_in_imp_b = height.align_power_of_two_and_shift(3);
 
-    // Width and height are padded to 8×8 block size.
-    let w_in_imp_b = width.align_power_of_two_and_shift(3);
-    let h_in_imp_b = height.align_power_of_two_and_shift(3);
+  let aligned_luma = Rect {
+    x: 0_isize,
+    y: 0_isize,
+    width: w_in_imp_b << 3,
+    height: h_in_imp_b << 3,
+  };
+  let luma = PlaneRegion::new(luma_plane, aligned_luma);
 
-    let aligned_luma = Rect {
-      x: 0_isize,
-      y: 0_isize,
-      width: w_in_imp_b << 3,
-      height: h_in_imp_b << 3,
-    };
-    let luma = PlaneRegion::new(luma_plane, aligned_luma);
-
-    let mut variances = Vec::with_capacity(w_in_imp_b * h_in_imp_b);
-
-    for y in 0..h_in_imp_b {
-      for x in 0..w_in_imp_b {
-        let block_rect = Area::Rect {
-          x: (x << 3) as isize,
-          y: (y << 3) as isize,
-          width: 8,
-          height: 8,
-        };
-
-        let block = luma.subregion(block_rect);
-        let variance = variance_8x8(&block);
-        variances.push(variance);
-      }
-    }
-    ActivityMask { variances: variances.into_boxed_slice() }
-  }
-
-  pub fn fill_scales(
-    &self, bit_depth: usize, activity_scales: &mut Box<[DistortionScale]>,
-  ) {
-    for (dst, &src) in activity_scales.iter_mut().zip(self.variances.iter()) {
-      *dst = ssim_boost(src, src, bit_depth);
+  for (y, row) in activity_scales.chunks_exact_mut(w_in_imp_b).enumerate() {
+    for (x, scale) in row.iter_mut().enumerate() {
+      let block = luma.subregion(Area::Rect {
+        x: (x << 3) as isize,
+        y: (y << 3) as isize,
+        width: 8,
+        height: 8,
+      });
+      let variance = variance_8x8(&block);
+      *scale = ssim_boost(variance, variance, bit_depth);
     }
   }
 }

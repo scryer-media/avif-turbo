@@ -122,10 +122,11 @@ pub enum EncoderStatus {
 pub struct Packet<T: Pixel> {
   /// The packet data.
   pub data: Vec<u8>,
-  /// The reconstruction of the frame.
+  /// The reconstruction of the frame, if [`EncoderConfig::reconstruction`]
+  /// asks for it.
+  ///
+  /// [`EncoderConfig::reconstruction`]: struct.EncoderConfig.html#structfield.reconstruction
   pub rec: Option<Arc<Frame<T>>>,
-  /// The frame that was sent to the encoder.
-  pub source: Option<Arc<Frame<T>>>,
   /// QP selected for the frame.
   pub qp: u8,
   /// Optional user-provided opaque data

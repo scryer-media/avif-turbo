@@ -156,11 +156,8 @@ impl<'a, T: Pixel> TileStateMut<'a, T> {
         sb_width,
         sb_height,
       ),
-      coded_block_info: MiTileState::new(
-        width >> MI_SIZE_LOG2,
-        height >> MI_SIZE_LOG2,
-      ),
-      // `encode_tile` allocates this for the tile it encodes.
+      // `encode_tile` allocates these for the tile it encodes.
+      coded_block_info: MiTileState::new(0, 0),
       integral_buffer: IntegralImageBuffer::zeroed(0),
     }
   }

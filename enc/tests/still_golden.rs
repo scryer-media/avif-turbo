@@ -115,7 +115,17 @@ fn fill<T: Pixel>(frame: &mut Frame<T>, cfg: &EncoderConfig) {
   }
 }
 
+/// Encodes with and without the decoded picture. The bytes must not differ.
 fn encode_as<T: Pixel>(cfg: &EncoderConfig, threads: usize) -> Vec<u8> {
+  let cfg = &EncoderConfig { reconstruction: true, ..cfg.clone() };
+  let with = encode_once::<T>(cfg, threads);
+  let cfg = &EncoderConfig { reconstruction: false, ..cfg.clone() };
+  let without = encode_once::<T>(cfg, threads);
+  assert!(with == without, "the decoded picture changes the bytes: {cfg:?}");
+  with
+}
+
+fn encode_once<T: Pixel>(cfg: &EncoderConfig, threads: usize) -> Vec<u8> {
   let config =
     Config::new().with_encoder_config(cfg.clone()).with_threads(threads);
   let mut ctx: Context<T> = config.new_context().expect("valid settings");
@@ -126,7 +136,10 @@ fn encode_as<T: Pixel>(cfg: &EncoderConfig, threads: usize) -> Vec<u8> {
   let mut av1 = Vec::new();
   loop {
     match ctx.receive_packet() {
-      Ok(mut packet) => av1.append(&mut packet.data),
+      Ok(mut packet) => {
+        assert_eq!(packet.rec.is_some(), cfg.reconstruction);
+        av1.append(&mut packet.data);
+      }
       Err(EncoderStatus::LimitReached) => break,
       Err(err) => panic!("encode failed: {err}"),
     }

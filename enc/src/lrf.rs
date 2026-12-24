@@ -16,7 +16,7 @@ use crate::color::ChromaSampling::Cs400;
 use crate::context::{MAX_PLANES, SB_SIZE, SUPERBLOCK_TO_PLANE_SHIFT};
 use crate::encoder::FrameInvariants;
 use crate::frame::{
-  AsRegion, Frame, Plane, PlaneConfig, PlaneOffset, PlaneSlice,
+  AsRegion, Frame, Plane, PlaneConfig, PlaneData, PlaneOffset, PlaneSlice,
 };
 use crate::tiling::{Area, PlaneRegion, PlaneRegionMut, Rect};
 use crate::util::{clamp, CastFromPrimitive, ILog, Pixel};
@@ -1498,10 +1498,16 @@ impl RestorationState {
       // the units the stripe filtered are copied back before the next
       // stripe starts.
       let cfg = out.planes[pli].cfg.clone();
-      let mut stripe_out =
-        Plane::<T>::new(cfg.width, 64 >> ydec, xdec, ydec, cfg.xpad, 0);
-      debug_assert_eq!(stripe_out.cfg.stride, cfg.stride);
-      debug_assert_eq!(stripe_out.cfg.xorigin, cfg.xorigin);
+      let mut stripe_out = Plane::<T> {
+        data: PlaneData::new(cfg.stride * (64 >> ydec)),
+        cfg: PlaneConfig {
+          height: 64 >> ydec,
+          alloc_height: 64 >> ydec,
+          ypad: 0,
+          yorigin: 0,
+          ..cfg.clone()
+        },
+      };
       // (x, width, rows) of each unit of the stripe filtered into
       // `stripe_out`.
       let mut filtered: Vec<(usize, usize, usize)> =

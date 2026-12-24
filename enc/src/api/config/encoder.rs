@@ -56,6 +56,11 @@ pub struct EncoderConfig {
   pub quantizer: usize,
   /// Search frame-level CDEF strengths and damping on the deblocked picture.
   pub cdef_search: bool,
+  /// Whether the packet returns the decoded picture.
+  ///
+  /// The encoded bytes are the same without it, and the encoder then skips
+  /// the filter passes that only finish the decoded picture.
+  pub reconstruction: bool,
   /// Metric to tune the quality for.
   pub tune: Tune,
   /// Parameters for grain synthesis.
@@ -122,6 +127,7 @@ impl EncoderConfig {
 
       quantizer: 100,
       cdef_search: false,
+      reconstruction: true,
       tune: Tune::default(),
       film_grain_params: None,
       tile_cols: 0,

@@ -152,12 +152,9 @@ impl TileBlockOffset {
 #[derive(Copy, Clone)]
 pub struct Block {
   pub mode: PredictionMode,
-  pub partition: PartitionType,
   pub skip: bool,
   pub cdef_index: u8,
   pub bsize: BlockSize,
-  pub n4_w: u8, /* block width in the unit of mode_info */
-  pub n4_h: u8, /* block height in the unit of mode_info */
   pub txsize: TxSize,
   pub segmentation_idx: u8,
 }
@@ -166,12 +163,9 @@ impl Default for Block {
   fn default() -> Block {
     Block {
       mode: PredictionMode::DC_PRED,
-      partition: PartitionType::PARTITION_NONE,
       skip: false,
       cdef_index: 0,
       bsize: BLOCK_64X64,
-      n4_w: BLOCK_64X64.width_mi() as u8,
-      n4_h: BLOCK_64X64.height_mi() as u8,
       txsize: TX_64X64,
       segmentation_idx: 0,
     }

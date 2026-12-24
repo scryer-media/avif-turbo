@@ -16,6 +16,7 @@
 //   defaults.
 // - The settings and statuses only a video encoder has are gone from the
 //   encoder, and from here with them.
+// - The encoder does not finish its decoded picture, which nothing reads.
 // - Failures map to this crate's error type.
 
 //! One AV1 still through the encoder.
@@ -79,6 +80,7 @@ pub(super) fn prepare_av1(
         tune: Tune::Psychovisual,
         tiles,
         speed_settings,
+        reconstruction: false,
         ..EncoderConfig::with_speed_preset(speed)
     });
     let ctx: Context<u8> = config

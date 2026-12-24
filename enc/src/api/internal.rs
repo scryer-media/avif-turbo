@@ -8,7 +8,7 @@
 // PATENTS file, you can obtain it at www.aomedia.org/license/patent.
 #![deny(missing_docs)]
 
-use crate::activity::ActivityMask;
+use crate::activity::fill_activity_scales;
 use crate::api::{EncoderConfig, EncoderStatus, Opaque, Packet, T35};
 use crate::color::ChromaSampling;
 use crate::encoder::*;
@@ -92,15 +92,14 @@ impl<T: Pixel> ContextInner<T> {
     let mut fs = FrameState::new_with_frame(&fi, frame);
 
     let coded_data = &mut fi.coded_frame_data;
-    let log_isqrt_mean_scale = if self.config.tune == Tune::Psychovisual {
-      coded_data.activity_mask = ActivityMask::from_plane(&fs.input.planes[0]);
-      coded_data
-        .activity_mask
-        .fill_scales(self.seq.bit_depth, &mut coded_data.activity_scales);
-      coded_data.compute_activity_scores()
-    } else {
-      coded_data.compute_uniform_scores()
-    };
+    if self.config.tune == Tune::Psychovisual {
+      fill_activity_scales(
+        &fs.input.planes[0],
+        self.seq.bit_depth,
+        &mut coded_data.activity_scales,
+      );
+    }
+    let log_isqrt_mean_scale = coded_data.compute_distortion_scale();
 
     let qps = QuantizerParameters::new(
       self.config.quantizer as u8,
@@ -113,13 +112,9 @@ impl<T: Pixel> ContextInner<T> {
     let mut data = TEMPORAL_DELIMITER.to_vec();
     data.extend(encode_frame(&mut fi, &mut fs, &t35_metadata));
 
-    let FrameState { mut rec, input, .. } = fs;
-    Arc::make_mut(&mut rec).pad(fi.width, fi.height, self.planes());
-
     Ok(Packet {
       data,
-      rec: Some(rec),
-      source: Some(input),
+      rec: self.config.reconstruction.then_some(fs.rec),
       qp: fi.base_q_idx,
       opaque,
     })
