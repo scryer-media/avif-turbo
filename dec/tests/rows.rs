@@ -1,0 +1,157 @@
+//! Holds the rows that [`rav1d::decode_rows`] gives to the pictures that
+//! [`rav1d::Decoder`] makes of the same conformance streams.
+
+#[path = "stills/streams.rs"]
+mod streams;
+#[allow(dead_code)]
+#[path = "stills/vectors.rs"]
+mod vectors;
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use rav1d::{
+    decode_picture, decode_rows, Decoder, Picture, PixelLayout, PlanarImageComponent, Rav1dError,
+    Rows, Settings,
+};
+
+use crate::vectors::VECTORS;
+
+const COMPONENTS: [PlanarImageComponent; 3] = [
+    PlanarImageComponent::Y,
+    PlanarImageComponent::U,
+    PlanarImageComponent::V,
+];
+
+/// The streams with vectors, and the temporal units those are for.
+fn units() -> impl Iterator<Item = (String, Vec<u8>)> {
+    let mut by_path: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for vector in VECTORS {
+        by_path.entry(vector.path).or_default().push(vector.unit);
+    }
+    by_path.into_iter().flat_map(|(path, wanted)| {
+        let file = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/dav1d-test-data")
+            .join(path);
+        let units = streams::temporal_units(path, &std::fs::read(file).unwrap());
+        wanted
+            .into_iter()
+            .map(move |unit| (format!("{path} unit {unit}"), units[unit].clone()))
+    })
+}
+
+fn decode(data: &[u8], settings: &Settings) -> Picture {
+    let mut decoder = Decoder::with_settings(settings).unwrap();
+    match decoder.send_data(data.into()) {
+        Ok(()) | Err(Rav1dError::TryAgain) => {}
+        Err(error) => panic!("{error}"),
+    }
+    decoder.get_picture().unwrap()
+}
+
+/// The bytes in a row of a plane, and by how much its rows are subsampled.
+fn shape(
+    component: PlanarImageComponent,
+    width: u32,
+    depth: usize,
+    layout: PixelLayout,
+) -> (usize, u32) {
+    let (ss_hor, ss_ver) = match (component, layout) {
+        (PlanarImageComponent::Y, _) | (_, PixelLayout::I444) => (0, 0),
+        (_, PixelLayout::I420) => (1, 1),
+        (_, PixelLayout::I422) => (1, 0),
+        (_, PixelLayout::I400) => return (0, 0),
+    };
+    let samples = (width as usize + ss_hor) >> ss_hor;
+    (samples * depth.div_ceil(8), ss_ver)
+}
+
+/// Whether the samples of `rows` are those of `picture`.
+fn same_samples(rows: &Rows<'_>, picture: &Picture) -> bool {
+    let kind = (rows.width(), rows.height(), rows.bit_depth());
+    assert_eq!(
+        kind,
+        (picture.width(), picture.height(), picture.bit_depth())
+    );
+    assert_eq!(rows.pixel_layout(), picture.pixel_layout());
+    COMPONENTS.into_iter().all(|component| {
+        let (len, ss_ver) = shape(component, kind.0, kind.2, rows.pixel_layout());
+        if len == 0 {
+            return rows.plane(component).is_empty();
+        }
+        let range = rows.rows();
+        let (start, end) = (range.start >> ss_ver, (range.end + ss_ver) >> ss_ver);
+        let stride = rows.stride(component) as usize;
+        assert_eq!(rows.plane(component).len(), (end - start) as usize * stride);
+        let expected = picture.plane(component);
+        let expected = expected.chunks(picture.stride(component) as usize);
+        rows.plane(component)
+            .chunks(stride)
+            .zip(expected.skip(start as usize))
+            .all(|(actual, expected)| actual[..len] == expected[..len])
+    })
+}
+
+#[test]
+fn rows_are_those_of_the_picture() {
+    let mut in_parts = 0;
+    let mut wrong = Vec::new();
+    for (name, data) in units() {
+        for (apply_grain, n_threads) in [(false, 1), (true, 1), (false, 4)] {
+            let mut settings = Settings::new();
+            settings.set_apply_grain(apply_grain);
+            settings.set_n_threads(n_threads).unwrap();
+            let picture = decode(&data, &settings);
+            let (mut next, mut calls, mut same) = (0, 0, true);
+            let result = decode_rows(&data, &settings, &mut |rows| {
+                same &= rows.rows().start == next && same_samples(rows, &picture);
+                next = rows.rows().end;
+                calls += 1;
+                true
+            });
+            if result.is_err() || next != picture.height() || !same {
+                wrong.push(format!(
+                    "{name}, grain {apply_grain}, {n_threads} threads: {result:?}"
+                ));
+            }
+            in_parts += u32::from(calls > 1);
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert!(in_parts > 500, "only {in_parts} pictures came in parts");
+}
+
+#[test]
+fn a_picture_is_decoded_from_borrowed_data() {
+    let (name, data) = units().next().unwrap();
+    let settings = Settings::new();
+    let expected = decode(&data, &settings);
+    let picture = decode_picture(&data, &settings).unwrap();
+    for component in COMPONENTS {
+        assert!(
+            picture.plane(component) == expected.plane(component),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn rows_stop_when_asked_and_data_without_a_picture_has_none() {
+    let settings = Settings::new();
+    let (name, data) = units()
+        .find(|(_, data)| decode(data, &settings).height() > 128)
+        .unwrap();
+    let mut calls = 0;
+    let result = decode_rows(&data, &settings, &mut |_| {
+        calls += 1;
+        false
+    });
+    assert_eq!((result, calls), (Err(Rav1dError::Stopped), 1), "{name}");
+
+    let mut unused = |_: &Rows<'_>| -> bool { unreachable!() };
+    // A temporal delimiter alone.
+    let result = decode_rows(&[0x12, 0], &settings, &mut unused);
+    assert_eq!(result, Err(Rav1dError::TryAgain));
+    let result = decode_rows(&[], &settings, &mut unused);
+    assert_eq!(result, Err(Rav1dError::InvalidArgument));
+}

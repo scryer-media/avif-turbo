@@ -49,7 +49,7 @@ pub struct TileStateMut<'a, T: Pixel> {
   pub mi_height: usize,
   pub width: usize,
   pub height: usize,
-  pub input: &'a Frame<T>,     // the whole frame
+  pub input: &'a Picture<T>,   // the whole frame
   pub input_tile: Tile<'a, T>, // the current tile
   pub deblock: &'a DeblockState,
   pub rec: TileMut<'a, T>,
@@ -146,7 +146,7 @@ impl<'a, T: Pixel> TileStateMut<'a, T> {
       width,
       height,
       input: &fs.input,
-      input_tile: Tile::new(&fs.input, luma_rect),
+      input_tile: fs.input.tile(luma_rect),
       deblock: &fs.deblock,
       rec: TileMut::new(Arc::make_mut(&mut fs.rec), luma_rect),
       qc: Default::default(),
@@ -159,7 +159,7 @@ impl<'a, T: Pixel> TileStateMut<'a, T> {
       ),
       // `encode_tile` allocates these for the tile it encodes.
       coded_block_info: MiTileState::new(0, 0),
-      integral_buffer: IntegralImageBuffer::zeroed(0),
+      integral_buffer: IntegralImageBuffer::default(),
       lr_scratch: LrScratch::default(),
     }
   }
@@ -171,6 +171,15 @@ impl<'a, T: Pixel> TileStateMut<'a, T> {
       y: self.sbo.0.y << self.sb_size_log2,
       width: self.width,
       height: self.height,
+    }
+  }
+
+  /// The tile rounded up to whole superblocks, which its planes hold.
+  pub fn superblock_rect(&self) -> TileRect {
+    TileRect {
+      width: self.width.align_power_of_two(self.sb_size_log2),
+      height: self.height.align_power_of_two(self.sb_size_log2),
+      ..self.tile_rect()
     }
   }
 

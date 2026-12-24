@@ -14,6 +14,8 @@ use crate::tiling::PlaneRegionMut;
 use crate::util::*;
 use std::slice;
 
+mod filter_sse4;
+
 type CdefFilterFn = unsafe extern fn(
   dst: *mut u8,
   dst_stride: isize,
@@ -238,6 +240,14 @@ extern {
   );
 }
 
+static CDEF_FILTER_FNS_SSE4_1: [Option<CdefFilterFn>; 4] = {
+  let mut out: [Option<CdefFilterFn>; 4] = [None; 4];
+  out[decimate_index(1, 1)] = Some(filter_sse4::filter::<4, 4>);
+  out[decimate_index(1, 0)] = Some(filter_sse4::filter::<4, 8>);
+  out[decimate_index(0, 0)] = Some(filter_sse4::filter::<8, 8>);
+  out
+};
+
 static CDEF_FILTER_FNS_AVX2: [Option<CdefFilterFn>; 4] = {
   let mut out: [Option<CdefFilterFn>; 4] = [None; 4];
   out[decimate_index(1, 1)] = Some(rav1e_cdef_filter_4x4_avx2);
@@ -249,7 +259,7 @@ static CDEF_FILTER_FNS_AVX2: [Option<CdefFilterFn>; 4] = {
 cpu_function_lookup_table!(
   CDEF_FILTER_FNS: [[Option<CdefFilterFn>; 4]],
   default: [None; 4],
-  [AVX2]
+  [SSE4_1, AVX2]
 );
 
 extern {

@@ -221,12 +221,12 @@ impl MsacAsmContext {
 }
 
 #[derive(Default)]
-pub struct MsacContext {
+pub struct MsacContext<'a> {
     asm: MsacAsmContext,
-    data: Option<Data>,
+    data: Option<Data<'a>>,
 }
 
-impl Deref for MsacContext {
+impl Deref for MsacContext<'_> {
     type Target = MsacAsmContext;
 
     fn deref(&self) -> &Self::Target {
@@ -234,13 +234,13 @@ impl Deref for MsacContext {
     }
 }
 
-impl DerefMut for MsacContext {
+impl DerefMut for MsacContext<'_> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.asm
     }
 }
 
-impl MsacContext {
+impl MsacContext<'_> {
     fn data(&self) -> &[u8] {
         &**self.data.as_ref().unwrap()
     }
@@ -494,8 +494,8 @@ fn rav1d_msac_decode_hi_tok_rust(s: &mut MsacContext, cdf: &mut [u16; 4]) -> u8 
     tok
 }
 
-impl MsacContext {
-    pub fn new(data: Data, disable_cdf_update_flag: bool, dsp: &Rav1dMsacDSPContext) -> Self {
+impl<'a> MsacContext<'a> {
+    pub fn new(data: Data<'a>, disable_cdf_update_flag: bool, dsp: &Rav1dMsacDSPContext) -> Self {
         let asm = MsacAsmContext {
             buf: data.as_ref().into(),
             dif: 0,

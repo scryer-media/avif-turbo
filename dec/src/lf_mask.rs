@@ -84,7 +84,12 @@ fn edge_masks<const N: usize>(neighbors: &[u8], tx: u8, start: usize) -> [u32; N
     let tx = cmp::min(tx, N as u8 - 1);
     let mut masks = [0; N];
     for (i, &neighbor) in neighbors.iter().enumerate() {
-        masks[cmp::min(tx, neighbor) as usize] |= 1 << (start + i);
+        // Every mask is written, not only the one for this size, so that the masks stay in
+        // registers: reading back what was just stored a part at a time is slow.
+        let size = cmp::min(tx, neighbor);
+        for (mask_size, mask) in masks.iter_mut().enumerate() {
+            *mask |= u32::from(size == mask_size as u8) << (start + i);
+        }
     }
     masks
 }
@@ -211,6 +216,8 @@ fn mask_edges_chroma(
 pub(crate) fn rav1d_create_lf_mask_intra(
     lflvl: &Av1Filter,
     level_cache: &DisjointMut<AlignedVec2<u8>>,
+    // The rows of `level_cache` that are for the first row of the block, in luma and in chroma.
+    [level_row, level_row_uv]: [usize; 2],
     b4_stride: isize,
     filter_level: &[u8; 4],
     b: Bxy,
@@ -246,7 +253,7 @@ pub(crate) fn rav1d_create_lf_mask_intra(
     let is_subsampled = matches!(layout, Rav1dPixelLayout::I420 | Rav1dPixelLayout::I422);
 
     if bw4 != 0 && bh4 != 0 {
-        let mut level_cache_off = by * b4_stride + bx;
+        let mut level_cache_off = level_row * b4_stride + bx;
         for _y in 0..bh4 {
             if is_subsampled {
                 for x in 0..bw4 {
@@ -289,7 +296,7 @@ pub(crate) fn rav1d_create_lf_mask_intra(
     let cby4 = by4 >> ss_ver;
 
     if is_subsampled {
-        let mut level_cache_off = (by >> ss_ver) * b4_stride + (bx >> ss_hor);
+        let mut level_cache_off = level_row_uv * b4_stride + (bx >> ss_hor);
         for _y in 0..cbh4 {
             for x in 0..cbw4 {
                 let idx = 4 * (level_cache_off + x);

@@ -179,7 +179,11 @@ fn output_image(c: &Rav1dContext, r#in: Rav1dPicture) -> Rav1dResult<Rav1dPictur
     rav1d_apply_grain(&r#in)
 }
 
-fn gen_picture(c: &Rav1dContext, state: &mut Rav1dState) -> Rav1dResult {
+fn gen_picture(
+    c: &Rav1dContext,
+    state: &mut Rav1dState,
+    mut sink: Option<&mut RowSink<'_>>,
+) -> Rav1dResult {
     if state.out.is_some() {
         return Ok(());
     }
@@ -187,7 +191,7 @@ fn gen_picture(c: &Rav1dContext, state: &mut Rav1dState) -> Rav1dResult {
         return Ok(());
     };
     while !r#in.is_empty() {
-        let len = rav1d_parse_obus(c, state, &r#in);
+        let len = rav1d_parse_obus(c, state, &r#in, sink.as_deref_mut());
         if let Ok(len) = len {
             r#in = r#in.split_at(len).1;
         }
@@ -204,10 +208,10 @@ fn gen_picture(c: &Rav1dContext, state: &mut Rav1dState) -> Rav1dResult {
 }
 
 /// Takes `in_0` unless this returns an error.
-pub(crate) fn rav1d_send_data(
+pub(crate) fn rav1d_send_data<'a>(
     c: &Rav1dContext,
-    state: &mut Rav1dState,
-    in_0: &mut Option<Data>,
+    state: &mut Rav1dState<'a>,
+    in_0: &mut Option<Data<'a>>,
 ) -> Rav1dResult {
     if let Some(data) = in_0 {
         if data.is_empty() {
@@ -218,7 +222,7 @@ pub(crate) fn rav1d_send_data(
         return Err(Rav1dError::TryAgain);
     }
     state.in_0 = in_0.clone();
-    let res = gen_picture(c, state);
+    let res = gen_picture(c, state, None);
     if res.is_ok() {
         *in_0 = None;
     }
@@ -229,9 +233,41 @@ pub(crate) fn rav1d_get_picture(
     c: &Rav1dContext,
     state: &mut Rav1dState,
 ) -> Rav1dResult<Rav1dPicture> {
-    gen_picture(c, state)?;
+    gen_picture(c, state, None)?;
     let out = state.out.take().ok_or(Rav1dError::TryAgain)?;
     output_image(c, out)
+}
+
+/// The first picture of `data`.
+pub(crate) fn rav1d_decode_picture(c: &Rav1dContext, data: Data) -> Rav1dResult<Rav1dPicture> {
+    let mut state = Rav1dState::default();
+    rav1d_send_data(c, &mut state, &mut Some(data))?;
+    rav1d_get_picture(c, &mut state)
+}
+
+/// Gives the rows of the first picture of `data` to `sink`, from the top down.
+pub(crate) fn rav1d_decode_rows(
+    c: &Rav1dContext,
+    data: Data,
+    sink: &mut RowSink<'_>,
+) -> Rav1dResult {
+    if data.is_empty() {
+        return Err(Rav1dError::InvalidArgument);
+    }
+    let mut state = Rav1dState {
+        in_0: Some(data),
+        ..Default::default()
+    };
+    gen_picture(c, &mut state, Some(sink))?;
+    let out = state.out.take().ok_or(Rav1dError::TryAgain)?;
+    if state.rows_given {
+        return Ok(());
+    }
+    let out = output_image(c, out)?;
+    if !sink(&Rows::new(&out, 0..out.p.h, 0)) {
+        return Err(Rav1dError::Stopped);
+    }
+    Ok(())
 }
 
 /// Returns a copy of `in_0` with the film grain its header asks for.

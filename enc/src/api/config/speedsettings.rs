@@ -62,6 +62,7 @@ impl Default for SpeedSettings {
       segmentation: SegmentationLevel::Complex,
       partition: PartitionSpeedSettings {
         encode_bottomup: true,
+        bound_split_search: false,
         non_square_partition_max_threshold: BlockSize::BLOCK_64X64,
         partition_range: PartitionRange::new(
           BlockSize::BLOCK_4X4,
@@ -75,6 +76,7 @@ impl Default for SpeedSettings {
         tx_domain_distortion: true,
         tx_domain_rate: false,
         coeff_rate_tables: false,
+        prune_tx_search: false,
         rdo_tx_decision: true,
       },
       prediction: PredictionSpeedSettings {
@@ -171,6 +173,13 @@ pub struct TransformSpeedSettings {
   /// Enabled is faster.
   pub coeff_rate_tables: bool,
 
+  /// Enables leaving transform types and sizes that look unlikely out of the
+  /// search that `rdo_tx_decision` turns on, and ending that search for a mode
+  /// that already costs more than another. No preset turns it on.
+  ///
+  /// Enabled is faster.
+  pub prune_tx_search: bool,
+
   /// Enables searching transform size and type with RDO.
   ///
   /// Enabled is slower.
@@ -185,6 +194,13 @@ pub struct PartitionSpeedSettings {
   ///
   /// Enabled is slower.
   pub encode_bottomup: bool,
+
+  /// Enables giving up on a block, or on a way to split it, as soon as it
+  /// costs more than the best way to code the same area found so far. Only
+  /// the top-down search looks at it. No preset turns it on.
+  ///
+  /// Enabled is faster.
+  pub bound_split_search: bool,
 
   /// Allow non-square partition type outside of frame borders
   /// on any blocks at or below this size.

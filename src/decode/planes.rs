@@ -1,12 +1,77 @@
 //! The decoded samples as the file stores them, borrowed from the decoder.
 
+use std::ops::Range;
+
 use rav1d::{Picture as Planar, PlanarImageComponent};
 
 use super::Layer;
 use crate::{
+    av1::SequenceHeader,
     error::{Av1Error, DecodeError, Malformed},
     plane::{Channel, Layout, Samples},
 };
+
+/// What the planes of a colour or of an alpha picture are.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Format {
+    pub layout: Layout,
+    pub channels: &'static [Channel],
+    pub full_range: bool,
+}
+
+impl Format {
+    pub fn color(header: &SequenceHeader, full_range: bool) -> Self {
+        let layout = match (header.monochrome, header.subsampling) {
+            (true, _) => Layout::I400,
+            (false, (true, true)) => Layout::I420,
+            (false, (true, false)) => Layout::I422,
+            (false, (false, _)) => Layout::I444,
+        };
+        Self {
+            layout,
+            channels: layout.channels(),
+            full_range,
+        }
+    }
+
+    /// The luma of an alpha picture; any chroma in it means nothing.
+    pub fn alpha(header: &SequenceHeader) -> Self {
+        Self {
+            layout: Layout::I400,
+            channels: &[Channel::Alpha],
+            full_range: header.cicp.full_range,
+        }
+    }
+
+    /// Refuses a grid of tiles whose chroma does not make up one plane: that
+    /// of a tile of odd size covers a sample of the next one.
+    pub fn check_grid(
+        self,
+        columns: usize,
+        rows: usize,
+        (tile_width, tile_height): (usize, usize),
+    ) -> Result<(), DecodeError> {
+        let splits =
+            |tiles: usize, side: usize, shift| tiles > 1 && !side.is_multiple_of(1usize << shift);
+        for &channel in self.channels {
+            let (across, down) = self.layout.shifts(channel).ok_or(Av1Error::Planes)?;
+            if splits(columns, tile_width, across) || splits(rows, tile_height, down) {
+                return Err(Malformed::GridChroma.into());
+            }
+        }
+        Ok(())
+    }
+
+    /// The rows of a plane that go with `rows` of luma, whose start is even.
+    pub fn plane_rows(
+        self,
+        channel: Channel,
+        rows: Range<u32>,
+    ) -> Result<Range<usize>, DecodeError> {
+        let (_, down) = self.layout.shifts(channel).ok_or(Av1Error::Planes)?;
+        Ok((rows.start >> down) as usize..rows.end.div_ceil(1 << down) as usize)
+    }
+}
 
 /// The colour or the alpha of a decoded picture, plane by plane, as the file
 /// stores it: before any [`Transform`](crate::Transform), and before the
@@ -23,37 +88,27 @@ pub struct CodedPlanes<'a> {
 
 impl<'a> CodedPlanes<'a> {
     pub(super) fn color(layer: &'a Layer, full_range: bool) -> Result<Self, DecodeError> {
-        let header = &layer.header;
-        let layout = match (header.monochrome, header.subsampling) {
-            (true, _) => Layout::I400,
-            (false, (true, true)) => Layout::I420,
-            (false, (true, false)) => Layout::I422,
-            (false, (false, _)) => Layout::I444,
-        };
-        Self::of(layer, layout, layout.channels(), full_range)
+        Self::of(layer, Format::color(&layer.header, full_range))
     }
 
-    /// The luma of an alpha picture; any chroma in it means nothing.
     pub(super) fn alpha(layer: &'a Layer) -> Result<Self, DecodeError> {
-        let full_range = layer.header.cicp.full_range;
-        Self::of(layer, Layout::I400, &[Channel::Alpha], full_range)
+        Self::of(layer, Format::alpha(&layer.header))
     }
 
-    fn of(
-        layer: &'a Layer,
-        layout: Layout,
-        channels: &[Channel],
-        full_range: bool,
-    ) -> Result<Self, DecodeError> {
+    pub(super) fn of(layer: &'a Layer, format: Format) -> Result<Self, DecodeError> {
+        let rows = layer.cells.len().div_ceil(layer.columns.max(1));
+        let tile = (layer.tile_width, layer.tile_height);
+        format.check_grid(layer.columns, rows, tile)?;
         Ok(Self {
             width: layer.width as u32,
             height: layer.height as u32,
             bit_depth: layer.header.bit_depth,
-            layout,
-            full_range,
-            planes: channels
+            layout: format.layout,
+            full_range: format.full_range,
+            planes: format
+                .channels
                 .iter()
-                .map(|&channel| CodedPlane::of(layer, layout, channel))
+                .map(|&channel| CodedPlane::of(layer, format.layout, channel))
                 .collect::<Result<_, _>>()?,
         })
     }
@@ -115,15 +170,6 @@ pub struct CodedPlane<'a> {
 impl<'a> CodedPlane<'a> {
     fn of(layer: &'a Layer, layout: Layout, channel: Channel) -> Result<Self, DecodeError> {
         let (across, down) = layout.shifts(channel).ok_or(Av1Error::Planes)?;
-        let rows = layer.cells.len().div_ceil(layer.columns.max(1));
-        // The chroma of a tile of odd size covers a sample of the next one,
-        // so such tiles do not make up one plane.
-        let splits =
-            |tiles: usize, side: usize, shift| tiles > 1 && !side.is_multiple_of(1usize << shift);
-        if splits(layer.columns, layer.tile_width, across) || splits(rows, layer.tile_height, down)
-        {
-            return Err(Malformed::GridChroma.into());
-        }
         let component = match channel {
             Channel::Luma | Channel::Alpha => PlanarImageComponent::Y,
             Channel::Cb => PlanarImageComponent::U,
@@ -191,9 +237,18 @@ fn samples(
     still: &Planar,
     component: PlanarImageComponent,
 ) -> Result<(Samples<'_>, usize), DecodeError> {
-    let bytes = still.plane(component);
     let stride = still.stride(component) as usize;
-    if still.bit_depth() == 8 {
+    sample_slice(still.plane(component), stride, still.bit_depth())
+}
+
+/// The bytes of a plane, whose rows are `stride` bytes apart, as samples. The
+/// stride that is returned counts samples.
+pub(super) fn sample_slice(
+    bytes: &[u8],
+    stride: usize,
+    bit_depth: usize,
+) -> Result<(Samples<'_>, usize), DecodeError> {
+    if bit_depth == 8 {
         return Ok((Samples::U8(bytes), stride));
     }
     // SAFETY: every bit pattern is a `u16`, and `align_to` only puts bytes

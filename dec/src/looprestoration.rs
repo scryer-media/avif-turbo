@@ -1320,18 +1320,14 @@ mod neon {
         h: c_int,
         w0: c_int,
         w1: c_int,
+        [tmp5, tmp3]: &mut [Align16<[i16; 2 * FILTER_OUT_STRIDE]>; 2],
         bd: BD,
     ) {
-        let mut tmp5 = Align16([0; 2 * FILTER_OUT_STRIDE]);
-        let mut tmp3 = Align16([0; 2 * FILTER_OUT_STRIDE]);
-
-        sgr_finish_filter_2rows::Fn::neon2::<BD>()
-            .call(&mut tmp5, *dst, a5_ptrs, b5_ptrs, w, h, bd);
-        sgr_finish_filter_2rows::Fn::neon1::<BD>()
-            .call(&mut tmp3, *dst, a3_ptrs, b3_ptrs, w, h, bd);
+        sgr_finish_filter_2rows::Fn::neon2::<BD>().call(tmp5, *dst, a5_ptrs, b5_ptrs, w, h, bd);
+        sgr_finish_filter_2rows::Fn::neon1::<BD>().call(tmp3, *dst, a3_ptrs, b3_ptrs, w, h, bd);
 
         let wt = [w0 as i16, w1 as i16];
-        sgr_weighted2::Fn::neon::<BD>().call(*dst, &tmp5, &tmp3, w, h, &wt, bd);
+        sgr_weighted2::Fn::neon::<BD>().call(*dst, tmp5, tmp3, w, h, &wt, bd);
 
         *dst += h as isize * dst.pixel_stride::<BD>();
         rotate::<2, 1>(a5_ptrs, b5_ptrs);
@@ -2081,6 +2077,9 @@ mod neon {
         let mut a3_ptrs = array::from_fn(|i| a3_buf.0[i * BUF_STRIDE..][..BUF_STRIDE].as_mut_ptr());
         let mut b3_ptrs = array::from_fn(|i| b3_buf.0[i * BUF_STRIDE..][..BUF_STRIDE].as_mut_ptr());
 
+        // The two filters' output, before it is mixed: written and read again for every two rows.
+        let mut tmp = [const { Align16([0; 2 * FILTER_OUT_STRIDE]) }; 2];
+
         let mut src = dst;
         // `lpf` may be negatively out of bounds.
         let mut lpf_bottom = lpf.wrapping_offset(6 * stride);
@@ -2363,6 +2362,7 @@ mod neon {
                             2,
                             sgr.w0 as c_int,
                             sgr.w1 as c_int,
+                            &mut tmp,
                             bd,
                         );
 
@@ -2454,6 +2454,7 @@ mod neon {
                     2,
                     sgr.w0 as c_int,
                     sgr.w1 as c_int,
+                    &mut tmp,
                     bd,
                 );
                 h -= 1;
@@ -2591,6 +2592,7 @@ mod neon {
                     2,
                     sgr.w0 as c_int,
                     sgr.w1 as c_int,
+                    &mut tmp,
                     bd,
                 );
             }
@@ -2626,6 +2628,7 @@ mod neon {
                     2,
                     sgr.w0 as c_int,
                     sgr.w1 as c_int,
+                    &mut tmp,
                     bd,
                 );
             }
@@ -2669,6 +2672,7 @@ mod neon {
                     1,
                     sgr.w0 as c_int,
                     sgr.w1 as c_int,
+                    &mut tmp,
                     bd,
                 );
             }

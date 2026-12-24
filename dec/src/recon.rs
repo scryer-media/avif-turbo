@@ -1319,7 +1319,8 @@ pub(crate) fn rav1d_recon_b_intra<BD: BitDepth>(
             if intra.pal_sz[0] != 0 {
                 let y_dst = &cur_data[0];
                 let y_dst = y_dst.with_offset::<BD>()
-                    + 4 * (t.b.y as isize * y_dst.pixel_stride::<BD>() + t.b.x as isize);
+                    + f.plane_row(t.b.y, 0) * y_dst.pixel_stride::<BD>()
+                    + 4 * t.b.x as isize;
                 let scratch = &mut t.scratch;
                 let pal = scratch.pal.buf::<BD>();
                 f.dsp.ipred.pal_pred.call::<BD>(
@@ -1356,9 +1357,8 @@ pub(crate) fn rav1d_recon_b_intra<BD: BitDepth>(
             while y < sub_h4 {
                 let y_dst = &cur_data[0];
                 let mut y_dst = y_dst.with_offset::<BD>()
-                    + 4 * (t.b.y as isize * y_dst.pixel_stride::<BD>()
-                        + t.b.x as isize
-                        + init_x as isize);
+                    + f.plane_row(t.b.y, 0) * y_dst.pixel_stride::<BD>()
+                    + 4 * (t.b.x + init_x) as isize;
                 x = init_x;
                 t.b.x += init_x;
                 while x < sub_w4 {
@@ -1485,7 +1485,7 @@ pub(crate) fn rav1d_recon_b_intra<BD: BitDepth>(
                 let y_src = &cur_data[0];
                 let y_src = y_src.with_offset::<BD>()
                     + 4 * (t.b.x & !ss_hor) as usize
-                    + 4 * (t.b.y & !ss_ver) as isize * y_src.pixel_stride::<BD>();
+                    + f.plane_row(t.b.y & !ss_ver, 0) * y_src.pixel_stride::<BD>();
                 let furthest_r = (cw4 << ss_hor) + t_dim.w as c_int - 1 & !(t_dim.w as c_int - 1);
                 let furthest_b = (ch4 << ss_ver) + t_dim.h as c_int - 1 & !(t_dim.h as c_int - 1);
                 let layout = f.cur.p.layout.try_into().unwrap();
@@ -1515,8 +1515,8 @@ pub(crate) fn rav1d_recon_b_intra<BD: BitDepth>(
                     let edge_offset = 128;
                     let uv_dst = &cur_data[1 + pl];
                     let uv_dst = uv_dst.with_offset::<BD>()
-                        + 4 * ((t.b.x >> ss_hor) as isize
-                            + (t.b.y >> ss_ver) as isize * uv_dst.pixel_stride::<BD>());
+                        + 4 * (t.b.x >> ss_hor) as isize
+                        + f.plane_row(t.b.y, ss_ver) * uv_dst.pixel_stride::<BD>();
                     let m: IntraPredMode = rav1d_prepare_intra_edges(
                         xpos,
                         xpos > xstart,
@@ -1548,9 +1548,8 @@ pub(crate) fn rav1d_recon_b_intra<BD: BitDepth>(
                     );
                 }
             } else if intra.pal_sz[1] != 0 {
-                let uv_dstoff = 4
-                    * ((t.b.x >> ss_hor) as isize
-                        + (t.b.y >> ss_ver) as isize * BD::pxstride(f.cur.stride[1]));
+                let uv_dstoff = 4 * (t.b.x >> ss_hor) as isize
+                    + f.plane_row(t.b.y, ss_ver) * BD::pxstride(f.cur.stride[1]);
                 let scratch = &mut t.scratch;
                 let pal = scratch.pal.buf::<BD>();
                 let pal_idx = scratch.pal_idx_uv.as_slice();
@@ -1587,8 +1586,8 @@ pub(crate) fn rav1d_recon_b_intra<BD: BitDepth>(
                 while y < sub_ch4 {
                     let uv_dst = &cur_data[1 + pl];
                     let mut uv_dst = uv_dst.with_offset::<BD>()
-                        + 4 * ((t.b.y >> ss_ver) as isize * uv_dst.pixel_stride::<BD>()
-                            + (t.b.x + init_x >> ss_hor) as isize);
+                        + f.plane_row(t.b.y, ss_ver) * uv_dst.pixel_stride::<BD>()
+                        + 4 * (t.b.x + init_x >> ss_hor) as isize;
                     x = init_x >> ss_hor;
                     t.b.x += init_x;
                     while x < sub_cw4 {
@@ -1930,10 +1929,10 @@ fn rav1d_filter_sbrow_deblock_cols<BD: BitDepth>(f: &Rav1dFrameData, sby: c_int)
         return;
     }
 
-    let y = sby * f.sb_step * 4;
+    let y = f.plane_row(sby * f.sb_step, 0) as c_int;
     let p = f.cur.lf_offsets::<BD>(y);
     let seq_hdr = &**f.seq_hdr.as_ref().unwrap();
-    let mask_offset = (sby >> (seq_hdr.sb128 == 0) as c_int) * f.sb128w;
+    let mask_offset = f.mask_row(sby >> (seq_hdr.sb128 == 0) as c_int);
     rav1d_loopfilter_sbrow_cols::<BD>(
         f,
         p,
@@ -1944,11 +1943,11 @@ fn rav1d_filter_sbrow_deblock_cols<BD: BitDepth>(f: &Rav1dFrameData, sby: c_int)
 }
 
 fn rav1d_filter_sbrow_deblock_rows<BD: BitDepth>(f: &Rav1dFrameData, sby: c_int) {
-    let y = sby * f.sb_step * 4;
+    let y = f.plane_row(sby * f.sb_step, 0) as c_int;
     let p = f.cur.lf_offsets::<BD>(y);
     let seq_hdr = &**f.seq_hdr.as_ref().unwrap();
     let sb128 = seq_hdr.sb128;
-    let mask_offset = (sby >> (sb128 == 0) as c_int) * f.sb128w;
+    let mask_offset = f.mask_row(sby >> (sb128 == 0) as c_int);
     if f.has_deblocking() {
         rav1d_loopfilter_sbrow_rows::<BD>(f, p, mask_offset as usize, sby);
     }
@@ -1964,11 +1963,11 @@ fn rav1d_filter_sbrow_cdef<BD: BitDepth>(
     sby: c_int,
 ) {
     let sbsz = f.sb_step;
-    let y = sby * sbsz * 4;
+    let y = f.plane_row(sby * sbsz, 0) as c_int;
     let p = f.cur.lf_offsets::<BD>(y);
     let seq_hdr = &**f.seq_hdr.as_ref().unwrap();
-    let prev_mask = (sby - 1 >> (seq_hdr.sb128 == 0) as c_int) * f.sb128w;
-    let mask_offset = (sby >> (seq_hdr.sb128 == 0) as c_int) * f.sb128w;
+    let prev_mask = f.mask_row(sby - 1 >> (seq_hdr.sb128 == 0) as c_int);
+    let mask_offset = f.mask_row(sby >> (seq_hdr.sb128 == 0) as c_int);
     let start = sby * sbsz;
     if sby != 0 {
         let p_up = array::from_fn(|i| {
@@ -1987,7 +1986,7 @@ fn rav1d_filter_sbrow_resize<BD: BitDepth>(f: &Rav1dFrameData, sby: c_int) {
     let bd = BD::from_c(f.bitdepth_max);
 
     let sbsz = f.sb_step;
-    let y = sby * sbsz * 4;
+    let y = f.plane_row(sby * sbsz, 0) as c_int;
     let p = f.cur.lf_offsets::<BD>(y);
     let sr_p = f.sr_cur.lf_offsets::<BD>(y);
     let has_chroma = (f.cur.p.layout != Rav1dPixelLayout::I400) as usize;
@@ -2018,7 +2017,7 @@ fn rav1d_filter_sbrow_resize<BD: BitDepth>(f: &Rav1dFrameData, sby: c_int) {
 }
 
 fn rav1d_filter_sbrow_lr<BD: BitDepth>(f: &Rav1dFrameData, sby: c_int) {
-    let y = sby * f.sb_step * 4;
+    let y = f.plane_row(sby * f.sb_step, 0) as c_int;
     let sr_p = f.sr_cur.lf_offsets::<BD>(y);
     rav1d_lr_sbrow::<BD>(f, sr_p, sby);
 }
@@ -2051,7 +2050,7 @@ pub(crate) fn rav1d_backup_ipred_edge<BD: BitDepth>(f: &Rav1dFrameData, t: &mut 
     let y = &cur_data[0];
     let y = y.with_offset::<BD>()
         + x_off as usize * 4
-        + ((t.b.y + f.sb_step) * 4 - 1) as isize * y.pixel_stride::<BD>();
+        + (f.plane_row(t.b.y + f.sb_step, 0) - 1) * y.pixel_stride::<BD>();
     let ipred_edge_off = f.ipred_edge_row(0, ts) + x_off as usize * 4;
     let n = 4 * (ts.tiling.col_end - x_off) as usize;
     BD::pixel_copy(
@@ -2065,7 +2064,7 @@ pub(crate) fn rav1d_backup_ipred_edge<BD: BitDepth>(f: &Rav1dFrameData, t: &mut 
         let ss_hor = (f.cur.p.layout != Rav1dPixelLayout::I444) as c_int;
 
         let uv_off = (x_off * 4 >> ss_hor) as isize
-            + (((t.b.y + f.sb_step) * 4 >> ss_ver) - 1) as isize * BD::pxstride(f.cur.stride[1]);
+            + (f.plane_row(t.b.y + f.sb_step, ss_ver) - 1) * BD::pxstride(f.cur.stride[1]);
         for pl in 1..3 {
             let ipred_edge_off = f.ipred_edge_row(pl, ts) + (x_off as usize * 4 >> ss_hor);
             let n = 4 * (ts.tiling.col_end - x_off) as usize >> ss_hor;

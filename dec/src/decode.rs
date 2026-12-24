@@ -50,6 +50,7 @@ use crate::refmvs::{
     RefMvsBlock,
 };
 use crate::relaxed_atomic::RelaxedAtomic;
+use crate::rust_api::{RowSink, Rows};
 use crate::tables::{
     CFL_ALLOWED_MASK, DAV1D_AL_PART_CTX, DAV1D_BLOCK_SIZES, DAV1D_INTRA_MODE_CONTEXT,
     DAV1D_MAX_TXFM_SIZE_FOR_BS, DAV1D_PARTITION_TYPE_COUNT, DAV1D_SGR_PARAMS,
@@ -935,6 +936,7 @@ fn decode_b(
             rav1d_create_lf_mask_intra(
                 &f.lf.mask[t.lf_mask.unwrap()],
                 &f.lf.level,
+                [f.level_row(t.b.y, 0), f.level_row(t.b.y, ss_ver)],
                 f.b4_stride,
                 &lflvl[b.seg_id.get()],
                 t.b,
@@ -1437,9 +1439,9 @@ fn reset_context(ctx: &mut BlockContext) {
     ctx.pal_sz.get_mut().0.fill(0);
 }
 
-fn setup_tile(
+fn setup_tile<'a>(
     c: &Rav1dContext,
-    ts: &mut Rav1dTileState,
+    ts: &mut Rav1dTileState<'a>,
     seq_hdr: &Rav1dSequenceHeader,
     frame_hdr: &Rav1dFrameHeader,
     sb_shift: i32,
@@ -1450,7 +1452,7 @@ fn setup_tile(
     sb128w: i32,
     lf: &mut Rav1dFrameContextLf,
     in_cdf: &CdfContext,
-    data: Data,
+    data: Data<'a>,
     tile_row: usize,
     tile_col: usize,
 ) {
@@ -1650,7 +1652,7 @@ fn rav1d_decode_tile_sbrow(
     t.pal_sz_uv[1] = Default::default();
     let sb128y = t.b.y >> 5;
     t.a = (col_sb128_start + tile_row * f.sb128w) as usize;
-    t.lf_mask = Some((sb128y * f.sb128w + col_sb128_start) as usize);
+    t.lf_mask = Some((f.mask_row(sb128y) + col_sb128_start) as usize);
     for bx in (ts.tiling.col_start..ts.tiling.col_end).step_by(sb_step as usize) {
         t.b.x = bx;
         let cdef_idx = &f.lf.mask[t.lf_mask.unwrap()].cdef_idx;
@@ -1824,12 +1826,24 @@ fn rav1d_decode_frame_init(c: &Rav1dContext, f: &mut Rav1dFrameData) -> Rav1dRes
         ];
     }
 
-    try_resize_with(&mut f.lf.mask, num_sb128 as usize, Default::default)?;
+    // Several threads decode tiles all over the frame before any filter runs.
+    f.lf.by_sbrow = n_tile_threads(c, &frame_hdr.tiling) == 1;
+    let num_masks = if f.lf.by_sbrow {
+        2 * f.sb128w
+    } else {
+        num_sb128
+    };
+    try_resize_with(&mut f.lf.mask, num_masks as usize, Default::default)?;
     if f.has_deblocking() {
+        let level_rows = if f.lf.by_sbrow {
+            1 + f.sb_step
+        } else {
+            f.sb128h * 32
+        };
         // over-allocate by 3 bytes since some of the SIMD implementations
         // index this from the level type and can thus over-read by up to 3 bytes.
         f.lf.level
-            .try_resize(4 * num_sb128 as usize * 32 * 32 + 3, 0)?;
+            .try_resize(4 * f.b4_stride as usize * level_rows as usize + 3, 0)?;
         // Right edges of all tile columns but the last one.
         let n_edges = f.sb128h as usize * (frame_hdr.tiling.cols as usize - 1);
         f.lf.tx_lpf_right_edge.try_resize(n_edges, 0)?;
@@ -2030,14 +2044,15 @@ fn rav1d_decode_frame_main(
     c: &Rav1dContext,
     t: &mut Rav1dTaskContext,
     f: &mut Rav1dFrameData,
+    mut sink: Option<&mut RowSink<'_>>,
 ) -> Rav1dResult {
     for ctx in &mut f.a {
         reset_context(ctx);
     }
 
-    let f = &*f;
     let bd_fn = f.bd_fn();
-    let tiling = &f.frame_hdr().tiling;
+    let frame_hdr = f.frame_hdr.clone().unwrap();
+    let tiling = &frame_hdr.tiling;
 
     let n_threads = n_tile_threads(c, tiling);
     if n_threads > 1 {
@@ -2060,6 +2075,7 @@ fn rav1d_decode_frame_main(
         let sby_start = tiling.row_start_sb[tile_row] as c_int;
         let sby_end = cmp::min(tiling.row_start_sb[tile_row + 1] as c_int, f.sbh);
         for sby in sby_start..sby_end {
+            f.begin_sbrow(sby);
             t.b.y = sby << f.sb_shift;
             for col in 0..cols {
                 t.ts = tile_row * cols + col;
@@ -2067,6 +2083,18 @@ fn rav1d_decode_frame_main(
             }
             // loopfilter + cdef + restoration
             (bd_fn.filter_sbrow)(f, t, sby);
+            if let Some(sink) = sink.as_deref_mut().filter(|_| f.windowed) {
+                // The next superblock row still changes the last 8 rows.
+                let start = cmp::max(f.top, 0);
+                let end = if sby + 1 < f.sbh {
+                    f.top + 4 * f.sb_step
+                } else {
+                    f.cur.p.h
+                };
+                if !sink(&Rows::new(&f.cur, start..end, f.top)) {
+                    return Err(Rav1dError::Stopped);
+                }
+            }
         }
     }
 
@@ -2077,10 +2105,11 @@ fn rav1d_decode_frame(
     c: &Rav1dContext,
     t: &mut Rav1dTaskContext,
     f: &mut Rav1dFrameData,
+    sink: Option<&mut RowSink<'_>>,
 ) -> Rav1dResult {
     rav1d_decode_frame_init(c, f)?;
     rav1d_decode_frame_init_cdf(c, f)?;
-    rav1d_decode_frame_main(c, t, f)
+    rav1d_decode_frame_main(c, t, f, sink)
 }
 
 fn get_upscale_x0(in_w: c_int, out_w: c_int, step: c_int) -> c_int {
@@ -2089,8 +2118,26 @@ fn get_upscale_x0(in_w: c_int, out_w: c_int, step: c_int) -> c_int {
     x0 & 0x3fff
 }
 
+/// Whether the rows of a frame can be given away as they are finished,
+/// so that the planes need not hold all of them.
+fn can_give_rows(c: &Rav1dContext, frame_hdr: &Rav1dFrameHeader) -> bool {
+    // Several threads decode tiles all over the frame before any filter runs.
+    n_tile_threads(c, &frame_hdr.tiling) == 1
+        // Blocks are copied from anywhere above.
+        && !frame_hdr.allow_intrabc
+        && frame_hdr.size.width[0] == frame_hdr.size.width[1]
+        && !(c.apply_grain && frame_hdr.film_grain.has_grain())
+}
+
 /// Decodes the frame whose header and tiles are in `state` to [`Rav1dState::out`].
-pub fn rav1d_submit_frame(c: &Rav1dContext, state: &mut Rav1dState) -> Rav1dResult {
+///
+/// With a `sink` its rows go there instead when they can be given away one
+/// superblock row at a time, which [`Rav1dState::rows_given`] then says.
+pub fn rav1d_submit_frame(
+    c: &Rav1dContext,
+    state: &mut Rav1dState,
+    sink: Option<&mut RowSink<'_>>,
+) -> Rav1dResult {
     let f = &mut Rav1dFrameData {
         tiles: mem::take(&mut state.tiles),
         ..Default::default()
@@ -2108,9 +2155,11 @@ pub fn rav1d_submit_frame(c: &Rav1dContext, state: &mut Rav1dState) -> Rav1dResu
     }
 
     // allocate frame
+    f.windowed = sink.is_some() && can_give_rows(c, &frame_hdr);
     f.sr_cur = Rav1dPicture::new(
         frame_hdr.size.width[1],
         frame_hdr.size.height,
+        f.windowed.then_some(8 + (64 << seq_hdr.sb128)),
         bpc,
         seq_hdr.clone(),
         Some(frame_hdr.clone()),
@@ -2150,8 +2199,9 @@ pub fn rav1d_submit_frame(c: &Rav1dContext, state: &mut Rav1dState) -> Rav1dResu
         f.cur_segmap.try_resize(segmap_size, Default::default())?;
     }
 
-    rav1d_decode_frame(c, &mut *Rav1dTaskContext::new()?, f)?;
+    rav1d_decode_frame(c, &mut *Rav1dTaskContext::new()?, f, sink)?;
 
+    state.rows_given = f.windowed;
     state.out = Some(mem::take(&mut f.sr_cur));
     Ok(())
 }

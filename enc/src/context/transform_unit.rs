@@ -604,6 +604,17 @@ impl ContextWriter<'_> {
   /// Levels `min(|c|, 127)` of a coded block of `coeffs.len() / height`
   /// columns. The scalar path leaves the pads as they are, so `levels` must
   /// arrive zeroed; the vector kernels also write the pads.
+  /// The part of `buf` that the levels of a coded block of this size take,
+  /// with the pads after them, set to zero.
+  pub(crate) fn zeroed_levels(
+    buf: &mut [MaybeUninit<u8>; TX_PAD_2D], tx_size: TxSize,
+  ) -> &mut [u8] {
+    let coded = av1_get_coded_tx_size(tx_size);
+    let columns = coded.width() + TX_PAD_BOTTOM;
+    let len = columns * (coded.height() + TX_PAD_HOR) + TX_PAD_END;
+    init_slice_repeat_mut(&mut buf[..len], 0)
+  }
+
   pub fn txb_init_levels<T: Coefficient>(
     &self, coeffs: &[T], height: usize, levels: &mut [u8],
     levels_stride: usize, cpu: CpuFeatureLevel,

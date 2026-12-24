@@ -1,6 +1,8 @@
 //! Where each pixel of the shown picture lies in the decoded one, after the
 //! crop, rotation and mirroring a file asks for.
 
+use std::ops::Range;
+
 use crate::container::Transform;
 
 /// A whole-pixel mapping from the shown picture to the decoded one.
@@ -79,6 +81,37 @@ impl View {
         (at.0 as usize, at.1 as usize)
     }
 
+    /// Which of the `len` decoded pixels from column `x` of row `y` are shown,
+    /// the place in the shown picture, counted row by row, that the first of
+    /// the `len` has or would have, and the step from each to the next.
+    pub fn shown(&self, x: usize, y: usize, len: usize) -> (Range<usize>, isize, isize) {
+        // The pixels `start + step * i` that are in `0..limit`.
+        let inside = |start: isize, step: isize, limit: usize| {
+            let (len, limit) = (len as isize, limit as isize);
+            let range = match step {
+                1 => -start..limit - start,
+                -1 => start - limit + 1..start + 1,
+                _ if (0..limit).contains(&start) => 0..len,
+                _ => 0..0,
+            };
+            range.start.clamp(0, len) as usize..range.end.clamp(0, len) as usize
+        };
+        // `right` and `down` are unit steps at a right angle, so the way back
+        // is a projection on each.
+        let from = (x as isize - self.origin.0, y as isize - self.origin.1);
+        let column = from.0 * self.right.0 + from.1 * self.right.1;
+        let row = from.0 * self.down.0 + from.1 * self.down.1;
+        let across = inside(column, self.right.0, self.width);
+        let down = inside(row, self.down.0, self.height);
+        let shown = across.start.max(down.start)..across.end.min(down.end);
+        let width = self.width as isize;
+        (
+            shown,
+            row * width + column,
+            self.down.0 * width + self.right.0,
+        )
+    }
+
     /// A step right in the shown picture is a step down or up in the
     /// decoded one.
     pub fn is_sideways(&self) -> bool {
@@ -109,6 +142,48 @@ mod tests {
                     .collect()
             })
             .collect()
+    }
+
+    /// Every part of every decoded row finds the pixels that
+    /// [`View::source`] takes from it.
+    #[test]
+    fn decoded_pixels_find_their_place() {
+        use Transform::*;
+        let crop = Crop {
+            left: 1,
+            top: 2,
+            width: 3,
+            height: 2,
+        };
+        let turns = (0..4).flat_map(|turns| {
+            [
+                vec![Rotate(turns)],
+                vec![Rotate(turns), FlipVertical],
+                vec![crop, Rotate(turns)],
+                vec![crop, Rotate(turns), FlipHorizontal],
+            ]
+        });
+        for transforms in turns {
+            let view = View::new(5, 6, &transforms);
+            for (y, x, len) in (0..6).flat_map(|y| [(y, 0, 5), (y, 0, 2), (y, 2, 3)]) {
+                let mut expected = vec![None; len];
+                for place in 0..view.width * view.height {
+                    let from = view.source(place % view.width, place / view.width);
+                    if from.1 == y && (x..x + len).contains(&from.0) {
+                        expected[from.0 - x] = Some(place);
+                    }
+                }
+                let (shown, start, step) = view.shown(x, y, len);
+                let actual: Vec<_> = (0..len)
+                    .map(|i| {
+                        shown
+                            .contains(&i)
+                            .then(|| (start + step * i as isize) as usize)
+                    })
+                    .collect();
+                assert_eq!(actual, expected, "{transforms:?}, row {y} from {x}");
+            }
+        }
     }
 
     #[test]

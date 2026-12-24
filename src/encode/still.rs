@@ -17,7 +17,9 @@
 //   defaults.
 // - The settings and statuses only a video encoder has are gone from the
 //   encoder, and from here with them.
+// - The settings are adjusted to the size of the picture.
 // - The encoder does not finish its decoded picture, which nothing reads.
+// - An owned RGBA8 buffer is turned into planes in its own memory.
 // - Failures map to this crate's error type.
 
 //! One AV1 still through the encoder.
@@ -26,6 +28,7 @@ use rav1e::prelude::*;
 
 use super::{
     clean::Cleaner,
+    small::for_size,
     tuning::{quality_to_quantizer, speed_settings},
 };
 use crate::error::EncodeError;
@@ -42,11 +45,8 @@ fn ycbcr(r: u8, g: u8, b: u8) -> [u8; 3] {
     [y.round() as u8, cb.round() as u8, cr.round() as u8]
 }
 
-/// An encoder and its one frame, filled and not yet sent.
-pub(super) struct Prepared<T: Pixel> {
-    ctx: Context<T>,
-    frame: Frame<T>,
-}
+/// An encoder that has its one frame.
+pub(super) struct Prepared<T: Pixel>(Context<T>);
 
 /// What a still is in the file.
 #[derive(Clone, Copy)]
@@ -91,16 +91,15 @@ impl Format {
     }
 }
 
-/// One AV1 still, set up and filled.
-pub(super) fn prepare_av1<T: Pixel>(
+/// An encoder for one still.
+pub(super) fn encoder<T: Pixel>(
     width: usize,
     height: usize,
     speed: u8,
     quality: u8,
     tiles: usize,
     format: Format,
-    fill: &dyn Fn(&mut Frame<T>),
-) -> Result<Prepared<T>, EncodeError> {
+) -> Result<Context<T>, EncodeError> {
     let quantizer = quality_to_quantizer(f32::from(quality));
     let (speed_settings, _) = speed_settings(speed, quantizer);
     // No `with_threads`: rav1e would build its own pool. With none, its
@@ -122,32 +121,59 @@ pub(super) fn prepare_av1<T: Pixel>(
         quantizer: quantizer.into(),
         tune: Tune::Psychovisual,
         tiles,
-        speed_settings,
+        speed_settings: for_size(speed_settings, width, height),
         reconstruction: false,
         ..EncoderConfig::with_speed_preset(speed)
     });
-    let ctx: Context<T> = config
-        .new_context()
-        .map_err(|_| EncodeError::Configuration)?;
+    config.new_context().map_err(|_| EncodeError::Configuration)
+}
+
+/// Gives the encoder planes of its own, which `fill` fills.
+pub(super) fn prepare_av1<T: Pixel>(
+    mut ctx: Context<T>,
+    fill: &dyn Fn(&mut Frame<T>),
+) -> Result<Prepared<T>, EncodeError> {
     let mut frame = ctx.new_frame();
     fill(&mut frame);
-    Ok(Prepared { ctx, frame })
+    ctx.send_frame(frame).map_err(|_| EncodeError::Encoder)?;
+    Ok(Prepared(ctx))
+}
+
+/// Gives the encoder planes that are already in place.
+pub(super) fn prepare_interleaved(
+    mut ctx: Context<u8>,
+    frame: InterleavedFrame<u8>,
+) -> Result<Prepared<u8>, EncodeError> {
+    ctx.send_interleaved(frame)
+        .map_err(|_| EncodeError::Encoder)?;
+    Ok(Prepared(ctx))
+}
+
+/// Turns opaque RGBA8 pixels into planes in the same memory. A picture too
+/// small for that comes back as it was.
+pub(super) fn interleave(
+    rgba: Vec<u8>,
+    width: usize,
+    height: usize,
+) -> Result<InterleavedFrame<u8>, Vec<u8>> {
+    InterleavedFrame::convert(rgba, width, height, width * 4, |source, [y, u, v]| {
+        convert_row(source, y, u, v);
+    })
 }
 
 /// The AV1 bitstream of a prepared still.
 pub(super) fn finish_av1<T: Pixel>(prepared: Prepared<T>) -> Result<Vec<u8>, EncodeError> {
-    let Prepared { mut ctx, frame } = prepared;
-    ctx.send_frame(frame).map_err(|_| EncodeError::Encoder)?;
+    let Prepared(mut ctx) = prepared;
     ctx.flush();
-    let mut av1 = Vec::new();
-    loop {
-        match ctx.receive_packet() {
-            Ok(mut packet) => av1.append(&mut packet.data),
-            Err(EncoderStatus::LimitReached) => break,
-            Err(_) => return Err(EncodeError::Encoder),
-        }
+    // The one frame is one packet.
+    let packet = ctx.receive_packet().map_err(|_| EncodeError::Encoder)?;
+    Ok(packet.data)
+}
+
+fn convert_row(rgba: &[u8], y: &mut [u8], u: &mut [u8], v: &mut [u8]) {
+    for (x, px) in rgba.as_chunks::<4>().0.iter().enumerate() {
+        [y[x], u[x], v[x]] = ycbcr(px[0], px[1], px[2]);
     }
-    Ok(av1)
 }
 
 /// Fills the YCbCr planes. With `clean`, the colour under transparent
@@ -179,11 +205,7 @@ pub(super) fn fill_color(
                     [y[x], u[x], v[x]] = ycbcr(*r, *g, *b);
                 }
             }
-            None => {
-                for (x, px) in source.as_chunks::<4>().0.iter().enumerate() {
-                    [y[x], u[x], v[x]] = ycbcr(px[0], px[1], px[2]);
-                }
-            }
+            None => convert_row(source, y, u, v),
         }
     }
 }

@@ -285,7 +285,7 @@ fn encode(input: Input, settings: &Settings) -> Result<Vec<u8>, Error> {
 }
 
 fn decode(file: &[u8]) -> Result<Input, Error> {
-    let picture = dav1fe::decode(file, dav1fe::MAX_PIXELS).map_err(Error::Decode)?;
+    let picture = dav1fe::read(file, dav1fe::MAX_PIXELS).map_err(Error::Decode)?;
     let mut bytes = vec![0; picture.rgba_len()];
     picture
         .write_rgba(&mut bytes, AlphaOutput::Straight)

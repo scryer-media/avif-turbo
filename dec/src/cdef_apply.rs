@@ -74,47 +74,42 @@ fn backup2lines<BD: BitDepth>(
     }
 }
 
+/// Keeps the 2 pixels left of `src` on each of `rows` rows.
+#[inline(always)]
+fn backup_left<BD: BitDepth>(
+    dst: &mut [[BD::Pixel; 2]; 8],
+    src: Rav1dPictureDataComponentOffset,
+    rows: usize,
+) {
+    // The rows are taken as one slice, so that they are checked together.
+    let stride = src.pixel_stride::<BD>() as usize;
+    let src = (src - 2usize).slice::<BD>((rows - 1) * stride + 2);
+    for (y, dst) in dst[..rows].iter_mut().enumerate() {
+        let src = &src[y * stride..][..2];
+        *dst = [src[0], src[1]];
+    }
+}
+
 #[inline(always)]
 fn backup2x8<BD: BitDepth>(
     dst: &mut [[[BD::Pixel; 2]; 8]; 3],
     src: &[Rav1dPictureDataComponentOffset; 3],
-    x_off: c_int,
+    x_off: usize,
     layout: Rav1dPixelLayout,
     flag: Backup2x8Flags,
 ) {
-    let x_off = x_off as isize;
-    // Precomputing (only `stride[0]`) optimizes better.
-    let stride_0 = src[0].pixel_stride::<BD>();
-
     if flag.contains(Backup2x8Flags::Y) {
-        for y in 0..8 {
-            let y_dst = &mut dst[0][y];
-            let y_src = src[0] + (y as isize * stride_0 + x_off - 2);
-            let y_len = y_dst.len();
-            BD::pixel_copy(y_dst, &y_src.slice::<BD>(y_len), y_len);
-        }
+        backup_left::<BD>(&mut dst[0], src[0] + x_off, 8);
     }
 
     if layout == Rav1dPixelLayout::I400 || !flag.contains(Backup2x8Flags::UV) {
         return;
     }
 
-    let ss_ver = (layout == Rav1dPixelLayout::I420) as c_int;
-    let ss_hor = (layout != Rav1dPixelLayout::I444) as c_int;
-    let strides = [
-        stride_0,
-        src[1].pixel_stride::<BD>(),
-        src[2].pixel_stride::<BD>(),
-    ];
-
-    let x_off = x_off >> ss_hor;
-    for y in 0..8 >> ss_ver {
-        for pl in 1..3 {
-            let uv_dst = &mut dst[pl][y];
-            let uv_src = src[pl] + (y as isize * strides[pl] + x_off - 2);
-            let uv_len = uv_dst.len();
-            BD::pixel_copy(uv_dst, &uv_src.slice::<BD>(uv_len), uv_len);
-        }
+    let ss_ver = (layout == Rav1dPixelLayout::I420) as usize;
+    let ss_hor = (layout != Rav1dPixelLayout::I444) as usize;
+    for pl in 1..3 {
+        backup_left::<BD>(&mut dst[pl], src[pl] + (x_off >> ss_hor), 8 >> ss_ver);
     }
 }
 

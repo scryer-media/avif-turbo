@@ -14,6 +14,10 @@
 //   count it was combined with.
 // - The settings for reference frames, lookahead, scene detection and motion
 //   search are gone from the encoder, and from here with them.
+// - The transform search is pruned, and the rate of coefficients comes from
+//   cost tables.
+// - Loop restoration stops at speed 3, not 8.
+// - The search of a split is bounded by the cost of the whole block.
 
 //! Maps speed and quality to encoder settings.
 
@@ -45,9 +49,12 @@ pub(super) fn speed_settings(speed: u8, quantizer: u8) -> (SpeedSettings, usize)
     s.transform.reduced_tx_set = speed == 4 || speed >= 9;
     s.transform.tx_domain_rate = speed >= 10;
     s.partition.encode_bottomup = speed <= 2;
+    s.partition.bound_split_search = (4..=8).contains(&speed);
     s.transform.rdo_tx_decision = speed <= 4 && !quality_below_80;
+    s.transform.prune_tx_search = speed == 4;
+    s.transform.coeff_rate_tables = (4..=9).contains(&speed);
     s.cdef = quality_above_55 && speed <= 9;
-    s.lrf = quality_above_55 && speed <= 8;
+    s.lrf = quality_above_55 && speed <= 3;
     s.sgr_complexity = if speed <= 2 {
         SGRComplexityLevel::Full
     } else {

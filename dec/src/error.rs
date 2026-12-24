@@ -42,6 +42,9 @@ pub enum Rav1dError {
     /// or asks to show an earlier one again.
     /// Only intra frames, which stand alone, can be decoded.
     NeedsReference,
+
+    /// The caller of [`decode_rows`](crate::decode_rows) asked it to stop.
+    Stopped,
 }
 
 impl Rav1dError {
@@ -53,6 +56,7 @@ impl Rav1dError {
             Rav1dError::UnsupportedBitstream => "Unsupported bitstream",
             Rav1dError::NeedsReference => "The frame needs another frame",
             Rav1dError::OutOfRange => "Out of range",
+            Rav1dError::Stopped => "Stopped by the caller",
         }
     }
 }

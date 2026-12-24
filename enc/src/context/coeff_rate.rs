@@ -294,8 +294,8 @@ impl ContextWriter<'_> {
     let scan = &av1_scan_orders[tx_size as usize][tx_type as usize].scan
       [..usize::from(eob)];
     let height = av1_get_coded_tx_size(tx_size).height();
-    let mut levels_buf = [0u8; TX_PAD_2D];
-    let levels = &mut levels_buf[TX_PAD_TOP * (height + TX_PAD_HOR)..];
+    let mut levels_buf = [MaybeUninit::uninit(); TX_PAD_2D];
+    let levels = Self::zeroed_levels(&mut levels_buf, tx_size);
     self.txb_init_levels(qcoeffs, height, levels, height + TX_PAD_HOR, cpu);
     let mut contexts =
       Aligned::<[MaybeUninit<i8>; MAX_CODED_TX_SQUARE]>::uninit_array();

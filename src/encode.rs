@@ -20,6 +20,9 @@ mod clean;
 mod planar;
 #[cfg(test)]
 mod planar_tests;
+#[cfg(test)]
+mod reconstruction_tests;
+mod small;
 mod still;
 #[cfg(test)]
 mod tests;
@@ -32,7 +35,10 @@ use rav1e::prelude::{ChromaSampling, Frame};
 pub use self::planar::{InputPlane, PlanarImage};
 use self::{
     planar::{Sample, fill_planes},
-    still::{Format, fill_alpha, fill_color, finish_av1, prepare_av1},
+    still::{
+        Format, encoder, fill_alpha, fill_color, finish_av1, interleave, prepare_av1,
+        prepare_interleaved,
+    },
     tuning::area_tiles,
 };
 use crate::{
@@ -105,10 +111,11 @@ impl<'a> EncodeOptions<'a> {
 /// Encodes RGBA8 pixels (row by row, no padding, colour not multiplied by
 /// alpha) as an AVIF file.
 ///
-/// `rgba` may be borrowed or owned. An owned buffer is freed once the
-/// encoder's own planes are filled from it, before the encode runs, so it is
-/// never held alongside the encoder's working memory. The bytes are the same
-/// either way.
+/// `rgba` may be borrowed or owned. The planes of an owned opaque picture are
+/// made in its own buffer, unless it is too small, and any other owned buffer
+/// is freed once the encoder's planes are filled from it, before the encode
+/// runs. So an owned buffer is never held alongside a second copy of the
+/// picture while it encodes. The bytes are the same either way.
 ///
 /// The parallel work stays on the calling Rayon pool, so concurrent encodes
 /// on one pool together use at most its threads; called off any pool, that
@@ -170,15 +177,8 @@ fn encode_views<T: Sample>(
     let encode = |format: Format, views: &[_]| {
         let tiles = picture_tiles(width, height, speed, quality, format.chroma_sampling);
         let (w, h) = (width as usize, height as usize);
-        finish_av1(prepare_av1(
-            w,
-            h,
-            speed,
-            quality,
-            tiles,
-            format,
-            &|frame| fill_planes(frame, views),
-        )?)
+        let encoder = encoder(w, h, speed, quality, tiles, format)?;
+        finish_av1(prepare_av1(encoder, &|frame| fill_planes(frame, views))?)
     };
     let (color, alpha) = rayon::join(
         || encode(format, &color),
@@ -325,13 +325,26 @@ fn encode_source(
     let tiles = picture_tiles(width, height, speed, quality, ChromaSampling::Cs444);
     let (w, h) = (width as usize, height as usize);
     let prepare = |format, fill: &dyn Fn(&mut Frame<u8>)| {
-        prepare_av1(w, h, speed, quality, tiles, format, fill)
+        prepare_av1(encoder(w, h, speed, quality, tiles, format)?, fill)
     };
     // Every plane is filled before any encode starts, so the source is
     // released first and never held beside the encoder's working memory.
     if rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 255) {
-        let color = prepare(Format::RGBA8, &|frame| fill_color(frame, rgba, w, h, false))?;
-        drop(source);
+        // An owned buffer becomes the planes. Where they do not fit in it, and
+        // for a borrowed one, the encoder has planes of its own.
+        let source = match source {
+            Cow::Owned(rgba) => interleave(rgba, w, h).map_err(Cow::Owned),
+            borrowed => Err(borrowed),
+        };
+        let color = match source {
+            Ok(planes) => {
+                let encoder = encoder(w, h, speed, quality, tiles, Format::RGBA8)?;
+                prepare_interleaved(encoder, planes)?
+            }
+            Err(rgba) => prepare(Format::RGBA8, &|frame| {
+                fill_color(frame, &rgba, w, h, false);
+            })?,
+        };
         let color = finish_av1(color)?;
         return wrap(width, height, &color, None, None, options);
     }

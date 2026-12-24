@@ -669,7 +669,7 @@ fn planes_are_as_stored_and_pixels_as_shown() {
             matrix: MatrixCoefficients::Identity,
         };
         let av1 = still.encode(|x, y| {
-            colour_at(x, y, width, height).map(|v| u16::from(v) << (depth - 8) | x as u16 % 4)
+            colour_at(x, y, width, height).map(|v| (u16::from(v) << (depth - 8)) | (x as u16 % 4))
         });
         // 10x6 from the middle of 24x16, then a quarter turn anticlockwise.
         let clap = [10u32, 1, 6, 1, 0, 1, 0, 1].map(u32::to_be_bytes).concat();

@@ -150,6 +150,61 @@ cpu_function_lookup_table!(
   [SSE2]
 );
 
+#[target_feature(enable = "sse4.1")]
+#[inline]
+unsafe fn sum_u32(v: __m128i) -> u32 {
+  let v = _mm_add_epi32(v, _mm_shuffle_epi32::<0b01_00_11_10>(v));
+  let v = _mm_add_epi32(v, _mm_shuffle_epi32::<0b10_11_00_01>(v));
+  _mm_cvtsi128_si32(v) as u32
+}
+
+/// The variances of both blocks, scaled to those of 8x8, and the sum of
+/// squared differences.
+///
+/// # Safety
+///
+/// Both pointers are to `W` by `H` samples of at most 12 bits, each four or
+/// eight, with strides in bytes, and the CPU has SSE4.1.
+#[target_feature(enable = "sse4.1")]
+unsafe fn cdef_dist_kernel_hbd_sse4<const W: usize, const H: usize>(
+  src: *const u16, src_stride: isize, dst: *const u16, dst_stride: isize,
+) -> (u32, u32, u32) {
+  let (src, dst) = (src as *const u8, dst as *const u8);
+  let zero = _mm_setzero_si128();
+  // Eight rows of 12-bit samples stay below 2^15 in the first two.
+  let (mut sum_s, mut sum_d) = (zero, zero);
+  let (mut sum_s2, mut sum_d2, mut sse) = (zero, zero, zero);
+  for y in 0..H as isize {
+    let s = src.offset(y * src_stride) as *const __m128i;
+    let d = dst.offset(y * dst_stride) as *const __m128i;
+    let (s, d) = if W == 4 {
+      (_mm_loadl_epi64(s), _mm_loadl_epi64(d))
+    } else {
+      (_mm_loadu_si128(s), _mm_loadu_si128(d))
+    };
+    let diff = _mm_sub_epi16(s, d);
+    sum_s = _mm_add_epi16(sum_s, s);
+    sum_d = _mm_add_epi16(sum_d, d);
+    sum_s2 = _mm_add_epi32(sum_s2, _mm_madd_epi16(s, s));
+    sum_d2 = _mm_add_epi32(sum_d2, _mm_madd_epi16(d, d));
+    sse = _mm_add_epi32(sse, _mm_madd_epi16(diff, diff));
+  }
+  let one = _mm_set1_epi16(1);
+  // The area is a power of two, so the divisions are exact shifts.
+  let area = (W * H) as u64;
+  let variance = |sum: u32, sum2: u32| {
+    let mean = (u64::from(sum) * u64::from(sum) + area / 2) / area;
+    sum2.saturating_sub(mean as u32) * (64 / area as u32)
+  };
+  let sum_s = sum_u32(_mm_madd_epi16(sum_s, one));
+  let sum_d = sum_u32(_mm_madd_epi16(sum_d, one));
+  (
+    variance(sum_s, sum_u32(sum_s2)),
+    variance(sum_d, sum_u32(sum_d2)),
+    sum_u32(sse),
+  )
+}
+
 #[target_feature(enable = "avx2")]
 #[inline]
 unsafe fn mm256_sum_i32(ymm: __m256i) -> i32 {
@@ -225,10 +280,23 @@ unsafe fn rav1e_cdef_dist_kernel_8x8_hbd_avx2(
   (svar, dvar, sse)
 }
 
-static CDEF_DIST_KERNEL_HBD_FNS_AVX2: [Option<CdefDistKernelHBDFn>;
+static CDEF_DIST_KERNEL_HBD_FNS_SSE4_1: [Option<CdefDistKernelHBDFn>;
   CDEF_DIST_KERNEL_FNS_LENGTH] = {
   let mut out: [Option<CdefDistKernelHBDFn>; CDEF_DIST_KERNEL_FNS_LENGTH] =
     [None; CDEF_DIST_KERNEL_FNS_LENGTH];
+
+  out[kernel_fn_index(4, 4)] = Some(cdef_dist_kernel_hbd_sse4::<4, 4>);
+  out[kernel_fn_index(4, 8)] = Some(cdef_dist_kernel_hbd_sse4::<4, 8>);
+  out[kernel_fn_index(8, 4)] = Some(cdef_dist_kernel_hbd_sse4::<8, 4>);
+  out[kernel_fn_index(8, 8)] = Some(cdef_dist_kernel_hbd_sse4::<8, 8>);
+
+  out
+};
+
+static CDEF_DIST_KERNEL_HBD_FNS_AVX2: [Option<CdefDistKernelHBDFn>;
+  CDEF_DIST_KERNEL_FNS_LENGTH] = {
+  let mut out: [Option<CdefDistKernelHBDFn>; CDEF_DIST_KERNEL_FNS_LENGTH] =
+    CDEF_DIST_KERNEL_HBD_FNS_SSE4_1;
 
   out[kernel_fn_index(8, 8)] = Some(rav1e_cdef_dist_kernel_8x8_hbd_avx2);
 
@@ -239,5 +307,5 @@ cpu_function_lookup_table!(
   CDEF_DIST_KERNEL_HBD_FNS:
     [[Option<CdefDistKernelHBDFn>; CDEF_DIST_KERNEL_FNS_LENGTH]],
   default: [None; CDEF_DIST_KERNEL_FNS_LENGTH],
-  [AVX2]
+  [SSE4_1, AVX2]
 );

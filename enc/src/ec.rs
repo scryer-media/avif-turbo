@@ -139,10 +139,39 @@ pub struct WriterCounter {
   bits: usize,
 }
 
+/// A recorded token in four bytes: what `lr_compute` uses of its two
+/// cumulative frequencies, which is all but their low `EC_PROB_SHIFT` bits,
+/// and its symbol count.
+#[derive(Debug, Clone, Copy)]
+struct Token(u32);
+
+impl Token {
+  const FREQ_BITS: u32 = u16::BITS - EC_PROB_SHIFT;
+  const FREQ_MASK: u32 = (1 << Self::FREQ_BITS) - 1;
+
+  #[inline(always)]
+  const fn new(fl: u16, fh: u16, nms: u16) -> Self {
+    debug_assert!((nms as u32) < 1 << (u32::BITS - 2 * Self::FREQ_BITS));
+    let fl = fl as u32 >> EC_PROB_SHIFT;
+    let fh = fh as u32 >> EC_PROB_SHIFT;
+    Token(
+      fl | (fh << Self::FREQ_BITS) | ((nms as u32) << (2 * Self::FREQ_BITS)),
+    )
+  }
+
+  /// The arguments for `StorageBackend::store`.
+  #[inline(always)]
+  const fn parts(self) -> (u16, u16, u16) {
+    let fl = (self.0 & Self::FREQ_MASK) << EC_PROB_SHIFT;
+    let fh = ((self.0 >> Self::FREQ_BITS) & Self::FREQ_MASK) << EC_PROB_SHIFT;
+    (fl as u16, fh as u16, (self.0 >> (2 * Self::FREQ_BITS)) as u16)
+  }
+}
+
 #[derive(Debug, Clone)]
 pub struct WriterRecorder {
   /// Storage for tokens
-  storage: Vec<(u16, u16, u16)>,
+  storage: Vec<Token>,
   /// Bits that would be shifted out to date
   bits: usize,
 }
@@ -182,6 +211,12 @@ impl WriterRecorder {
   #[inline]
   pub const fn new() -> WriterBase<WriterRecorder> {
     WriterBase::new(WriterRecorder { storage: Vec::new(), bits: 0 })
+  }
+
+  /// A recorder with room for `tokens` before it has to grow.
+  pub(crate) fn with_capacity(tokens: usize) -> WriterBase<WriterRecorder> {
+    let storage = Vec::with_capacity(tokens);
+    WriterBase::new(WriterRecorder { storage, bits: 0 })
   }
 }
 
@@ -242,7 +277,7 @@ impl StorageBackend for WriterBase<WriterRecorder> {
 
     self.s.bits += d;
     self.rng = r << d;
-    self.s.storage.push((fl, fh, nms));
+    self.s.storage.push(Token::new(fl, fh, nms));
   }
   #[inline]
   fn stream_bits(&mut self) -> usize {
@@ -389,9 +424,21 @@ impl<S> WriterBase<S> {
 
 /// Replay implementation specific to the Recorder
 impl WriterBase<WriterRecorder> {
+  /// Takes the recording out in a buffer of its exact length, and leaves the
+  /// recorder as new but with its memory, so that the next recording does not
+  /// grow a buffer again.
+  pub(crate) fn take(&mut self) -> Self {
+    let recording = self.clone();
+    let mut storage = std::mem::take(&mut self.s.storage);
+    storage.clear();
+    *self = WriterBase::new(WriterRecorder { storage, bits: 0 });
+    recording
+  }
+
   /// Replay without consuming the tokens, e.g. to count a deferred tile.
   pub(crate) fn replay_to(&self, dest: &mut dyn StorageBackend) {
-    for &(fl, fh, nms) in &self.s.storage {
+    for token in &self.s.storage {
+      let (fl, fh, nms) = token.parts();
       dest.store(fl, fh, nms);
     }
   }
@@ -1023,5 +1070,53 @@ mod test {
     assert_eq!(r.symbol(&cdf), 2);
     assert_eq!(r.symbol(&cdf), 2);
     assert_eq!(r.symbol(&cdf), 2);
+  }
+
+  /// Recordings from one reused recorder replay to the bytes, and count the
+  /// bits, of coding the same symbols directly.
+  #[test]
+  fn recordings_replay_to_the_same_bytes() {
+    let cdfs: [[u16; 4]; 3] = [
+      [32767, 16385, 64, 0],
+      [20011, 20001, 9999, 0],
+      [32768 - 63, 129, 65, 0],
+    ];
+    let write = |w: &mut dyn FnMut(u32, &[u16; 4], u16), part: u32| {
+      for i in 0..700 {
+        let x = (i * 7919 + part * 104729) >> 3;
+        w(x % 4, &cdfs[(x / 4 % 3) as usize], 1 + (x * 977 % 32767) as u16);
+      }
+    };
+    let mut direct = WriterEncoder::new();
+    let mut replayed = WriterEncoder::new();
+    let mut recorder = WriterRecorder::new();
+    for part in 0..3 {
+      write(
+        &mut |s, cdf, f| {
+          direct.symbol(s, cdf);
+          direct.bool(s & 1 == 1, f);
+        },
+        part,
+      );
+      let empty = Writer::checkpoint(&mut recorder);
+      recorder.literal(9, 300);
+      Writer::rollback(&mut recorder, &empty);
+      let mut fresh = WriterRecorder::new();
+      write(
+        &mut |s, cdf, f| {
+          recorder.symbol(s, cdf);
+          recorder.bool(s & 1 == 1, f);
+          fresh.symbol(s, cdf);
+          fresh.bool(s & 1 == 1, f);
+        },
+        part,
+      );
+      assert_eq!(recorder.tell_frac(), fresh.tell_frac());
+      let recording = recorder.take();
+      assert_eq!(recording.s.storage.capacity(), recording.s.storage.len());
+      assert_eq!(recorder.tell_frac(), WriterRecorder::new().tell_frac());
+      recording.replay_to(&mut replayed);
+    }
+    assert_eq!(direct.done(), replayed.done());
   }
 }

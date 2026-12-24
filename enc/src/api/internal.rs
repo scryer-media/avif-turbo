@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 /// The picture waiting to be encoded, with the parameters sent along with it.
 struct PendingFrame<T: Pixel> {
-  frame: Arc<Frame<T>>,
+  picture: Picture<T>,
   opaque: Option<Opaque>,
   t35_metadata: Box<[T35]>,
 }
@@ -77,7 +77,25 @@ impl<T: Pixel> ContextInner<T> {
     }
 
     let FrameParameters { opaque, t35_metadata } = params.unwrap_or_default();
-    self.pending = Some(PendingFrame { frame, opaque, t35_metadata });
+    self.pending =
+      Some(PendingFrame { picture: frame.into(), opaque, t35_metadata });
+    Ok(())
+  }
+
+  pub fn send_interleaved(
+    &mut self, frame: InterleavedFrame<T>,
+  ) -> Result<(), EncoderStatus> {
+    if self.flushed || self.pending.is_some() {
+      return Err(EncoderStatus::EnoughData);
+    }
+    let EncoderConfig { width, height, chroma_sampling, .. } = *self.config;
+    assert_eq!(frame.size(), (width, height), "wrong picture size");
+    assert_eq!(chroma_sampling, ChromaSampling::Cs444);
+    self.pending = Some(PendingFrame {
+      picture: frame.into(),
+      opaque: None,
+      t35_metadata: Box::default(),
+    });
     Ok(())
   }
 
@@ -85,16 +103,16 @@ impl<T: Pixel> ContextInner<T> {
     if !self.flushed {
       return Err(EncoderStatus::NeedMoreData);
     }
-    let PendingFrame { frame, opaque, t35_metadata } =
+    let PendingFrame { picture, opaque, t35_metadata } =
       self.pending.take().ok_or(EncoderStatus::LimitReached)?;
 
     let mut fi = FrameInvariants::new(self.config.clone(), self.seq.clone());
-    let mut fs = FrameState::new_with_frame(&fi, frame);
+    let mut fs = FrameState::with_picture(&fi, picture);
 
     let coded_data = &mut fi.coded_frame_data;
     if self.config.tune == Tune::Psychovisual {
       fill_activity_scales(
-        &fs.input.planes[0],
+        &fs.input.as_tile().planes[0],
         self.seq.bit_depth,
         &mut coded_data.activity_scales,
       );
@@ -109,8 +127,7 @@ impl<T: Pixel> ContextInner<T> {
     );
     fi.set_quantizers(&qps);
 
-    let mut data = TEMPORAL_DELIMITER.to_vec();
-    data.extend(encode_frame(&mut fi, &mut fs, &t35_metadata));
+    let data = encode_frame(&mut fi, &mut fs, &t35_metadata);
 
     Ok(Packet {
       data,

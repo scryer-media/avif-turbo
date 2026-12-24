@@ -18,12 +18,21 @@ use crate::DeblockState;
 use rayon::iter::*;
 use std::cmp;
 
+#[cfg(any(asm_neon, nasm_x86_64))]
+mod edges;
 #[cfg(asm_neon)]
-mod neon;
+#[path = "deblock/neon.rs"]
+mod lanes;
+#[cfg(nasm_x86_64)]
+#[path = "deblock/x86.rs"]
+mod lanes;
+mod seams;
+
+pub(crate) use seams::{tally_seams, TileBorders};
 
 cfg_if::cfg_if! {
-  if #[cfg(asm_neon)] {
-    use neon::{edge_sse, filter_edge};
+  if #[cfg(any(asm_neon, nasm_x86_64))] {
+    use lanes::{edge_sse, filter_edge};
   } else {
     use self::{edge_sse_rust as edge_sse, filter_edge_rust as filter_edge};
   }
@@ -1474,78 +1483,80 @@ pub fn deblock_filter_frame<T: Pixel>(
   });
 }
 
-fn sse_optimize<T: Pixel>(
-  rec: &Tile<T>, input: &Tile<T>, blocks: &TileBlocks, crop_w: usize,
-  crop_h: usize, bd: usize, monochrome: bool, cpu: CpuFeatureLevel,
-) -> [u8; 4] {
+/// The distortion each filter level gives, for vertical and horizontal edges
+/// of each plane. Tallies of separate edges add up.
+pub(crate) struct DeblockTallies([[Tally; 2]; MAX_PLANES]);
+
+impl DeblockTallies {
+  pub fn add(&mut self, other: &Self) {
+    let to = self.0.iter_mut().flatten().flatten();
+    for (to, from) in to.zip(other.0.iter().flatten().flatten()) {
+      *to += from;
+    }
+  }
+
+  /// The levels with the least distortion.
+  pub fn levels(&self, planes: usize) -> [u8; 4] {
+    let mut level = [0; 4];
+    for (pli, tallies) in self.0[..planes].iter().enumerate() {
+      let [mut v_tally, mut h_tally] = *tallies;
+      for i in 1..=MAX_LOOP_FILTER {
+        v_tally[i] += v_tally[i - 1];
+        h_tally[i] += h_tally[i - 1];
+      }
+      // The first of equals.
+      let best = |cost: &dyn Fn(usize) -> i64| {
+        (0..=MAX_LOOP_FILTER).min_by_key(|&i| cost(i)).unwrap() as u8
+      };
+      if pli == 0 {
+        level[0] = best(&|i| v_tally[i]);
+        level[1] = best(&|i| h_tally[i]);
+      } else {
+        level[pli + 1] = best(&|i| v_tally[i] + h_tally[i]);
+      }
+    }
+    level
+  }
+}
+
+/// Tallies the edges inside a tile, or inside a frame given as one tile.
+pub(crate) fn tally_edges<T: Pixel>(
+  fi: &FrameInvariants<T>, rec: &Tile<T>, input: &Tile<T>, blocks: &TileBlocks,
+) -> DeblockTallies {
   // i64 allows us to accumulate a total of ~ 35 bits worth of pixels
   assert!(
     ILog::ilog(input.planes[0].plane_cfg.width)
       + ILog::ilog(input.planes[0].plane_cfg.height)
       < 35
   );
-  let mut level = [0; 4];
-  let planes = if monochrome { 1 } else { MAX_PLANES };
-
-  for pli in 0..planes {
-    let mut v_tally: Tally = [0; MAX_LOOP_FILTER + 2];
-    let mut h_tally: Tally = [0; MAX_LOOP_FILTER + 2];
-
+  let mut tallies =
+    DeblockTallies([[[0; MAX_LOOP_FILTER + 2]; 2]; MAX_PLANES]);
+  let planes =
+    if fi.sequence.chroma_sampling == Cs400 { 1 } else { MAX_PLANES };
+  for (pli, [v_tally, h_tally]) in tallies.0[..planes].iter_mut().enumerate() {
+    // Deblocking happens in 4x4 (luma) units; luma x,y are clipped to
+    // the *crop frame* of the entire frame by 4x4 block.
     sse_plane(
       &rec.planes[pli],
       &input.planes[pli],
-      &mut v_tally,
-      &mut h_tally,
+      v_tally,
+      h_tally,
       pli,
       blocks,
-      crop_w,
-      crop_h,
-      bd,
-      cpu,
+      fi.width,
+      fi.height,
+      fi.sequence.bit_depth,
+      fi.cpu_feature_level,
     );
-
-    for i in 1..=MAX_LOOP_FILTER {
-      v_tally[i] += v_tally[i - 1];
-      h_tally[i] += h_tally[i - 1];
-    }
-
-    match pli {
-      0 => {
-        let mut best_v = 999;
-        let mut best_h = 999;
-        for i in 0..=MAX_LOOP_FILTER {
-          if best_v == 999 || v_tally[best_v] > v_tally[i] {
-            best_v = i;
-          };
-          if best_h == 999 || h_tally[best_h] > h_tally[i] {
-            best_h = i;
-          };
-        }
-        level[0] = best_v as u8;
-        level[1] = best_h as u8;
-      }
-      1 | 2 => {
-        let mut best = 999;
-        for i in 0..=MAX_LOOP_FILTER {
-          if best == 999
-            || v_tally[best] + h_tally[best] > v_tally[i] + h_tally[i]
-          {
-            best = i;
-          };
-        }
-        level[pli + 1] = best as u8;
-      }
-      _ => unreachable!(),
-    }
   }
-  level
+  tallies
 }
 
-pub fn deblock_filter_optimize<T: Pixel, U: Pixel>(
-  fi: &FrameInvariants<T>, rec: &Tile<U>, input: &Tile<U>,
-  blocks: &TileBlocks, crop_w: usize, crop_h: usize,
-) -> [u8; 4] {
-  if fi.config.speed_settings.fast_deblock {
+/// The levels, when the speed settings take them from the quantizer alone.
+pub(crate) fn quantizer_deblock_levels<T: Pixel>(
+  fi: &FrameInvariants<T>,
+) -> Option<[u8; 4]> {
+  fi.config.speed_settings.fast_deblock.then(|| {
     let q = ac_q(fi.base_q_idx, 0, fi.sequence.bit_depth).get() as i32;
     let level = clamp(
       match fi.sequence.bit_depth {
@@ -1558,18 +1569,5 @@ pub fn deblock_filter_optimize<T: Pixel, U: Pixel>(
       MAX_LOOP_FILTER as i32,
     ) as u8;
     [level; 4]
-  } else {
-    // Deblocking happens in 4x4 (luma) units; luma x,y are clipped to
-    // the *crop frame* of the entire frame by 4x4 block.
-    sse_optimize(
-      rec,
-      input,
-      blocks,
-      crop_w,
-      crop_h,
-      fi.sequence.bit_depth,
-      fi.sequence.chroma_sampling == Cs400,
-      fi.cpu_feature_level,
-    )
-  }
+  })
 }

@@ -19,7 +19,8 @@ use crate::env::BlockContext;
 use crate::error::{Rav1dError, Rav1dResult};
 use crate::filmgrain::{Rav1dFilmGrainDSPContext, GRAIN_HEIGHT, GRAIN_WIDTH};
 use crate::headers::{
-    Rav1dContentLightLevel, Rav1dFrameHeader, Rav1dMasteringDisplay, Rav1dSequenceHeader,
+    Rav1dContentLightLevel, Rav1dFrameHeader, Rav1dMasteringDisplay, Rav1dPixelLayout,
+    Rav1dSequenceHeader,
 };
 use crate::ipred::Rav1dIntraPredDSPContext;
 use crate::itx::Rav1dInvTxfmDSPContext;
@@ -149,8 +150,8 @@ pub(crate) struct Rav1dTileGroupHeader {
 }
 
 #[derive(Clone)]
-pub(crate) struct Rav1dTileGroup {
-    pub data: Data,
+pub(crate) struct Rav1dTileGroup<'a> {
+    pub data: Data<'a>,
     pub hdr: Rav1dTileGroupHeader,
 }
 
@@ -174,10 +175,10 @@ impl<BD: BitDepth> Default for GrainBD<BD> {
 
 /// What a decoder keeps between calls.
 #[derive(Default)]
-pub(crate) struct Rav1dState {
+pub(crate) struct Rav1dState<'a> {
     /// The tiles of the frame whose header is in [`Self::frame_hdr`].
     /// It is decoded once all of them are there.
-    pub tiles: Vec<Rav1dTileGroup>,
+    pub tiles: Vec<Rav1dTileGroup<'a>>,
     pub n_tiles: c_int,
     pub seq_hdr: Option<Arc<Rav1dSequenceHeader>>,
     pub frame_hdr: Option<Arc<Rav1dFrameHeader>>,
@@ -185,9 +186,11 @@ pub(crate) struct Rav1dState {
     pub mastering_display: Option<Arc<Rav1dMasteringDisplay>>,
 
     /// Data that is still to be parsed.
-    pub in_0: Option<Data>,
+    pub in_0: Option<Data<'a>>,
     /// The decoded picture that the caller has not taken yet.
     pub out: Option<Rav1dPicture>,
+    /// The rows of [`Self::out`] were given away while it was decoded.
+    pub rows_given: bool,
 
     /// The layers of the first operating point. OBUs of others are skipped.
     pub operating_point_idc: c_uint,
@@ -283,8 +286,17 @@ impl TxLpfRightEdge {
 /// loopfilter
 #[derive(Default)]
 pub struct Rav1dFrameContextLf {
+    /// The filter levels of each 4x4 block, luma and chroma: see [`Rav1dFrameData::level_row`].
     pub level: DisjointMut<AlignedVec2<u8>>,
-    pub mask: Vec<Av1Filter>, /* len = w*h */
+    /// The first 4x4 row [`Self::level`] is for, not counting the row above it,
+    /// which it starts with when [`Self::by_sbrow`] is set.
+    pub level_start: c_int,
+    /// See [`Rav1dFrameData::mask_row`].
+    pub mask: Vec<Av1Filter>,
+    /// Superblock rows are decoded and filtered in turn, so [`Self::level`] is
+    /// for one of them, and [`Self::mask`] for two rows of 128x128 blocks.
+    /// Otherwise both are for the whole frame.
+    pub by_sbrow: bool,
     pub lr_mask: Vec<Av1Restoration>,
     pub lim_lut: Align16<Av1FilterLUT>,
     pub lvl: [[u8; 4]; SegmentId::COUNT], /* [8 seg_id][4 dir] */
@@ -303,22 +315,30 @@ pub struct Rav1dFrameContextLf {
 }
 
 #[derive(Default)]
-pub(crate) struct Rav1dFrameData {
+pub(crate) struct Rav1dFrameData<'a> {
     pub seq_hdr: Option<Arc<Rav1dSequenceHeader>>,
     pub frame_hdr: Option<Arc<Rav1dFrameHeader>>,
     // during block coding / reconstruction
     pub cur: Rav1dPicture,
+    /// The planes of [`Self::cur`] have room for one superblock row and the 8
+    /// rows of luma above it, which the filters still change. Finished rows are
+    /// given away before the next superblock row takes their place.
+    pub windowed: bool,
+    /// The row of the picture that is first in the luma plane of [`Self::cur`].
+    /// It is 0 unless [`Self::windowed`] is set, and negative for the first
+    /// superblock row, which has nothing above it.
+    pub top: c_int,
     // after super-resolution upscaling
     pub sr_cur: Rav1dPicture,
     /// The segment of each 4x4 block, when the frame has segmentation.
     pub cur_segmap: DisjointMut<Vec<SegmentId>>,
-    pub tiles: Vec<Rav1dTileGroup>,
+    pub tiles: Vec<Rav1dTileGroup<'a>>,
 
     // for super-resolution
     pub resize_step: [c_int; 2],  /* y, uv */
     pub resize_start: [c_int; 2], /* y, uv */
 
-    pub ts: Vec<Rav1dTileState>,
+    pub ts: Vec<Rav1dTileState<'a>>,
     pub dsp: &'static Rav1dBitDepthDSPContext,
 
     // `ipred_edge` contains 3 arrays of size `ipred_edge_off`. Use `index *
@@ -351,7 +371,7 @@ pub(crate) struct Rav1dFrameData {
     pub lf: Rav1dFrameContextLf,
 }
 
-impl Rav1dFrameData {
+impl Rav1dFrameData<'_> {
     pub fn bd_fn(&self) -> &'static Rav1dFrameContextBdFn {
         let bpc = BPC::from_bitdepth_max(self.bitdepth_max);
         Rav1dFrameContextBdFn::get(bpc)
@@ -366,6 +386,69 @@ impl Rav1dFrameData {
             ts.tiling.row as usize
         };
         self.ipred_edge_off * pl + self.sb128w as usize * 128 * row
+    }
+
+    /// The row in the planes of [`Self::cur`] where the 4x4 row `by` starts,
+    /// in luma or in a plane that is subsampled by `ss_ver`.
+    #[inline(always)]
+    pub fn plane_row(&self, by: c_int, ss_ver: c_int) -> isize {
+        (4 * (by >> ss_ver) - (self.top >> ss_ver)) as isize
+    }
+
+    /// The row of [`Rav1dFrameContextLf::level`] for the 4x4 row `by` of luma,
+    /// or of a chroma plane that is subsampled by `ss_ver`.
+    pub fn level_row(&self, by: c_int, ss_ver: c_int) -> usize {
+        let lead = self.lf.by_sbrow as c_int;
+        (lead + (by >> ss_ver) - (self.lf.level_start >> ss_ver)) as usize
+    }
+
+    /// Index in [`Rav1dFrameContextLf::mask`] of the first block of the row
+    /// `sb128y` of 128x128 blocks.
+    pub fn mask_row(&self, sb128y: c_int) -> c_int {
+        let row = if self.lf.by_sbrow { sb128y & 1 } else { sb128y };
+        row * self.sb128w
+    }
+
+    /// Makes room for superblock row `sby`, which is decoded next,
+    /// when [`Rav1dFrameContextLf::by_sbrow`] is set.
+    pub fn begin_sbrow(&mut self, sby: c_int) {
+        let by = sby << self.sb_shift;
+        if self.windowed {
+            if sby != 0 {
+                self.cur.move_rows_to_top(4 * self.sb_step as usize, 8);
+            }
+            self.top = 4 * by - 8;
+        }
+        if by & 31 == 0 {
+            // The masks collect bits, so they start from none.
+            let start = self.mask_row(by >> 5) as usize;
+            self.lf.mask[start..][..self.sb128w as usize].fill_with(Default::default);
+        }
+        if self.has_deblocking() {
+            self.lf.level_start = by;
+            if sby != 0 {
+                self.keep_last_levels();
+            }
+        }
+    }
+
+    /// Moves the levels of the last 4x4 row of a superblock row, which the
+    /// edges below it are filtered with, above those of the next one.
+    fn keep_last_levels(&mut self) {
+        let stride = 4 * self.b4_stride as usize;
+        let ss_ver = (self.cur.p.layout == Rav1dPixelLayout::I420) as c_int;
+        let level = self.lf.level.get_mut().as_mut_slice();
+        let (above, rows) = level.split_at_mut(stride);
+        let last_row = |ss_ver| &rows[((self.sb_step >> ss_ver) - 1) as usize * stride..][..stride];
+        let (luma, chroma) = (last_row(0), last_row(ss_ver));
+        for ((above, luma), chroma) in above
+            .chunks_exact_mut(4)
+            .zip(luma.chunks_exact(4))
+            .zip(chroma.chunks_exact(4))
+        {
+            above[..2].copy_from_slice(&luma[..2]);
+            above[2..].copy_from_slice(&chroma[2..]);
+        }
     }
 
     pub fn has_deblocking(&self) -> bool {
@@ -406,15 +489,15 @@ pub struct Rav1dTileStateTiling {
 
 #[derive(Default)]
 #[repr(C, align(32))]
-pub struct Rav1dTileStateContext {
+pub struct Rav1dTileStateContext<'a> {
     pub cdf: CdfContext,
-    pub msac: MsacContext,
+    pub msac: MsacContext<'a>,
 }
 
 #[derive(Default)]
 #[repr(C, align(32))]
-pub struct Rav1dTileState {
-    pub context: Mutex<Rav1dTileStateContext>,
+pub struct Rav1dTileState<'a> {
+    pub context: Mutex<Rav1dTileStateContext<'a>>,
 
     pub tiling: Rav1dTileStateTiling,
 

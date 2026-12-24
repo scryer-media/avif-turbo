@@ -1,26 +1,36 @@
 //! AVIF decoding: the container is taken apart, the AV1 decoder decodes each
 //! still, and the YUV planes are converted straight into a buffer the caller
-//! owns. The decoder's planes are the only other full-size copy, and can be
-//! read as they are.
+//! owns: either while they are decoded, a few rows at a time, or from a
+//! [`Picture`] that keeps them, which can also be read as they are.
 
+mod bands;
 mod convert;
 mod planes;
 #[cfg(test)]
 mod reference_tests;
+mod still;
+#[cfg(test)]
+mod still_tests;
 #[cfg(test)]
 mod tests;
 mod view;
 
-use rav1d::{Decoder, Picture as Planar, Rav1dError, Settings};
+use rav1d::{Picture as Planar, Rav1dError, Settings};
 
-pub use self::planes::{CodedPlane, CodedPlanes};
+pub use self::{
+    bands::{CodedRows, PlaneRows},
+    planes::{CodedPlane, CodedPlanes},
+    still::{Still, read},
+};
 use self::{
     convert::{AlphaScale, Conversion, Matrix, Output, Planes, demultiply, premultiply},
     view::View,
 };
+#[cfg(test)]
+use crate::container;
 use crate::{
     av1::SequenceHeader,
-    container::{self, Cicp, CodedImage, Image, Transform, exif_tiff},
+    container::{Cicp, CodedImage, Image, Transform},
     error::{Av1Error, DecodeError, Malformed, Unsupported},
 };
 
@@ -224,7 +234,10 @@ impl std::fmt::Debug for Picture {
     }
 }
 
-/// Reads and decodes an AVIF still.
+/// Reads and decodes an AVIF still, and keeps its planes.
+///
+/// To get the pixels once, [`read`] and [`Still::write_rgba`] take less memory,
+/// and so does [`Still::decode_rows`] for the samples as they are stored.
 ///
 /// A file that declares more than `max_pixels` for its picture, for a coded
 /// image or for all the tiles of a grid together is refused before anything
@@ -236,45 +249,7 @@ impl std::fmt::Debug for Picture {
 /// Refuses a file that is not AVIF, is damaged, is over the limit or needs
 /// something out of scope, each with its own [`DecodeError`].
 pub fn decode(bytes: &[u8], max_pixels: u64) -> Result<Picture, DecodeError> {
-    let file = container::read(bytes)?;
-    // Every size is checked before the first picture is decoded.
-    let color_header = check(&file.color, max_pixels)?;
-    let alpha = file
-        .alpha
-        .map(|image| Ok::<_, DecodeError>((check(&image, max_pixels)?, image)))
-        .transpose()?;
-    // The container's colour description takes precedence.
-    let cicp = file.cicp.unwrap_or(color_header.cicp);
-    let matrix = if color_header.monochrome {
-        // Without chroma there is only the luma scale, whatever the matrix.
-        Matrix::BT601
-    } else {
-        Matrix::from_code(cicp.matrix)?
-    };
-    let subsampled = !color_header.monochrome && color_header.subsampling != (false, false);
-    if matrix == Matrix::Identity && subsampled {
-        return Err(Malformed::IdentityMatrix.into());
-    }
-    let view = View::new(
-        file.color.width as usize,
-        file.color.height as usize,
-        &file.transforms,
-    );
-    let owned = |bytes: Option<&[u8]>| bytes.map(<[u8]>::to_vec);
-    Ok(Picture {
-        icc: owned(file.icc),
-        exif: owned(file.exif.as_deref().and_then(exif_tiff)),
-        xmp: owned(file.xmp.as_deref()),
-        color: Layer::decode(file.color, color_header)?,
-        alpha: alpha
-            .map(|(header, image)| Layer::decode(image, header))
-            .transpose()?,
-        alpha_premultiplied: file.premultiplied,
-        cicp,
-        matrix,
-        transforms: file.transforms,
-        view,
-    })
+    read(bytes, max_pixels)?.decode()
 }
 
 /// Checks the declared sizes of an image, and of the AV1 data in it, against
@@ -340,18 +315,11 @@ impl Layer {
             .map_or((0, 0), |tile| (tile.width as usize, tile.height as usize));
         let stills = image
             .coded
-            .into_iter()
+            .iter()
             .map(decode_av1)
             .collect::<Result<Vec<_>, _>>()?;
         for still in &stills {
-            // A later sequence header could differ from the one checked.
-            if still.bit_depth() != usize::from(header.bit_depth) {
-                return Err(Malformed::BitDepth.into());
-            }
-            let planes = Planes::of(still)?;
-            if planes.subsampling() != (!header.monochrome).then_some(header.subsampling) {
-                return Err(Av1Error::Bitstream.into());
-            }
+            check_planes(&Planes::of(still)?, still.bit_depth(), &header)?;
         }
         Ok(Self {
             header,
@@ -385,44 +353,41 @@ impl Layer {
     }
 }
 
+/// Holds what the decoder made to the header that was checked. A later one in
+/// the same data could differ from it.
+fn check_planes(
+    planes: &Planes<'_>,
+    bit_depth: usize,
+    header: &SequenceHeader,
+) -> Result<(), DecodeError> {
+    if bit_depth != usize::from(header.bit_depth) {
+        return Err(Malformed::BitDepth.into());
+    }
+    if planes.subsampling() != (!header.monochrome).then_some(header.subsampling) {
+        return Err(Av1Error::Bitstream.into());
+    }
+    Ok(())
+}
+
 /// One AV1 still through the decoder, on this thread.
-fn decode_av1(image: CodedImage<'_>) -> Result<Planar, DecodeError> {
+fn decode_av1(image: &CodedImage<'_>) -> Result<Planar, DecodeError> {
+    let data = image.data.joined()?;
+    let picture = rav1d::decode_picture(&data, &settings_for(image)?).map_err(av1_failed)?;
+    if (picture.width(), picture.height()) != (image.width, image.height) {
+        return Err(Malformed::ImageSize.into());
+    }
+    Ok(picture)
+}
+
+/// The decoder's settings for a still of the size the container declares.
+fn settings_for(image: &CodedImage<'_>) -> Result<Settings, DecodeError> {
     let mut settings = Settings::new();
     settings.set_n_threads(1).map_err(av1_failed)?;
-    // The picture must be the size the container declares, so nothing larger
-    // is worth decoding. The limit on that size was checked before this.
+    // The picture must be that size, so nothing larger is worth decoding.
+    // The limit on the size was checked before this.
     let pixels = u64::from(image.width) * u64::from(image.height);
     settings.set_frame_size_limit(u32::try_from(pixels).unwrap_or(u32::MAX));
-    let mut decoder = Decoder::with_settings(&settings).map_err(|error| match error {
-        Rav1dError::OutOfMemory => DecodeError::OutOfMemory,
-        _ => Av1Error::Decoder.into(),
-    })?;
-    let data = image.data.copied()?.into_boxed_slice();
-    let mut pending = match decoder.send_data(data) {
-        Ok(()) => false,
-        Err(Rav1dError::TryAgain) => true,
-        Err(error) => return Err(av1_failed(error)),
-    };
-    // A still is one frame; the bound only stops a stream that never yields
-    // one.
-    for _ in 0..16 {
-        match decoder.get_picture() {
-            Ok(picture) => {
-                if (picture.width(), picture.height()) != (image.width, image.height) {
-                    return Err(Malformed::ImageSize.into());
-                }
-                return Ok(picture);
-            }
-            Err(Rav1dError::TryAgain) if pending => match decoder.send_pending_data() {
-                Ok(()) => pending = false,
-                Err(Rav1dError::TryAgain) => {}
-                Err(error) => return Err(av1_failed(error)),
-            },
-            Err(Rav1dError::TryAgain) => {}
-            Err(error) => return Err(av1_failed(error)),
-        }
-    }
-    Err(Av1Error::NoPicture.into())
+    Ok(settings)
 }
 
 fn av1_failed(error: Rav1dError) -> DecodeError {
@@ -431,7 +396,17 @@ fn av1_failed(error: Rav1dError) -> DecodeError {
         // A frame that predicts from another is not a still picture.
         Rav1dError::UnsupportedBitstream | Rav1dError::NeedsReference => Unsupported::Av1.into(),
         Rav1dError::OutOfRange => Malformed::ImageSize.into(),
+        Rav1dError::TryAgain => Av1Error::NoPicture.into(),
         _ => Av1Error::Bitstream.into(),
+    }
+}
+
+/// What to do to the colour of a picture with alpha, once that is in place.
+fn adjustment<T: Output>(stored_premultiplied: bool, output: AlphaOutput) -> Option<fn(&mut [T])> {
+    match (stored_premultiplied, output) {
+        (true, AlphaOutput::Straight) => Some(demultiply),
+        (false, AlphaOutput::Premultiplied) => Some(premultiply),
+        (true, AlphaOutput::Premultiplied) | (false, AlphaOutput::Straight) => None,
     }
 }
 
@@ -456,12 +431,9 @@ impl<'a, T: Output> Source<'a, T> {
                 Ok::<_, DecodeError>((alpha, alpha.planes()?, scale))
             })
             .transpose()?;
-        let adjust: Option<fn(&mut [T])> = match (picture.alpha_premultiplied, output) {
-            _ if alpha.is_none() => None,
-            (true, AlphaOutput::Straight) => Some(demultiply),
-            (false, AlphaOutput::Premultiplied) => Some(premultiply),
-            (true, AlphaOutput::Premultiplied) | (false, AlphaOutput::Straight) => None,
-        };
+        let adjust = alpha
+            .as_ref()
+            .and_then(|_| adjustment(picture.alpha_premultiplied, output));
         Ok(Self {
             color,
             planes: color.planes()?,

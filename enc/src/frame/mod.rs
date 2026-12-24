@@ -13,7 +13,9 @@ use crate::util::*;
 
 use crate::tiling::*;
 
+mod picture;
 mod plane;
+pub use picture::*;
 pub use plane::*;
 
 /// Alignment of the plane rows in bytes, which the assembly expects.

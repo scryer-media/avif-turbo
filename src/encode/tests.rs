@@ -535,7 +535,7 @@ fn sequence_headers_describe_the_picture() {
 }
 
 /// Each speed's filter choices show in the sequence header: above quality
-/// 55, CDEF runs up to speed 9 and loop restoration up to speed 8; at 55
+/// 55, CDEF runs up to speed 9 and loop restoration up to speed 3; at 55
 /// or below neither runs. A side under 32 pixels turns both off.
 #[test]
 fn speed_and_quality_choose_the_loop_filters() {
@@ -543,7 +543,8 @@ fn speed_and_quality_choose_the_loop_filters() {
     let rgba = test_card(w, h, 2);
     let cases = [
         // (speed, quality, CDEF, loop restoration)
-        (8, 85, true, true),
+        (3, 85, true, true),
+        (4, 85, true, false),
         (9, 85, true, false),
         (10, 85, false, false),
         (4, 40, false, false),
@@ -559,7 +560,7 @@ fn speed_and_quality_choose_the_loop_filters() {
         );
     }
     let small = test_card(31, 48, 2);
-    let file = pool(1).install(|| encode(&small, 31, 48, 8, 85, None).unwrap());
+    let file = pool(1).install(|| encode(&small, 31, 48, 3, 85, None).unwrap());
     let seq = sequence(&item_bytes(&file, COLOR_ID));
     assert_eq!((seq.cdef, seq.restoration), (false, false));
 }
@@ -655,6 +656,10 @@ fn settings_fields(s: &SpeedSettings) -> Vec<(&'static str, String)> {
             format!("{:?}", s.partition.encode_bottomup),
         ),
         (
+            "bound_split_search",
+            format!("{:?}", s.partition.bound_split_search),
+        ),
+        (
             "non_square_partition_max_threshold",
             format!("{:?}", s.partition.non_square_partition_max_threshold),
         ),
@@ -679,6 +684,14 @@ fn settings_fields(s: &SpeedSettings) -> Vec<(&'static str, String)> {
             format!("{:?}", s.transform.rdo_tx_decision),
         ),
         (
+            "prune_tx_search",
+            format!("{:?}", s.transform.prune_tx_search),
+        ),
+        (
+            "coeff_rate_tables",
+            format!("{:?}", s.transform.coeff_rate_tables),
+        ),
+        (
             "prediction_modes",
             format!("{:?}", s.prediction.prediction_modes),
         ),
@@ -693,7 +706,7 @@ fn settings_fields(s: &SpeedSettings) -> Vec<(&'static str, String)> {
 /// per-speed setting changes the output, so it must change this table too.
 #[test]
 fn speeds_use_these_settings() {
-    let cases: [(u8, u8, usize, [&str; 15]); 3] = [
+    let cases: [(u8, u8, usize, [&str; 18]); 3] = [
         (
             4,
             85,
@@ -701,16 +714,19 @@ fn speeds_use_these_settings() {
             [
                 "false",
                 "true",
-                "true",
+                "false",
                 "false",
                 "Reduced",
                 "Simple",
                 "false",
+                "true",
                 "BLOCK_8X8",
                 "PartitionRange { min: BLOCK_4X4, max: BLOCK_16X16 }",
                 "true",
                 "true",
                 "false",
+                "true",
+                "true",
                 "true",
                 "Simple",
                 "true",
@@ -723,17 +739,20 @@ fn speeds_use_these_settings() {
             [
                 "false",
                 "true",
-                "true",
+                "false",
                 "false",
                 "Reduced",
                 "Simple",
                 "false",
+                "true",
                 "BLOCK_8X8",
                 "PartitionRange { min: BLOCK_8X8, max: BLOCK_16X16 }",
                 "false",
                 "true",
                 "false",
                 "false",
+                "false",
+                "true",
                 "Simple",
                 "true",
             ],
@@ -745,17 +764,20 @@ fn speeds_use_these_settings() {
             [
                 "true",
                 "true",
-                "true",
+                "false",
                 "false",
                 "Reduced",
                 "Simple",
                 "false",
+                "true",
                 "BLOCK_8X8",
                 "PartitionRange { min: BLOCK_8X8, max: BLOCK_16X16 }",
                 "false",
                 "true",
                 "false",
                 "false",
+                "false",
+                "true",
                 "Simple",
                 "false",
             ],

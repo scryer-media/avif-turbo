@@ -107,30 +107,34 @@ pub const fn get_sgr_sets(complexity: SGRComplexityLevel) -> &'static [u8] {
 
 pub const SOLVE_IMAGE_MAX: usize = 1 << RESTORATION_TILESIZE_MAX_LOG2;
 pub const SOLVE_IMAGE_STRIDE: usize = SOLVE_IMAGE_MAX + 6 + 2;
-pub const SOLVE_IMAGE_HEIGHT: usize = SOLVE_IMAGE_STRIDE;
-pub const SOLVE_IMAGE_SIZE: usize = SOLVE_IMAGE_STRIDE * SOLVE_IMAGE_HEIGHT;
 
 pub const STRIPE_IMAGE_MAX: usize = (1 << RESTORATION_TILESIZE_MAX_LOG2)
   + (1 << (RESTORATION_TILESIZE_MAX_LOG2 - 1));
 pub const STRIPE_IMAGE_STRIDE: usize = STRIPE_IMAGE_MAX + 6 + 2;
-pub const STRIPE_IMAGE_HEIGHT: usize = 64 + 6 + 2;
-pub const STRIPE_IMAGE_SIZE: usize = STRIPE_IMAGE_STRIDE * STRIPE_IMAGE_HEIGHT;
 
 pub const IMAGE_WIDTH_MAX: usize = [STRIPE_IMAGE_MAX, SOLVE_IMAGE_MAX]
   [(STRIPE_IMAGE_MAX < SOLVE_IMAGE_MAX) as usize];
 
-/// The buffer used in `sgrproj_stripe_filter()` and `sgrproj_solve()`.
-#[derive(Debug)]
+/// The buffer used in `sgrproj_stripe_filter()` and `sgrproj_solve()`. It
+/// grows to the tallest area `setup_integral_image()` fills, and holds nothing
+/// where the kernels do without it.
+#[derive(Debug, Default)]
 pub struct IntegralImageBuffer {
   pub integral_image: Vec<u32>,
   pub sq_integral_image: Vec<u32>,
 }
 
 impl IntegralImageBuffer {
-  /// Creates a new buffer with the given size, filled with zeros.
-  #[inline]
-  pub fn zeroed(size: usize) -> Self {
-    Self { integral_image: vec![0; size], sq_integral_image: vec![0; size] }
+  /// Makes room for an area of `height` rows at `stride`: the rows, one more
+  /// if they are odd in number, and 6 + 2 rows around them.
+  fn fit(&mut self, stride: usize, height: usize) {
+    let size = stride * (height + (height & 1) + 6 + 2);
+    if self.integral_image.len() < size {
+      // The old contents are not needed, so they are not copied.
+      *self = Self::default();
+      self.integral_image = vec![0; size];
+      self.sq_integral_image = vec![0; size];
+    }
   }
 }
 
@@ -145,33 +149,6 @@ pub enum RestorationFilter {
     set: u8,
     xqd: [i8; 2],
   },
-}
-
-impl RestorationFilter {
-  pub const fn notequal(self, cmp: RestorationFilter) -> bool {
-    match self {
-      RestorationFilter::None => !matches!(cmp, RestorationFilter::None),
-      RestorationFilter::Sgrproj { set, xqd } => {
-        if let RestorationFilter::Sgrproj { set: set2, xqd: xqd2 } = cmp {
-          !(set == set2 && xqd[0] == xqd2[0] && xqd[1] == xqd2[1])
-        } else {
-          true
-        }
-      }
-      RestorationFilter::Wiener { coeffs } => {
-        if let RestorationFilter::Wiener { coeffs: coeffs2 } = cmp {
-          !(coeffs[0][0] == coeffs2[0][0]
-            && coeffs[0][1] == coeffs2[0][1]
-            && coeffs[0][2] == coeffs2[0][2]
-            && coeffs[1][0] == coeffs2[1][0]
-            && coeffs[1][1] == coeffs2[1][1]
-            && coeffs[1][2] == coeffs2[1][2])
-        } else {
-          true
-        }
-      }
-    }
-  }
 }
 
 pub(crate) mod rust {
@@ -543,6 +520,7 @@ pub fn setup_integral_image<T: Pixel>(
   integral_image_stride: usize, crop_w: usize, crop_h: usize, stripe_w: usize,
   stripe_h: usize, cdeffed: &PlaneSlice<T>, deblocked: &PlaneSlice<T>,
 ) {
+  integral_image_buffer.fit(integral_image_stride, stripe_h);
   let integral_image = &mut integral_image_buffer.integral_image;
   let sq_integral_image = &mut integral_image_buffer.sq_integral_image;
 
@@ -1235,6 +1213,7 @@ pub(crate) fn sgrproj_unit_search<T: Pixel>(
     .solve(set, unit.w, unit.h);
   #[cfg(asm_neon)]
   crate::asm::aarch64::lrf::sgr_search_apply(
+    set,
     [xqd0, xqd1],
     fi.sequence.bit_depth,
     scratch,
@@ -1249,30 +1228,27 @@ fn sgrproj_unit_search_sums<T: Pixel>(
   set: u8, fi: &FrameInvariants<T>, input: &PlaneRegion<'_, T>, unit: &LrUnit,
   scratch: &mut LrScratch<T>,
 ) -> SgrprojSolveSums {
-  let mut sums = SgrprojSolveSums::default();
   #[cfg(asm_neon)]
-  crate::asm::aarch64::lrf::sgr_search_rows(
-    set,
-    fi.sequence.bit_depth,
-    scratch,
-    |y, cdef_row, f_r2, f_r1| {
-      let input_row = &input[y][..unit.w];
-      sums.add_line(cdef_row.iter().zip(input_row).zip(f_r2).zip(f_r1).map(
-        |(((&u, &i), &f2), &f1)| {
-          let u = i32::cast_from(u) << SGRPROJ_RST_BITS;
-          let s = (i32::cast_from(i) << SGRPROJ_RST_BITS) - u;
-          (s as i64, f1 as i64, f2 as i64)
-        },
-      ));
-    },
-  );
+  {
+    debug_assert_eq!(unit.w * unit.h, scratch.unit_size());
+    let sums = crate::asm::aarch64::lrf::sgr_search(
+      set,
+      fi.sequence.bit_depth,
+      input,
+      scratch,
+    );
+    // Each sum is under 2^53, so the line-by-line sums of `add_line` are as
+    // exact as these.
+    SgrprojSolveSums {
+      h: [[sums.f2_f2 as f64, sums.f1_f2 as f64], [0., sums.f1_f1 as f64]],
+      c: [sums.f2_s as f64, sums.f1_s as f64],
+    }
+  }
   #[cfg(not(asm_neon))]
   {
-    let _ = (set, fi, input, unit, scratch, &mut sums);
+    let _ = (set, fi, input, unit, scratch);
     unreachable!()
   }
-  #[allow(unreachable_code)]
-  sums
 }
 
 /// `wiener_stripe_filter` for one unit through the kernels, into `out`.
@@ -1519,8 +1495,8 @@ pub struct RestorationState {
 }
 
 impl RestorationState {
-  pub fn new<T: Pixel>(fi: &FrameInvariants<T>, input: &Frame<T>) -> Self {
-    let PlaneConfig { xdec, ydec, .. } = input.planes[1].cfg;
+  pub fn new<T: Pixel>(fi: &FrameInvariants<T>, chroma: &PlaneConfig) -> Self {
+    let &PlaneConfig { xdec, ydec, .. } = chroma;
     // stripe size is decimated in 4:2:0 (and only 4:2:0)
     let stripe_uv_decimate = usize::from(xdec > 0 && ydec > 0);
     let y_sb_log2 = SUPERBLOCK_TO_PLANE_SHIFT;
@@ -1691,8 +1667,7 @@ impl RestorationState {
     let stripe_n = (fi.height + 7) / 64 + 1;
 
     // Buffers for the stripe filter.
-    let mut stripe_filter_buffer =
-      IntegralImageBuffer::zeroed(STRIPE_IMAGE_SIZE);
+    let mut stripe_filter_buffer = IntegralImageBuffer::default();
     let mut lr_scratch = LrScratch::default();
 
     for pli in 0..planes {
@@ -1866,6 +1841,9 @@ impl RestorationState {
     }
   }
 }
+
+#[cfg(test)]
+mod row_tests;
 
 #[cfg(all(test, asm_neon))]
 mod neon_test {
@@ -2044,7 +2022,7 @@ mod neon_test {
   fn sgr_filter<T: Pixel>(bit_depth: usize, seed: u64) {
     let fi = invariants::<T>(bit_depth);
     let mut rng = Rng(seed);
-    let mut buf = IntegralImageBuffer::zeroed(STRIPE_IMAGE_SIZE);
+    let mut buf = IntegralImageBuffer::default();
     let mut scratch = LrScratch::default();
     for set in 0..16u8 {
       for edges in 0..16 {
@@ -2161,12 +2139,12 @@ mod neon_test {
   fn sgr_search<T: Pixel>(bit_depth: usize, seed: u64) {
     let fi = invariants::<T>(bit_depth);
     let mut rng = Rng(seed);
-    let mut buf = IntegralImageBuffer::zeroed(SOLVE_IMAGE_SIZE);
+    let mut buf = IntegralImageBuffer::default();
     let mut scratch = LrScratch::default();
     let mut filter_scratch = LrScratch::default();
     for edges in [0, 1, 4, 5] {
       for w in [1, 8, 31, 32, 64, 100, 128, 256] {
-        for h in [256, 128, 64, 37, 32, 2, 1] {
+        for h in [1, 2, 32, 37, 64, 128, 256] {
           let unit = unit(w, h, edges);
           assert!(sgrproj_unit_kernels(&fi, &unit));
           let cdef = plane::<T>(

@@ -10,6 +10,7 @@
 mod plane_region;
 mod tile;
 mod tile_blocks;
+mod tile_frame;
 mod tile_restoration_state;
 mod tile_state;
 mod tiler;
@@ -17,6 +18,7 @@ mod tiler;
 pub use self::plane_region::*;
 pub use self::tile::*;
 pub use self::tile_blocks::*;
+pub(crate) use self::tile_frame::*;
 pub use self::tile_restoration_state::*;
 pub use self::tile_state::*;
 pub use self::tiler::*;
