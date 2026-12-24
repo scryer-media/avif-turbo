@@ -125,14 +125,19 @@ impl<'a> ItemData<'a> {
     }
 }
 
-/// A change to the decoded picture, from the `clap`, `irot` and `imir`
-/// properties.
+/// A change a file asks for between the coded picture and the shown one,
+/// from its `clap`, `irot` and `imir` properties.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Transform {
+pub enum Transform {
+    /// Only this part of the picture is shown, in whole luma samples.
     Crop {
+        /// Columns cut off on the left.
         left: u32,
+        /// Rows cut off at the top.
         top: u32,
+        /// Columns kept.
         width: u32,
+        /// Rows kept.
         height: u32,
     },
     /// Quarter turns anticlockwise, 1 to 3.

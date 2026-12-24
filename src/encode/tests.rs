@@ -782,7 +782,10 @@ fn frame_headers_record_the_picture_tiles() {
         (1000, 1500, 10, 60, 16),
     ];
     for (w, h, speed, quality, tiles) in cases {
-        assert_eq!(picture_tiles(w, h, speed, quality), tiles);
+        assert_eq!(
+            picture_tiles(w, h, speed, quality, ChromaSampling::Cs444),
+            tiles
+        );
         let rgba = translucent_card(w, h, 8, Alpha::Veil);
         let file = pool(4).install(|| encode(&rgba, w, h, speed, quality, None).unwrap());
         for id in [COLOR_ID, ALPHA_ID] {
@@ -1160,9 +1163,9 @@ fn tiles_follow_the_picture_area_and_never_drop_below_one() {
         (300, 300, 4, 85, 1),
     ];
     for (width, height, speed, quality, tiles) in cases {
-        let requested = picture_tiles(width, height, speed, quality);
+        let requested = picture_tiles(width, height, speed, quality, ChromaSampling::Cs444);
         assert_eq!(
-            rav1e_tiles(width, height, requested),
+            rav1e_tiles(width, height, requested, ChromaSampling::Cs444),
             tiles,
             "{width}x{height} at speed {speed}"
         );
@@ -1174,11 +1177,29 @@ fn tiles_follow_the_picture_area_and_never_drop_below_one() {
 /// encodes 105, and the nearest layout below is 56.
 #[test]
 fn rav1e_rounds_a_tile_request_up_to_its_next_layout() {
-    assert_eq!(rav1e_tiles(3840, 2160, 64), 105);
-    assert_eq!(rav1e_tiles(3840, 2160, 56), 56);
-    assert_eq!(rav1e_tiles(3840, 2160, 57), 105);
-    assert_eq!(rav1e_tiles(250, 375, 16), 12);
-    assert_eq!(rav1e_tiles(70, 105, 64), 2);
+    assert_eq!(rav1e_tiles(3840, 2160, 64, ChromaSampling::Cs444), 105);
+    assert_eq!(rav1e_tiles(3840, 2160, 56, ChromaSampling::Cs444), 56);
+    assert_eq!(rav1e_tiles(3840, 2160, 57, ChromaSampling::Cs444), 105);
+    assert_eq!(rav1e_tiles(250, 375, 16, ChromaSampling::Cs444), 12);
+    assert_eq!(rav1e_tiles(70, 105, 64, ChromaSampling::Cs444), 2);
+}
+
+/// The tiles of 4:2:2 are an even number of superblocks wide, which changes
+/// the layouts there are; the count asked for is still the one encoded.
+#[test]
+fn a_4_2_2_picture_gets_the_tiles_it_asks_for() {
+    let (w, h) = (680, 540);
+    assert_eq!(picture_tiles(w, h, 10, 60, ChromaSampling::Cs444), 4);
+    let tiles = picture_tiles(w, h, 10, 60, ChromaSampling::Cs422);
+    let samples = vec![90u8; (w * h) as usize];
+    let planes = [w, w / 2, w / 2]
+        .map(|stride| InputPlane::new(crate::Samples::U8(&samples), stride as usize));
+    let cicp = Cicp::new(1, 13, 6, true);
+    let image = PlanarImage::new(w, h, crate::Layout::I422, 8, cicp, &planes);
+    let file = pool(2).install(|| encode_planes(&image, &EncodeOptions::new(10, 60)).unwrap());
+    let header = frame_header(&item_bytes(&file, COLOR_ID));
+    assert_eq!(header.tile_cols * header.tile_rows, tiles as u32);
+    assert!(tiles > 1);
 }
 
 /// The same picture encodes to the same bytes on a one-thread and a
@@ -1187,7 +1208,7 @@ fn rav1e_rounds_a_tile_request_up_to_its_next_layout() {
 fn the_pool_size_never_changes_the_bytes() {
     let (w, h) = (520, 780);
     let rgba = test_card(w, h, 5);
-    assert_eq!(picture_tiles(w, h, 7, 75), 4);
+    assert_eq!(picture_tiles(w, h, 7, 75, ChromaSampling::Cs444), 4);
     let one = pool(1).install(|| encode(&rgba, w, h, 7, 75, None).expect("encode"));
     let four = pool(4).install(|| encode(&rgba, w, h, 7, 75, None).expect("encode"));
     assert!(one == four, "a four-thread pool changed the bytes");
@@ -1283,7 +1304,7 @@ fn an_owned_buffer_encodes_to_the_borrowed_bytes() {
         translucent_card(w, h, 9, Alpha::SoftDisc),
         translucent_card(w, h, 9, Alpha::HardHoles),
     ] {
-        assert!(picture_tiles(w, h, 7, 75) > 1);
+        assert!(picture_tiles(w, h, 7, 75, ChromaSampling::Cs444) > 1);
         let (borrowed, owned) = pool(2).install(|| {
             (
                 encode(&rgba, w, h, 7, 75, None).expect("borrowed"),

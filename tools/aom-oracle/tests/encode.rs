@@ -46,7 +46,8 @@ fn encoded(layout: Layout, bit_depth: u32, options: &Options) -> Vec<u8> {
         layout,
         samples: match bit_depth {
             8 => Samples::Eight(&narrow),
-            _ => Samples::Ten(&wide),
+            10 => Samples::Ten(&wide),
+            _ => Samples::Twelve(&wide),
         },
         color: Color {
             primaries: 1,
@@ -67,7 +68,7 @@ fn writes_stills_dav1d_reads_back() {
         (Layout::I422, dav1d_oracle::Layout::I422),
         (Layout::I444, dav1d_oracle::Layout::I444),
     ];
-    for bit_depth in [8, 10] {
+    for bit_depth in [8, 10, 12] {
         for (layout, expected_layout) in layouts {
             // Lossless, so the samples have to be the very same.
             let options = Options {

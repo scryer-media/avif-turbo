@@ -2,6 +2,8 @@
 
 use std::fmt;
 
+use crate::plane::Channel;
+
 /// A four-character code: a box, item or property type.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FourCc(pub [u8; 4]);
@@ -37,6 +39,55 @@ pub enum EncodeError {
         /// The bytes the buffer holds.
         actual: usize,
     },
+    /// The bit depth is not 8, 10 or 12.
+    BitDepth(u8),
+    /// The picture does not have the planes of its layout.
+    PlaneCount {
+        /// The planes the layout has.
+        expected: usize,
+        /// The planes given.
+        actual: usize,
+    },
+    /// A plane holds 16-bit samples for an 8-bit picture, or 8-bit ones for
+    /// a deeper picture.
+    SampleType {
+        /// The plane.
+        plane: Channel,
+    },
+    /// A plane's rows are closer together than they are long.
+    PlaneStride {
+        /// The plane.
+        plane: Channel,
+        /// The samples in a row.
+        width: usize,
+        /// The stride given.
+        stride: usize,
+    },
+    /// A plane ends before its last row does.
+    PlaneLength {
+        /// The plane.
+        plane: Channel,
+        /// The samples its size and stride call for, at least.
+        expected: usize,
+        /// The samples it holds.
+        actual: usize,
+    },
+    /// A sample is larger than the bit depth holds.
+    SampleValue {
+        /// The plane it is in.
+        plane: Channel,
+    },
+    /// AV1 has no such `ColourPrimaries` code.
+    Primaries(u16),
+    /// AV1 has no such `TransferCharacteristics` code.
+    Transfer(u16),
+    /// AV1 has no such `MatrixCoefficients` code.
+    Matrix(u16),
+    /// The identity matrix is only for 4:4:4.
+    IdentitySubsampled,
+    /// The identity matrix with BT.709 primaries and the sRGB transfer is
+    /// always full range.
+    SrgbLimitedRange,
     /// The speed is outside 1 to 10.
     Speed(u8),
     /// The quality is outside 1 to 100.
@@ -58,6 +109,40 @@ impl fmt::Display for EncodeError {
             Self::BufferLength { expected, actual } => {
                 write!(f, "RGBA buffer holds {actual} bytes, expected {expected}")
             }
+            Self::BitDepth(depth) => write!(f, "AVIF has no bit depth of {depth}"),
+            Self::PlaneCount { expected, actual } => {
+                write!(f, "picture has {actual} planes, its layout has {expected}")
+            }
+            Self::SampleType { plane } => {
+                write!(
+                    f,
+                    "{plane} plane has the wrong sample type for its bit depth"
+                )
+            }
+            Self::PlaneStride {
+                plane,
+                width,
+                stride,
+            } => write!(
+                f,
+                "{plane} plane has a stride of {stride} for rows of {width}"
+            ),
+            Self::PlaneLength {
+                plane,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "{plane} plane holds {actual} samples, expected {expected}"
+            ),
+            Self::SampleValue { plane } => {
+                write!(f, "{plane} plane has a sample larger than its bit depth")
+            }
+            Self::Primaries(code) => write!(f, "AV1 has no colour primaries {code}"),
+            Self::Transfer(code) => write!(f, "AV1 has no transfer characteristics {code}"),
+            Self::Matrix(code) => write!(f, "AV1 has no matrix coefficients {code}"),
+            Self::IdentitySubsampled => f.write_str("the identity matrix needs 4:4:4 planes"),
+            Self::SrgbLimitedRange => f.write_str("sRGB planes are always full range"),
             Self::Speed(speed) => write!(f, "AVIF speed {speed} is outside 1 to 10"),
             Self::Quality(quality) => write!(f, "AVIF quality {quality} is outside 1 to 100"),
             Self::TooLarge => f.write_str("encoded AVIF exceeds 4 GiB"),
@@ -100,11 +185,12 @@ pub enum DecodeError {
     Av1(Av1Error),
     /// An allocation failed.
     OutOfMemory,
-    /// The output buffer is not the size the picture needs.
+    /// The output buffer is not the size the picture needs. Sizes are in
+    /// samples of the output: bytes for 8 bits, `u16`s for 16.
     BufferLength {
-        /// The bytes the picture needs.
+        /// The samples the picture needs.
         expected: usize,
-        /// The bytes the buffer holds.
+        /// The samples the buffer holds.
         actual: usize,
     },
 }
@@ -147,6 +233,9 @@ pub enum Malformed {
     GridCoverage,
     /// The tiles of one grid differ in size, bit depth, layout or colour.
     GridTiles,
+    /// The grid's tiles have an odd size that cuts through a chroma sample,
+    /// so their chroma does not join into planes.
+    GridChroma,
     /// The alpha picture is not the size of the colour picture.
     AlphaSize,
     /// The crop reaches outside the picture.
@@ -268,7 +357,7 @@ impl fmt::Display for DecodeError {
             Self::OutOfMemory => f.write_str("out of memory while decoding AVIF"),
             Self::BufferLength { expected, actual } => write!(
                 f,
-                "AVIF output buffer holds {actual} bytes, the picture needs {expected}"
+                "AVIF output buffer holds {actual} samples, the picture needs {expected}"
             ),
         }
     }
@@ -297,6 +386,7 @@ impl fmt::Display for Malformed {
             Self::GridCells => f.write_str("the grid's cells and images do not match"),
             Self::GridCoverage => f.write_str("the grid's tiles do not fit its picture"),
             Self::GridTiles => f.write_str("the grid's tiles differ from each other"),
+            Self::GridChroma => f.write_str("the grid's tiles cut through chroma samples"),
             Self::AlphaSize => f.write_str("the alpha plane does not match the image size"),
             Self::Crop => f.write_str("the crop reaches outside the picture"),
             Self::ImageSize => f.write_str("the picture is not the size declared"),

@@ -10,10 +10,11 @@ mod read;
 pub(crate) mod tests;
 mod write;
 
-pub(crate) use read::{CodedImage, Image, Transform, read};
-pub(crate) use write::write;
+pub use read::Transform;
+pub(crate) use read::{CodedImage, Image, read};
 #[cfg(test)]
 pub(crate) use write::{ALPHA_ID, COLOR_ID, EXIF_ID};
+pub(crate) use write::{Coded, Still, write};
 
 use crate::error::FourCc;
 
@@ -29,6 +30,18 @@ pub struct Cicp {
     pub matrix: u16,
     /// Samples use the full range of their bit depth.
     pub full_range: bool,
+}
+
+impl Cicp {
+    /// A description from its H.273 code points and range.
+    pub const fn new(primaries: u16, transfer: u16, matrix: u16, full_range: bool) -> Self {
+        Self {
+            primaries,
+            transfer,
+            matrix,
+            full_range,
+        }
+    }
 }
 
 macro_rules! codes {

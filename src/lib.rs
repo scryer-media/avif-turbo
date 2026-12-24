@@ -16,6 +16,10 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
+//! [`encode_planes`] takes planes of 8, 10 or 12 bits in any AV1 layout, with
+//! their colour description, and [`Picture::color_planes`] gives them back.
+//! [`Picture::write_rgba16`] converts with all the precision a file has.
+//!
 //! Only stills are read and written: one AV1 intra frame for the colour, one
 //! for the alpha, and grids of them. An image sequence is read for its
 //! primary still; one without a still, and a layered picture, are refused
@@ -34,10 +38,14 @@ mod container;
 mod decode;
 mod encode;
 mod error;
+mod plane;
 #[cfg(test)]
 mod testing;
 
-pub use container::Cicp;
-pub use decode::{AlphaOutput, Picture, decode};
-pub use encode::{EncodeOptions, MAX_DIMENSION, MAX_PIXELS, encode_rgba8};
+pub use container::{Cicp, Transform};
+pub use decode::{AlphaOutput, CodedPlane, CodedPlanes, Picture, decode};
+pub use encode::{
+    EncodeOptions, InputPlane, MAX_DIMENSION, MAX_PIXELS, PlanarImage, encode_planes, encode_rgba8,
+};
 pub use error::{Av1Error, DecodeError, EncodeError, FourCc, Limit, Malformed, Unsupported};
+pub use plane::{Channel, Layout, Samples};

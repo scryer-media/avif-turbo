@@ -8,12 +8,18 @@ use crate::{container::Cicp, error::Av1Error};
 /// The parts of a sequence header a still picture needs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SequenceHeader {
+    pub profile: u8,
+    /// The level index and tier of the first operating point.
+    pub level: u8,
+    pub high_tier: bool,
     pub width: u32,
     pub height: u32,
     pub bit_depth: u8,
     pub monochrome: bool,
     /// Horizontal and vertical chroma subsampling.
     pub subsampling: (bool, bool),
+    /// Where 4:2:0 chroma sits; 0, unknown, for the other layouts.
+    pub chroma_sample_position: u8,
     pub cicp: Cicp,
     /// More than one spatial layer.
     pub layered: bool,
@@ -41,8 +47,9 @@ impl SequenceHeader {
         let _still_picture = bits.flag()?;
         let reduced = bits.flag()?;
         let mut layered = false;
+        let (mut level, mut high_tier) = (0, false);
         if reduced {
-            bits.read(5)?; // seq_level_idx
+            level = bits.read(5)?;
         } else {
             let mut delay_bits = None;
             if bits.flag()? {
@@ -60,11 +67,13 @@ impl SequenceHeader {
             }
             let display_delay = bits.flag()?;
             let points = bits.read(5)? + 1;
-            for _ in 0..points {
+            for point in 0..points {
                 let idc = bits.read(12)?;
                 layered |= (idc >> 8).count_ones() > 1;
-                if bits.read(5)? > 7 {
-                    bits.flag()?; // seq_tier
+                let point_level = bits.read(5)?;
+                let point_tier = point_level > 7 && bits.flag()?;
+                if point == 0 {
+                    (level, high_tier) = (point_level, point_tier);
                 }
                 if let Some(delay_bits) = delay_bits
                     && bits.flag()?
@@ -137,12 +146,21 @@ impl SequenceHeader {
             };
             (full_range, subsampling)
         };
+        let chroma_sample_position = if !monochrome && subsampling == (true, true) {
+            bits.read(2)? as u8
+        } else {
+            0
+        };
         Some(Self {
+            profile: profile as u8,
+            level: level as u8,
+            high_tier,
             width,
             height,
             bit_depth,
             monochrome,
             subsampling,
+            chroma_sample_position,
             cicp: Cicp {
                 primaries,
                 transfer,
@@ -325,11 +343,15 @@ mod tests {
         assert_eq!(
             header,
             SequenceHeader {
+                profile: 2,
+                level: 9,
+                high_tier: false,
                 width: 1000,
                 height: 600,
                 bit_depth: 12,
                 monochrome: false,
                 subsampling: (true, false),
+                chroma_sample_position: 0,
                 cicp: Cicp {
                     primaries: 9,
                     transfer: 16,

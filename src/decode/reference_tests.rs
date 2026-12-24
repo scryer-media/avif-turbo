@@ -7,8 +7,10 @@ use rav1e::prelude::{ChromaSampling, MatrixCoefficients, PixelRange};
 use super::*;
 use crate::{
     EncodeOptions,
-    container::{DIMG, GRID},
+    av1::SequenceHeader,
+    container::{Coded, DIMG, GRID},
     encode_rgba8,
+    plane::Samples,
     testing::{Item, Still, TestFile, grid, ispe},
 };
 
@@ -113,8 +115,8 @@ fn stills_of_every_kind_decode_to_the_samples_dav1d_gives() {
                     matrix: MatrixCoefficients::BT601,
                 };
                 let av1 = still.encode_at(quantizer, |x, y| texture(x, y, depth));
-                let file = TestFile::single(Item::av1(1, &av1, 75, 67)).build();
                 let case = format!("{depth}-bit {layout:?} {range:?} quantizer {quantizer}");
+                let file = written(&av1, 75, 67, &case);
                 let picture = decode_like_dav1d(&file, &case);
                 assert_eq!(usize::from(picture.bit_depth()), depth, "{case}");
             }
@@ -202,26 +204,44 @@ streams! {
     lossless_420_8 "lossless-420-8",
     lossless_422_8 "lossless-422-8",
     lossless_444_10 "lossless-444-10",
+    lossless_400_12 "lossless-400-12",
+    lossless_420_12 "lossless-420-12",
+    lossless_422_12 "lossless-422-12",
+    lossless_444_12 "lossless-444-12",
     lossless_rgb_8 "lossless-rgb-8",
     lossless_page_444_8 "lossless-page-444-8",
     palette_400_8 "palette-400-8",
     palette_420_10 "palette-420-10",
     palette_444_8 "palette-444-8",
+    palette_400_12 "palette-400-12",
+    palette_420_12 "palette-420-12",
+    palette_444_12 "palette-444-12",
     block_copy_400_10 "block-copy-400-10",
     block_copy_420_8 "block-copy-420-8",
     block_copy_422_10 "block-copy-422-10",
     block_copy_444_8 "block-copy-444-8",
+    block_copy_400_12 "block-copy-400-12",
+    block_copy_420_12 "block-copy-420-12",
+    block_copy_422_12 "block-copy-422-12",
+    block_copy_444_12 "block-copy-444-12",
     filter_intra_420_8 "filter-intra-420-8",
     filter_intra_444_10 "filter-intra-444-10",
     chroma_from_luma_420_8 "chroma-from-luma-420-8",
     chroma_from_luma_422_8 "chroma-from-luma-422-8",
     chroma_from_luma_444_10 "chroma-from-luma-444-10",
+    chroma_from_luma_420_12 "chroma-from-luma-420-12",
+    chroma_from_luma_422_12 "chroma-from-luma-422-12",
+    chroma_from_luma_444_12 "chroma-from-luma-444-12",
     superres_420_8 "superres-420-8",
     superres_444_10 "superres-444-10",
     superres_400_8 "superres-400-8",
     restoration_420_8 "restoration-420-8",
     restoration_420_10 "restoration-420-10",
     restoration_444_8 "restoration-444-8",
+    restoration_400_12 "restoration-400-12",
+    restoration_420_12 "restoration-420-12",
+    restoration_422_12 "restoration-422-12",
+    restoration_444_12 "restoration-444-12",
     cdef_420_8 "cdef-420-8",
     cdef_422_10 "cdef-422-10",
     grain_400_10 "grain-400-10",
@@ -229,6 +249,10 @@ streams! {
     grain_420_10 "grain-420-10",
     grain_422_8 "grain-422-8",
     grain_444_8 "grain-444-8",
+    grain_400_12 "grain-400-12",
+    grain_420_12 "grain-420-12",
+    grain_422_12 "grain-422-12",
+    grain_444_12 "grain-444-12",
     delta_q_420_8 "delta-q-420-8",
     delta_q_444_10 "delta-q-444-10",
     segments_420_8 "segments-420-8",
@@ -247,13 +271,60 @@ fn streams_dir() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/streams")
 }
 
+/// A still as the crate's own writer puts it in a file, with the colour
+/// description of its sequence header.
+fn written(av1: &[u8], width: u32, height: u32, case: &str) -> Vec<u8> {
+    let header = SequenceHeader::find(av1).expect(case);
+    let color = Coded { data: av1, header };
+    let file = container::write(&container::Still {
+        width,
+        height,
+        color,
+        alpha: None,
+        cicp: Some(header.cicp),
+        icc: None,
+        exif: None,
+        xmp: None,
+    })
+    .expect(case);
+    let read = container::read(&file).expect(case);
+    let channels = if header.monochrome { 1 } else { 3 };
+    let depths = vec![header.bit_depth; channels];
+    assert_eq!(read.color.coded[0].depths, depths, "{case}");
+    assert_eq!(read.cicp, Some(header.cicp), "{case}");
+    file
+}
+
 /// Decodes a stream as an AVIF file against dav1d. Returns the pixels.
 fn decode_stream(name: &str) -> Vec<u8> {
     let av1 = std::fs::read(streams_dir().join(name).with_extension("obu")).expect(name);
     let expected = dav1d_oracle::decode(&av1, &Options::default()).expect(name);
     let (width, height) = (expected.width() as u32, expected.height() as u32);
-    let file = TestFile::single(Item::av1(1, &av1, width, height)).build();
+    let file = written(&av1, width, height, name);
     let picture = decode_like_dav1d(&file, name);
+    let planes = picture.color_planes().expect(name);
+    assert_eq!(planes.planes().len(), expected.layout().planes(), "{name}");
+    for (index, plane) in planes.planes().iter().enumerate() {
+        let wanted = expected.plane(index).expect(name);
+        assert_eq!(
+            (plane.width(), plane.height()),
+            (wanted.width(), wanted.height()),
+            "{name}"
+        );
+        for y in 0..plane.height() {
+            let row: Vec<u8> = plane
+                .row(y)
+                .flat_map(|part| match part {
+                    Samples::U8(samples) => samples.to_vec(),
+                    Samples::U16(samples) => samples.iter().flat_map(|s| s.to_ne_bytes()).collect(),
+                })
+                .collect();
+            assert!(
+                wanted.row(y) == Some(&row[..]),
+                "{name}: plane {index}, row {y}"
+            );
+        }
+    }
     let mut pixels = vec![0; picture.rgba_len()];
     picture
         .write_rgba(&mut pixels, AlphaOutput::Straight)

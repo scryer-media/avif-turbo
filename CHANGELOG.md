@@ -31,6 +31,15 @@ changes that lower its memory use on still pictures), under `enc/`, and
 
 ## 0.1.0 (unreleased)
 
+- `encode_planes`: encode planes of 8, 10 or 12 bits in 4:4:4, 4:2:2, 4:2:0
+  or 4:0:0, with an optional alpha plane, a colour description and optional
+  ICC, Exif and XMP data.
+- `Picture::color_planes` and `Picture::alpha_plane`: the decoded planes as
+  the file stores them, with `Picture::transforms` listing the crop, turn
+  and mirror to apply.
+- `Picture::write_rgba16`: RGBA with 16-bit samples at the file's precision.
+- `EncodeOptions::with_icc_profile` and `EncodeOptions::with_xmp`.
+
 The first version of the fork.
 
 - `encode_rgba8` writes an AVIF still from RGBA8 pixels, with an alpha item

@@ -1,8 +1,10 @@
 //! AVIF decoding: the container is taken apart, the AV1 decoder decodes each
 //! still, and the YUV planes are converted straight into a buffer the caller
-//! owns. The decoder's planes are the only other full-size copy.
+//! owns. The decoder's planes are the only other full-size copy, and can be
+//! read as they are.
 
 mod convert;
+mod planes;
 #[cfg(test)]
 mod reference_tests;
 #[cfg(test)]
@@ -11,13 +13,14 @@ mod view;
 
 use rav1d::{Decoder, Picture as Planar, Rav1dError, Settings};
 
+pub use self::planes::{CodedPlane, CodedPlanes};
 use self::{
-    convert::{AlphaScale, Conversion, Matrix, Planes, demultiply, premultiply},
+    convert::{AlphaScale, Conversion, Matrix, Output, Planes, demultiply, premultiply},
     view::View,
 };
 use crate::{
     av1::SequenceHeader,
-    container::{self, Cicp, CodedImage, Image, exif_tiff},
+    container::{self, Cicp, CodedImage, Image, Transform, exif_tiff},
     error::{Av1Error, DecodeError, Malformed, Unsupported},
 };
 
@@ -38,6 +41,7 @@ pub struct Picture {
     alpha_premultiplied: bool,
     cicp: Cicp,
     matrix: Matrix,
+    transforms: Vec<Transform>,
     view: View,
     icc: Option<Vec<u8>>,
     exif: Option<Vec<u8>>,
@@ -55,7 +59,9 @@ impl Picture {
         self.view.height as u32
     }
 
-    /// Bytes [`Self::write_rgba`] fills.
+    /// Samples in the converted picture, four for each pixel: the bytes
+    /// [`Self::write_rgba`] fills and the `u16`s [`Self::write_rgba16`]
+    /// fills.
     pub fn rgba_len(&self) -> usize {
         self.view.width * self.view.height * 4
     }
@@ -68,6 +74,13 @@ impl Picture {
     /// True when the picture carries an alpha plane.
     pub fn has_alpha(&self) -> bool {
         self.alpha.is_some()
+    }
+
+    /// True when the file's colour is stored multiplied by its alpha. The
+    /// converted pixels come out as asked for either way;
+    /// [`Self::color_planes`] holds them as stored.
+    pub fn is_alpha_premultiplied(&self) -> bool {
+        self.alpha_premultiplied && self.has_alpha()
     }
 
     /// True when the picture is luma only.
@@ -98,6 +111,36 @@ impl Picture {
         self.xmp.as_deref()
     }
 
+    /// The colour samples as the file stores them, without a copy:
+    /// [`Self::cicp`] says what they mean. The planes are the whole coded
+    /// picture; [`Self::transforms`] says how to cut and turn it for show,
+    /// which subsampled chroma does not always allow before conversion.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a grid whose tiles cut through chroma samples.
+    pub fn color_planes(&self) -> Result<CodedPlanes<'_>, DecodeError> {
+        CodedPlanes::color(&self.color, self.cicp.full_range)
+    }
+
+    /// The alpha samples as the file stores them, when it has any: one plane,
+    /// [`Channel::Alpha`](crate::Channel::Alpha), of the size of the luma of
+    /// [`Self::color_planes`]. Its bit depth and range are its own.
+    ///
+    /// # Errors
+    ///
+    /// Reports planes that do not cover the picture.
+    pub fn alpha_plane(&self) -> Result<Option<CodedPlanes<'_>>, DecodeError> {
+        self.alpha.as_ref().map(CodedPlanes::alpha).transpose()
+    }
+
+    /// The changes, in the order they apply, that make the shown picture out
+    /// of [`Self::color_planes`] and [`Self::alpha_plane`]. The converted
+    /// pixels have them applied.
+    pub fn transforms(&self) -> &[Transform] {
+        &self.transforms
+    }
+
     /// Converts the picture into `out` as RGBA8, [`Self::rgba_len`] bytes,
     /// rows packed, cropped, rotated and mirrored as the file says. Without
     /// an alpha plane every pixel is opaque, so both [`AlphaOutput`]s write
@@ -110,6 +153,27 @@ impl Picture {
     ///
     /// Refuses a buffer that is not [`Self::rgba_len`] bytes.
     pub fn write_rgba(&self, out: &mut [u8], alpha: AlphaOutput) -> Result<(), DecodeError> {
+        self.write(out, alpha)
+    }
+
+    /// Converts the picture into `out` as RGBA of 16-bit samples in native
+    /// byte order, [`Self::rgba_len`] of them. Otherwise the same as
+    /// [`Self::write_rgba`].
+    ///
+    /// Red, green, blue and alpha are worked out at the bit depth the file
+    /// stores them with, then widened to 16 bits by repeating their high bits
+    /// in the low ones, so 0 stays 0, the largest value becomes 65,535, and
+    /// the high bits are the value before widening. Multiplying or dividing
+    /// by alpha comes after that, in 16 bits.
+    ///
+    /// # Errors
+    ///
+    /// Refuses a buffer that is not [`Self::rgba_len`] samples.
+    pub fn write_rgba16(&self, out: &mut [u16], alpha: AlphaOutput) -> Result<(), DecodeError> {
+        self.write(out, alpha)
+    }
+
+    fn write<T: Output>(&self, out: &mut [T], alpha: AlphaOutput) -> Result<(), DecodeError> {
         if out.len() != self.rgba_len() {
             return Err(DecodeError::BufferLength {
                 expected: self.rgba_len(),
@@ -125,7 +189,7 @@ impl Picture {
             return Ok(());
         }
         // Each source row is converted once, then its pixels are placed.
-        let mut scratch = vec![0; self.color.width * 4];
+        let mut scratch = vec![T::default(); self.color.width * 4];
         if self.view.is_sideways() {
             // A source row is an output column.
             for x in 0..width {
@@ -208,6 +272,7 @@ pub fn decode(bytes: &[u8], max_pixels: u64) -> Result<Picture, DecodeError> {
         alpha_premultiplied: file.premultiplied,
         cicp,
         matrix,
+        transforms: file.transforms,
         view,
     })
 }
@@ -258,6 +323,7 @@ fn check(image: &Image<'_>, max_pixels: u64) -> Result<SequenceHeader, DecodeErr
 struct Layer {
     header: SequenceHeader,
     width: usize,
+    height: usize,
     columns: usize,
     tile_width: usize,
     tile_height: usize,
@@ -290,6 +356,7 @@ impl Layer {
         Ok(Self {
             header,
             width: image.width as usize,
+            height: image.height as usize,
             columns: image.columns as usize,
             tile_width,
             tile_height,
@@ -304,12 +371,12 @@ impl Layer {
 
     /// Calls `convert` for each tile that row `y` crosses, with the tile's
     /// planes, the row inside it, and the part of `row` it covers.
-    fn row(
+    fn row<T>(
         &self,
         planes: &[Planes<'_>],
         y: usize,
-        row: &mut [u8],
-        convert: impl Fn(&Planes<'_>, usize, &mut [u8]),
+        row: &mut [T],
+        convert: impl Fn(&Planes<'_>, usize, &mut [T]),
     ) {
         let cells = &self.cells[y / self.tile_height * self.columns..];
         for (part, &cell) in row.chunks_mut(self.tile_width * 4).zip(cells) {
@@ -369,16 +436,16 @@ fn av1_failed(error: Rav1dError) -> DecodeError {
 }
 
 /// A picture's planes with everything needed to convert a row of them.
-struct Source<'a> {
+struct Source<'a, T> {
     color: &'a Layer,
     planes: Vec<Planes<'a>>,
-    conversion: Conversion,
+    conversion: Conversion<T>,
     alpha: Option<(&'a Layer, Vec<Planes<'a>>, AlphaScale)>,
     /// What to do to the colour once its alpha is in place.
-    adjust: Option<fn(&mut [u8])>,
+    adjust: Option<fn(&mut [T])>,
 }
 
-impl<'a> Source<'a> {
+impl<'a, T: Output> Source<'a, T> {
     fn new(picture: &'a Picture, output: AlphaOutput) -> Result<Self, DecodeError> {
         let color = &picture.color;
         let alpha = picture
@@ -389,7 +456,7 @@ impl<'a> Source<'a> {
                 Ok::<_, DecodeError>((alpha, alpha.planes()?, scale))
             })
             .transpose()?;
-        let adjust: Option<fn(&mut [u8])> = match (picture.alpha_premultiplied, output) {
+        let adjust: Option<fn(&mut [T])> = match (picture.alpha_premultiplied, output) {
             _ if alpha.is_none() => None,
             (true, AlphaOutput::Straight) => Some(demultiply),
             (false, AlphaOutput::Premultiplied) => Some(premultiply),
@@ -409,9 +476,9 @@ impl<'a> Source<'a> {
     }
 
     /// Row `y` of the picture as coded, before any crop or rotation.
-    fn row(&self, y: usize, out: &mut [u8]) {
+    fn row(&self, y: usize, out: &mut [T]) {
         self.color.row(&self.planes, y, out, |planes, y, part| {
-            planes.convert_row(&self.conversion, y, part);
+            T::convert_row(planes, &self.conversion, y, part);
         });
         if let Some((layer, planes, scale)) = &self.alpha {
             layer.row(planes, y, out, |planes, y, part| {
