@@ -15,6 +15,7 @@ use crate::cdef::Rav1dCdefDSPContext;
 use crate::cdf::CdfContext;
 use crate::cpu::{rav1d_get_cpu_flags, CpuFlags};
 use crate::data::Data;
+use crate::decode::FrameSteps;
 use crate::disjoint_mut::DisjointMut;
 use crate::env::BlockContext;
 use crate::error::{Rav1dError, Rav1dResult};
@@ -192,6 +193,9 @@ pub(crate) struct Rav1dState<'a> {
     pub out: Option<Rav1dPicture>,
     /// The rows of [`Self::out`] were given away while it was decoded.
     pub rows_given: bool,
+    /// Do not decode the first frame, but leave it in [`Self::frame`].
+    pub stop_at_frame: bool,
+    pub frame: Option<FrameSteps<'a>>,
 
     /// The layers of the first operating point. OBUs of others are skipped.
     pub operating_point_idc: c_uint,

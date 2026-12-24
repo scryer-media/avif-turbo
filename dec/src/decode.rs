@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::ffi::{c_int, c_uint};
 use std::ops::Range;
+use std::sync::Arc;
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::{array, cmp, mem, thread};
 
@@ -46,7 +47,7 @@ use crate::msac::{
     MsacContext, Reader,
 };
 use crate::pal::Rav1dPalDSPContext;
-use crate::picture::Rav1dPicture;
+use crate::picture::{Rav1dPicture, Rav1dPictureData};
 use crate::qm::DAV1D_QM_TBL;
 use crate::refmvs::{
     rav1d_refmvs_find, rav1d_refmvs_init_frame, rav1d_refmvs_splat, rav1d_refmvs_tile_sbrow_init,
@@ -1851,6 +1852,9 @@ fn rav1d_decode_frame_init(f: &mut Rav1dFrameData) -> Rav1dResult {
 
     let a_sz = f.sb128w * frame_hdr.tiling.rows as c_int;
     try_resize_with(&mut f.a, a_sz as usize, Default::default)?;
+    for ctx in &mut f.a {
+        reset_context(ctx);
+    }
 
     let num_sb128 = f.sb128w * f.sb128h;
     let seq_hdr = &**f.seq_hdr.as_ref().unwrap();
@@ -2378,61 +2382,147 @@ fn give_rows(f: &Rav1dFrameData, sby: c_int, sink: &mut Option<&mut RowSink<'_>>
     Ok(())
 }
 
-fn rav1d_decode_frame_main(
-    c: &Rav1dContext,
-    t: &mut Rav1dTaskContext,
-    f: &mut Rav1dFrameData,
-    mut sink: Option<&mut RowSink<'_>>,
-) -> Rav1dResult {
-    let tiles = split_tiles(&f.frame_hdr().tiling, &f.tiles)?;
-    let in_cdf = &CdfContext::new(f.frame_hdr().quant.yac);
-
-    for ctx in &mut f.a {
-        reset_context(ctx);
-    }
-
-    let bd_fn = f.bd_fn();
-    let frame_hdr = f.frame_hdr.clone().unwrap();
-    let tiling = &frame_hdr.tiling;
-
-    if f.n_threads > 1 {
-        start_tiles(c, f, in_cdf, &tiles, 0);
-        return decode_frame_on_threads(c, t, f, sink);
-    }
-
-    // no threading - we explicitly interleave tile/sbrow decoding
-    // and post-filtering, so that the full process runs in-line
-    let [rows, cols] = [tiling.rows, tiling.cols].map(usize::from);
-    for (tile_row, tiles) in tiles.chunks_exact(cols).enumerate().take(rows) {
-        start_tiles(c, f, in_cdf, tiles, tile_row);
-        let sby_start = tiling.row_start_sb[tile_row] as c_int;
-        let sby_end = cmp::min(tiling.row_start_sb[tile_row + 1] as c_int, f.sbh);
-        for sby in sby_start..sby_end {
-            f.begin_sbrow(sby);
-            t.b.y = sby << f.sb_shift;
-            for col in 0..cols {
-                t.ts = col;
-                rav1d_decode_tile_sbrow(c, t, f).map_err(|()| Rav1dError::InvalidArgument)?;
-            }
-            // loopfilter + cdef + restoration
-            (bd_fn.deblock_cols)(f, sby);
-            (bd_fn.deblock_rows)(f, sby);
-            (bd_fn.filter_sbrow)(f, sby);
-            give_rows(f, sby, &mut sink)?;
-        }
-    }
-
-    Ok(())
+/// The samples of a superblock row and of the 8 rows above it: those before
+/// super-resolution, if there is any, and the others.
+/// Frames that are decoded in turns use the same ones, each for a step.
+#[derive(Default)]
+pub(crate) struct HeldRows {
+    cur: Option<Arc<Rav1dPictureData>>,
+    sr_cur: Option<Arc<Rav1dPictureData>>,
 }
 
-fn rav1d_decode_frame(
+/// A frame that one thread decodes, one superblock row after the other.
+pub(crate) struct FrameSteps<'a> {
+    f: Rav1dFrameData<'a>,
+    tiles: Vec<Data<'a>>,
+    /// The next superblock row, and the first of its tile row.
+    sby: c_int,
+    tile_row: usize,
+    /// The last 8 rows of the superblock row before, while another frame has the
+    /// [`HeldRows`]. The filters still change them.
+    last_rows: Option<Rav1dPicture>,
+}
+
+impl<'a> FrameSteps<'a> {
+    pub fn new(mut f: Rav1dFrameData<'a>) -> Rav1dResult<Self> {
+        rav1d_decode_frame_init(&mut f)?;
+        Ok(Self {
+            tiles: split_tiles(&f.frame_hdr().tiling, &f.tiles)?,
+            f,
+            sby: 0,
+            tile_row: 0,
+            last_rows: None,
+        })
+    }
+
+    pub fn frame(&self) -> &Rav1dFrameData<'a> {
+        &self.f
+    }
+
+    pub fn into_frame(self) -> Rav1dFrameData<'a> {
+        self.f
+    }
+
+    /// Does a [`Self::step`] with the samples in `held` if the frame is windowed. It must have
+    /// been made for that, see [`Rav1dState::stop_at_frame`].
+    pub fn step_with(
+        &mut self,
+        c: &Rav1dContext,
+        t: &mut Rav1dTaskContext,
+        held: &mut HeldRows,
+        sink: &mut RowSink<'_>,
+    ) -> Rav1dResult<bool> {
+        if !self.f.windowed {
+            return self.step(c, t, &mut Some(sink));
+        }
+        let f = &mut self.f;
+        let end = 4 * f.sb_step as usize;
+        f.sr_cur.take_samples(&mut held.sr_cur, 8 + end)?;
+        let is_resized = f.cur.p.w != f.sr_cur.p.w;
+        if is_resized {
+            f.cur.take_samples(&mut held.cur, 8 + end)?;
+        } else {
+            f.cur.data = f.sr_cur.data.clone();
+        }
+        if let Some(last_rows) = &self.last_rows {
+            f.cur.copy_rows(end, last_rows, 0, 8);
+        }
+
+        let more = self.step(c, t, &mut Some(sink));
+
+        let f = &mut self.f;
+        if let Ok(true) = more {
+            let last_rows = match &mut self.last_rows {
+                Some(rows) => rows,
+                None => (self.last_rows).insert(f.cur.new_like_with_rows(8)?),
+            };
+            last_rows.copy_rows(0, &f.cur, end, 8);
+        }
+        held.sr_cur = f.sr_cur.data.take();
+        if is_resized {
+            held.cur = f.cur.data.take();
+        } else {
+            f.cur.data = None;
+        }
+        more
+    }
+
+    /// Decodes and filters the next superblock row and gives away the rows that are finished
+    /// then. Returns whether there are more. This is not called again after an error or
+    /// when there are none.
+    pub fn step(
+        &mut self,
+        c: &Rav1dContext,
+        t: &mut Rav1dTaskContext,
+        sink: &mut Option<&mut RowSink<'_>>,
+    ) -> Rav1dResult<bool> {
+        let (f, sby) = (&mut self.f, self.sby);
+        let tiling = &f.frame_hdr().tiling;
+        let cols = tiling.cols as usize;
+        if sby == tiling.row_start_sb[self.tile_row] as c_int {
+            let in_cdf = &CdfContext::new(f.frame_hdr().quant.yac);
+            let tiles = &self.tiles[self.tile_row * cols..][..cols];
+            start_tiles(c, f, in_cdf, tiles, self.tile_row);
+        }
+        let bd_fn = f.bd_fn();
+        f.begin_sbrow(sby);
+        t.b.y = sby << f.sb_shift;
+        for col in 0..cols {
+            t.ts = col;
+            rav1d_decode_tile_sbrow(c, t, f).map_err(|()| Rav1dError::InvalidArgument)?;
+        }
+        // loopfilter + cdef + restoration
+        (bd_fn.deblock_cols)(f, sby);
+        (bd_fn.deblock_rows)(f, sby);
+        (bd_fn.filter_sbrow)(f, sby);
+        give_rows(f, sby, sink)?;
+
+        self.sby += 1;
+        let tiling = &f.frame_hdr().tiling;
+        if self.sby == tiling.row_start_sb[self.tile_row + 1] as c_int {
+            self.tile_row += 1;
+        }
+        Ok(self.sby < f.sbh && self.tile_row < tiling.rows as usize)
+    }
+}
+
+fn rav1d_decode_frame<'a>(
     c: &Rav1dContext,
-    t: &mut Rav1dTaskContext,
-    f: &mut Rav1dFrameData,
-    sink: Option<&mut RowSink<'_>>,
-) -> Rav1dResult {
-    rav1d_decode_frame_init(f)?;
-    rav1d_decode_frame_main(c, t, f, sink)
+    mut f: Rav1dFrameData<'a>,
+    mut sink: Option<&mut RowSink<'_>>,
+) -> Rav1dResult<Rav1dFrameData<'a>> {
+    let t = &mut *Rav1dTaskContext::new()?;
+    if f.n_threads == 1 {
+        let mut steps = FrameSteps::new(f)?;
+        while steps.step(c, t, &mut sink)? {}
+        return Ok(steps.into_frame());
+    }
+    rav1d_decode_frame_init(&mut f)?;
+    let tiles = split_tiles(&f.frame_hdr().tiling, &f.tiles)?;
+    let in_cdf = &CdfContext::new(f.frame_hdr().quant.yac);
+    start_tiles(c, &mut f, in_cdf, &tiles, 0);
+    decode_frame_on_threads(c, t, &f, sink)?;
+    Ok(f)
 }
 
 fn get_upscale_x0(in_w: c_int, out_w: c_int, step: c_int) -> c_int {
@@ -2451,12 +2541,13 @@ fn can_give_rows(frame_hdr: &Rav1dFrameHeader) -> bool {
 ///
 /// With a `sink` its rows go there instead when they can be given away one
 /// superblock row at a time, which [`Rav1dState::rows_given`] then says.
+/// With [`Rav1dState::stop_at_frame`] the frame is not decoded, but is left there.
 pub fn rav1d_submit_frame(
     c: &Rav1dContext,
     state: &mut Rav1dState,
     sink: Option<&mut RowSink<'_>>,
 ) -> Rav1dResult {
-    let f = &mut Rav1dFrameData {
+    let mut f = Rav1dFrameData {
         tiles: mem::take(&mut state.tiles),
         ..Default::default()
     };
@@ -2479,13 +2570,16 @@ pub fn rav1d_submit_frame(
     f.n_threads = n_frame_threads(c, &frame_hdr.tiling, f.sbh);
 
     // allocate frame
-    f.gives_rows = sink.is_some() && can_give_rows(&frame_hdr);
+    f.gives_rows = (sink.is_some() || state.stop_at_frame) && can_give_rows(&frame_hdr);
     f.windowed = f.gives_rows && f.n_threads == 1;
     f.ring = (f.gives_rows && f.n_threads > 1)
         .then(|| ring_len(&frame_hdr.tiling))
         .filter(|&ring| ring < f.sbh);
     f.row_mask = f.ring.map_or(-1, |ring| ring * f.sb_step - 1);
-    let held_rows = if f.windowed {
+    let held_rows = if f.windowed && state.stop_at_frame {
+        // Each step brings them.
+        Some(0)
+    } else if f.windowed {
         Some(8 + 4 * f.sb_step as usize)
     } else if let Some(ring) = f.ring {
         f.top = -8;
@@ -2532,10 +2626,14 @@ pub fn rav1d_submit_frame(
         f.cur_segmap.try_resize(segmap_size, Default::default())?;
     }
 
-    rav1d_decode_frame(c, &mut *Rav1dTaskContext::new()?, f, sink)?;
+    if state.stop_at_frame {
+        state.frame = Some(FrameSteps::new(f)?);
+        return Ok(());
+    }
+    let f = rav1d_decode_frame(c, f, sink)?;
 
     state.rows_given = f.gives_rows;
-    state.out = Some(mem::take(&mut f.sr_cur));
+    state.out = Some(f.sr_cur);
     Ok(())
 }
 

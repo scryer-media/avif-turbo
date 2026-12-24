@@ -380,6 +380,7 @@ pub struct Rav1dPicture {
 impl Rav1dPicture {
     /// A picture with samples of its own: those of the whole picture,
     /// or with `held_rows` of only so many rows of luma, an even number.
+    /// With 0 of them it has none until [`Self::take_samples`].
     pub fn new(
         w: c_int,
         h: c_int,
@@ -400,8 +401,12 @@ impl Rav1dPicture {
         let rows = held_rows
             .or_else(|| p.whole_rows())
             .ok_or(Rav1dError::OutOfMemory)?;
+        let data = match rows {
+            0 => None,
+            _ => Some(Arc::new(Rav1dPictureData::new(&p, stride, rows)?)),
+        };
         Ok(Self {
-            data: Some(Arc::new(Rav1dPictureData::new(&p, stride, rows)?)),
+            data,
             stride,
             p,
             seq_hdr: Some(seq_hdr),
@@ -409,6 +414,28 @@ impl Rav1dPicture {
             content_light,
             mastering_display,
         })
+    }
+
+    /// Has the picture use the samples in `held`, which it takes, for `rows` rows of luma, an
+    /// even number. What they are does not matter. If there are none, or not for planes like
+    /// those of this picture, it gets samples of its own.
+    pub fn take_samples(
+        &mut self,
+        held: &mut Option<Arc<Rav1dPictureData>>,
+        rows: usize,
+    ) -> Rav1dResult {
+        let [y_len, uv_len] = (self.p.pic_len(self.stride, rows)).ok_or(Rav1dError::OutOfMemory)?;
+        let [y_stride, uv_stride] = self.stride;
+        let shape = [(y_len, y_stride), (uv_len, uv_stride), (uv_len, uv_stride)];
+        let fits = |held: &Arc<Rav1dPictureData>| {
+            let planes = held.data.iter();
+            (planes.map(|plane| (plane.byte_len(), plane.stride()))).eq(shape)
+        };
+        self.data = Some(match held.take().filter(fits) {
+            Some(held) => held,
+            None => Arc::new(Rav1dPictureData::new(&self.p, self.stride, rows)?),
+        });
+        Ok(())
     }
 
     /// A picture like this one but `w` pixels wide, with samples of its own.

@@ -35,19 +35,20 @@ pub use av_data::pixel;
 
 use crate::bitdepth::BitDepth8;
 use crate::data::Data;
+use crate::decode::HeldRows;
 use crate::error::Rav1dError;
 pub use crate::headers::{
     Rav1dContentLightLevel as ContentLightLevel, Rav1dMasteringDisplay as MasteringDisplay,
     Rav1dPixelLayout as PixelLayout,
 };
 use crate::in_range::InRange;
-use crate::internal::{Rav1dContext, Rav1dState};
+use crate::internal::{Rav1dContext, Rav1dState, Rav1dTaskContext};
 use crate::picture::Rav1dPicture;
 pub use crate::picture::RAV1D_PICTURE_ALIGNMENT as PICTURE_ALIGNMENT;
 use crate::settings::Rav1dSettings;
 use crate::{
     rav1d_decode_picture, rav1d_decode_rows, rav1d_flush, rav1d_get_picture, rav1d_open,
-    rav1d_send_data,
+    rav1d_send_data, Rav1dRowDecoder,
 };
 
 /// Settings for creating a new [`Decoder`] instance.
@@ -215,6 +216,67 @@ pub fn decode_rows(
     sink: &mut dyn FnMut(&Rows<'_>) -> bool,
 ) -> Result<(), Rav1dError> {
     rav1d_decode_rows(&rav1d_open(&settings.inner), data.into(), sink)
+}
+
+/// Decodes the first picture of its data one superblock row at a time, on the thread
+/// that calls [`Self::step`]. So one thread can take turns between several pictures,
+/// and several threads can have some each. It gives the rows [`decode_rows`] does on
+/// one thread, and holds no more of them.
+pub struct RowDecoder<'a>(Rav1dRowDecoder<'a>);
+
+/// What a thread needs to decode besides what is kept for each picture, with room for the
+/// samples of a superblock row. Any [`RowDecoder`] can use it for a step.
+pub struct Scratch {
+    task: Box<Rav1dTaskContext>,
+    held: HeldRows,
+}
+
+const _: () = assert_send_sync::<RowDecoder<'_>>();
+
+impl Scratch {
+    pub fn new() -> Result<Self, Rav1dError> {
+        Ok(Self {
+            task: Rav1dTaskContext::new()?,
+            held: HeldRows::default(),
+        })
+    }
+}
+
+impl<'a> RowDecoder<'a> {
+    /// Reads the headers in `data`. Threads in `settings` do not matter.
+    /// Returns [`Rav1dError::TryAgain`] when there is no picture in `data`.
+    pub fn new(data: &'a [u8], settings: &Settings) -> Result<Self, Rav1dError> {
+        Rav1dRowDecoder::new(&settings.inner, data.into()).map(Self)
+    }
+
+    /// Whether rows are given away as they are finished, and not all of them at the end.
+    pub fn gives_parts(&self) -> bool {
+        self.0.frame().gives_rows
+    }
+
+    /// How many tiles the picture has: how many threads can do most of the work of
+    /// [`decode_rows`] at the same time.
+    pub fn n_tiles(&self) -> usize {
+        let tiling = &self.0.frame().frame_hdr().tiling;
+        tiling.cols as usize * tiling.rows as usize
+    }
+
+    /// Decodes the next superblock row and gives the rows that are finished then to `sink`,
+    /// if there are any. Returns whether there is more to decode.
+    ///
+    /// When `sink` returns `false` it is not called again,
+    /// and this returns [`Rav1dError::Stopped`].
+    ///
+    /// # Panics
+    ///
+    /// May panic if it is called again after it returned `false` or an error.
+    pub fn step(
+        &mut self,
+        scratch: &mut Scratch,
+        sink: &mut dyn FnMut(&Rows<'_>) -> bool,
+    ) -> Result<bool, Rav1dError> {
+        (self.0).step(&mut scratch.task, &mut scratch.held, sink)
+    }
 }
 
 /// Some rows of a picture that is being decoded.

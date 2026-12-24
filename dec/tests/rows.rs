@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use rav1d::{
     decode_picture, decode_rows, Decoder, Picture, PixelLayout, PlanarImageComponent, Rav1dError,
-    Rows, Settings,
+    RowDecoder, Rows, Scratch, Settings,
 };
 
 use crate::vectors::VECTORS;
@@ -249,6 +249,39 @@ fn stills_of_all_sizes_are_the_same_on_threads() {
         wrong.len(),
         wrong.join("\n")
     );
+}
+
+/// Pictures of different kinds, decoded in turns with one [`Scratch`].
+#[test]
+fn pictures_decoded_in_turns_are_those_decoded_alone() {
+    let settings = Settings::new();
+    // Every fifth, for time.
+    let units: Vec<_> = units().step_by(5).collect();
+    let mut in_parts = 0;
+    for units in units.chunks(6) {
+        let mut scratch = Scratch::new().unwrap();
+        let mut decoders: Vec<_> = (units.iter())
+            .map(|(name, data)| {
+                let decoder = RowDecoder::new(data, &settings).unwrap();
+                in_parts += u32::from(decoder.gives_parts());
+                (name, decoder, decode(data, &settings), 0)
+            })
+            .collect();
+        while !decoders.is_empty() {
+            decoders.retain_mut(|(name, decoder, picture, next)| {
+                let more = decoder.step(&mut scratch, &mut |rows| {
+                    assert_eq!(rows.rows().start, *next, "{name}");
+                    assert!(same_samples(rows, picture), "{name}");
+                    *next = rows.rows().end;
+                    true
+                });
+                let more = more.unwrap();
+                assert_eq!(more, *next != picture.height(), "{name}");
+                more
+            });
+        }
+    }
+    assert!(in_parts > 50, "only {in_parts} pictures came in parts");
 }
 
 #[test]

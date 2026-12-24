@@ -128,11 +128,15 @@ use crate::bitdepth::BitDepth16;
 use crate::bitdepth::BitDepth8;
 use crate::cpu::rav1d_num_logical_processors;
 use crate::data::Data;
+use crate::decode::{FrameSteps, HeldRows};
 pub use crate::error::{Rav1dError, Rav1dResult};
 use crate::fg_apply::GrainRows;
 use crate::filmgrain::Rav1dFilmGrainDSPContext;
 use crate::headers::Rav1dFilmGrainData;
-use crate::internal::{Rav1dBitDepthDSPContext, Rav1dContext, Rav1dDSPContext, Rav1dState};
+use crate::internal::{
+    Rav1dBitDepthDSPContext, Rav1dContext, Rav1dDSPContext, Rav1dFrameData, Rav1dState,
+    Rav1dTaskContext,
+};
 use crate::intops::clip;
 use crate::obu::rav1d_parse_obus;
 use crate::picture::Rav1dPicture;
@@ -199,6 +203,9 @@ fn gen_picture(
         if let Ok(len) = len {
             r#in = r#in.split_at(len).1;
         }
+        if state.frame.is_some() {
+            break;
+        }
         if state.out.is_some() {
             // Restore into `state` when there's still data left.
             if !r#in.is_empty() {
@@ -262,25 +269,84 @@ pub(crate) fn rav1d_decode_rows(
         in_0: Some(data),
         ..Default::default()
     };
-    let mut grain = None;
-    let mut failed = None;
-    let mut sink = |rows: &Rows<'_>| {
-        if !c.apply_grain || !rows.picture.has_grain() {
-            return sink(rows);
-        }
-        give_with_grain(&mut grain, rows, sink).unwrap_or_else(|err| {
-            failed = Some(err);
-            false
-        })
-    };
-    let result = gen_picture(c, &mut state, Some(&mut sink)).and_then(|()| {
+    with_grain(c, &mut None, sink, |sink| {
+        gen_picture(c, &mut state, Some(sink))?;
         let out = state.out.take().ok_or(Rav1dError::TryAgain)?;
         if !state.rows_given && !sink(&Rows::new(&out, 0..out.p.h, 0)) {
             return Err(Rav1dError::Stopped);
         }
         Ok(())
+    })
+}
+
+/// Has `decode` give its rows to a sink that puts film grain on them if they have any,
+/// and then gives them to `sink`. `grain` is kept from one call to the next for a picture.
+fn with_grain<T>(
+    c: &Rav1dContext,
+    grain: &mut Option<Box<Grain>>,
+    sink: &mut RowSink<'_>,
+    decode: impl FnOnce(&mut RowSink<'_>) -> Rav1dResult<T>,
+) -> Rav1dResult<T> {
+    let mut failed = None;
+    let result = decode(&mut |rows: &Rows<'_>| {
+        if !c.apply_grain || !rows.picture.has_grain() {
+            return sink(rows);
+        }
+        give_with_grain(grain, rows, sink).unwrap_or_else(|err| {
+            failed = Some(err);
+            false
+        })
     });
     failed.map_or(result, Err)
+}
+
+/// See [`RowDecoder`].
+pub(crate) struct Rav1dRowDecoder<'a> {
+    c: Rav1dContext,
+    frame: FrameSteps<'a>,
+    grain: Option<Box<Grain>>,
+}
+
+impl<'a> Rav1dRowDecoder<'a> {
+    pub fn new(s: &Rav1dSettings, data: Data<'a>) -> Rav1dResult<Self> {
+        if data.is_empty() {
+            return Err(Rav1dError::InvalidArgument);
+        }
+        let c = Rav1dContext {
+            n_threads: 1,
+            ..rav1d_open(s)
+        };
+        let mut state = Rav1dState {
+            in_0: Some(data),
+            stop_at_frame: true,
+            ..Default::default()
+        };
+        gen_picture(&c, &mut state, None)?;
+        let frame = state.frame.ok_or(Rav1dError::TryAgain)?;
+        let grain = None;
+        Ok(Self { c, frame, grain })
+    }
+
+    pub fn frame(&self) -> &Rav1dFrameData<'a> {
+        self.frame.frame()
+    }
+
+    pub fn step(
+        &mut self,
+        t: &mut Rav1dTaskContext,
+        held: &mut HeldRows,
+        sink: &mut RowSink<'_>,
+    ) -> Rav1dResult<bool> {
+        let Self { c, frame, grain } = self;
+        with_grain(c, grain, sink, |sink| {
+            let more = frame.step_with(c, t, held, sink)?;
+            let f = frame.frame();
+            if !more && !f.gives_rows && !sink(&Rows::new(&f.sr_cur, 0..f.sr_cur.p.h, 0)) {
+                return Err(Rav1dError::Stopped);
+            }
+            Ok(more)
+        })
+    }
 }
 
 enum Grain {
