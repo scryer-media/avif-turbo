@@ -43,9 +43,9 @@ use rav1e::prelude::{ChromaSampling, Context};
 
 pub use self::planar::{InputPlane, InputPlaneRows, InputRows, PlanarFormat, PlanarImage};
 use self::{
-    planar::{Sample, View},
+    planar::{Item, Sample, View},
     rgba::{Pulled, Whole, is_opaque},
-    still::{Format, encoder, finish_av1, interleave, prepare_av1, prepare_interleaved},
+    still::{Format, encoder, finish_av1, interleave, prepare_interleaved},
     streamed::Streamed,
     tuning::area_tiles,
 };
@@ -210,8 +210,9 @@ pub fn encode_rgba8_rows<E: From<EncodeError>>(
 /// `fill` is asked for all rows from the top down, at most 64 at a time, and
 /// then for all of them again: twice when the picture is opaque, else three
 /// times. It has to give the same pixels each time; when it does not, the file
-/// is that of no one picture. At speeds 1 to 3, and for a picture with one
-/// row of tiles, all planes are held and the rows asked for once.
+/// is that of no one picture. At speeds 1 to 3 with a quality above 55, and for
+/// a picture with one row of tiles, all planes are held and the rows asked for
+/// once.
 ///
 /// How much is held grows with the threads of the Rayon pool: the rows of tiles
 /// it can work on, and one more when it has several threads.
@@ -313,9 +314,65 @@ pub fn encode_planes_rows<E: From<EncodeError>>(
 ) -> Result<Vec<u8>, E> {
     let coded = format.checked(options)?;
     if coded.bit_depth == 8 {
-        encode_filled::<u8, E>(format, coded, options, &mut fill)
+        encode_filled(
+            planar::encode_gathered::<u8, E>,
+            format,
+            coded,
+            options,
+            &mut fill,
+        )
     } else {
-        encode_filled::<u16, E>(format, coded, options, &mut fill)
+        encode_filled(
+            planar::encode_gathered::<u16, E>,
+            format,
+            coded,
+            options,
+            &mut fill,
+        )
+    }
+}
+
+/// Encodes planes as [`encode_planes_rows`] does, but holds only the planes of
+/// the tiles being coded, by asking for the rows more than once. The file is the
+/// same.
+///
+/// `fill` is asked for all rows from the top down, at most 64 rows of luma at a
+/// time, and then for all of them again. The first time the planes are the luma
+/// and, when the format has it, the alpha; the second time they are all there.
+/// It has to give the same samples both times; when it does not, the file is
+/// that of no one picture.
+///
+/// At speeds 1 to 3 with a quality above 55, for a picture with one row of
+/// tiles, and for some sizes of 4:2:2 with alpha, all planes are held and the
+/// rows asked for once, with every plane.
+///
+/// What is held grows with the threads as for [`encode_rgba8_reread`].
+///
+/// # Errors
+///
+/// Those of [`encode_planes_rows`].
+pub fn encode_planes_reread<E: From<EncodeError>>(
+    format: &PlanarFormat,
+    options: &EncodeOptions<'_>,
+    mut fill: impl FnMut(&mut InputRows<'_>) -> Result<(), E>,
+) -> Result<Vec<u8>, E> {
+    let coded = format.checked(options)?;
+    if coded.bit_depth == 8 {
+        encode_filled(
+            planar::encode_refilled::<u8, E>,
+            format,
+            coded,
+            options,
+            &mut fill,
+        )
+    } else {
+        encode_filled(
+            planar::encode_refilled::<u16, E>,
+            format,
+            coded,
+            options,
+            &mut fill,
+        )
     }
 }
 
@@ -329,12 +386,14 @@ fn encode_views<T: Sample>(
     let format = image.format();
     let part = |channels: &[Channel], coded, views: &[View<'_, T>]| {
         let encoder = planar_encoder::<T>(format, coded, options)?;
-        planar::encode_copied(format, channels, encoder, &mut |rows| {
+        let items = vec![Item { channels, encoder }];
+        planar::encode_refilled(format, items, &mut |rows| {
             for (rows, view) in rows.planes_mut().iter_mut().zip(views) {
                 view.copy_to(rows);
             }
-            Ok(())
+            Ok::<_, EncodeError>(())
         })
+        .map(|mut coded| coded.pop().unwrap_or_default())
     };
     let (color, alpha) = rayon::join(
         || part(format.channels(), coded, &views),
@@ -362,40 +421,31 @@ fn planar_encoder<T: Sample>(
     encoder(w, h, speed, quality, tiles, coded)
 }
 
+/// Encodes with one of the functions of [`planar`] that ask `fill` for rows.
 fn encode_filled<T: Sample, E: From<EncodeError>>(
+    encode: impl FnOnce(
+        &PlanarFormat,
+        Vec<Item<'_, T>>,
+        &mut planar::Fill<'_, E>,
+    ) -> Result<Vec<Vec<u8>>, E>,
     format: &PlanarFormat,
     coded: Format,
     options: &EncodeOptions<'_>,
     fill: &mut planar::Fill<'_, E>,
 ) -> Result<Vec<u8>, E> {
     let (width, height) = format.size();
-    let encoder = |coded| planar_encoder::<T>(format, coded, options);
-    let color = encoder(coded)?;
-    let alpha = format
-        .has_alpha()
-        .then(|| encoder(coded.alpha()))
-        .transpose()?;
-    let mut frame = color.new_frame();
-    let mut alpha_frame = alpha.as_ref().map(|encoder| encoder.new_frame());
-    let channels = format.channels();
-    planar::gather(format, channels, &mut frame, alpha_frame.as_mut(), fill)?;
-    let (color, alpha) = rayon::join(
-        || finish_av1(prepare_av1(color, frame)?),
-        || {
-            alpha
-                .zip(alpha_frame)
-                .map(|(encoder, frame)| finish_av1(prepare_av1(encoder, frame)?))
-                .transpose()
-        },
-    );
-    Ok(wrap(
-        width,
-        height,
-        color?,
-        alpha?.as_deref(),
-        Some(format.cicp()),
-        options,
-    )?)
+    let item = |channels, coded| {
+        let encoder = planar_encoder::<T>(format, coded, options)?;
+        Ok::<_, EncodeError>(Item { channels, encoder })
+    };
+    let mut items = vec![item(format.channels(), coded)?];
+    if format.has_alpha() {
+        items.push(item(&[Channel::Alpha], coded.alpha())?);
+    }
+    let mut data = encode(format, items, fill)?.into_iter();
+    let color = data.next().unwrap_or_default();
+    let (alpha, cicp) = (data.next(), Some(format.cicp()));
+    Ok(wrap(width, height, color, alpha.as_deref(), cicp, options)?)
 }
 
 /// The parts of some rows that a source is asked for.

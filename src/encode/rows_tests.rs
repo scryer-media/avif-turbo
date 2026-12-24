@@ -96,7 +96,7 @@ fn rows_of_tiles_give_the_file_of_the_whole_picture() {
         Alpha::Last,
     ] {
         let rgba = card(width, height, alpha);
-        for speed in 3..=10 {
+        for speed in 4..=10 {
             // All shapes with tallied seams and without, the rest for one.
             if !matches!(alpha, Alpha::Opaque) && ![4, 10].contains(&speed) {
                 continue;
@@ -109,7 +109,6 @@ fn rows_of_tiles_give_the_file_of_the_whole_picture() {
                 let (file, passes) = pool.install(|| rereading(&rgba, width, height, &options));
                 assert!(file == whole, "{case}, {threads} threads");
                 let expected = match alpha {
-                    _ if speed == 3 => 1,
                     Alpha::Opaque => 2,
                     _ => 3,
                 };
@@ -118,6 +117,20 @@ fn rows_of_tiles_give_the_file_of_the_whole_picture() {
                 assert!(slice.expect(&case) == whole, "{case}, {threads} threads");
             }
         }
+    }
+}
+
+/// Speeds 1 to 3 search the loop filters once all of the picture is there, but
+/// not at a low quality, which has none.
+#[test]
+fn slow_speeds_read_again_at_a_low_quality() {
+    let (width, height) = (1024, 2112);
+    let rgba = [90, 120, 150, 255].repeat((width * height) as usize);
+    for (quality, expected) in [(55, 2), (56, 1)] {
+        let options = EncodeOptions::new(3, quality);
+        let (file, passes) = rereading(&rgba, width, height, &options);
+        assert!(file == by_rows(&rgba, width, height, &options));
+        assert_eq!(passes, expected, "quality {quality}");
     }
 }
 
@@ -214,13 +227,13 @@ fn planes_are_those_of_the_whole_picture() {
 
 #[test]
 fn rows_of_planes_give_the_file_of_the_planes() {
-    planes_by_rows(75, 131, &[8, 10, 12]);
-    // The planes of the caller are coded by rows of tiles here, those that come
-    // once are not.
-    planes_by_rows(701, 603, &[8, 10]);
+    planes_by_rows(75, 131, &[8, 10, 12], 1);
+    // Rows of tiles are coded from planes that can be read again here.
+    planes_by_rows(701, 603, &[8, 10], 2);
 }
 
-fn planes_by_rows(width: u32, height: u32, depths: &[u8]) {
+/// `times` is how often the rows are asked for where they may be more than once.
+fn planes_by_rows(width: u32, height: u32, depths: &[u8], times: usize) {
     let cicp = Cicp::new(1, 13, 6, true);
     for &depth in depths {
         for layout in [Layout::I400, Layout::I420, Layout::I422, Layout::I444] {
@@ -263,8 +276,12 @@ fn planes_by_rows(width: u32, height: u32, depths: &[u8]) {
                 }
                 let options = EncodeOptions::new(10, 80);
                 let whole = encode_planes(&image, &options).expect(&case);
-                let mut next = 0;
-                let rows = encode_planes_rows(&format, &options, |rows| {
+                let (mut next, mut passes) = (height, 0);
+                let mut fill = |rows: &mut InputRows<'_>| {
+                    if next == height {
+                        next = 0;
+                        passes += 1;
+                    }
                     assert_eq!(rows.rows().start, next);
                     next = rows.rows().end;
                     assert_eq!(rows.plane_mut(Channel::Alpha).is_some(), with_alpha);
@@ -281,8 +298,12 @@ fn planes_by_rows(width: u32, height: u32, depths: &[u8]) {
                         }
                     }
                     Ok::<_, EncodeError>(())
-                });
+                };
+                let rows = encode_planes_rows(&format, &options, &mut fill);
                 assert!(rows.expect(&case) == whole, "{case}");
+                let again = encode_planes_reread(&format, &options, &mut fill);
+                assert!(again.expect(&case) == whole, "{case}, read again");
+                assert_eq!((next, passes), (height, 1 + times), "{case}");
             }
         }
     }

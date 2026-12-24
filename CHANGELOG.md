@@ -72,6 +72,9 @@ changes that lower its memory use on still pictures), under `enc/`, and
   the deblocking edges. They write the same bytes as the portable code.
 - `StreamedEncoder` in `enc/` codes a picture a row of tiles at a time, from
   rows its caller gives it twice: once for the quantizer, then for the tiles.
+  Finished tiles go straight into the buffer the file is made in, the borders
+  between tiles are freed once both sides are there, and the activity of each
+  8x8 block takes two bytes.
 - The licence is `BSD-2-Clause AND BSD-3-Clause`. The still-picture encoder
   settings come from the ravif crate, whose `LICENSE-BSD-3-Clause` ships
   beside the BSD 2-Clause text.
@@ -108,8 +111,9 @@ changes that lower its memory use on still pictures), under `enc/`, and
   it. The files are those of `encode_rgba8` and `encode_planes`.
 - `encode_rgba8_reread`: as `encode_rgba8_rows`, but the rows are asked for
   two or three times, and at speeds 4 to 10 only the planes of the tiles being
-  coded are held. `encode_rgba8` with borrowed or translucent pixels and
-  `encode_planes` hold no more either, besides the pixels of the caller.
+  coded are held. `encode_planes_reread` does the same for planes. `encode_rgba8`
+  with borrowed or translucent pixels and `encode_planes` hold no more either,
+  besides the pixels of the caller.
 - The clean-up of colour under transparent pixels takes less time.
 - RGBA8 is turned into planes by NEON code, and by SSE4.1 and AVX2 code on
   x86-64. The bytes written are the same.

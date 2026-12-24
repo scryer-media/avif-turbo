@@ -7,6 +7,7 @@ use rav1e::prelude::{
     ChromaSampling, ColorPrimaries, Context, Frame, MatrixCoefficients, Pixel, PixelRange,
     StreamedEncoder, TransferCharacteristics,
 };
+use rayon::iter::{IndexedParallelIterator, IntoParallelIterator, ParallelIterator};
 
 use super::{
     BAND_ROWS, EncodeOptions, bands, check_size,
@@ -450,56 +451,80 @@ pub(super) fn fill_rows<T: Sample, E: From<EncodeError>>(
     Ok(())
 }
 
-/// Has `fill` write the rows of a picture into the encoder's frames, a few at
-/// a time.
-pub(super) fn gather<T: Sample, E: From<EncodeError>>(
-    format: &PlanarFormat,
-    channels: &[Channel],
-    frame: &mut Frame<T>,
-    mut alpha: Option<&mut Frame<T>>,
-    fill: &mut Fill<'_, E>,
-) -> Result<(), E> {
-    for rows in bands(0..format.height as usize) {
-        let mut planes: Vec<_> = plane_rows(format, channels, frame, 0, &rows).collect();
-        if let Some(alpha) = &mut alpha {
-            planes.extend(plane_rows(format, &[Channel::Alpha], alpha, 0, &rows));
-        }
-        fill_rows::<T, E>(format, rows, planes, fill)?;
-    }
-    Ok(())
+/// One picture of a file, the colour or the alpha.
+pub(super) struct Item<'c, T: Pixel> {
+    /// What its planes are to the caller.
+    pub channels: &'c [Channel],
+    pub encoder: Context<T>,
 }
 
-/// The AV1 data of the planes named, which `copy` writes as often as it is
-/// asked to. Only those of the tiles being coded are held, where the settings
-/// allow it.
-pub(super) fn encode_copied<T: Sample>(
+/// The AV1 data of each item. Its planes are held as a whole, and `fill` is
+/// asked for every row once.
+pub(super) fn encode_gathered<T: Sample, E: From<EncodeError>>(
     format: &PlanarFormat,
-    channels: &[Channel],
-    encoder: Context<T>,
-    copy: &mut Fill<'_, EncodeError>,
-) -> Result<Vec<u8>, EncodeError> {
-    let streamed = StreamedEncoder::new(&encoder).filter(|coder| coder.tile_rows().len() > 1);
-    let Some(mut coder) = streamed else {
-        let mut frame = encoder.new_frame();
-        gather(format, channels, &mut frame, None, copy)?;
-        return finish_av1(prepare_av1(encoder, frame)?);
-    };
-    drop(encoder);
-    let mut frame = coder.new_frame(BAND_ROWS);
+    items: Vec<Item<'_, T>>,
+    fill: &mut Fill<'_, E>,
+) -> Result<Vec<Vec<u8>>, E> {
+    let mut frames: Vec<_> = items.iter().map(|item| item.encoder.new_frame()).collect();
     for rows in bands(0..format.height as usize) {
-        let luma = plane_rows(format, &channels[..1], &mut frame, rows.start, &rows).collect();
-        fill_rows::<T, _>(format, rows.clone(), luma, copy)?;
-        coder.survey(rows, &mut frame);
+        let planes = items.iter().zip(&mut frames);
+        let planes = planes
+            .flat_map(|(item, frame)| plane_rows(format, item.channels, frame, 0, &rows))
+            .collect();
+        fill_rows::<T, E>(format, rows, planes, fill)?;
     }
-    drop(frame);
-    let mut coded = StreamedEncoder::encode(vec![coder], |tiles, frames| {
+    let coded: Result<_, EncodeError> = (items.into_par_iter().zip(frames))
+        .map(|(item, frame)| finish_av1(prepare_av1(item.encoder, frame)?))
+        .collect();
+    Ok(coded?)
+}
+
+/// As [`encode_gathered`], but where the settings allow it only the planes of
+/// the tiles being coded are held. `fill` is then asked for all rows twice, the
+/// first time for no more than the luma and the alpha.
+pub(super) fn encode_refilled<T: Sample, E: From<EncodeError>>(
+    format: &PlanarFormat,
+    items: Vec<Item<'_, T>>,
+    fill: &mut Fill<'_, E>,
+) -> Result<Vec<Vec<u8>>, E> {
+    let coders = items.iter().map(|item| StreamedEncoder::new(&item.encoder));
+    let coders = coders.collect::<Option<Vec<_>>>().filter(|coders| {
+        // The tiles of 4:2:2 can differ from those of the alpha.
+        let rows = |coder: &StreamedEncoder<T>| coder.tile_rows().collect::<Vec<_>>();
+        let first = coders.first().map(rows).unwrap_or_default();
+        first.len() > 1 && coders.iter().all(|coder| rows(coder) == first)
+    });
+    let Some(mut coders) = coders else {
+        return encode_gathered(format, items, fill);
+    };
+    let channels: Vec<_> = items.into_iter().map(|item| item.channels).collect();
+
+    let mut frames: Vec<_> = (coders.iter())
+        .map(|coder| coder.new_frame(BAND_ROWS))
+        .collect();
+    for rows in bands(0..format.height as usize) {
+        let planes = (channels.iter().zip(&mut frames))
+            .flat_map(|(channels, frame)| {
+                plane_rows(format, &channels[..1], frame, rows.start, &rows)
+            })
+            .collect();
+        fill_rows::<T, E>(format, rows.clone(), planes, fill)?;
+        for (coder, frame) in coders.iter_mut().zip(&mut frames) {
+            coder.survey(rows.clone(), frame);
+        }
+    }
+    drop(frames);
+    StreamedEncoder::encode(coders, |tiles, frames| {
         for rows in bands(tiles.clone()) {
-            let planes = plane_rows(format, channels, frames[0], tiles.start, &rows).collect();
-            fill_rows::<T, _>(format, rows, planes, copy)?;
+            let planes = (channels.iter().zip(&mut *frames))
+                .flat_map(|(channels, frame)| {
+                    plane_rows(format, channels, frame, tiles.start, &rows)
+                })
+                .collect();
+            fill_rows::<T, E>(format, rows, planes, fill)?;
         }
         Ok(())
-    })?;
-    Ok(coded.pop().unwrap_or_default())
+    })
 }
 
 /// The codes AV1 defines; the others are reserved.
