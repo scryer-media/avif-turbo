@@ -378,20 +378,6 @@ impl<S> WriterBase<S> {
 
 /// Replay implementation specific to the Recorder
 impl WriterBase<WriterRecorder> {
-  /// Replays the partially-computed range tokens out of the Recorder's
-  /// storage and into the passed in Writer, which may be an Encoder
-  /// or another Recorder.  Clears the Recorder after replay.
-  #[cfg(any(test, feature = "bench"))]
-  pub fn replay(&mut self, dest: &mut dyn StorageBackend) {
-    for &(fl, fh, nms) in &self.s.storage {
-      dest.store(fl, fh, nms);
-    }
-    self.rng = 0x8000;
-    self.cnt = -9;
-    self.s.storage.truncate(0);
-    self.s.bits = 0;
-  }
-
   /// Replay without consuming the tokens, e.g. to count a deferred tile.
   pub(crate) fn replay_to(&self, dest: &mut dyn StorageBackend) {
     for &(fl, fh, nms) in &self.s.storage {
