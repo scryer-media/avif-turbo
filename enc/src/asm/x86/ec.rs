@@ -86,9 +86,10 @@ unsafe fn update_cdf_4_sse2(cdf: &mut [u16], val: u32) {
     _mm_sra_epi16(negated_if_lt_val, _mm_set_epi32(0, 0, 0, rate as i32));
   let fixed_if_lt_val = _mm_sub_epi16(shifted, index_lt_val);
   let result = _mm_sub_epi16(cdf_simd, fixed_if_lt_val);
+  // One store, so that reading all four back does not wait for two
+  let result = _mm_insert_epi16::<3>(result, i32::from(count));
 
   _mm_storel_epi64(cdf.as_mut_ptr() as *mut __m128i, result);
-  cdf[nsymbs - 1] = count;
 }
 
 #[cfg(test)]
