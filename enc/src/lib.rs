@@ -85,6 +85,7 @@ mod tx_prune;
 mod api;
 mod frame;
 mod header;
+mod kept;
 
 /// Commonly used types and traits.
 pub mod prelude {

@@ -12,6 +12,7 @@ use super::*;
 use crate::context::*;
 use crate::encoder::*;
 use crate::frame::*;
+use crate::kept::KeptBlocks;
 use crate::lrf::{IntegralImageBuffer, LrScratch};
 use crate::predict::PredictionMode;
 use crate::quantize::*;
@@ -59,6 +60,7 @@ pub struct TileStateMut<'a, T: Pixel> {
   pub coded_block_info: MiTileState,
   pub integral_buffer: IntegralImageBuffer,
   pub(crate) lr_scratch: LrScratch<T>,
+  pub(crate) kept: KeptBlocks<T>,
 }
 
 /// Contains information for a coded block that is
@@ -161,6 +163,7 @@ impl<'a, T: Pixel> TileStateMut<'a, T> {
       coded_block_info: MiTileState::new(0, 0),
       integral_buffer: IntegralImageBuffer::default(),
       lr_scratch: LrScratch::default(),
+      kept: KeptBlocks::default(),
     }
   }
 
