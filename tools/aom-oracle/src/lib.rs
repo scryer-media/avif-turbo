@@ -1,7 +1,8 @@
 //! libaom, the reference AV1 encoder, built from C and behind a safe call.
 //!
-//! The benchmark measures this repository's encoder beside it. Nothing else
-//! uses this crate, it is never published, and the `dav1fe` crate never
+//! The benchmark measures this repository's encoder beside it, and
+//! `tests/streams.rs` writes the streams the decoder is tested with. Nothing
+//! else uses this crate, it is never published, and the `dav1fe` crate never
 //! depends on it.
 //!
 //! ```no_run
@@ -21,7 +22,15 @@
 //!
 //! That of `aomenc --allintra` for one frame: `AOM_USAGE_ALL_INTRA`, constant
 //! quality at a `cq-level`, a still-picture sequence header, and libaom's
-//! defaults for everything [`Options`] does not name.
+//! defaults for everything [`Options`] does not name. [`encode_with`] also
+//! takes [`Tools`], which steer the coding tools one by one.
+//!
+//! # What a stream holds
+//!
+//! Allowing a tool does not make the encoder use it. With the feature
+//! `inspect`, libaom is built with its decoder and bitstream inspection as
+//! well, and [`inspect`] tells what a stream really uses, down to its blocks.
+//! It is a feature because the benchmark measures libaom without them.
 //!
 //! # The libaom it builds
 //!
@@ -60,6 +69,8 @@ pub enum Layout {
     I400,
     /// Chroma halved both ways, rounded up.
     I420,
+    /// Chroma halved horizontally, rounded up.
+    I422,
     /// Chroma at full size.
     I444,
 }
@@ -77,6 +88,10 @@ impl Layout {
             Layout::I400 => vec![luma],
             Layout::I420 => {
                 let chroma = size(width.div_ceil(2), height.div_ceil(2))?;
+                vec![luma, chroma, chroma]
+            }
+            Layout::I422 => {
+                let chroma = size(width.div_ceil(2), height)?;
                 vec![luma, chroma, chroma]
             }
             Layout::I444 => vec![luma; 3],
@@ -153,10 +168,118 @@ impl Default for Options {
     }
 }
 
+/// The size of the squares a picture is divided into first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Superblock {
+    Sixty4,
+    OneTwentyEight,
+}
+
+/// Which coding tools to steer. `None` and `false` leave a tool to libaom.
+/// `Some(true)` only allows a tool: whether it is used depends on the picture
+/// and on `cpu_used`, and [`inspect`] tells.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Tools<'a> {
+    /// Codes every sample exactly, whatever the `cq_level`.
+    pub lossless: bool,
+    /// Treats the picture as text and graphics, which is what palettes and
+    /// intra block copies are for.
+    pub screen_content: bool,
+    pub palette: Option<bool>,
+    pub intra_block_copy: Option<bool>,
+    pub filter_intra: Option<bool>,
+    pub chroma_from_luma: Option<bool>,
+    pub cdef: Option<bool>,
+    pub loop_restoration: Option<bool>,
+    pub superblock: Option<Superblock>,
+    /// Codes a picture this many eighths narrower, 9 to 16, that the decoder
+    /// widens again.
+    pub superres_denominator: Option<u8>,
+    /// One of libaom's film grain test vectors, 1 to 16.
+    pub film_grain: Option<u8>,
+    /// Segments with a quantizer of their own, by the variance of the blocks.
+    /// libaom only makes them in the second of two passes, so this encodes
+    /// for `AOM_USAGE_GOOD_QUALITY` instead, in two.
+    pub segmentation: bool,
+    /// A quantizer for each superblock ("variance boost").
+    pub delta_q: bool,
+    /// Deblocking levels that follow `delta_q`.
+    pub delta_loop_filter: bool,
+    /// Quantizers of their own for the chroma planes.
+    pub chroma_delta_q: bool,
+    pub quantizer_matrices: bool,
+    /// Leaves the symbol probabilities as they are at the start of a tile.
+    pub fixed_probabilities: bool,
+    /// The sequence header of a video, not the reduced one of a still.
+    pub full_header: bool,
+    /// Writes the tiles in up to this many groups, at least 1.
+    pub tile_groups: Option<u8>,
+    /// Tile sizes in superblocks, at most 64 of each and none 0, instead of
+    /// tiles of one size. libaom starts again at the first when they do not
+    /// reach the end of the picture.
+    pub tile_widths: &'a [u8],
+    pub tile_heights: &'a [u8],
+}
+
+/// What a stream uses, as libaom's decoder found it. The areas count the
+/// luma blocks of 4x4 samples that are coded that way.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct Inspection {
+    pub reduced_header: u32,
+    pub superblock_size: u32,
+    pub tile_columns: u32,
+    pub tile_rows: u32,
+    /// The tiles are all of one size.
+    pub uniform_tiles: u32,
+    pub tile_groups: u32,
+    pub base_quantizer: u32,
+    /// Every sample is coded exactly.
+    pub lossless: u32,
+    /// The width that is coded, before super-resolution.
+    pub coded_width: u32,
+    /// 8 without super-resolution.
+    pub superres_denominator: u32,
+    pub screen_content_allowed: u32,
+    pub intra_block_copy_allowed: u32,
+    pub fixed_probabilities: u32,
+    pub quantizer_matrices: u32,
+    /// Chroma has quantizers of its own.
+    pub chroma_delta_q: u32,
+    pub delta_q: u32,
+    pub delta_loop_filter: u32,
+    pub segmentation: u32,
+    /// The deblocking levels of vertical and horizontal luma edges.
+    pub deblock: [u32; 2],
+    /// The CDEF strengths that are not 0.
+    pub cdef_strengths: u32,
+    /// The restoration units of all planes, by filter.
+    pub wiener_units: u32,
+    pub self_guided_units: u32,
+    pub film_grain: u32,
+    pub grain_luma_points: u32,
+    /// Of both chroma planes.
+    pub grain_chroma_points: u32,
+    pub grain_chroma_from_luma: u32,
+    pub grain_overlap: u32,
+    pub area: u32,
+    pub palette_area: u32,
+    pub chroma_palette_area: u32,
+    pub intra_block_copy_area: u32,
+    pub filter_intra_area: u32,
+    pub chroma_from_luma_area: u32,
+    /// Different segments that blocks belong to.
+    pub segments: u32,
+    /// Different quantizers that blocks are coded with.
+    pub quantizers: u32,
+    /// Different changes to the deblocking level.
+    pub loop_filter_deltas: u32,
+}
+
 /// Why there is no encoded picture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
-    /// This build holds no encoder.
+    /// This build holds no encoder, or cannot inspect.
     NotBuilt,
     /// A side is 0 or more than 65,536 samples.
     Size,
@@ -164,7 +287,7 @@ pub enum Error {
     Planes,
     /// A 10-bit sample is larger than 1023.
     Sample,
-    /// One of the [`Options`] is out of its range.
+    /// One of the [`Options`] or [`Tools`] is out of its range.
     Options,
     /// An allocation failed.
     OutOfMemory,
@@ -177,7 +300,9 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Error::NotBuilt => "this build holds no libaom; set LIBAOM_SOURCE and build again",
+            Error::NotBuilt => {
+                "this build holds no such part of libaom; set LIBAOM_SOURCE and build again"
+            }
             Error::Size => "a side is not 1 to 65,536 samples",
             Error::Planes => "the planes do not fit the size and layout",
             Error::Sample => "a sample has more than 10 bits",
@@ -199,8 +324,32 @@ impl std::error::Error for Error {}
 /// When the picture or the options break a rule stated on them, or libaom
 /// gives no picture.
 pub fn encode(picture: &Picture<'_>, options: &Options) -> Result<Vec<u8>, Error> {
+    encode_with(picture, options, &Tools::default())
+}
+
+/// Encodes a still as [`encode`] does, with a hand on the coding tools.
+///
+/// # Errors
+///
+/// As [`encode`], and when the tools break a rule stated on them or libaom
+/// refuses them together.
+pub fn encode_with(
+    picture: &Picture<'_>,
+    options: &Options,
+    tools: &Tools<'_>,
+) -> Result<Vec<u8>, Error> {
     check(picture, options)?;
-    library::encode(picture, options)
+    check_tools(tools)?;
+    library::encode(picture, options, tools)
+}
+
+/// Tells what the one picture of a stream uses. Needs the feature `inspect`.
+///
+/// # Errors
+///
+/// When this build cannot inspect, or libaom does not decode the stream.
+pub fn inspect(obus: &[u8]) -> Result<Inspection, Error> {
+    library::inspect(obus)
 }
 
 /// Checks everything the C side takes for granted.
@@ -239,6 +388,25 @@ fn check(picture: &Picture<'_>, options: &Options) -> Result<(), Error> {
     }
 }
 
+/// Checks the ranges the C side takes for granted.
+fn check_tools(tools: &Tools<'_>) -> Result<(), Error> {
+    let sizes = |sizes: &[u8]| sizes.len() <= 64 && !sizes.contains(&0);
+    let in_range = tools
+        .superres_denominator
+        .is_none_or(|denominator| (9..=16).contains(&denominator))
+        && tools
+            .film_grain
+            .is_none_or(|vector| (1..=16).contains(&vector))
+        && tools.tile_groups != Some(0)
+        && sizes(tools.tile_widths)
+        && sizes(tools.tile_heights);
+    if in_range {
+        Ok(())
+    } else {
+        Err(Error::Options)
+    }
+}
+
 /// The version the compiled library itself reports; `None` without one.
 pub fn library_version() -> Option<&'static str> {
     library::version()
@@ -246,13 +414,17 @@ pub fn library_version() -> Option<&'static str> {
 
 #[cfg(not(libaom))]
 mod library {
-    use super::{Error, Options, Picture};
+    use super::{Error, Inspection, Options, Picture, Tools};
 
     pub fn version() -> Option<&'static str> {
         None
     }
 
-    pub fn encode(_: &Picture<'_>, _: &Options) -> Result<Vec<u8>, Error> {
+    pub fn encode(_: &Picture<'_>, _: &Options, _: &Tools<'_>) -> Result<Vec<u8>, Error> {
+        Err(Error::NotBuilt)
+    }
+
+    pub fn inspect(_: &[u8]) -> Result<Inspection, Error> {
         Err(Error::NotBuilt)
     }
 }
@@ -264,7 +436,7 @@ mod library {
         ptr, slice,
     };
 
-    use super::{Error, Layout, Options, Picture, Samples};
+    use super::{Error, Inspection, Layout, Options, Picture, Samples, Superblock, Tools};
 
     /// Mirrors `OracleInput` in `csrc/shim.c`.
     #[repr(C)]
@@ -283,6 +455,38 @@ mod library {
         cpu_used: i32,
         tile_columns_log2: u32,
         tile_rows_log2: u32,
+        lossless: i32,
+        content: i32,
+        palette: i32,
+        intrabc: i32,
+        filter_intra: i32,
+        cfl: i32,
+        cdef: i32,
+        restoration: i32,
+        superblock_size: i32,
+        aq_mode: i32,
+        deltaq_mode: i32,
+        deltalf_mode: i32,
+        chroma_deltaq: i32,
+        qm: i32,
+        cdf_update_mode: i32,
+        tile_groups: i32,
+        film_grain_test_vector: i32,
+        superres_denominator: u32,
+        full_header: u32,
+        two_passes: u32,
+        tile_widths: *const i32,
+        tile_heights: *const i32,
+        tile_width_count: u32,
+        tile_height_count: u32,
+    }
+
+    /// Leaves a control as libaom sets it.
+    const KEEP: i32 = -1;
+
+    /// `value` when the tool is asked for.
+    fn when(asked: bool, value: i32) -> i32 {
+        if asked { value } else { KEEP }
     }
 
     unsafe extern "C" {
@@ -293,6 +497,34 @@ mod library {
             size: *mut usize,
         ) -> c_int;
         fn aom_oracle_shim_free(data: *mut u8);
+        #[cfg(libaom_inspect)]
+        fn aom_oracle_shim_inspect(data: *const u8, size: usize, out: *mut Inspection) -> c_int;
+    }
+
+    /// The numbers are the `ORACLE_` ones of `csrc/shim.c`.
+    fn result(status: c_int) -> Result<(), Error> {
+        match status {
+            0 => Ok(()),
+            1 => Err(Error::OutOfMemory),
+            2 => Err(Error::Refused),
+            _ => Err(Error::Failed),
+        }
+    }
+
+    #[cfg(not(libaom_inspect))]
+    pub fn inspect(_: &[u8]) -> Result<Inspection, Error> {
+        Err(Error::NotBuilt)
+    }
+
+    #[cfg(libaom_inspect)]
+    pub fn inspect(obus: &[u8]) -> Result<Inspection, Error> {
+        let mut found = Inspection::default();
+        // SAFETY: `obus` is borrowed for the whole call, which only reads its
+        // bytes. `found` has the layout of `OracleInspection` in
+        // `csrc/inspect.c`: both hold nothing but 32-bit numbers, in the same
+        // order. The decoder is destroyed before the call returns.
+        let status = unsafe { aom_oracle_shim_inspect(obus.as_ptr(), obus.len(), &mut found) };
+        result(status).map(|()| found)
     }
 
     pub fn version() -> Option<&'static str> {
@@ -302,8 +534,17 @@ mod library {
             .ok()
     }
 
-    /// `picture` and `options` have passed `check`.
-    pub fn encode(picture: &Picture<'_>, options: &Options) -> Result<Vec<u8>, Error> {
+    /// `picture` and `options` have passed `check`, and `tools`
+    /// `check_tools`.
+    pub fn encode(
+        picture: &Picture<'_>,
+        options: &Options,
+        tools: &Tools<'_>,
+    ) -> Result<Vec<u8>, Error> {
+        let sizes = |sizes: &[u8]| -> Vec<i32> { sizes.iter().map(|&size| size.into()).collect() };
+        let tile_widths = sizes(tools.tile_widths);
+        let tile_heights = sizes(tools.tile_heights);
+        let allowed = |tool: Option<bool>| tool.map_or(KEEP, i32::from);
         let mut planes = [ptr::null(); 3];
         let bit_depth = match picture.samples {
             Samples::Eight(samples) => {
@@ -328,6 +569,7 @@ mod library {
                 Layout::I400 => 0,
                 Layout::I420 => 1,
                 Layout::I444 => 2,
+                Layout::I422 => 3,
             },
             primaries: picture.color.primaries.into(),
             transfer: picture.color.transfer.into(),
@@ -338,28 +580,50 @@ mod library {
             cpu_used: options.cpu_used.into(),
             tile_columns_log2: options.tile_columns_log2.into(),
             tile_rows_log2: options.tile_rows_log2.into(),
+            lossless: when(tools.lossless, 1),
+            content: when(tools.screen_content, 1),
+            palette: allowed(tools.palette),
+            intrabc: allowed(tools.intra_block_copy),
+            filter_intra: allowed(tools.filter_intra),
+            cfl: allowed(tools.chroma_from_luma),
+            cdef: allowed(tools.cdef),
+            restoration: allowed(tools.loop_restoration),
+            superblock_size: match tools.superblock {
+                None => KEEP,
+                Some(Superblock::Sixty4) => 0,
+                Some(Superblock::OneTwentyEight) => 1,
+            },
+            aq_mode: when(tools.segmentation, 1),
+            deltaq_mode: when(tools.delta_q, 6),
+            deltalf_mode: when(tools.delta_loop_filter, 1),
+            chroma_deltaq: when(tools.chroma_delta_q, 1),
+            qm: when(tools.quantizer_matrices, 1),
+            cdf_update_mode: when(tools.fixed_probabilities, 0),
+            tile_groups: tools.tile_groups.map_or(KEEP, i32::from),
+            film_grain_test_vector: tools.film_grain.map_or(KEEP, i32::from),
+            superres_denominator: tools.superres_denominator.map_or(0, u32::from),
+            full_header: tools.full_header.into(),
+            two_passes: tools.segmentation.into(),
+            tile_widths: tile_widths.as_ptr(),
+            tile_heights: tile_heights.as_ptr(),
+            tile_width_count: tile_widths.len() as u32,
+            tile_height_count: tile_heights.len() as u32,
         };
         let mut data = ptr::null_mut();
         let mut size = 0;
         // SAFETY: `input` has the layout of `OracleInput`. Its planes are
         // borrowed for the whole call, and `check` has made sure that each
         // holds the samples its size, layout and depth call for; the encoder
-        // only reads them, and is destroyed before the call returns. `data`
-        // and `size` are written before the call returns.
+        // only reads them, and is destroyed before the call returns. The tile
+        // sizes are vectors of this function, with their lengths beside them.
+        // `data` and `size` are written before the call returns.
         let status = unsafe { aom_oracle_shim_encode(&input, &mut data, &mut size) };
-        // The numbers are the `ORACLE_` ones of `csrc/shim.c`.
-        match status {
-            0 => {
-                // SAFETY: on success `data` points to `size` initialized
-                // bytes that belong to this function until they are freed.
-                let encoded = unsafe { slice::from_raw_parts(data, size) }.to_vec();
-                // SAFETY: `data` came from the shim and is not used again.
-                unsafe { aom_oracle_shim_free(data) };
-                Ok(encoded)
-            }
-            1 => Err(Error::OutOfMemory),
-            2 => Err(Error::Refused),
-            _ => Err(Error::Failed),
-        }
+        result(status)?;
+        // SAFETY: on success `data` points to `size` initialized bytes that
+        // belong to this function until they are freed.
+        let encoded = unsafe { slice::from_raw_parts(data, size) }.to_vec();
+        // SAFETY: `data` came from the shim and is not used again.
+        unsafe { aom_oracle_shim_free(data) };
+        Ok(encoded)
     }
 }

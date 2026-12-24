@@ -1,1 +1,2 @@
 *.txt text eol=lf
+*.obu binary

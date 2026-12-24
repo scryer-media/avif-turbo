@@ -177,3 +177,111 @@ fn grid_tiles_decode_to_the_samples_dav1d_gives() {
     let picture = decode_like_dav1d(&file, "grid");
     assert_eq!((picture.width(), picture.color.stills.len()), (120, 2));
 }
+
+/// One test for each stream in `tests/streams`, so that each one that differs
+/// is named. `tests/CREDITS.md` says which tool a stream is there for.
+macro_rules! streams {
+    ($($test:ident $name:literal,)*) => {
+        const STREAMS: &[&str] = &[$($name),*];
+
+        mod streams {
+            use super::*;
+
+            $(
+                #[test]
+                fn $test() {
+                    decode_stream($name);
+                }
+            )*
+        }
+    };
+}
+
+streams! {
+    lossless_400_10 "lossless-400-10",
+    lossless_420_8 "lossless-420-8",
+    lossless_422_8 "lossless-422-8",
+    lossless_444_10 "lossless-444-10",
+    lossless_rgb_8 "lossless-rgb-8",
+    lossless_page_444_8 "lossless-page-444-8",
+    palette_400_8 "palette-400-8",
+    palette_420_10 "palette-420-10",
+    palette_444_8 "palette-444-8",
+    block_copy_400_10 "block-copy-400-10",
+    block_copy_420_8 "block-copy-420-8",
+    block_copy_422_10 "block-copy-422-10",
+    block_copy_444_8 "block-copy-444-8",
+    filter_intra_420_8 "filter-intra-420-8",
+    filter_intra_444_10 "filter-intra-444-10",
+    chroma_from_luma_420_8 "chroma-from-luma-420-8",
+    chroma_from_luma_422_8 "chroma-from-luma-422-8",
+    chroma_from_luma_444_10 "chroma-from-luma-444-10",
+    superres_420_8 "superres-420-8",
+    superres_444_10 "superres-444-10",
+    superres_400_8 "superres-400-8",
+    restoration_420_8 "restoration-420-8",
+    restoration_420_10 "restoration-420-10",
+    restoration_444_8 "restoration-444-8",
+    cdef_420_8 "cdef-420-8",
+    cdef_422_10 "cdef-422-10",
+    grain_400_10 "grain-400-10",
+    grain_420_8 "grain-420-8",
+    grain_420_10 "grain-420-10",
+    grain_422_8 "grain-422-8",
+    grain_444_8 "grain-444-8",
+    delta_q_420_8 "delta-q-420-8",
+    delta_q_444_10 "delta-q-444-10",
+    segments_420_8 "segments-420-8",
+    segments_444_10 "segments-444-10",
+    matrices_420_8 "matrices-420-8",
+    matrices_444_10 "matrices-444-10",
+    superblock_128_420_10 "superblock-128-420-10",
+    superblock_128_444_8 "superblock-128-444-8",
+    tiles_420_8 "tiles-420-8",
+    tiles_444_10 "tiles-444-10",
+    fixed_probabilities_420_8 "fixed-probabilities-420-8",
+    full_header_420_10 "full-header-420-10",
+}
+
+fn streams_dir() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/streams")
+}
+
+/// Decodes a stream as an AVIF file against dav1d. Returns the pixels.
+fn decode_stream(name: &str) -> Vec<u8> {
+    let av1 = std::fs::read(streams_dir().join(name).with_extension("obu")).expect(name);
+    let expected = dav1d_oracle::decode(&av1, &Options::default()).expect(name);
+    let (width, height) = (expected.width() as u32, expected.height() as u32);
+    let file = TestFile::single(Item::av1(1, &av1, width, height)).build();
+    let picture = decode_like_dav1d(&file, name);
+    let mut pixels = vec![0; picture.rgba_len()];
+    picture
+        .write_rgba(&mut pixels, AlphaOutput::Straight)
+        .expect(name);
+    pixels
+}
+
+#[test]
+fn every_stream_has_a_test() {
+    let mut found: Vec<String> = std::fs::read_dir(streams_dir())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    let mut expected: Vec<String> = STREAMS.iter().map(|name| format!("{name}.obu")).collect();
+    found.sort();
+    expected.sort();
+    assert_eq!(found, expected);
+}
+
+#[test]
+fn a_lossless_rgb_stream_decodes_to_its_source() {
+    // The picture `tools/aom-oracle/tests/streams.rs` encodes, as green, blue
+    // and red.
+    let source: Vec<u8> = (0..61 * 43u32)
+        .flat_map(|at| {
+            let (x, y) = (at % 61, at / 61);
+            [(x * y / 3) as u8, (x * 5 + y) as u8, (x + y * 7) as u8, 255]
+        })
+        .collect();
+    assert!(decode_stream("lossless-rgb-8") == source);
+}
