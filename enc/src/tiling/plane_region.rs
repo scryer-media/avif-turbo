@@ -434,6 +434,34 @@ impl<T: Pixel> PlaneRegion<'_, T> {
   }
 }
 
+impl<'a, T: Pixel> PlaneRegionMut<'a, T> {
+  /// A region at `rect` of the plane `cfg` describes, whose first sample is
+  /// the first of `data`. Only the samples of the region are in `data`, in
+  /// rows `cfg.stride` apart.
+  ///
+  /// # Panics
+  ///
+  /// - If `data` is too short for the region
+  pub(crate) fn detached(
+    data: &'a mut [T], cfg: &'a PlaneConfig, rect: Rect,
+  ) -> Self {
+    if cfg.width == 0 || cfg.height == 0 {
+      return Self::empty(cfg);
+    }
+    // Every row of the region lies in `data`, and no two overlap, which is
+    // what the accessors rely on.
+    assert!(rect.width <= cfg.stride);
+    let len = rect.height.checked_mul(cfg.stride);
+    assert!(len.is_some_and(|len| len <= data.len()));
+    Self {
+      data: data.as_mut_ptr(),
+      plane_cfg: cfg,
+      rect,
+      phantom: PhantomData,
+    }
+  }
+}
+
 impl<T: Pixel> PlaneRegionMut<'_, T> {
   #[inline(always)]
   pub fn data_ptr_mut(&mut self) -> *mut T {

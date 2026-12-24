@@ -1,0 +1,258 @@
+// Copyright (c) 2026, The dav1fe contributors. All rights reserved
+//
+// This source code is subject to the terms of the BSD 2 Clause License and
+// the Alliance for Open Media Patent License 1.0. If the BSD 2 Clause License
+// was not distributed with this source code in the LICENSE file, you can
+// obtain it at www.aomedia.org/license/software. If the Alliance for Open
+// Media Patent License 1.0 was not distributed with this source code in the
+// PATENTS file, you can obtain it at www.aomedia.org/license/patent.
+
+//! The edges between tiles.
+//!
+//! Each tile tallies the edges inside it while it has its reconstruction.
+//! What is left for the levels of the whole frame are the edges tiles share,
+//! and those need only the samples closest to them.
+
+use super::*;
+use crate::frame::*;
+
+/// The most samples a filter reads on one side of an edge.
+const fn reach(pli: usize) -> usize {
+  if pli == 0 {
+    7
+  } else {
+    3
+  }
+}
+
+/// A tile's reconstruction next to its four sides, before the deblocking
+/// filter.
+pub(crate) struct TileBorders<T: Pixel> {
+  planes: Vec<PlaneBorders<T>>,
+}
+
+/// The rows and columns in the order they have in the plane. Every one of
+/// them is stored row by row.
+struct PlaneBorders<T: Pixel> {
+  width: usize,
+  left: Vec<T>,
+  right: Vec<T>,
+  top: Vec<T>,
+  bottom: Vec<T>,
+}
+
+impl<T: Pixel> TileBorders<T> {
+  pub fn new(rec: &Tile<'_, T>, planes: usize) -> Self {
+    let borders = |(pli, plane): (usize, &PlaneRegion<'_, T>)| {
+      let n = reach(pli);
+      let &Rect { width, height, .. } = plane.rect();
+      let columns = |from: usize| {
+        let mut out = Vec::with_capacity(n * height);
+        for row in plane.rows_iter() {
+          out.extend_from_slice(&row[from..from + n]);
+        }
+        out
+      };
+      let rows = |from: usize| {
+        let mut out = Vec::with_capacity(n * width);
+        for y in from..from + n {
+          out.extend_from_slice(&plane[y]);
+        }
+        out
+      };
+      PlaneBorders {
+        width,
+        left: columns(0),
+        right: columns(width - n),
+        top: rows(0),
+        bottom: rows(height - n),
+      }
+    };
+    Self {
+      planes: rec.planes[..planes].iter().enumerate().map(borders).collect(),
+    }
+  }
+}
+
+/// Tallies the edges between the tiles of a frame, which no tile has counted.
+/// `borders` are those of every tile, in raster order.
+pub(crate) fn tally_seams<T: Pixel>(
+  fi: &FrameInvariants<T>, borders: &[TileBorders<T>], input: &Tile<T>,
+  blocks: &TileBlocks, tallies: &mut DeblockTallies,
+) {
+  let ti = &fi.sequence.tiling;
+  let bd = fi.sequence.bit_depth;
+  let cpu = fi.cpu_feature_level;
+  assert_eq!(borders.len(), ti.tile_count());
+  let tile_cols = ti.tile_width_sb << SUPERBLOCK_TO_BLOCK_SHIFT;
+  let tile_rows = ti.tile_height_sb << SUPERBLOCK_TO_BLOCK_SHIFT;
+  // The taps of one edge.
+  let mut taps: Plane<T> = Plane::new(16, 16, 0, 0, 0, 0);
+
+  for (index, tile) in borders.iter().enumerate() {
+    let (tile_x, tile_y) = (index % ti.cols, index / ti.cols);
+    let (x0, y0) = (tile_x * tile_cols, tile_y * tile_rows);
+    for (pli, own) in tile.planes.iter().enumerate() {
+      let src = &input.planes[pli];
+      let &PlaneConfig { xdec, ydec, .. } = src.plane_cfg;
+      let n = reach(pli);
+      let end = |blocks: usize, crop: usize, dec: usize| {
+        let end = blocks.min(crop.div_ceil(MI_SIZE));
+        (end + (1 << dec >> 1)) >> dec << dec
+      };
+      let x1 = end(blocks.cols(), fi.width, xdec).min(x0 + tile_cols);
+      let y1 = end(blocks.rows(), fi.height, ydec).min(y0 + tile_rows);
+      let mut tally =
+        |bo: TileBlockOffset,
+         prev: &Block,
+         vertical: bool,
+         copy: &dyn Fn(usize, &mut PlaneRegionMut<'_, T>)| {
+          // Horizontal edges take the width of the transform here too, as they
+          // do inside a tile.
+          let size = deblock_size(&blocks[bo], prev, src, pli, true);
+          let half = size / 2;
+          let po = bo.plane_offset(src.plane_cfg);
+          let (x, y, width, height) = if vertical {
+            (po.x - half as isize, po.y, size, 4)
+          } else {
+            (po.x, po.y - half as isize, 4, size)
+          };
+          let mut rec =
+            taps.region_mut(Area::Rect { x: 0, y: 0, width, height });
+          copy(half, &mut rec);
+          edge_sse(
+            &rec.as_const(),
+            &src.subregion(Area::Rect { x, y, width, height }),
+            &mut tallies.0[pli][usize::from(!vertical)],
+            size,
+            vertical,
+            bd,
+            cpu,
+          );
+        };
+
+      if tile_x > 0 {
+        let left = &borders[index - 1].planes[pli].right;
+        for y in (y0..y1).step_by(1 << ydec) {
+          let bo = TileBlockOffset(BlockOffset { x: x0, y });
+          let first = ((y - y0) >> ydec) * MI_SIZE;
+          tally(bo, deblock_left(blocks, bo, src), true, &|half, rec| {
+            for (i, out) in rec.rows_iter_mut().enumerate() {
+              let at = (first + i) * n;
+              let (before, after) = out.split_at_mut(half);
+              before.copy_from_slice(&left[at + n - half..at + n]);
+              after.copy_from_slice(&own.left[at..at + half]);
+            }
+          });
+        }
+      }
+      if tile_y > 0 {
+        let above = &borders[index - ti.cols].planes[pli].bottom;
+        for x in (x0..x1).step_by(1 << xdec) {
+          let bo = TileBlockOffset(BlockOffset { x, y: y0 });
+          let first = ((x - x0) >> xdec) * MI_SIZE;
+          tally(bo, deblock_up(blocks, bo, src), false, &|half, rec| {
+            for (i, out) in rec.rows_iter_mut().enumerate() {
+              let (from, row) = if i < half {
+                (above, n - half + i)
+              } else {
+                (&own.top, i - half)
+              };
+              let at = row * own.width + first;
+              out.copy_from_slice(&from[at..at + MI_SIZE]);
+            }
+          });
+        }
+      }
+    }
+  }
+}
+
+#[cfg(test)]
+mod test {
+  use super::*;
+  use crate::encoder::{FrameState, Sequence};
+  use crate::prelude::*;
+  use crate::transform::TxSize::*;
+  use rand::rngs::StdRng;
+  use rand::{Rng, SeedableRng};
+  use std::sync::Arc;
+
+  /// The tallies of the tiles and of their seams add up to those of the
+  /// frame as one tile.
+  fn check(chroma_sampling: ChromaSampling, bit_depth: usize) {
+    let (width, height) = (203, 334);
+    let config = Arc::new(EncoderConfig {
+      width,
+      height,
+      bit_depth,
+      chroma_sampling,
+      tiles: 6,
+      reconstruction: true,
+      ..Default::default()
+    });
+    let sequence = Arc::new(Sequence::new(&config));
+    let fi = FrameInvariants::<u16>::new(config, sequence);
+    let ti = fi.sequence.tiling;
+    assert!(ti.cols > 1 && ti.rows > 1);
+
+    let mut rng = StdRng::seed_from_u64(7);
+    let shift = bit_depth - 8;
+    let mut frame = || {
+      let mut frame = Frame::new(width, height, chroma_sampling);
+      for plane in &mut frame.planes {
+        // Nearly flat samples, so that every filter has edges to work on.
+        plane.data.fill_with(|| rng.random_range(60..68) << shift);
+      }
+      Arc::new(frame)
+    };
+    let mut fs = FrameState::new_with_frame(&fi, frame());
+    fs.rec = frame();
+
+    let sizes = [
+      (BlockSize::BLOCK_4X4, TX_4X4),
+      (BlockSize::BLOCK_8X8, TX_8X8),
+      (BlockSize::BLOCK_16X16, TX_16X16),
+      (BlockSize::BLOCK_32X32, TX_16X16),
+      (BlockSize::BLOCK_64X64, TX_64X64),
+    ];
+    let mut blocks = FrameBlocks::new(fi.w_in_b, fi.h_in_b);
+    for y in 0..fi.h_in_b {
+      for x in 0..fi.w_in_b {
+        let (bsize, txsize) = sizes[(x / 16 + 2 * (y / 16)) % sizes.len()];
+        blocks[y][x] = Block { bsize, txsize, ..Default::default() };
+      }
+    }
+
+    let planes =
+      if chroma_sampling == ChromaSampling::Cs400 { 1 } else { MAX_PLANES };
+    let mut counted: Option<DeblockTallies> = None;
+    let mut borders = Vec::new();
+    for ctx in ti.tile_iter_mut(&mut fs, &mut blocks) {
+      let rec = ctx.ts.rec.as_const();
+      let tile =
+        tally_edges(&fi, &rec, &ctx.ts.input_tile, &ctx.tb.as_const());
+      match &mut counted {
+        Some(counted) => counted.add(&tile),
+        None => counted = Some(tile),
+      }
+      borders.push(TileBorders::new(&rec, planes));
+    }
+    let mut counted = counted.unwrap();
+    let (input, blocks) = (fs.input.as_tile(), blocks.as_tile_blocks());
+    let whole = tally_edges(&fi, &fs.rec.as_tile(), &input, &blocks);
+    assert!(counted.0 != whole.0);
+    tally_seams(&fi, &borders, &input, &blocks, &mut counted);
+    assert!(counted.0 == whole.0, "{chroma_sampling:?} {bit_depth}");
+  }
+
+  #[test]
+  fn tiles_and_seams_add_up_to_the_frame() {
+    for bit_depth in [8, 10] {
+      check(ChromaSampling::Cs400, bit_depth);
+      check(ChromaSampling::Cs420, bit_depth);
+      check(ChromaSampling::Cs422, bit_depth);
+      check(ChromaSampling::Cs444, bit_depth);
+    }
+  }
+}

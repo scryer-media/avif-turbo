@@ -178,6 +178,8 @@ impl Sequence {
 pub struct FrameState<T: Pixel> {
   pub sb_size_log2: usize,
   pub input: Arc<Frame<T>>,
+  /// The reconstruction, or an empty frame when each tile's is dropped with
+  /// the tile.
   pub rec: Arc<Frame<T>>,
   pub max_tile_size_bytes: u32,
   pub deblock: DeblockState,
@@ -197,15 +199,16 @@ impl<T: Pixel> FrameState<T> {
     fi: &FrameInvariants<T>, frame: Arc<Frame<T>>,
   ) -> Self {
     let rs = RestorationState::new(fi, &frame);
-    let luma_width = frame.planes[0].cfg.width;
-    let luma_height = frame.planes[0].cfg.height;
+    let PlaneConfig { width, height, .. } = frame.planes[0].cfg;
+    let (rec_width, rec_height) =
+      if fi.keeps_reconstruction() { (width, height) } else { (0, 0) };
 
     Self {
       sb_size_log2: fi.sb_size_log2(),
       input: frame,
       rec: Arc::new(Frame::new(
-        luma_width,
-        luma_height,
+        rec_width,
+        rec_height,
         fi.sequence.chroma_sampling,
       )),
       max_tile_size_bytes: 0,
@@ -417,6 +420,12 @@ impl<T: Pixel> FrameInvariants<T> {
       coded_frame_data: CodedFrameData::new(w_in_b, h_in_b),
       pixel: PhantomData,
     }
+  }
+
+  /// Whether anything reads the reconstruction once the tiles are coded.
+  pub fn keeps_reconstruction(&self) -> bool {
+    self.config.reconstruction
+      || self.cdef_search_method == CDEFSearchMethod::FullSearch
   }
 
   fn pick_strength_from_q(&mut self, qps: &QuantizerParameters) {
@@ -1751,7 +1760,8 @@ fn encode_tile_group<T: Pixel>(
   // One tile decides the deblocking of the frame, so it can leave its
   // reconstruction deblocked.
   let one_tile = ti.tile_count() == 1;
-  let mut tile_levels = None;
+  let keep_rec = fi.keeps_reconstruction();
+  let mut tile_edges = Vec::new();
   let mut recordings = Vec::new();
   let mut tiles: Vec<Vec<u8>> = if full_search {
     recordings = tile_contexts
@@ -1771,21 +1781,29 @@ fn encode_tile_group<T: Pixel>(
       .collect();
     Vec::new()
   } else {
-    let (tiles, levels): (_, Vec<_>) = tile_contexts
-      .map(|(mut ctx, cdf)| {
-        let (mut w, levels) = encode_tile(
+    let (tiles, edges) = tile_contexts
+      .map(|(ctx, cdf)| {
+        let mut own_rec = None;
+        let mut ctx = ctx;
+        if !keep_rec {
+          let planes = ctx.ts.input.planes.each_ref().map(|p| &p.cfg);
+          let rect = ctx.ts.superblock_rect();
+          let own_rec = own_rec.insert(TileFrame::new(planes, rect));
+          ctx.ts.rec = own_rec.as_tile_mut();
+        }
+        let (mut w, edges) = encode_tile(
           fi,
           &mut ctx.ts,
           cdf,
           &mut ctx.tb,
           WriterEncoder::new(),
           None,
-          !one_tile,
+          keep_rec && !one_tile,
         );
-        (w.done(), levels)
+        (w.done(), edges)
       })
       .unzip();
-    tile_levels = levels.first().copied().filter(|_| one_tile);
+    tile_edges = edges;
     tiles
   };
 
@@ -1799,22 +1817,29 @@ fn encode_tile_group<T: Pixel>(
    * frame rather than the frame itself so that deblocking is
    * available inside RDO when needed */
   /* TODO: Don't apply if lossless */
-  let levels = tile_levels.unwrap_or_else(|| {
-    fs.apply_tile_state_mut(|ts| {
-      let rec = &mut ts.rec;
-      deblock_filter_optimize(
-        fi,
-        &rec.as_const(),
-        &ts.input.as_tile(),
-        &blocks.as_tile_blocks(),
-        fi.width,
-        fi.height,
-      )
-    })
+  let levels = quantizer_deblock_levels(fi).unwrap_or_else(|| {
+    let input = fs.input.as_tile();
+    let blocks = blocks.as_tile_blocks();
+    let tallies = if full_search {
+      tally_edges(fi, &fs.rec.as_tile(), &input, &blocks)
+    } else {
+      // The edges inside the tiles are counted. Add those between them.
+      let (counted, borders): (Vec<_>, Vec<_>) =
+        tile_edges.into_iter().flatten().unzip();
+      let mut counted = counted.into_iter();
+      let mut tallies = counted.next().unwrap();
+      counted.for_each(|tile| tallies.add(&tile));
+      if !one_tile {
+        tally_seams(fi, &borders, &input, &blocks, &mut tallies);
+      }
+      tallies
+    };
+    tallies.levels(planes)
   });
   fs.deblock.levels = levels;
 
-  if deblock && tile_levels.is_none() && (levels[0] != 0 || levels[1] != 0) {
+  let deblocked = one_tile && !full_search;
+  if deblock && !deblocked && (levels[0] != 0 || levels[1] != 0) {
     fs.apply_tile_state_mut(|ts| {
       let rec = &mut ts.rec;
       deblock_filter_frame(
@@ -2027,18 +2052,22 @@ fn replay_tile<'a, T: Pixel, W: Writer + StorageBackend>(
   }
 }
 
-/// Codes one tile, and returns the writer and the deblocking levels that suit
-/// the tile.
+/// The deblocking tallies of the edges inside a tile, and what the edges it
+/// shares with other tiles need.
+type TileEdges<T> = (DeblockTallies, TileBorders<T>);
+
+/// Codes one tile, and returns the writer and, where the levels of the frame
+/// depend on it, the tile's edges.
 ///
 /// With `deferred` the loop filters are left to the caller, together with the
 /// queue of superblocks to write. Otherwise the tile's reconstruction ends up
-/// deblocked with the returned levels, or as it was before the filter when
-/// `restore_rec` is set.
+/// deblocked with the levels that suit the tile, or as it was before the
+/// filter when `restore_rec` is set.
 fn encode_tile<'a, T: Pixel, W: Writer + StorageBackend>(
   fi: &FrameInvariants<T>, ts: &'a mut TileStateMut<'_, T>,
   fc: &'a mut CDFContext, blocks: &'a mut TileBlocksMut<'a>, mut w: W,
   deferred: Option<&mut VecDeque<SBSQueueEntry>>, restore_rec: bool,
-) -> (W, [u8; MAX_PLANES + 1]) {
+) -> (W, Option<TileEdges<T>>) {
   // The tile's working buffers live only while it encodes, so tiles that
   // wait for a thread hold none.
   ts.coded_block_info = MiTileState::new(ts.mi_width, ts.mi_height);
@@ -2132,19 +2161,22 @@ fn encode_tile<'a, T: Pixel, W: Writer + StorageBackend>(
 
   if let Some(queue) = deferred {
     *queue = sbs_q;
-    return (w, ts.deblock.levels);
+    return (w, None);
   }
 
   // Solve deblocking for just this tile
   /* TODO: Don't apply if lossless */
-  let deblock_levels = deblock_filter_optimize(
-    fi,
-    &ts.rec.as_const(),
-    &ts.input_tile,
-    &cw.bc.blocks.as_const(),
-    fi.width,
-    fi.height,
-  );
+  let (deblock_levels, edges) = match quantizer_deblock_levels(fi) {
+    Some(levels) => (levels, None),
+    None => {
+      let rec = ts.rec.as_const();
+      let tallies =
+        tally_edges(fi, &rec, &ts.input_tile, &cw.bc.blocks.as_const());
+      let shared = fi.sequence.tiling.tile_count() > 1;
+      let borders = TileBorders::new(&rec, if shared { planes } else { 0 });
+      (tallies.levels(planes), Some((tallies, borders)))
+    }
+  };
 
   if deblock_levels[0] != 0 || deblock_levels[1] != 0 {
     // copy reconstruction to a temp frame to restore it later
@@ -2187,7 +2219,7 @@ fn encode_tile<'a, T: Pixel, W: Writer + StorageBackend>(
 
   ts.integral_buffer = IntegralImageBuffer::zeroed(0);
   ts.lr_scratch = LrScratch::default();
-  (w, deblock_levels)
+  (w, edges)
 }
 
 /// # Panics

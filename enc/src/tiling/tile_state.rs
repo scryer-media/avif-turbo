@@ -174,6 +174,15 @@ impl<'a, T: Pixel> TileStateMut<'a, T> {
     }
   }
 
+  /// The tile rounded up to whole superblocks, which its planes hold.
+  pub fn superblock_rect(&self) -> TileRect {
+    TileRect {
+      width: self.width.align_power_of_two(self.sb_size_log2),
+      height: self.height.align_power_of_two(self.sb_size_log2),
+      ..self.tile_rect()
+    }
+  }
+
   #[inline(always)]
   pub fn to_frame_block_offset(
     &self, tile_bo: TileBlockOffset,
