@@ -140,6 +140,90 @@ fn level_indices<const H: usize>(contexts: &mut [u8], levels: &[u8]) {
   }
 }
 
+/// The pads before the rows and the columns of `LevelSums`.
+const SUMS_PAD: usize = 4;
+
+/// The most entries `LevelSums` takes.
+const MAX_LEVEL_SUMS: usize = (32 + SUMS_PAD) * (32 + SUMS_PAD) + SUMS_PAD;
+
+/// For each coefficient of a block that is gone through from its end, the sums
+/// over the levels after it that its contexts depend on: that of `get_nz_mag`
+/// in the low byte, and that of `get_br_ctx`, with levels up to 15, in the
+/// high one. The latter is at most 45, and any sum from 11 on gives the same
+/// context.
+///
+/// A level goes to the five coefficients that depend on it when it is known,
+/// so that a zero costs nothing.
+struct LevelSums<'a> {
+  sums: &'a mut [u16],
+  bhl: usize,
+  /// How far before a level the coefficients are that take it for both sums,
+  /// and those that take it for the first only.
+  both: [usize; 3],
+  first: [usize; 2],
+}
+
+impl<'a> LevelSums<'a> {
+  fn new(
+    buf: &'a mut [MaybeUninit<u16>; MAX_LEVEL_SUMS], coded: TxSize,
+    tx_class: TxClass,
+  ) -> Self {
+    // Coefficients are transposed from how they work in the spec.
+    let stride = coded.height() + SUMS_PAD;
+    let len = (coded.width() + SUMS_PAD) * stride + SUMS_PAD;
+    let (both, first) = match tx_class {
+      TX_CLASS_2D => ([1, stride, stride + 1], [2, 2 * stride]),
+      TX_CLASS_HORIZ => ([1, stride, 2 * stride], [3 * stride, 4 * stride]),
+      TX_CLASS_VERT => ([1, stride, 2], [3, 4]),
+    };
+    let sums = init_slice_repeat_mut(&mut buf[..len], 0);
+    Self { sums, bhl: coded.height_log2(), both, first }
+  }
+
+  /// Where the sums of a coefficient are. Everything a level reaches before
+  /// the first row or column lies in the pads.
+  #[inline(always)]
+  const fn index(&self, pos: usize) -> usize {
+    let stride = (1 << self.bhl) + SUMS_PAD;
+    SUMS_PAD * stride + SUMS_PAD + pos + (pos >> self.bhl) * SUMS_PAD
+  }
+
+  #[inline(always)]
+  fn at(&self, pos: usize) -> (usize, usize) {
+    let sums = self.sums[self.index(pos)];
+    (usize::from(sums & 0xff), usize::from(sums >> 8))
+  }
+
+  #[inline(always)]
+  const fn shares(level: usize) -> (u16, u16) {
+    let base = if level < 3 { level } else { 3 };
+    let range = if level < 15 { level } else { 15 };
+    ((base | (range << 8)) as u16, base as u16)
+  }
+
+  #[inline(always)]
+  fn add(&mut self, pos: usize, level: usize) {
+    let (at, (both, first)) = (self.index(pos), Self::shares(level));
+    for back in self.both {
+      self.sums[at - back] += both;
+    }
+    for back in self.first {
+      self.sums[at - back] += first;
+    }
+  }
+
+  /// Takes back what `add` did.
+  fn remove(&mut self, pos: usize, level: usize) {
+    let (at, (both, first)) = (self.index(pos), Self::shares(level));
+    for back in self.both {
+      self.sums[at - back] -= both;
+    }
+    for back in self.first {
+      self.sums[at - back] -= first;
+    }
+  }
+}
+
 /// libaom: CoeffCosts, LV_MAP_COEFF_COST, and the transform type costs of
 /// ModeCosts. Filled from the CDFs once per superblock, as libaom does at
 /// INTERNAL_COST_UPD_SB.
@@ -327,14 +411,15 @@ impl ContextWriter<'_> {
   /// Lowers levels, or ends the block earlier, where the bits saved are worth
   /// more than the error added. `magnitudes` are the coefficients over their
   /// steps, `bit` what 1/512 bit is worth in squared steps, and `dc_weight`
-  /// the square of the DC step over that of the AC step.
+  /// the square of the DC step over that of the AC step. The levels from `eob`
+  /// on are zero.
   ///
   /// libaom: av1_optimize_txb, in one form for all levels.
   pub(crate) fn optimize_levels<T: Coefficient>(
     &self, qcoeffs: &mut [T], magnitudes: &[f32], eob: u16, plane: usize,
     bo: TileBlockOffset, tx_size: TxSize, tx_type: TxType,
     plane_bsize: BlockSize, xdec: usize, ydec: usize, bit: f32,
-    dc_weight: f32, cpu: CpuFeatureLevel,
+    dc_weight: f32, _cpu: CpuFeatureLevel,
   ) -> u16 {
     let Some(costs) = self.coeff_costs.as_deref() else {
       return eob;
@@ -356,10 +441,11 @@ impl ContextWriter<'_> {
       [..usize::from(eob)];
     let coded = av1_get_coded_tx_size(tx_size);
     let (height, area) = (coded.height(), coded.area());
-    let mut levels_buf = [MaybeUninit::uninit(); TX_PAD_2D];
-    let levels = Self::zeroed_levels(&mut levels_buf, tx_size);
-    self.txb_init_levels(qcoeffs, height, levels, height + TX_PAD_HOR, cpu);
     let bhl = Self::get_txb_bhl(tx_size);
+    let (qcoeffs, magnitudes) = (&mut qcoeffs[..area], &magnitudes[..area]);
+    let mut sums_buf = [MaybeUninit::uninit(); MAX_LEVEL_SUMS];
+    let mut sums = LevelSums::new(&mut sums_buf, coded, tx_class);
+    let nz_offsets = &av1_nz_map_ctx_offset[tx_size as usize];
     let base = &costs.base[txs_ctx][plane_type];
     let base_cost =
       |ctx: usize, level: usize| level_cost(&base[ctx], level.min(3));
@@ -367,26 +453,29 @@ impl ContextWriter<'_> {
     let lps = &costs.lps[txs_ctx][plane_type];
 
     let mut new_eob = eob;
-    let mut kept = ArrayVec::<usize, 4>::new();
+    let mut kept = ArrayVec::<(usize, usize), 4>::new();
     let mut open = true;
     // What the coefficients from here to the end cost, against none at all.
     let mut total = f32::MAX;
     for (si, &pos) in scan.iter().enumerate().rev() {
       let pos = usize::from(pos);
-      let coeff = i32::cast_from(qcoeffs[pos]);
-      let level = coeff.unsigned_abs() as usize;
-      let first = si + 1 == scan.len();
-      let ctx = if first {
-        0
-      } else {
-        Self::get_nz_map_ctx(
-          levels, pos, bhl, area, si, false, tx_size, tx_class,
-        )
+      let (col, row) = (pos >> bhl, pos & (height - 1));
+      let (nz, br) = sums.at(pos);
+      let nz = ((nz + 1) >> 1).min(4);
+      // As in `get_nz_map_ctx_from_stats`.
+      let ctx = match tx_class {
+        TX_CLASS_2D if pos == 0 => 0,
+        TX_CLASS_2D => nz + nz_offsets[row.min(4)][col.min(4)] as usize,
+        TX_CLASS_HORIZ => nz + nz_map_ctx_offset_1d[col],
+        TX_CLASS_VERT => nz + nz_map_ctx_offset_1d[row],
       };
-      if level == 0 {
+      let coeff = i32::cast_from(qcoeffs[pos]);
+      if coeff == 0 {
         total += bit * base_cost(ctx, 0) as f32;
         continue;
       }
+      let level = coeff.unsigned_abs() as usize;
+      let first = si + 1 == scan.len();
       let sign = if si == 0 {
         costs.dc_sign[plane_type][txb_ctx.dc_sign_ctx][usize::from(coeff < 0)]
       } else {
@@ -403,13 +492,24 @@ impl ContextWriter<'_> {
           0
         }
       };
-      let br_ctx = if level > NUM_BASE_LEVELS {
-        Self::get_br_ctx(levels, pos, bhl, tx_class)
-      } else {
-        0
-      };
       let mut best = (f32::MAX, level);
       if !first {
+        let br_ctx = if level > NUM_BASE_LEVELS {
+          // As in `get_br_ctx`.
+          let near = match tx_class {
+            TX_CLASS_2D => row < 2 && col < 2,
+            TX_CLASS_HORIZ => col == 0,
+            TX_CLASS_VERT => row == 0,
+          };
+          ((br + 1) >> 1).min(6)
+            + match () {
+              _ if pos == 0 => 0,
+              _ if near => 7,
+              _ => 14,
+            }
+        } else {
+          0
+        };
         for l in [level, level - 1] {
           let rate = base_cost(ctx, l)
             + if l == 0 { 0 } else { sign + tail(l, br_ctx) };
@@ -421,9 +521,7 @@ impl ContextWriter<'_> {
       }
       let mut ends = false;
       if first || open {
-        let ctx = Self::get_nz_map_ctx(
-          levels, pos, bhl, area, si, true, tx_size, tx_class,
-        );
+        let ctx = Self::eob_ctx(area, si);
         let end = costs.eob_cost(
           si as u16 + 1,
           tx_size,
@@ -433,7 +531,7 @@ impl ContextWriter<'_> {
         );
         let br_ctx = match () {
           _ if pos == 0 => 0,
-          _ if (pos >> bhl) < 2 && pos & (height - 1) < 2 => 7,
+          _ if col < 2 && row < 2 => 7,
           _ => 14,
         };
         for l in [level, level - 1] {
@@ -450,25 +548,28 @@ impl ContextWriter<'_> {
         }
       }
       if ends {
-        for pos in kept.drain(..) {
+        for (pos, level) in kept.drain(..) {
           qcoeffs[pos] = T::cast_from(0);
-          levels[pos + ((pos >> bhl) << TX_PAD_HOR_LOG2)] = 0;
+          sums.remove(pos, level);
         }
         new_eob = si as u16 + 1;
       }
       total = best.0;
-      if best.1 != level {
-        let l = best.1 as i32;
+      let chosen = best.1;
+      if chosen != level {
+        let l = chosen as i32;
         qcoeffs[pos] = T::cast_from(if coeff < 0 { -l } else { l });
-        levels[pos + ((pos >> bhl) << TX_PAD_HOR_LOG2)] = l.min(127) as u8;
       }
-      if best.1 != 0 && open {
-        open = kept.try_push(pos).is_ok();
+      if chosen != 0 {
+        sums.add(pos, chosen);
+        if open {
+          open = kept.try_push((pos, chosen)).is_ok();
+        }
       }
     }
     let skip = &costs.txb_skip[txs_ctx][txb_ctx.txb_skip_ctx];
     if open && total + bit * skip[0] as f32 > bit * skip[1] as f32 {
-      for pos in kept {
+      for (pos, _) in kept {
         qcoeffs[pos] = T::cast_from(0);
       }
       return 0;
@@ -1284,6 +1385,245 @@ mod test {
     assert!(WriterCounter::new().counts_only());
     assert!(!WriterRecorder::new().counts_only());
     assert!(!WriterEncoder::new().counts_only());
+  }
+
+  impl ContextWriter<'_> {
+    /// `optimize_levels` with the contexts from `get_nz_map_ctx` and
+    /// `get_br_ctx`.
+    fn optimize_levels_by_gathering<T: Coefficient>(
+      &self, qcoeffs: &mut [T], magnitudes: &[f32], eob: u16, plane: usize,
+      bo: TileBlockOffset, tx_size: TxSize, tx_type: TxType,
+      plane_bsize: BlockSize, xdec: usize, ydec: usize, bit: f32,
+      dc_weight: f32, cpu: CpuFeatureLevel,
+    ) -> u16 {
+      let Some(costs) = self.coeff_costs.as_deref() else {
+        return eob;
+      };
+      let txb_ctx = self.bc.get_txb_ctx(
+        plane_bsize,
+        tx_size,
+        plane,
+        bo,
+        xdec,
+        ydec,
+        tx_size.width(),
+        tx_size.height(),
+      );
+      let plane_type = usize::from(plane != 0);
+      let txs_ctx = Self::get_txsize_entropy_ctx(tx_size);
+      let tx_class = tx_type_to_class[tx_type as usize];
+      let scan = &av1_scan_orders[tx_size as usize][tx_type as usize].scan
+        [..usize::from(eob)];
+      let coded = av1_get_coded_tx_size(tx_size);
+      let (height, area) = (coded.height(), coded.area());
+      let mut levels_buf = [MaybeUninit::uninit(); TX_PAD_2D];
+      let levels = Self::zeroed_levels(&mut levels_buf, tx_size);
+      self.txb_init_levels(qcoeffs, height, levels, height + TX_PAD_HOR, cpu);
+      let bhl = Self::get_txb_bhl(tx_size);
+      let base = &costs.base[txs_ctx][plane_type];
+      let base_cost =
+        |ctx: usize, level: usize| level_cost(&base[ctx], level.min(3));
+      let base_eob = &costs.base_eob[txs_ctx][plane_type];
+      let lps = &costs.lps[txs_ctx][plane_type];
+
+      let mut new_eob = eob;
+      let mut kept = ArrayVec::<usize, 4>::new();
+      let mut open = true;
+      // What the coefficients from here to the end cost, against none at all.
+      let mut total = f32::MAX;
+      for (si, &pos) in scan.iter().enumerate().rev() {
+        let pos = usize::from(pos);
+        let coeff = i32::cast_from(qcoeffs[pos]);
+        let level = coeff.unsigned_abs() as usize;
+        let first = si + 1 == scan.len();
+        let ctx = if first {
+          0
+        } else {
+          Self::get_nz_map_ctx(
+            levels, pos, bhl, area, si, false, tx_size, tx_class,
+          )
+        };
+        if level == 0 {
+          total += bit * base_cost(ctx, 0) as f32;
+          continue;
+        }
+        let sign = if si == 0 {
+          costs.dc_sign[plane_type][txb_ctx.dc_sign_ctx]
+            [usize::from(coeff < 0)]
+        } else {
+          1 << COEFF_RATE_BITS
+        };
+        let x = magnitudes[pos];
+        let weight = if pos == 0 { dc_weight } else { 1. };
+        // The error against that of a zero.
+        let error = |l: usize| weight * l as f32 * (l as f32 - 2. * x);
+        let tail = |l: usize, ctx: usize| {
+          if l > NUM_BASE_LEVELS {
+            br_cost(l, &lps[ctx])
+          } else {
+            0
+          }
+        };
+        let br_ctx = if level > NUM_BASE_LEVELS {
+          Self::get_br_ctx(levels, pos, bhl, tx_class)
+        } else {
+          0
+        };
+        let mut best = (f32::MAX, level);
+        if !first {
+          for l in [level, level - 1] {
+            let rate = base_cost(ctx, l)
+              + if l == 0 { 0 } else { sign + tail(l, br_ctx) };
+            let cost = total + bit * rate as f32 + error(l);
+            if cost < best.0 {
+              best = (cost, l);
+            }
+          }
+        }
+        let mut ends = false;
+        if first || open {
+          let ctx = Self::get_nz_map_ctx(
+            levels, pos, bhl, area, si, true, tx_size, tx_class,
+          );
+          let end = costs.eob_cost(
+            si as u16 + 1,
+            tx_size,
+            tx_class,
+            txs_ctx,
+            plane_type,
+          );
+          let br_ctx = match () {
+            _ if pos == 0 => 0,
+            _ if (pos >> bhl) < 2 && pos & (height - 1) < 2 => 7,
+            _ => 14,
+          };
+          for l in [level, level - 1] {
+            if l == 0 {
+              break;
+            }
+            let rate =
+              end + base_eob[ctx][l.min(3) - 1] + sign + tail(l, br_ctx);
+            let cost = bit * rate as f32 + error(l);
+            if cost < best.0 {
+              best = (cost, l);
+              ends = true;
+            }
+          }
+        }
+        if ends {
+          for pos in kept.drain(..) {
+            qcoeffs[pos] = T::cast_from(0);
+            levels[pos + ((pos >> bhl) << TX_PAD_HOR_LOG2)] = 0;
+          }
+          new_eob = si as u16 + 1;
+        }
+        total = best.0;
+        if best.1 != level {
+          let l = best.1 as i32;
+          qcoeffs[pos] = T::cast_from(if coeff < 0 { -l } else { l });
+          levels[pos + ((pos >> bhl) << TX_PAD_HOR_LOG2)] = l.min(127) as u8;
+        }
+        if best.1 != 0 && open {
+          open = kept.try_push(pos).is_ok();
+        }
+      }
+      let skip = &costs.txb_skip[txs_ctx][txb_ctx.txb_skip_ctx];
+      if open && total + bit * skip[0] as f32 > bit * skip[1] as f32 {
+        for pos in kept {
+          qcoeffs[pos] = T::cast_from(0);
+        }
+        return 0;
+      }
+      new_eob
+    }
+  }
+
+  #[test]
+  fn level_sums_give_the_contexts_of_the_levels() {
+    let sizes = (0..TxSize::TX_SIZES_ALL).map(|i| {
+      // SAFETY: `TxSize` is a fieldless `u8` enum with `TX_SIZES_ALL`
+      // variants.
+      unsafe { std::mem::transmute::<u8, TxSize>(i as u8) }
+    });
+    let sizes: Vec<TxSize> = sizes.collect();
+    let mut rng = ChaChaRng::from_seed([11; 32]);
+    let (mut changed, mut ended, mut skipped) = (0, 0, 0);
+    for start in cdf_sets() {
+      let mut frame = FrameBlocks::new(32, 32);
+      let mut blocks = frame.as_tile_blocks_mut();
+      let mut fc = start;
+      let mut cw = ContextWriter::new(&mut fc, BlockContext::new(&mut blocks));
+      cw.refresh_coeff_costs();
+      let bo = TileBlockOffset(BlockOffset { x: 0, y: 0 });
+      for (&tx, &ty) in
+        sizes.iter().flat_map(|tx| TX_TYPE_LIST.iter().map(move |ty| (tx, ty)))
+      {
+        if !crate::transform::valid_av1_transform(tx, ty) {
+          continue;
+        }
+        let area = av1_get_coded_tx_size(tx).area();
+        let scan = av1_scan_orders[tx as usize][ty as usize].scan;
+        for round in 0..48 {
+          let end = match round % 3 {
+            0 => rng.random_range(1..=area.min(12)),
+            1 => rng.random_range(1..=area),
+            _ => area,
+          };
+          let most = [0.6f32, 1.6, 4., 20., 300.][round % 5];
+          let mut q = vec![0i16; area];
+          let mut magnitudes = vec![0f32; area];
+          for (si, &pos) in scan[..end].iter().enumerate() {
+            let pos = usize::from(pos);
+            let mut x = rng.random_range(0. ..most);
+            if si + 1 == end {
+              x += 0.5;
+            }
+            magnitudes[pos] = x;
+            let level = (x + 0.5) as i16;
+            q[pos] = if rng.random() { level } else { -level };
+          }
+          let bit = [1e-6f32, 3e-4, 1e-3, 3e-3][round / 5 % 4];
+          let plane = round % 2;
+          let mut expected = q.clone();
+          let eob = cw.optimize_levels_by_gathering(
+            &mut expected,
+            &magnitudes,
+            end as u16,
+            plane,
+            bo,
+            tx,
+            ty,
+            tx.block_size(),
+            0,
+            0,
+            bit,
+            0.8,
+            CpuFeatureLevel::default(),
+          );
+          let before = q.clone();
+          let ours = cw.optimize_levels(
+            &mut q,
+            &magnitudes,
+            end as u16,
+            plane,
+            bo,
+            tx,
+            ty,
+            tx.block_size(),
+            0,
+            0,
+            bit,
+            0.8,
+            CpuFeatureLevel::default(),
+          );
+          assert_eq!((ours, &q), (eob, &expected), "{tx:?} {ty:?} {round}");
+          changed += usize::from(q != before);
+          ended += usize::from(ours != 0 && usize::from(ours) < end);
+          skipped += usize::from(ours == 0);
+        }
+      }
+    }
+    assert!(changed > 100 && ended > 100 && skipped > 100);
   }
 
   /// No level may change when a bit is worth so little that all the bits of
