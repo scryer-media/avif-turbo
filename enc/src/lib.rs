@@ -61,6 +61,7 @@ mod ec;
 mod partition;
 mod predict;
 mod quantize;
+mod quick;
 mod rdo;
 mod rdo_tables;
 #[macro_use]
@@ -116,7 +117,7 @@ pub mod config {
   };
   pub use crate::api::{
     Config, DirectSettings, EncoderConfig, InvalidConfig,
-    PredictionModesSetting, SpeedSettings,
+    PredictionModesSetting, ScreeningSettings, SpeedSettings,
   };
   pub use crate::cpu_features::CpuFeatureLevel;
 }

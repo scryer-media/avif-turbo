@@ -36,7 +36,7 @@ pub fn fill_activity_scales<T: Pixel>(
 
 // Adapted from the source variance calculation in `cdef_dist_wxh_8x8`.
 #[inline(never)]
-fn variance_8x8<T: Pixel>(src: &PlaneRegion<'_, T>) -> u32 {
+pub(crate) fn variance_8x8<T: Pixel>(src: &PlaneRegion<'_, T>) -> u32 {
   debug_assert!(src.plane_cfg.xdec == 0);
   debug_assert!(src.plane_cfg.ydec == 0);
 

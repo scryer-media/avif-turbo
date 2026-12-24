@@ -60,6 +60,7 @@ pub struct TileStateMut<'a, T: Pixel> {
   pub coded_block_info: MiTileState,
   pub integral_buffer: IntegralImageBuffer,
   pub(crate) lr_scratch: LrScratch<T>,
+  pub(crate) quick: Option<Box<crate::quick::QuickState<T>>>,
   pub(crate) kept: KeptBlocks<T>,
 }
 
@@ -171,6 +172,7 @@ impl<'a, T: Pixel> TileStateMut<'a, T> {
       coded_block_info: MiTileState::new(0, 0),
       integral_buffer: IntegralImageBuffer::default(),
       lr_scratch: LrScratch::default(),
+      quick: None,
       kept: KeptBlocks::default(),
     }
   }

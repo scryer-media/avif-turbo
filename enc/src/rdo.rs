@@ -1205,28 +1205,37 @@ pub fn rdo_mode_decision<T: Pixel>(
   let is_chroma_block =
     has_chroma(tile_bo, bsize, xdec, ydec, fi.sequence.chroma_sampling);
 
+  let search_palette = fi.config.palette
+    && rdo_type.needs_coeff_rate()
+    && palette::allow_palette(bsize);
+  let quick = crate::quick::applies(fi, bsize);
+  if quick && !search_palette {
+    return crate::quick::decide(fi, ts, cw, bsize, tile_bo, budget);
+  }
+
   let mut memo = BlockMemo {
     transforms: ArrayVec::new(),
     luma: ArrayVec::new(),
     chroma: ArrayVec::new(),
     trials: ts.kept.trials(tile_bo, bsize),
   };
-  let mut best = intra_frame_rdo_mode_decision(
-    fi,
-    ts,
-    cw,
-    bsize,
-    tile_bo,
-    &cw_checkpoint,
-    rdo_type,
-    is_chroma_block,
-    budget,
-    &mut memo,
-  );
+  let mut best = if quick {
+    crate::quick::decide(fi, ts, cw, bsize, tile_bo, budget)
+  } else {
+    intra_frame_rdo_mode_decision(
+      fi,
+      ts,
+      cw,
+      bsize,
+      tile_bo,
+      &cw_checkpoint,
+      rdo_type,
+      is_chroma_block,
+      budget,
+      &mut memo,
+    )
+  };
 
-  let search_palette = fi.config.palette
-    && rdo_type.needs_coeff_rate()
-    && palette::allow_palette(bsize);
   if search_palette {
     // libaom: av1_rd_pick_intra_sby_mode searches the palette after the
     // other luma modes.
@@ -1249,7 +1258,8 @@ pub fn rdo_mode_decision<T: Pixel>(
   }
 
   cw.bc.set_palette(tile_bo, bsize, &best.palette);
-  if is_chroma_block && bsize.cfl_allowed() {
+  let whole = quick && best.palette.size == [0; 2];
+  if is_chroma_block && bsize.cfl_allowed() && !whole {
     cw.bc.blocks.set_segmentation_idx(tile_bo, bsize, best.sidx);
 
     let chroma_mode = PredictionMode::UV_CFL_PRED;
@@ -1345,6 +1355,11 @@ pub fn rdo_mode_decision<T: Pixel>(
     );
     cw.bc.set_palette(tile_bo, bsize, &best.palette);
   }
+  if best.palette.size != [0; 2] {
+    if let Some(quick) = &mut ts.quick {
+      quick.forget(bsize);
+    }
+  }
 
   cw.bc.blocks.set_mode(tile_bo, bsize, best.pred_mode_luma);
 
@@ -1391,7 +1406,11 @@ fn search_palette_luma<T: Pixel>(
     return;
   }
   let cache = cw.palette_cache(tile_bo, 0);
-  let chroma_mode = [best.pred_mode_chroma];
+  let chroma_mode = [if best.pred_mode_chroma.is_cfl() {
+    PredictionMode::DC_PRED
+  } else {
+    best.pred_mode_chroma
+  }];
   let angle_delta = AngleDelta { y: 0, uv: best.angle_delta.uv };
   palette::search_luma(&data, &counts, colors, bit_depth, &cache, |y| {
     let mut info = PaletteInfo::default();

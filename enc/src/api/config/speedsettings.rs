@@ -49,6 +49,12 @@ pub struct SpeedSettings {
   /// Speed settings related to intra prediction mode selection
   pub prediction: PredictionSpeedSettings,
 
+  /// Decides square blocks of 8 to 32 samples with the screened search,
+  /// which transforms only the modes that rank first by SATD. It needs
+  /// `coeff_rate_tables`, and gives way to `rdo_tx_decision` and to
+  /// transform-domain rate and distortion. No preset turns it on.
+  pub screening: Option<ScreeningSettings>,
+
   /// Decides blocks from what prediction leaves of the source, and codes
   /// each once, in place of the searches the other settings shape. Of the
   /// partition range it keeps to blocks from 8x8 up. No preset sets it.
@@ -115,6 +121,7 @@ impl Default for SpeedSettings {
         prediction_modes: PredictionModesSetting::ComplexAll,
         fine_directional_intra: true,
       },
+      screening: None,
       direct: None,
     }
   }
@@ -256,6 +263,88 @@ pub struct PredictionSpeedSettings {
 
   /// Use fine directional intra prediction
   pub fine_directional_intra: bool,
+}
+
+/// What the screened search tries.
+///
+/// The flatness thresholds are variances of 8x8 blocks of the source, in
+/// units of the square of the quantizer step.
+#[derive(Clone, Copy, Debug)]
+pub struct ScreeningSettings {
+  /// How many luma modes are transformed and weighed.
+  pub luma_modes: usize,
+  /// The factor of the best rank within which a luma mode is weighed.
+  pub luma_window: f32,
+  /// How many directional modes have their angle refined.
+  pub turned_modes: usize,
+  /// Weighs the chosen luma mode with the transform type that goes with it
+  /// too, besides the DCT.
+  pub mode_transforms: bool,
+  /// Weighs it with a DCT along one direction only too, in blocks up to 8x8.
+  pub straight_transforms: bool,
+  /// Weighs it with every pair of DCT and ADST and with no transform too.
+  pub every_transform: bool,
+  /// The share of its coefficients that a block must reach, counted to the
+  /// last one that is not zero, for those of the two settings above.
+  pub min_coefficients: f32,
+  /// An 8x8 block is tried as four of 4x4 when more luma coefficients than
+  /// this are coded, counted in the same way. `None` never tries it.
+  pub split_8x8: Option<u16>,
+  /// Ranks only DC, vertical, horizontal, Paeth, smooth and the mode of the
+  /// 8x8 block for a 4x4 block.
+  pub few_4x4_modes: bool,
+  /// How much a bit counts against the error when each level is chosen
+  /// between two, as a factor of lambda. At zero levels are only rounded.
+  /// Only with quantization matrices.
+  pub level_choice: f32,
+  /// How many chroma modes are transformed and weighed.
+  pub chroma_modes: usize,
+  /// The factor of the best rank within which a chroma mode is weighed.
+  pub chroma_window: f32,
+  /// Ranks more chroma modes than DC, the luma mode and chroma from luma.
+  pub more_chroma_modes: bool,
+  /// A 16x16 block whose busiest part is not above this stays whole.
+  pub flat_16x16: f32,
+  /// A 32x32 block is coded whole when its busiest part is not above this,
+  /// and split otherwise.
+  pub flat_32x32: f32,
+  /// A 16x16 block is split when its busiest part has this many times the
+  /// variance of its flattest.
+  pub contrast: f32,
+  /// How much the part of a luma sample's error that is above
+  /// `spared_error` steps of the quantizer adds, squared, to the error of
+  /// its block. An error that one sample carries alone shows on a mask, and
+  /// is lost in the sum over a block. Zero adds nothing, and saves the
+  /// reconstruction this needs.
+  pub excess_weight: f32,
+  /// How many steps of the quantizer an error may have before
+  /// `excess_weight` counts the rest.
+  pub spared_error: f32,
+}
+
+impl Default for ScreeningSettings {
+  fn default() -> Self {
+    ScreeningSettings {
+      luma_modes: 2,
+      luma_window: 1.05,
+      turned_modes: 1,
+      mode_transforms: true,
+      straight_transforms: true,
+      every_transform: false,
+      min_coefficients: 0.4,
+      split_8x8: None,
+      few_4x4_modes: false,
+      level_choice: 0.,
+      chroma_modes: 2,
+      chroma_window: 1.5,
+      more_chroma_modes: false,
+      flat_16x16: 0.05,
+      flat_32x32: 0.1,
+      contrast: 3.,
+      excess_weight: 0.,
+      spared_error: 1.,
+    }
+  }
 }
 
 /// Range of block sizes to use.

@@ -426,6 +426,44 @@ fn optional_tool_bytes() {
     &|c| c.shared_dc_quantizer = true,
     (12865, 0x562f_6dcb_cb31_9d8c),
   );
+  let screened = |c: &mut EncoderConfig| {
+    c.speed_settings = SpeedSettings::from_preset(6);
+    c.speed_settings.transform.coeff_rate_tables = true;
+    c.speed_settings.transform.reduced_tx_set = false;
+    c.speed_settings.partition.partition_range =
+      PartitionRange::new(BlockSize::BLOCK_8X8, BlockSize::BLOCK_32X32);
+    c.speed_settings.screening = Some(ScreeningSettings::default());
+  };
+  case("screened search", &|c| screened(c), (13542, 0x58a9_871f_6ca6_cb04));
+  case(
+    "screened search, every setting, matrices and palette",
+    &|c| {
+      screened(c);
+      c.quant_matrices = true;
+      c.palette = true;
+      c.speed_settings.screening = Some(ScreeningSettings {
+        luma_modes: 3,
+        turned_modes: 2,
+        every_transform: true,
+        chroma_modes: 2,
+        more_chroma_modes: true,
+        split_8x8: Some(4),
+        few_4x4_modes: true,
+        level_choice: 0.5,
+        ..Default::default()
+      });
+    },
+    (10584, 0xde57_d4b3_9edb_f617),
+  );
+  case(
+    "screened search, 4:2:0 10-bit",
+    &|c| {
+      screened(c);
+      c.chroma_sampling = Cs420;
+      c.bit_depth = 10;
+    },
+    (8043, 0xb2f1_6d1d_75b3_12de),
+  );
   case("palette", &|c| c.palette = true, (12520, 0xee33_9cb7_05d2_f73c));
   case("quantizer 0", &|c| c.quantizer = 0, (33975, 0x9117_f0fa_0d2f_05c3));
   case("quantizer 255", &|c| c.quantizer = 255, (561, 0x96b4_b2a1_6b56_12c4));

@@ -26,6 +26,7 @@ use super::*;
 use crate::cpu_features::CpuFeatureLevel;
 use crate::ec::OD_BITRES;
 use crate::predict::PredictionMode;
+use arrayvec::ArrayVec;
 use std::mem::MaybeUninit;
 
 /// Fractional bits used for coefficient decisions, as in AV1_PROB_COST_SHIFT.
@@ -44,7 +45,8 @@ const PROB_COST: [u16; 128] = [
   6, 3,
 ];
 
-fn symbol_cost(cdf: &[u16], symbol: usize) -> u32 {
+/// What a symbol costs, in 1/512 bit.
+pub(crate) fn symbol_cost(cdf: &[u16], symbol: usize) -> u32 {
   // libaom: av1_cost_tokens_from_cdf. rav1e stores its adaptation counter in
   // the last entry; the last symbol ends at zero.
   let hi = if symbol == 0 { 32768 } else { cdf[symbol - 1] };
@@ -117,6 +119,12 @@ fn level_costs(cdf: &[u16; 4]) -> [u32; 4] {
     let sign = if level == 0 { 0 } else { 1 << COEFF_RATE_BITS };
     costs[level] + sign + ((level as u32) << LEVEL_SHIFT)
   })
+}
+
+/// What `level_costs` says a level costs, without its sign.
+const fn level_cost(costs: &[u32; 4], level: usize) -> u32 {
+  let sign = if level == 0 { 0 } else { 1 << COEFF_RATE_BITS };
+  (costs[level] & ((1 << LEVEL_SHIFT) - 1)) - sign
 }
 
 /// Turns the contexts of a block into indices into its costs: four times the
@@ -314,6 +322,158 @@ impl ContextWriter<'_> {
     w.add_bits_frac((cost + (1 << (SHIFT - 1))) >> SHIFT);
     self.bc.set_coeff_context(plane, bo, tx_size, xdec, ydec, cul_level as u8);
     Some(eob != 0)
+  }
+
+  /// Lowers levels, or ends the block earlier, where the bits saved are worth
+  /// more than the error added. `magnitudes` are the coefficients over their
+  /// steps, `bit` what 1/512 bit is worth in squared steps, and `dc_weight`
+  /// the square of the DC step over that of the AC step.
+  ///
+  /// libaom: av1_optimize_txb, in one form for all levels.
+  pub(crate) fn optimize_levels<T: Coefficient>(
+    &self, qcoeffs: &mut [T], magnitudes: &[f32], eob: u16, plane: usize,
+    bo: TileBlockOffset, tx_size: TxSize, tx_type: TxType,
+    plane_bsize: BlockSize, xdec: usize, ydec: usize, bit: f32,
+    dc_weight: f32, cpu: CpuFeatureLevel,
+  ) -> u16 {
+    let Some(costs) = self.coeff_costs.as_deref() else {
+      return eob;
+    };
+    let txb_ctx = self.bc.get_txb_ctx(
+      plane_bsize,
+      tx_size,
+      plane,
+      bo,
+      xdec,
+      ydec,
+      tx_size.width(),
+      tx_size.height(),
+    );
+    let plane_type = usize::from(plane != 0);
+    let txs_ctx = Self::get_txsize_entropy_ctx(tx_size);
+    let tx_class = tx_type_to_class[tx_type as usize];
+    let scan = &av1_scan_orders[tx_size as usize][tx_type as usize].scan
+      [..usize::from(eob)];
+    let coded = av1_get_coded_tx_size(tx_size);
+    let (height, area) = (coded.height(), coded.area());
+    let mut levels_buf = [MaybeUninit::uninit(); TX_PAD_2D];
+    let levels = Self::zeroed_levels(&mut levels_buf, tx_size);
+    self.txb_init_levels(qcoeffs, height, levels, height + TX_PAD_HOR, cpu);
+    let bhl = Self::get_txb_bhl(tx_size);
+    let base = &costs.base[txs_ctx][plane_type];
+    let base_cost =
+      |ctx: usize, level: usize| level_cost(&base[ctx], level.min(3));
+    let base_eob = &costs.base_eob[txs_ctx][plane_type];
+    let lps = &costs.lps[txs_ctx][plane_type];
+
+    let mut new_eob = eob;
+    let mut kept = ArrayVec::<usize, 4>::new();
+    let mut open = true;
+    // What the coefficients from here to the end cost, against none at all.
+    let mut total = f32::MAX;
+    for (si, &pos) in scan.iter().enumerate().rev() {
+      let pos = usize::from(pos);
+      let coeff = i32::cast_from(qcoeffs[pos]);
+      let level = coeff.unsigned_abs() as usize;
+      let first = si + 1 == scan.len();
+      let ctx = if first {
+        0
+      } else {
+        Self::get_nz_map_ctx(
+          levels, pos, bhl, area, si, false, tx_size, tx_class,
+        )
+      };
+      if level == 0 {
+        total += bit * base_cost(ctx, 0) as f32;
+        continue;
+      }
+      let sign = if si == 0 {
+        costs.dc_sign[plane_type][txb_ctx.dc_sign_ctx][usize::from(coeff < 0)]
+      } else {
+        1 << COEFF_RATE_BITS
+      };
+      let x = magnitudes[pos];
+      let weight = if pos == 0 { dc_weight } else { 1. };
+      // The error against that of a zero.
+      let error = |l: usize| weight * l as f32 * (l as f32 - 2. * x);
+      let tail = |l: usize, ctx: usize| {
+        if l > NUM_BASE_LEVELS {
+          br_cost(l, &lps[ctx])
+        } else {
+          0
+        }
+      };
+      let br_ctx = if level > NUM_BASE_LEVELS {
+        Self::get_br_ctx(levels, pos, bhl, tx_class)
+      } else {
+        0
+      };
+      let mut best = (f32::MAX, level);
+      if !first {
+        for l in [level, level - 1] {
+          let rate = base_cost(ctx, l)
+            + if l == 0 { 0 } else { sign + tail(l, br_ctx) };
+          let cost = total + bit * rate as f32 + error(l);
+          if cost < best.0 {
+            best = (cost, l);
+          }
+        }
+      }
+      let mut ends = false;
+      if first || open {
+        let ctx = Self::get_nz_map_ctx(
+          levels, pos, bhl, area, si, true, tx_size, tx_class,
+        );
+        let end = costs.eob_cost(
+          si as u16 + 1,
+          tx_size,
+          tx_class,
+          txs_ctx,
+          plane_type,
+        );
+        let br_ctx = match () {
+          _ if pos == 0 => 0,
+          _ if (pos >> bhl) < 2 && pos & (height - 1) < 2 => 7,
+          _ => 14,
+        };
+        for l in [level, level - 1] {
+          if l == 0 {
+            break;
+          }
+          let rate =
+            end + base_eob[ctx][l.min(3) - 1] + sign + tail(l, br_ctx);
+          let cost = bit * rate as f32 + error(l);
+          if cost < best.0 {
+            best = (cost, l);
+            ends = true;
+          }
+        }
+      }
+      if ends {
+        for pos in kept.drain(..) {
+          qcoeffs[pos] = T::cast_from(0);
+          levels[pos + ((pos >> bhl) << TX_PAD_HOR_LOG2)] = 0;
+        }
+        new_eob = si as u16 + 1;
+      }
+      total = best.0;
+      if best.1 != level {
+        let l = best.1 as i32;
+        qcoeffs[pos] = T::cast_from(if coeff < 0 { -l } else { l });
+        levels[pos + ((pos >> bhl) << TX_PAD_HOR_LOG2)] = l.min(127) as u8;
+      }
+      if best.1 != 0 && open {
+        open = kept.try_push(pos).is_ok();
+      }
+    }
+    let skip = &costs.txb_skip[txs_ctx][txb_ctx.txb_skip_ctx];
+    if open && total + bit * skip[0] as f32 > bit * skip[1] as f32 {
+      for pos in kept {
+        qcoeffs[pos] = T::cast_from(0);
+      }
+      return 0;
+    }
+    new_eob
   }
 
   /// libaom: the end of block, level and sign costs of av1_cost_coeffs_txb,
@@ -725,6 +885,10 @@ mod test {
               base_costs(costs.base[txs][p][ctx]).to_vec(),
               aom_cost_tokens(&fc.coeff_base_cdf[txs][p][ctx])
             );
+            assert_eq!(
+              [0, 1, 2, 3].map(|l| level_cost(&costs.base[txs][p][ctx], l)),
+              base_costs(costs.base[txs][p][ctx])
+            );
           }
           for ctx in 0..LEVEL_CONTEXTS {
             // Above 32x32 libaom copies the 32x32 row.
@@ -1120,6 +1284,59 @@ mod test {
     assert!(WriterCounter::new().counts_only());
     assert!(!WriterRecorder::new().counts_only());
     assert!(!WriterEncoder::new().counts_only());
+  }
+
+  /// No level may change when a bit is worth so little that all the bits of
+  /// a block are worth less than one step of error, and all of them go when
+  /// a bit is worth more than any error.
+  #[test]
+  fn levels_are_chosen_by_the_worth_of_a_bit() {
+    for start in cdf_sets() {
+      let mut rng = ChaChaRng::from_seed([9; 32]);
+      let mut frame = FrameBlocks::new(32, 32);
+      let mut blocks = frame.as_tile_blocks_mut();
+      let mut fc = start;
+      let mut cw = ContextWriter::new(&mut fc, BlockContext::new(&mut blocks));
+      cw.refresh_coeff_costs();
+      let bo = TileBlockOffset(BlockOffset { x: 0, y: 0 });
+      let ty = TxType::DCT_DCT;
+      for tx in
+        [TxSize::TX_4X4, TxSize::TX_8X8, TxSize::TX_16X16, TxSize::TX_32X32]
+      {
+        let area = tx.area();
+        let scan = av1_scan_orders[tx as usize][ty as usize].scan;
+        let mut q = vec![0i16; area];
+        for &pos in scan {
+          q[usize::from(pos)] = rng.random_range(-4..=4);
+        }
+        q[usize::from(scan[area - 1])] = 1;
+        let magnitudes: Vec<f32> =
+          q.iter().map(|&q| f32::from(q.unsigned_abs())).collect();
+        let choose = |bit: f32| {
+          let mut chosen = q.clone();
+          let eob = cw.optimize_levels(
+            &mut chosen,
+            &magnitudes,
+            area as u16,
+            0,
+            bo,
+            tx,
+            ty,
+            tx.block_size(),
+            0,
+            0,
+            bit,
+            1.,
+            CpuFeatureLevel::default(),
+          );
+          (chosen, eob)
+        };
+        assert_eq!(choose(1e-7), (q.clone(), area as u16), "{tx:?}");
+        let (few, eob) = choose(10.);
+        assert!(few.iter().filter(|&&q| q != 0).count() <= 1, "{tx:?}");
+        assert!(usize::from(eob) < area, "{tx:?}");
+      }
+    }
   }
 
   #[test]

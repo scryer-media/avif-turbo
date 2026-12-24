@@ -534,7 +534,7 @@ fn write_key_frame_obus<T: Pixel>(
 }
 
 /// Write into `dst` the difference between the blocks at `src1` and `src2`
-fn diff<T: Pixel>(
+pub(crate) fn diff<T: Pixel>(
   dst: &mut [MaybeUninit<i16>], src1: &PlaneRegion<'_, T>,
   src2: &PlaneRegion<'_, T>,
 ) {
@@ -608,7 +608,7 @@ fn undo_diff<T: Pixel>(
   }
 }
 
-fn get_qidx<T: Pixel>(
+pub(crate) fn get_qidx<T: Pixel>(
   fi: &FrameInvariants<T>, ts: &TileStateMut<'_, T>, cw: &ContextWriter,
   tile_bo: TileBlockOffset,
 ) -> u8 {
@@ -1718,6 +1718,18 @@ pub fn encode_block_with_modes<T: Pixel, W: Writer>(
   bsize: BlockSize, tile_bo: TileBlockOffset,
   mode_decision: &PartitionParameters,
 ) {
+  if crate::quick::code(
+    fi,
+    ts,
+    cw,
+    w_pre_cdef,
+    w_post_cdef,
+    bsize,
+    tile_bo,
+    mode_decision,
+  ) {
+    return;
+  }
   let mut skip = mode_decision.skip;
   let mut cdef_coded = cw.bc.cdef_coded;
 
@@ -1794,7 +1806,25 @@ fn encode_partition_bottomup<T: Pixel, W: Writer>(
   let must_split =
     is_square && (bsize > fi.partition_range.max || !has_cols || !has_rows);
 
-  let can_split = (bsize > fi.partition_range.min && is_square) || must_split;
+  let split_8x8 = fi.config.speed_settings.screening.and_then(|s| s.split_8x8);
+  let min = if split_8x8.is_some() {
+    BlockSize::BLOCK_4X4
+  } else {
+    fi.partition_range.min
+  };
+  let can_split = (bsize > min && is_square) || must_split;
+  let quick = crate::quick::applies(fi, bsize);
+  let shape = if quick && !must_split && can_split {
+    if is_straddle_x || is_straddle_y {
+      crate::quick::Shape::Split
+    } else {
+      crate::quick::shape(fi, ts, bsize, tile_bo)
+    }
+  } else {
+    crate::quick::Shape::Open
+  };
+  let must_split = must_split || shape == crate::quick::Shape::Split;
+  let mut can_split = can_split && shape != crate::quick::Shape::Whole;
 
   assert!(bsize >= BlockSize::BLOCK_8X8 || !can_split);
 
@@ -1806,7 +1836,7 @@ fn encode_partition_bottomup<T: Pixel, W: Writer>(
 
   // Code the whole block
   if !must_split {
-    let cost = if bsize >= BlockSize::BLOCK_8X8 && is_square {
+    let cost = if bsize >= BlockSize::BLOCK_8X8 && is_square && !quick {
       let w: &mut W = if cw.bc.cdef_coded { w_post_cdef } else { w_pre_cdef };
       let tell = w.tell_frac();
       cw.write_partition(w, tile_bo, PartitionType::PARTITION_NONE, bsize);
@@ -1815,8 +1845,20 @@ fn encode_partition_bottomup<T: Pixel, W: Writer>(
       0.0
     };
 
-    let mode_decision =
-      rdo_mode_decision(fi, ts, cw, bsize, tile_bo, f64::MAX);
+    let most = if quick { budget } else { f64::MAX };
+    let mode_decision = rdo_mode_decision(fi, ts, cw, bsize, tile_bo, most);
+    if quick && mode_decision.rd_cost >= budget {
+      // What contains the block is cheaper whole. Nothing is coded, which
+      // no rounding of the sum of the costs may hide.
+      rdo_output.rd_cost = f64::INFINITY;
+      return rdo_output;
+    }
+
+    if quick && bsize == BlockSize::BLOCK_8X8 && can_split {
+      can_split = ts.quick.as_ref().is_some_and(|q| {
+        split_8x8.is_none_or(|most| q.luma_eob(bsize) > most)
+      });
+    }
 
     rd_cost = mode_decision.rd_cost + cost;
 
@@ -1828,6 +1870,11 @@ fn encode_partition_bottomup<T: Pixel, W: Writer>(
       if best_rd >= budget {
         rdo_output.rd_cost = f64::INFINITY;
         return rdo_output;
+      }
+      if quick && is_square && bsize >= BlockSize::BLOCK_8X8 {
+        let w: &mut W =
+          if cw.bc.cdef_coded { w_post_cdef } else { w_pre_cdef };
+        cw.write_partition(w, tile_bo, PartitionType::PARTITION_NONE, bsize);
       }
       encode_block_with_modes(
         fi,
@@ -1849,10 +1896,15 @@ fn encode_partition_bottomup<T: Pixel, W: Writer>(
     debug_assert!(is_square);
 
     let mut partition_types = ArrayVec::<PartitionType, 3>::new();
-    if bsize
-      <= fi.config.speed_settings.partition.non_square_partition_max_threshold
-      || is_straddle_x
-      || is_straddle_y
+    if !crate::quick::applies(fi, BlockSize::BLOCK_16X16)
+      && (bsize
+        <= fi
+          .config
+          .speed_settings
+          .partition
+          .non_square_partition_max_threshold
+        || is_straddle_x
+        || is_straddle_y)
     {
       if has_cols {
         partition_types.push(PartitionType::PARTITION_HORZ);
@@ -2715,6 +2767,7 @@ fn encode_tile<'a, T: Pixel, W: Writer + StorageBackend>(
         let mut out = Output { before: w_pre_cdef, after: Some(w_post_cdef) };
         encode_superblock(fi, ts, &mut cw, &mut out, settings, tile_bo);
       } else if fi.config.speed_settings.partition.encode_bottomup
+        || crate::quick::applies(fi, BlockSize::BLOCK_16X16)
         || is_straddle_sbx
         || is_straddle_sby
       {
