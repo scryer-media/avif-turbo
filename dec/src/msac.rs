@@ -1,8 +1,9 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use std::ffi::{c_int, c_uint};
+use std::hint::select_unpredictable;
 use std::ops::{Deref, DerefMut, Range};
-use std::{mem, ptr, slice};
+use std::{cmp, mem, ptr, slice};
 
 use crate::attributes::clz;
 use crate::cpu::CpuFlags;
@@ -11,7 +12,6 @@ use crate::intops::{inv_recenter, ulog2};
 
 #[cfg(all(feature = "asm", target_feature = "sse2"))]
 extern "C" {
-    fn dav1d_msac_decode_hi_tok_sse2(s: *mut MsacAsmContext, cdf: *mut u16) -> c_uint;
     fn dav1d_msac_decode_bool_sse2(s: *mut MsacAsmContext, f: c_uint) -> c_uint;
     fn dav1d_msac_decode_bool_equi_sse2(s: *mut MsacAsmContext) -> c_uint;
     fn dav1d_msac_decode_bool_adapt_sse2(s: *mut MsacAsmContext, cdf: *mut u16) -> c_uint;
@@ -45,7 +45,6 @@ extern "C" {
 
 #[cfg(all(feature = "asm", target_feature = "neon"))]
 extern "C" {
-    fn dav1d_msac_decode_hi_tok_neon(s: *mut MsacAsmContext, cdf: *mut u16) -> c_uint;
     fn dav1d_msac_decode_bool_neon(s: *mut MsacAsmContext, f: c_uint) -> c_uint;
     fn dav1d_msac_decode_bool_equi_neon(s: *mut MsacAsmContext) -> c_uint;
     fn dav1d_msac_decode_bool_adapt_neon(s: *mut MsacAsmContext, cdf: *mut u16) -> c_uint;
@@ -472,26 +471,291 @@ fn rav1d_msac_decode_bool_adapt_rust(s: &mut MsacContext, cdf: &mut [u16; 2]) ->
     bit
 }
 
-/// Return value is in the range `0..=15`.
-#[cfg_attr(
-    all(feature = "asm", any(target_feature = "sse2", target_feature = "neon")),
-    allow(dead_code)
-)]
-fn rav1d_msac_decode_hi_tok_rust(s: &mut MsacContext, cdf: &mut [u16; 4]) -> u8 {
-    let mut tok_br = rav1d_msac_decode_symbol_adapt4(s, cdf, 3);
-    let mut tok = 3 + tok_br;
-    if tok_br == 3 {
-        tok_br = rav1d_msac_decode_symbol_adapt4(s, cdf, 3);
-        tok = 6 + tok_br;
-        if tok_br == 3 {
-            tok_br = rav1d_msac_decode_symbol_adapt4(s, cdf, 3);
-            tok = 9 + tok_br;
-            if tok_br == 3 {
-                tok = 12 + rav1d_msac_decode_symbol_adapt4(s, cdf, 3);
-            }
+/// How many bits the window of a [`Reader`] has below [`Reader::rng`].
+const READER_SHIFT: usize = EC_WIN_SIZE - 32;
+
+/// The state of a [`MsacContext`] by value, for loops that read many symbols.
+///
+/// [`MsacContext`] is laid out for assembly, which loads it, moves it between
+/// register files and stores it for each symbol. The next symbol waits for all of
+/// that. Here the state stays in registers, and the methods are inlined into the
+/// loop. They read the same symbols and change the CDFs in the same way.
+#[derive(Clone, Copy)]
+pub struct Reader<'b> {
+    /// What is not in [`Self::dif`] yet.
+    buf: &'b [u8],
+    dif: EcWin,
+    /// The range is in the upper 16 bits, and the others are 0,
+    /// so that its leading zeros are the bits to renormalize by.
+    rng: u32,
+    cnt: c_int,
+    allow_update_cdf: bool,
+}
+
+/// Where a [`Reader`] stopped, for [`MsacContext::resume`].
+pub struct ReaderEnd {
+    /// How many bytes are not read yet.
+    left: usize,
+    dif: EcWin,
+    rng: u32,
+    cnt: c_int,
+}
+
+/// A CDF of up to 3 symbols and its count, the first in the lowest 16 bits.
+#[inline(always)]
+fn load_cdf(cdf: &[u16; 4]) -> u64 {
+    u64::from_le_bytes(zerocopy::transmute!(cdf.map(u16::to_le)))
+}
+
+#[inline(always)]
+fn store_cdf(cdf: &mut [u16; 4], lanes: u64) {
+    let lanes: [u16; 4] = zerocopy::transmute!(lanes.to_le_bytes());
+    *cdf = lanes.map(u16::from_le);
+}
+
+/// The last bytes, fewer than a window has.
+#[cold]
+#[inline(never)]
+fn refill_last(mut buf: &[u8], mut dif: EcWin, cnt: c_int) -> (&[u8], EcWin, c_int) {
+    let mut c = (EC_WIN_SIZE as c_int) - 24 - cnt;
+    loop {
+        let Some((&byte, rest)) = buf.split_first() else {
+            // set remaining bits to 1;
+            dif |= !(!(0xff as EcWin) << c);
+            break;
+        };
+        dif |= ((byte ^ 0xff) as EcWin) << c;
+        buf = rest;
+        c -= 8;
+        if c < 0 {
+            break;
         }
     }
-    tok
+    (buf, dif, (EC_WIN_SIZE as c_int) - 24 - c)
+}
+
+impl Reader<'_> {
+    // Not a call in any codegen unit: the state would have to be in memory for it.
+    #[inline(always)]
+    pub fn end(self) -> ReaderEnd {
+        ReaderEnd {
+            left: self.buf.len(),
+            dif: self.dif,
+            rng: self.rng,
+            cnt: self.cnt,
+        }
+    }
+
+    #[inline(always)]
+    fn refill(&mut self) {
+        if let Some((window, _)) = self.buf.split_first_chunk::<{ mem::size_of::<EcWin>() }>() {
+            // `cnt` was just made negative by at most 15,
+            // so this is less than `EC_WIN_SIZE - 8`.
+            let c = ((EC_WIN_SIZE as c_int) - 24 - self.cnt) as u32;
+            let n = (c >> 3) + 1;
+            // Bits of the byte after the `n` are read as well. They are not counted,
+            // and the next refill sets the same bits again.
+            let bits = !EcWin::from_be_bytes(*window);
+            self.dif |= bits.wrapping_shr((EC_WIN_SIZE as u32 - 8).wrapping_sub(c));
+            self.buf = &self.buf[cmp::min(n as usize, mem::size_of::<EcWin>())..];
+            self.cnt += (n << 3) as c_int;
+        } else {
+            (self.buf, self.dif, self.cnt) = refill_last(self.buf, self.dif, self.cnt);
+        }
+    }
+
+    /// `rng` is not 0 unless the CDF is broken.
+    #[inline(always)]
+    fn renormalize(&mut self, dif: EcWin, rng: u32) {
+        let d = (rng | 1).leading_zeros();
+        self.dif = dif.wrapping_shl(d);
+        self.rng = rng.wrapping_shl(d);
+        let cnt = self.cnt;
+        // This keeps falling while symbols are read past the end of the data.
+        self.cnt = cnt.wrapping_sub(d as c_int);
+        // unsigned compare avoids redundant refills at eob
+        if (cnt as u32) < d {
+            self.refill();
+        }
+    }
+
+    /// Reads a bit whose 0 has the part `v` of the range.
+    #[inline(always)]
+    fn split(&mut self, v: u32) -> bool {
+        let rest = (self.dif >> READER_SHIFT) as u32 >= v;
+        let dif = self.dif.wrapping_sub((v as EcWin) << READER_SHIFT);
+        let dif = select_unpredictable(rest, dif, self.dif);
+        let rng = select_unpredictable(rest, self.rng.wrapping_sub(v), v);
+        self.renormalize(dif, rng);
+        !rest
+    }
+
+    /// Like [`rav1d_msac_decode_bool_equi`].
+    #[inline(always)]
+    pub fn bool_equi(&mut self) -> bool {
+        self.split((self.rng >> 24 << 23) + (EC_MIN_PROB << 16))
+    }
+
+    /// Like [`rav1d_msac_decode_bools`].
+    #[inline(always)]
+    pub fn bools(&mut self, n: u8) -> c_uint {
+        let mut v = 0;
+        for _ in 0..n {
+            v = v << 1 | self.bool_equi() as c_uint;
+        }
+        v
+    }
+
+    /// Like [`rav1d_msac_decode_bool_adapt`].
+    #[inline(always)]
+    pub fn bool_adapt(&mut self, cdf: &mut [u16; 2]) -> bool {
+        let [f, count] = *cdf;
+        let bit = self.split(self.bound(f as u32, 1));
+        if self.allow_update_cdf {
+            let rate = (4 + (count >> 4)) & 15;
+            let up = f.wrapping_add((1_u16 << 15).wrapping_sub(f) >> rate);
+            let down = f - (f >> rate);
+            *cdf = [
+                select_unpredictable(bit, up, down),
+                count + (count < 32) as u16,
+            ];
+        }
+        bit
+    }
+
+    /// The part of the range from the symbol with the probability `f` on,
+    /// with `after` symbols after it.
+    #[inline(always)]
+    fn bound(&self, f: u32, after: u32) -> u32 {
+        // `f >> EC_PROB_SHIFT` has 10 bits and the range 8, so nothing is lost at the top.
+        let scaled = (self.rng >> 24) * (f >> EC_PROB_SHIFT & 0x3ff);
+        const { assert!(EC_PROB_SHIFT == 6) };
+        (scaled << 15 & 0xffff_0000) + (after * EC_MIN_PROB << 16)
+    }
+
+    /// Reads one of 4 symbols, and returns it with the new CDF.
+    #[inline(always)]
+    fn symbol4_lanes(&mut self, cdf: u64) -> (u8, u64) {
+        let c = (self.dif >> READER_SHIFT) as u32;
+        let v = [
+            self.bound(cdf as u16 as u32, 3),
+            self.bound((cdf >> 16) as u16 as u32, 2),
+            self.bound((cdf >> 32) as u16 as u32, 1),
+        ];
+
+        // The bounds fall, so two comparisons find the symbol: `high` is whether it is 2 or 3,
+        // and `odd` whether it is 1 or 3. `u` is the bound before it, and `v` its own.
+        let pick = |of: bool, a: u32, b: u32| select_unpredictable(of, a, b);
+        let high = c < v[1];
+        let split = pick(high, v[2], v[0]);
+        let odd = c < split;
+        let u = pick(odd, split, pick(high, v[1], self.rng));
+        let v = pick(odd, pick(high, 0, v[1]), split);
+        let symbol = 2 * high as u32 + odd as u32;
+
+        self.renormalize(
+            self.dif.wrapping_sub((v as EcWin) << READER_SHIFT),
+            u.wrapping_sub(v),
+        );
+
+        let cdf = if self.allow_update_cdf {
+            // All three probabilities at once. None is above `1 << 15`,
+            // so no lane borrows from the next one or carries into it.
+            const LANES: u64 = 0x0001_0001_0001;
+            let probabilities = cdf & (0xffff * LANES);
+            let count = (cdf >> 48) as u32;
+            let rate = (5 + (count >> 4)) & 15;
+            // The bits a lane has after the shift.
+            let kept = (0xffff_u64 >> rate) * LANES;
+            // The lanes before the symbol.
+            let before = (1_u64 << (16 * symbol)) - 1;
+            let up = (((1 << 15) * LANES).wrapping_sub(probabilities) >> rate) & kept & before;
+            let down = (probabilities >> rate) & kept & !before;
+            cdf.wrapping_add(up)
+                .wrapping_sub(down)
+                .wrapping_add(((count < 32) as u64) << 48)
+        } else {
+            cdf
+        };
+        (symbol as u8, cdf)
+    }
+
+    /// Like [`rav1d_msac_decode_symbol_adapt4`] with an `n_symbols` of 3.
+    #[inline(always)]
+    pub fn symbol4(&mut self, cdf: &mut [u16; 4]) -> u8 {
+        let (symbol, lanes) = self.symbol4_lanes(load_cdf(cdf));
+        store_cdf(cdf, lanes);
+        symbol
+    }
+
+    /// Like [`rav1d_msac_decode_symbol_adapt4`] with an `n_symbols` of 2.
+    #[inline(always)]
+    pub fn symbol3(&mut self, cdf: &mut [u16; 4]) -> u8 {
+        let [f0, f1, count, _] = *cdf;
+        let c = (self.dif >> READER_SHIFT) as u32;
+        let v = [self.bound(f0 as u32, 2), self.bound(f1 as u32, 1)];
+        let pick = |of: bool, a: u32, b: u32| select_unpredictable(of, a, b);
+        let (first, second) = (c < v[0], c < v[1]);
+        let u = pick(second, v[1], pick(first, v[0], self.rng));
+        let v = pick(second, 0, pick(first, v[1], v[0]));
+        self.renormalize(
+            self.dif.wrapping_sub((v as EcWin) << READER_SHIFT),
+            u.wrapping_sub(v),
+        );
+        if self.allow_update_cdf {
+            let rate = (4 + (count >> 4)) & 15;
+            let adapt = |f: u16, before: bool| {
+                let up = f.wrapping_add((1_u16 << 15).wrapping_sub(f) >> rate);
+                select_unpredictable(before, up, f - (f >> rate))
+            };
+            cdf[0] = adapt(f0, first);
+            cdf[1] = adapt(f1, second);
+            cdf[2] = count + (count < 32) as u16;
+        }
+        first as u8 + second as u8
+    }
+
+    /// Reads what a token of 3 or more is, up to 15, with as many as 4 symbols of `cdf`.
+    #[inline(always)]
+    pub fn hi_tok(&mut self, cdf: &mut [u16; 4]) -> u8 {
+        let mut lanes = load_cdf(cdf);
+        let mut tok = 3;
+        for _ in 0..4 {
+            let symbol;
+            (symbol, lanes) = self.symbol4_lanes(lanes);
+            tok += symbol;
+            if symbol != 3 {
+                break;
+            }
+        }
+        store_cdf(cdf, lanes);
+        tok
+    }
+}
+
+impl MsacContext<'_> {
+    /// The symbols from here on. [`Self::resume`] has to be called with where they end
+    /// before `self` is read from again.
+    #[inline(always)]
+    pub fn reader(&self) -> Reader<'_> {
+        Reader {
+            buf: &self.data()[self.buf_index()..],
+            dif: self.dif,
+            rng: self.rng << 16,
+            cnt: self.cnt,
+            allow_update_cdf: self.allow_update_cdf(),
+        }
+    }
+
+    #[inline(always)]
+    pub fn resume(&mut self, end: ReaderEnd) {
+        let data = self.data();
+        let pos = data[data.len() - end.left..].as_ptr();
+        self.buf.pos = pos;
+        self.dif = end.dif;
+        self.rng = end.rng >> 16;
+        self.cnt = end.cnt;
+    }
 }
 
 impl<'a> MsacContext<'a> {
@@ -653,24 +917,134 @@ pub fn rav1d_msac_decode_bool(s: &mut MsacContext, f: c_uint) -> bool {
     }
 }
 
-/// Return value is in the range `0..16`.
-#[inline(always)]
-pub fn rav1d_msac_decode_hi_tok(s: &mut MsacContext, cdf: &mut [u16; 4]) -> u8 {
-    let ret;
-    #[cfg(all(feature = "asm", target_feature = "sse2"))]
-    {
-        // SAFETY: `checkasm` has verified that it is equivalent to [`dav1d_msac_decode_hi_tok_rust`].
-        ret = (unsafe { dav1d_msac_decode_hi_tok_sse2(&mut s.asm, cdf.as_mut_ptr()) }) as u8;
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Random(u64);
+
+    impl Random {
+        fn next(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 32) as usize % n
+        }
     }
-    #[cfg(all(feature = "asm", target_feature = "neon"))]
-    {
-        // SAFETY: `checkasm` has verified that it is equivalent to [`dav1d_msac_decode_hi_tok_rust`].
-        ret = unsafe { dav1d_msac_decode_hi_tok_neon(&mut s.asm, cdf.as_mut_ptr()) } as u8;
+
+    /// Reads symbols of every kind through a [`Reader`] and through the functions
+    /// for a [`MsacContext`], with the assembly there is, to past the end of the data.
+    fn compare(disable_cdf_update: bool, len: usize, random: &mut Random) {
+        let data: Vec<u8> = (0..len)
+            .map(|_| match random.next(4) {
+                // Bytes that make likely and unlikely symbols follow each other.
+                0 => 0,
+                1 => 0xff,
+                _ => random.next(256) as u8,
+            })
+            .collect();
+        let dsp = Rav1dMsacDSPContext::new(crate::cpu::rav1d_get_cpu_flags());
+        let start = || MsacContext::new(Data::from(&data[..]), disable_cdf_update, &dsp);
+        let (mut expected, mut read) = (start(), start());
+
+        let mut cdfs: Vec<[u16; 4]> = (0..8)
+            .map(|_| {
+                let mut f = [0; 3].map(|_| 1 + random.next((1 << 15) - 1) as u16);
+                f.sort_unstable();
+                [f[2], f[1], f[0], 0]
+            })
+            .collect();
+        // The highest and the lowest there can be.
+        cdfs.push([(1 << 15) - 1, (1 << 15) - 1, (1 << 15) - 1, 0]);
+        cdfs.push([1, 1, 1, 0]);
+        let mut read_cdfs = cdfs.clone();
+        // Those with other counts of symbols have the count of uses in another place.
+        let mut twos = vec![[20_000, 0], [100, 0], [32_700, 0]];
+        let mut read_twos = twos.clone();
+        let mut threes = vec![[30_000, 9_000, 0, 0], [200, 100, 0, 0]];
+        let mut read_threes = threes.clone();
+
+        let mut calls = 0;
+        while calls < len * 8 {
+            let run = 1 + random.next(40);
+            let mut reader = read.reader();
+            for _ in 0..run {
+                let which = random.next(1 << 16);
+                let (want, got) = match random.next(6) {
+                    0 => (
+                        rav1d_msac_decode_bool_equi(&mut expected) as c_uint,
+                        reader.bool_equi() as c_uint,
+                    ),
+                    1 => {
+                        let n = (which % 9) as u8;
+                        (rav1d_msac_decode_bools(&mut expected, n), reader.bools(n))
+                    }
+                    2 => {
+                        let i = which % twos.len();
+                        (
+                            rav1d_msac_decode_bool_adapt(&mut expected, &mut twos[i]) as c_uint,
+                            reader.bool_adapt(&mut read_twos[i]) as c_uint,
+                        )
+                    }
+                    3 => {
+                        let i = which % threes.len();
+                        (
+                            rav1d_msac_decode_symbol_adapt4(&mut expected, &mut threes[i], 2)
+                                as c_uint,
+                            reader.symbol3(&mut read_threes[i]) as c_uint,
+                        )
+                    }
+                    4 => {
+                        let i = which % cdfs.len();
+                        let mut tok = 3;
+                        for _ in 0..4 {
+                            let symbol =
+                                rav1d_msac_decode_symbol_adapt4(&mut expected, &mut cdfs[i], 3);
+                            tok += symbol as c_uint;
+                            if symbol != 3 {
+                                break;
+                            }
+                        }
+                        (tok, reader.hi_tok(&mut read_cdfs[i]) as c_uint)
+                    }
+                    _ => {
+                        let i = which % cdfs.len();
+                        (
+                            rav1d_msac_decode_symbol_adapt4(&mut expected, &mut cdfs[i], 3)
+                                as c_uint,
+                            reader.symbol4(&mut read_cdfs[i]) as c_uint,
+                        )
+                    }
+                };
+                assert_eq!(expected.cnt, reader.cnt);
+                // The decoder refuses data that was read this far past its end,
+                // and what follows depends on the assembly.
+                if reader.cnt <= -15 {
+                    return;
+                }
+                assert_eq!(want, got);
+            }
+            let end = reader.end();
+            read.resume(end);
+            assert_eq!(expected.rng, read.rng);
+            assert_eq!((&cdfs, &twos), (&read_cdfs, &read_twos));
+            assert_eq!(threes, read_threes);
+            // And back: the two kinds of calls take turns.
+            assert_eq!(
+                rav1d_msac_decode_bool_equi(&mut expected),
+                rav1d_msac_decode_bool_equi(&mut read)
+            );
+            calls += run;
+        }
     }
-    #[cfg(not(all(feature = "asm", any(target_feature = "sse2", target_feature = "neon"))))]
-    {
-        ret = rav1d_msac_decode_hi_tok_rust(s, cdf);
+
+    #[test]
+    fn reads_the_same_by_value() {
+        let mut random = Random(0x9e37_79b9_7f4a_7c15);
+        for len in (0..40).chain([200, 5_000]) {
+            for disable_cdf_update in [false, true] {
+                compare(disable_cdf_update, len, &mut random);
+            }
+        }
     }
-    debug_assert!(ret < 16);
-    ret % 16
 }
