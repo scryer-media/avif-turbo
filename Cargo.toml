@@ -43,5 +43,10 @@ opt-level = 3
 [profile.dev.package.rav1e]
 opt-level = 3
 
+# The encoder is generic over the sample type, so much of it is compiled into
+# this crate.
+[profile.dev.package.dav1fe]
+opt-level = 2
+
 [profile.dev.package.rav1d]
 opt-level = 3

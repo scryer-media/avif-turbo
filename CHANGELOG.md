@@ -25,4 +25,7 @@ The first version of the fork.
   when the picture is translucent and an optional Exif item.
 - `decode` reads an AVIF still, including grids, crop, rotation and mirror,
   ICC profiles, Exif and XMP, and writes RGBA8 with straight or premultiplied
-  alpha.
+  alpha. It converts by the colour matrix the file names (identity, BT.709,
+  FCC, BT.601, SMPTE 240M, YCgCo, BT.2020 non-constant luminance) and
+  refuses, as `Unsupported::Matrix`, one that a per-pixel matrix cannot
+  express.
