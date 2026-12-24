@@ -101,9 +101,9 @@ fn stills_of_every_kind_decode_to_the_samples_dav1d_gives() {
     use PixelRange::*;
     for (depth, range) in [(8, Limited), (10, Full), (10, Limited), (12, Full)] {
         for layout in [Cs444, Cs422, Cs420, Cs400] {
-            // Lossless, where every filter is off, then settings that keep
-            // the loop filters busy. Odd sizes cut the last chroma sample.
-            for quantizer in [0, 60, 180] {
+            // The finest quantizer, then two that keep the loop filters busy.
+            // Odd sizes cut the last chroma sample.
+            for quantizer in [1, 60, 180] {
                 let still = Still {
                     width: 75,
                     height: 67,

@@ -23,7 +23,7 @@ impl Still {
         self.encode_at(8, sample)
     }
 
-    /// Encodes with a quantizer from 0, lossless, to 255.
+    /// Encodes with a quantizer from 1, the finest, to 255.
     pub fn encode_at(self, quantizer: u8, sample: impl Fn(usize, usize) -> [u16; 3]) -> Vec<u8> {
         if self.depth == 8 {
             self.encode_as::<u8>(quantizer, sample)

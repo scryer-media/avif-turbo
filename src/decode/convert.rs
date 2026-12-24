@@ -2,20 +2,49 @@
 
 use rav1d::{Picture as Planar, PixelLayout, PlanarImageComponent};
 
-use crate::error::{Av1Error, DecodeError};
+use crate::error::{Av1Error, DecodeError, Unsupported};
 
-// Matrix code points of ITU-T H.273.
-pub(super) const MATRIX_IDENTITY: u16 = 0;
-const MATRIX_BT709: u16 = 1;
-const MATRIX_FCC: u16 = 4;
-const MATRIX_ST240M: u16 = 7;
-const MATRIX_BT2020_NCL: u16 = 9;
-const MATRIX_BT2020_CL: u16 = 10;
+/// How a picture's three planes make red, green and blue, by the
+/// `MatrixCoefficients` of ITU-T H.273.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Matrix {
+    /// The planes hold green, blue and red.
+    Identity,
+    /// The planes hold luma, green difference and orange difference.
+    YCgCo,
+    /// Luma as a weighted sum, and scaled blue and red differences from it.
+    Weights { red: f64, blue: f64 },
+}
+
+impl Matrix {
+    /// The BT.601 weights, which an unspecified matrix is read as: MIAF
+    /// makes them the default.
+    pub const BT601: Self = Self::Weights {
+        red: 0.299,
+        blue: 0.114,
+    };
+
+    /// Refuses a matrix that no sum over one pixel's samples undoes, one
+    /// whose weights the file does not name, and one that is reserved.
+    pub fn from_code(code: u16) -> Result<Self, Unsupported> {
+        let weights = |red, blue| Ok(Self::Weights { red, blue });
+        match code {
+            0 => Ok(Self::Identity),
+            1 => weights(0.2126, 0.0722),
+            2 | 5 | 6 => Ok(Self::BT601),
+            4 => weights(0.30, 0.11),
+            7 => weights(0.212, 0.087),
+            8 => Ok(Self::YCgCo),
+            9 => weights(0.2627, 0.0593),
+            _ => Err(Unsupported::Matrix(code)),
+        }
+    }
+}
 
 /// Fixed-point YUV to RGB for one picture: 16 fractional bits, with the
 /// range offsets and the scale to 8 bits folded in.
 pub(super) struct Conversion {
-    identity: bool,
+    matrix: Matrix,
     luma_offset: i32,
     chroma_offset: i32,
     luma_scale: i32,
@@ -23,7 +52,6 @@ pub(super) struct Conversion {
     cb_to_g: i32,
     cr_to_g: i32,
     cb_to_b: i32,
-    chroma_scale: i32,
 }
 
 const FRACTION_BITS: u32 = 16;
@@ -31,7 +59,7 @@ const ONE: f64 = (1u32 << FRACTION_BITS) as f64;
 
 impl Conversion {
     /// The conversion for a bit depth, range and matrix.
-    pub fn new(depth: u8, full: bool, matrix: u16) -> Self {
+    pub fn of(depth: u8, full: bool, matrix: Matrix) -> Self {
         let depth = u32::from(depth);
         let max = f64::from((1u32 << depth) - 1);
         let shift = depth - 8;
@@ -47,56 +75,61 @@ impl Conversion {
             )
         };
         let chroma_offset = f64::from(128u32 << shift);
-        // Unspecified matrices, and the ones without fixed luma weights, are
-        // read as BT.601, the AVIF default.
-        let (kr, kb) = match matrix {
-            MATRIX_IDENTITY => (0.0, 0.0),
-            MATRIX_BT709 => (0.2126, 0.0722),
-            MATRIX_FCC => (0.30, 0.11),
-            MATRIX_ST240M => (0.212, 0.087),
-            MATRIX_BT2020_NCL | MATRIX_BT2020_CL => (0.2627, 0.0593),
-            _ => (0.299, 0.114),
-        };
-        let identity = matrix == MATRIX_IDENTITY;
-        let kg = 1.0 - kr - kb;
         let to_8_bit = 255.0;
         let fixed = |value: f64| (value * ONE).round() as i32;
+        // Identity and YCgCo use sums of whole samples: every plane has the
+        // scale of luma, and the difference planes no factors of their own.
+        let (red, blue) = match matrix {
+            Matrix::Weights { red, blue } => (red, blue),
+            Matrix::Identity | Matrix::YCgCo => (0.0, 0.0),
+        };
+        let green = 1.0 - red - blue;
+        let chroma = to_8_bit * 2.0 / chroma_span;
         Self {
-            identity,
+            matrix,
             luma_offset: luma_offset as i32,
             chroma_offset: chroma_offset as i32,
             luma_scale: fixed(to_8_bit / luma_span),
-            cr_to_r: fixed(to_8_bit * 2.0 * (1.0 - kr) / chroma_span),
-            cb_to_g: if identity {
-                0
-            } else {
-                fixed(to_8_bit * 2.0 * kb * (1.0 - kb) / kg / chroma_span)
-            },
-            cr_to_g: if identity {
-                0
-            } else {
-                fixed(to_8_bit * 2.0 * kr * (1.0 - kr) / kg / chroma_span)
-            },
-            cb_to_b: fixed(to_8_bit * 2.0 * (1.0 - kb) / chroma_span),
-            // Identity stores G, B and R as three full planes, each with the
-            // luma range.
-            chroma_scale: fixed(to_8_bit / luma_span),
+            cr_to_r: fixed(chroma * (1.0 - red)),
+            cb_to_g: fixed(chroma * blue * (1.0 - blue) / green),
+            cr_to_g: fixed(chroma * red * (1.0 - red) / green),
+            cb_to_b: fixed(chroma * (1.0 - blue)),
         }
+    }
+
+    /// [`Self::of`] for a matrix code that is known to be supported.
+    #[cfg(test)]
+    fn new(depth: u8, full: bool, code: u16) -> Self {
+        Self::of(depth, full, Matrix::from_code(code).unwrap())
     }
 
     #[inline(always)]
     fn rgb(&self, y: i32, cb: i32, cr: i32) -> [u8; 3] {
-        const ROUND: i32 = 1 << (FRACTION_BITS - 1);
-        let clamp = |value: i32| ((value + ROUND) >> FRACTION_BITS).clamp(0, 255) as u8;
-        if self.identity {
-            // AV1's identity matrix carries G in Y, B in U and R in V.
-            let scale = |value: i32| clamp((value - self.luma_offset) * self.chroma_scale);
-            return [scale(cr), scale(y), scale(cb)];
+        match self.matrix {
+            Matrix::Identity => self.rgb_identity(y, cb, cr),
+            Matrix::YCgCo => self.rgb_ycgco(y, cb, cr),
+            Matrix::Weights { .. } => self.rgb_matrix(y, cb, cr),
         }
-        self.rgb_matrix(y, cb, cr)
     }
 
-    /// A monochrome sample, whatever the matrix.
+    /// Green, blue and red as three planes, each with the luma range.
+    #[inline(always)]
+    fn rgb_identity(&self, green: i32, blue: i32, red: i32) -> [u8; 3] {
+        [red, green, blue].map(|value| self.grey(value))
+    }
+
+    /// Luma is half of green and a quarter of red and of blue. The first
+    /// difference is half of green less the same quarters, the second half
+    /// of red less half of blue.
+    #[inline(always)]
+    fn rgb_ycgco(&self, y: i32, cg: i32, co: i32) -> [u8; 3] {
+        let cg = cg - self.chroma_offset;
+        let co = co - self.chroma_offset;
+        [y - cg + co, y + cg, y - cg - co].map(|value| self.grey(value))
+    }
+
+    /// A sample with the luma range, to 8 bits. A monochrome picture is this
+    /// whatever its matrix.
     #[inline(always)]
     fn grey(&self, y: i32) -> u8 {
         const ROUND: i32 = 1 << (FRACTION_BITS - 1);
@@ -183,7 +216,7 @@ impl Conversion {
         blocks * 16
     }
 
-    /// [`Self::rgb`] for a picture whose matrix is not identity.
+    /// [`Self::rgb`] for a matrix of luma weights.
     #[inline(always)]
     fn rgb_matrix(&self, y: i32, cb: i32, cr: i32) -> [u8; 3] {
         const ROUND: i32 = 1 << (FRACTION_BITS - 1);
@@ -196,6 +229,21 @@ impl Conversion {
             clamp(luma - self.cb_to_g * cb - self.cr_to_g * cr),
             clamp(luma + self.cb_to_b * cb),
         ]
+    }
+}
+
+/// An opaque row of 8-bit 4:4:4 samples through `rgb`.
+#[inline(always)]
+fn each_pixel(
+    luma: &[u8],
+    cb: &[u8],
+    cr: &[u8],
+    pixels: &mut [[u8; 4]],
+    rgb: impl Fn(i32, i32, i32) -> [u8; 3],
+) {
+    for (((pixel, &y), &cb), &cr) in pixels.iter_mut().zip(luma).zip(cb).zip(cr) {
+        let [red, green, blue] = rgb(y.into(), cb.into(), cr.into());
+        *pixel = [red, green, blue, 255];
     }
 }
 
@@ -292,16 +340,20 @@ impl<'a> Planes<'a> {
                 let luma = &self.luma[y * self.luma_stride..][..pixels.len()];
                 let cb = &self.cb[y * self.chroma_stride..][..pixels.len()];
                 let cr = &self.cr[y * self.chroma_stride..][..pixels.len()];
-                // The matrix is chosen once per row, so the loop body has no
-                // branch and the compiler vectorises it.
-                if conversion.identity {
-                    for (((pixel, &l), &b), &r) in pixels.iter_mut().zip(luma).zip(cb).zip(cr) {
-                        let [red, green, blue] =
-                            conversion.rgb(i32::from(l), i32::from(b), i32::from(r));
-                        *pixel = [red, green, blue, 255];
+                // The matrix is chosen once per row, so the loop bodies have
+                // no branch and the compiler vectorises them.
+                match conversion.matrix {
+                    Matrix::Weights { .. } => conversion.matrix_row(luma, cb, cr, pixels),
+                    Matrix::Identity => {
+                        each_pixel(luma, cb, cr, pixels, |y, cb, cr| {
+                            conversion.rgb_identity(y, cb, cr)
+                        });
                     }
-                } else {
-                    conversion.matrix_row(luma, cb, cr, pixels);
+                    Matrix::YCgCo => {
+                        each_pixel(luma, cb, cr, pixels, |y, cb, cr| {
+                            conversion.rgb_ycgco(y, cb, cr)
+                        });
+                    }
                 }
             }
             Some((shift_x, shift_y)) => {
@@ -411,7 +463,9 @@ pub(super) fn demultiply(out: &mut [u8]) {
 mod tests {
     use super::*;
 
+    const MATRIX_BT709: u16 = 1;
     const MATRIX_BT601: u16 = 6;
+    const MATRIX_BT2020_NCL: u16 = 9;
 
     /// Every 8-bit (Y, Cb, Cr) through the row kernel gives the bytes the
     /// per-pixel form gives, for each range and the common matrices, with
@@ -444,6 +498,531 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+    /// Colours worked out in exact arithmetic from the equations H.273
+    /// defines each matrix and range with, away from rounding ties. Each
+    /// entry is a matrix code, full range or not, a bit depth, and samples
+    /// with the 8-bit red, green and blue they stand for.
+    #[test]
+    fn samples_give_the_colours_their_matrix_defines() {
+        type Case = (u16, bool, u8, &'static [([i32; 3], [u8; 3])]);
+        let cases: &[Case] = &[
+            (
+                0,
+                true,
+                8,
+                &[
+                    ([120, 100, 160], [160, 120, 100]),
+                    ([180, 150, 90], [90, 180, 150]),
+                    ([60, 140, 120], [120, 60, 140]),
+                    ([235, 128, 128], [128, 235, 128]),
+                ],
+            ),
+            (
+                0,
+                false,
+                8,
+                &[
+                    ([120, 100, 160], [168, 121, 98]),
+                    ([180, 150, 90], [86, 191, 156]),
+                    ([60, 140, 120], [121, 51, 144]),
+                    ([235, 128, 128], [130, 255, 130]),
+                ],
+            ),
+            (
+                0,
+                true,
+                10,
+                &[
+                    ([480, 401, 642], [160, 120, 100]),
+                    ([726, 603, 364], [91, 181, 150]),
+                    ([242, 563, 484], [121, 60, 140]),
+                ],
+            ),
+            (
+                0,
+                false,
+                10,
+                &[
+                    ([480, 401, 642], [168, 121, 98]),
+                    ([721, 602, 363], [87, 191, 157]),
+                    ([242, 563, 484], [122, 52, 145]),
+                ],
+            ),
+            (
+                0,
+                true,
+                12,
+                &[
+                    ([1920, 1601, 2562], [160, 120, 100]),
+                    ([2881, 2402, 1443], [90, 179, 150]),
+                    ([962, 2243, 1924], [120, 60, 140]),
+                ],
+            ),
+            (
+                0,
+                false,
+                12,
+                &[
+                    ([1920, 1601, 2562], [168, 121, 98]),
+                    ([2881, 2402, 1443], [86, 191, 156]),
+                    ([962, 2243, 1924], [121, 51, 145]),
+                ],
+            ),
+            (
+                8,
+                true,
+                8,
+                &[
+                    ([120, 100, 160], [180, 92, 116]),
+                    ([180, 150, 90], [120, 202, 196]),
+                    ([60, 140, 120], [40, 72, 56]),
+                    ([235, 128, 128], [235, 235, 235]),
+                ],
+            ),
+            (
+                8,
+                false,
+                8,
+                &[
+                    ([121, 100, 160], [192, 90, 118]),
+                    ([180, 150, 90], [121, 217, 210]),
+                    ([60, 140, 120], [28, 65, 47]),
+                    ([235, 128, 128], [255, 255, 255]),
+                ],
+            ),
+            (
+                8,
+                true,
+                10,
+                &[
+                    ([480, 401, 642], [180, 92, 115]),
+                    ([721, 602, 363], [120, 202, 194]),
+                    ([242, 563, 484], [41, 73, 55]),
+                ],
+            ),
+            (
+                8,
+                false,
+                10,
+                &[
+                    ([480, 401, 642], [191, 89, 116]),
+                    ([721, 602, 363], [122, 217, 208]),
+                    ([242, 563, 484], [29, 67, 45]),
+                ],
+            ),
+            (
+                8,
+                true,
+                12,
+                &[
+                    ([1920, 1601, 2562], [179, 92, 115]),
+                    ([2881, 2402, 1443], [120, 201, 195]),
+                    ([963, 2243, 1924], [40, 72, 56]),
+                ],
+            ),
+            (
+                8,
+                false,
+                12,
+                &[
+                    ([1920, 1601, 2562], [191, 89, 116]),
+                    ([2881, 2402, 1443], [121, 217, 209]),
+                    ([962, 2243, 1924], [28, 66, 46]),
+                ],
+            ),
+            (
+                1,
+                true,
+                8,
+                &[
+                    ([120, 100, 160], [170, 110, 68]),
+                    ([180, 150, 90], [120, 194, 221]),
+                    ([63, 141, 120], [50, 64, 87]),
+                    ([235, 128, 128], [235, 235, 235]),
+                ],
+            ),
+            (
+                1,
+                false,
+                8,
+                &[
+                    ([120, 100, 160], [178, 110, 62]),
+                    ([181, 150, 90], [124, 208, 239]),
+                    ([60, 140, 120], [37, 53, 77]),
+                    ([235, 128, 128], [255, 255, 255]),
+                ],
+            ),
+            (
+                1,
+                true,
+                10,
+                &[
+                    ([480, 401, 642], [171, 110, 68]),
+                    ([721, 602, 363], [121, 193, 221]),
+                    ([242, 563, 484], [49, 61, 84]),
+                ],
+            ),
+            (
+                1,
+                false,
+                10,
+                &[
+                    ([480, 401, 642], [179, 110, 62]),
+                    ([721, 602, 363], [124, 206, 239]),
+                    ([242, 563, 484], [39, 53, 79]),
+                ],
+            ),
+            (
+                1,
+                true,
+                12,
+                &[
+                    ([1920, 1601, 2562], [170, 110, 68]),
+                    ([2881, 2402, 1443], [120, 193, 220]),
+                    ([962, 2243, 1924], [48, 61, 82]),
+                ],
+            ),
+            (
+                1,
+                false,
+                12,
+                &[
+                    ([1920, 1601, 2562], [179, 110, 62]),
+                    ([2881, 2402, 1443], [123, 206, 238]),
+                    ([963, 2243, 1924], [38, 53, 77]),
+                ],
+            ),
+            (
+                4,
+                true,
+                8,
+                &[
+                    ([123, 101, 160], [168, 109, 75]),
+                    ([180, 150, 90], [127, 200, 219]),
+                    ([60, 140, 120], [49, 62, 81]),
+                    ([235, 128, 128], [235, 235, 235]),
+                ],
+            ),
+            (
+                4,
+                false,
+                8,
+                &[
+                    ([120, 100, 160], [172, 106, 64]),
+                    ([180, 150, 90], [130, 213, 236]),
+                    ([61, 140, 120], [40, 54, 77]),
+                    ([235, 128, 128], [255, 255, 255]),
+                ],
+            ),
+            (
+                4,
+                true,
+                10,
+                &[
+                    ([480, 401, 642], [165, 106, 70]),
+                    ([721, 602, 363], [128, 199, 220]),
+                    ([242, 563, 484], [51, 61, 83]),
+                ],
+            ),
+            (
+                4,
+                false,
+                10,
+                &[
+                    ([480, 401, 642], [173, 105, 65]),
+                    ([721, 602, 363], [132, 213, 237]),
+                    ([242, 563, 484], [41, 53, 78]),
+                ],
+            ),
+            (
+                4,
+                true,
+                12,
+                &[
+                    ([1920, 1601, 2562], [164, 106, 70]),
+                    ([2881, 2402, 1443], [127, 199, 219]),
+                    ([963, 2243, 1924], [49, 61, 82]),
+                ],
+            ),
+            (
+                4,
+                false,
+                12,
+                &[
+                    ([1921, 1601, 2562], [172, 106, 65]),
+                    ([2881, 2402, 1443], [131, 213, 236]),
+                    ([962, 2243, 1924], [39, 53, 76]),
+                ],
+            ),
+            (
+                5,
+                true,
+                8,
+                &[
+                    ([120, 100, 160], [165, 107, 70]),
+                    ([180, 150, 90], [127, 200, 219]),
+                    ([60, 140, 120], [49, 62, 81]),
+                    ([235, 128, 128], [235, 235, 235]),
+                ],
+            ),
+            (
+                5,
+                false,
+                8,
+                &[
+                    ([120, 100, 160], [172, 106, 65]),
+                    ([180, 150, 90], [130, 213, 235]),
+                    ([60, 140, 120], [38, 53, 75]),
+                    ([235, 128, 128], [255, 255, 255]),
+                ],
+            ),
+            (
+                5,
+                true,
+                10,
+                &[
+                    ([480, 401, 642], [165, 106, 71]),
+                    ([721, 602, 363], [128, 199, 219]),
+                    ([242, 563, 484], [51, 61, 83]),
+                ],
+            ),
+            (
+                5,
+                false,
+                10,
+                &[
+                    ([480, 401, 642], [173, 106, 65]),
+                    ([721, 602, 363], [132, 213, 237]),
+                    ([243, 563, 484], [41, 53, 78]),
+                ],
+            ),
+            (
+                5,
+                true,
+                12,
+                &[
+                    ([1920, 1601, 2562], [164, 106, 70]),
+                    ([2881, 2402, 1443], [127, 199, 218]),
+                    ([962, 2243, 1924], [49, 61, 81]),
+                ],
+            ),
+            (
+                5,
+                false,
+                12,
+                &[
+                    ([1920, 1601, 2562], [172, 106, 65]),
+                    ([2881, 2402, 1443], [131, 213, 236]),
+                    ([962, 2243, 1924], [39, 53, 76]),
+                ],
+            ),
+            (
+                6,
+                true,
+                8,
+                &[
+                    ([120, 100, 160], [165, 107, 70]),
+                    ([180, 150, 90], [127, 200, 219]),
+                    ([60, 140, 120], [49, 62, 81]),
+                    ([235, 128, 128], [235, 235, 235]),
+                ],
+            ),
+            (
+                6,
+                false,
+                8,
+                &[
+                    ([120, 100, 160], [172, 106, 65]),
+                    ([180, 150, 90], [130, 213, 235]),
+                    ([60, 140, 120], [38, 53, 75]),
+                    ([235, 128, 128], [255, 255, 255]),
+                ],
+            ),
+            (
+                6,
+                true,
+                10,
+                &[
+                    ([480, 401, 642], [165, 106, 71]),
+                    ([721, 602, 363], [128, 199, 219]),
+                    ([242, 563, 484], [51, 61, 83]),
+                ],
+            ),
+            (
+                6,
+                false,
+                10,
+                &[
+                    ([480, 401, 642], [173, 106, 65]),
+                    ([721, 602, 363], [132, 213, 237]),
+                    ([243, 563, 484], [41, 53, 78]),
+                ],
+            ),
+            (
+                6,
+                true,
+                12,
+                &[
+                    ([1920, 1601, 2562], [164, 106, 70]),
+                    ([2881, 2402, 1443], [127, 199, 218]),
+                    ([962, 2243, 1924], [49, 61, 81]),
+                ],
+            ),
+            (
+                6,
+                false,
+                12,
+                &[
+                    ([1920, 1601, 2562], [172, 106, 65]),
+                    ([2881, 2402, 1443], [131, 213, 236]),
+                    ([962, 2243, 1924], [39, 53, 76]),
+                ],
+            ),
+            (
+                7,
+                true,
+                8,
+                &[
+                    ([120, 100, 160], [170, 111, 69]),
+                    ([180, 150, 90], [120, 193, 220]),
+                    ([60, 140, 120], [47, 61, 82]),
+                    ([235, 128, 128], [235, 235, 235]),
+                ],
+            ),
+            (
+                7,
+                false,
+                8,
+                &[
+                    ([121, 100, 160], [180, 112, 64]),
+                    ([180, 150, 90], [123, 206, 237]),
+                    ([60, 140, 120], [37, 52, 76]),
+                    ([235, 128, 128], [255, 255, 255]),
+                ],
+            ),
+            (
+                7,
+                true,
+                10,
+                &[
+                    ([480, 401, 642], [171, 110, 69]),
+                    ([721, 602, 363], [121, 192, 221]),
+                    ([242, 563, 484], [49, 61, 84]),
+                ],
+            ),
+            (
+                7,
+                false,
+                10,
+                &[
+                    ([480, 401, 642], [179, 111, 63]),
+                    ([721, 602, 363], [124, 206, 238]),
+                    ([242, 563, 484], [39, 52, 78]),
+                ],
+            ),
+            (
+                7,
+                true,
+                12,
+                &[
+                    ([1920, 1601, 2562], [170, 111, 69]),
+                    ([2881, 2402, 1443], [120, 192, 220]),
+                    ([962, 2243, 1924], [48, 61, 82]),
+                ],
+            ),
+            (
+                7,
+                false,
+                12,
+                &[
+                    ([1920, 1601, 2562], [179, 111, 63]),
+                    ([2881, 2402, 1443], [123, 206, 237]),
+                    ([962, 2243, 1924], [37, 52, 77]),
+                ],
+            ),
+            (
+                9,
+                true,
+                8,
+                &[
+                    ([120, 100, 160], [167, 106, 67]),
+                    ([180, 150, 90], [124, 198, 221]),
+                    ([60, 140, 120], [48, 63, 83]),
+                    ([235, 128, 128], [235, 235, 235]),
+                ],
+            ),
+            (
+                9,
+                false,
+                8,
+                &[
+                    ([120, 100, 160], [175, 106, 61]),
+                    ([180, 150, 90], [127, 212, 238]),
+                    ([60, 140, 120], [38, 54, 77]),
+                    ([235, 128, 128], [255, 255, 255]),
+                ],
+            ),
+            (
+                9,
+                true,
+                10,
+                &[
+                    ([480, 401, 642], [167, 106, 68]),
+                    ([721, 602, 363], [125, 197, 222]),
+                    ([242, 563, 484], [50, 62, 84]),
+                ],
+            ),
+            (
+                9,
+                false,
+                10,
+                &[
+                    ([480, 401, 642], [176, 105, 62]),
+                    ([721, 602, 363], [129, 211, 239]),
+                    ([242, 563, 484], [40, 54, 79]),
+                ],
+            ),
+            (
+                9,
+                true,
+                12,
+                &[
+                    ([1920, 1601, 2562], [167, 106, 67]),
+                    ([2881, 2402, 1443], [124, 197, 221]),
+                    ([963, 2243, 1924], [49, 62, 83]),
+                ],
+            ),
+            (
+                9,
+                false,
+                12,
+                &[
+                    ([1920, 1601, 2562], [175, 105, 61]),
+                    ([2883, 2402, 1443], [128, 212, 239]),
+                    ([963, 2243, 1924], [38, 54, 78]),
+                ],
+            ),
+        ];
+        for &(matrix, full, depth, samples) in cases {
+            let conversion = Conversion::new(depth, full, matrix);
+            for &([y, cb, cr], rgb) in samples {
+                assert_eq!(
+                    conversion.rgb(y, cb, cr),
+                    rgb,
+                    "matrix {matrix}, full {full}, {depth}-bit: {y} {cb} {cr}"
+                );
+            }
+        }
+        // The files that name no matrix are read as BT.601.
+        assert_eq!(Matrix::from_code(2), Matrix::from_code(6));
+    }
+
+    #[test]
+    fn matrices_that_need_more_than_a_sum_are_refused() {
+        for code in [3, 10, 11, 12, 13, 14, 15, 16, 17, 255, u16::MAX] {
+            assert_eq!(Matrix::from_code(code), Err(Unsupported::Matrix(code)));
         }
     }
 }
