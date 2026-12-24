@@ -349,11 +349,6 @@ fn optional_tool_bytes() {
     (12808, 0xb285_cb0b_4264_1839),
   );
   case(
-    "cdef search",
-    &|c| c.cdef_search = true,
-    (12773, 0xc101_4e60_d86a_f30f),
-  );
-  case(
     "no segmentation",
     &|c| c.speed_settings.segmentation = SegmentationLevel::Disabled,
     (12788, 0xb2bc_5a54_8cd0_08f2),

@@ -138,7 +138,7 @@ impl<T: Pixel> ContextInner<T> {
     }
     choose_quantizers(&mut fi);
 
-    let data = encode_frame(&mut fi, &mut fs, &t35_metadata);
+    let data = encode_frame(&fi, &mut fs, &t35_metadata);
 
     Ok(Packet {
       data,

@@ -25,8 +25,8 @@ use crate::ec::{Writer, WriterCounter, OD_BITRES};
 use crate::encode_block_pre_cdef;
 use crate::encoder::{
   palette_samples, write_block_modes, write_chroma_tx_blocks,
-  write_luma_tx_blocks, CDEFSearchMethod, FirstResidual, FrameInvariants,
-  TrialLimit, IMPORTANCE_BLOCK_SIZE,
+  write_luma_tx_blocks, FirstResidual, FrameInvariants, TrialLimit,
+  IMPORTANCE_BLOCK_SIZE,
 };
 use crate::frame::*;
 use crate::kept::{BlockTrials, PlaneKey};
@@ -1958,16 +1958,6 @@ fn rdo_loop_plane_error<T: Pixel>(
   fi: &FrameInvariants<T>, blocks: &TileBlocks<'_>, test: &Frame<T>,
   src: &Tile<'_, T>, pli: usize,
 ) -> ScaledDistortion {
-  ScaledDistortion(frame_loop_plane_error(
-    offset_sbo, sb_w, sb_h, fi, blocks, test, src, pli,
-  ))
-}
-
-pub(crate) fn frame_loop_plane_error<T: Pixel>(
-  offset_sbo: TileSuperBlockOffset, sb_w: usize, sb_h: usize,
-  fi: &FrameInvariants<T>, blocks: &TileBlocks<'_>, test: &Frame<T>,
-  src: &Tile<'_, T>, pli: usize,
-) -> u64 {
   let src_plane = &src.planes[pli];
   let test_plane = &test.planes[pli];
   let PlaneConfig { xdec, ydec, .. } = *src_plane.plane_cfg;
@@ -2018,7 +2008,7 @@ pub(crate) fn frame_loop_plane_error<T: Pixel>(
       };
     }
   }
-  (err * fi.dist_scale[pli]).0
+  err * fi.dist_scale[pli]
 }
 
 /// Passed in a superblock offset representing the upper left corner of
@@ -2104,9 +2094,7 @@ pub fn rdo_loop_decision<T: Pixel, W: Writer>(
   // to setting up for cdef.
   let mut cdef_skip = [true; MAX_SB_SIZE * MAX_SB_SIZE];
   let mut cdef_skip_all = true;
-  if fi.sequence.enable_cdef
-    && fi.cdef_search_method != CDEFSearchMethod::FullSearch
-  {
+  if fi.sequence.enable_cdef {
     for sby in 0..sb_h {
       for sbx in 0..sb_w {
         let blocks = tileblocks_subset.subregion(16 * sbx, 16 * sby, 16, 16);
@@ -2177,18 +2165,6 @@ pub fn rdo_loop_decision<T: Pixel, W: Writer>(
             lru_skip_all &= skip;
           }
         }
-      }
-    }
-  }
-
-  // Each superblock has one CDEF index here: the strengths follow from the
-  // quantizer, or a search over the whole frame picks them later.
-  for sby in 0..sb_h {
-    for sbx in 0..sb_w {
-      if !cdef_skip[sby * MAX_SB_SIZE + sbx] {
-        let loop_sbo =
-          TileSuperBlockOffset(SuperBlockOffset { x: sbx, y: sby });
-        tileblocks_subset.set_cdef(loop_sbo, 0);
       }
     }
   }
@@ -2264,7 +2240,6 @@ pub fn rdo_loop_decision<T: Pixel, W: Writer>(
           &mut cdef_ref.as_tile_mut(),
           &tileblocks_subset.as_const(),
           loop_sbo,
-          0,
           &cdef_dirs[sby * sb_w + sbx],
         );
       }

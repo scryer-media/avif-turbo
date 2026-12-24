@@ -154,10 +154,4 @@ impl ContextWriter<'_> {
       }
     }
   }
-
-  pub fn write_cdef<W: Writer>(
-    &mut self, w: &mut W, strength_index: u8, bits: u8,
-  ) {
-    w.literal(bits, strength_index as u32);
-  }
 }

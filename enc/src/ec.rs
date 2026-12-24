@@ -250,7 +250,7 @@ impl WriterCounter {
 
 /// Constructor for a recording Writer
 impl WriterRecorder {
-  #[inline]
+  #[cfg(test)]
   pub const fn new() -> WriterBase<WriterRecorder> {
     WriterBase::new(WriterRecorder { storage: Vec::new(), bits: 0 })
   }
@@ -264,7 +264,7 @@ impl WriterRecorder {
 
 /// Constructor for a encoding Writer
 impl WriterEncoder {
-  #[inline]
+  #[cfg(any(test, feature = "bench"))]
   pub const fn new() -> WriterBase<WriterEncoder> {
     WriterBase::new(WriterEncoder { precarry: Vec::new(), low: 0 })
   }
@@ -501,7 +501,7 @@ impl WriterBase<WriterRecorder> {
     *self = WriterBase::new(WriterRecorder { storage, bits: 0 });
   }
 
-  /// Replay without consuming the tokens, e.g. to count a deferred tile.
+  /// Replay without consuming the tokens.
   pub(crate) fn replay_to<S: StorageBackend>(&self, dest: &mut S) {
     dest.store_recorded(&self.s.storage);
   }

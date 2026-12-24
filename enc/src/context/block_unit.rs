@@ -160,7 +160,6 @@ impl TileBlockOffset {
 pub struct Block {
   pub mode: PredictionMode,
   pub skip: bool,
-  pub cdef_index: u8,
   pub bsize: BlockSize,
   pub txsize: TxSize,
   pub segmentation_idx: u8,
@@ -173,7 +172,6 @@ impl Default for Block {
     Block {
       mode: PredictionMode::DC_PRED,
       skip: false,
-      cdef_index: 0,
       bsize: BLOCK_64X64,
       txsize: TX_64X64,
       segmentation_idx: 0,

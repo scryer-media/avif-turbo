@@ -142,11 +142,6 @@ macro_rules! tile_blocks_common {
       pub fn above_left_of(&self, bo: TileBlockOffset) -> &Block {
         &self[bo.0.y - 1][bo.0.x - 1]
       }
-
-      pub fn get_cdef(&self, sbo: TileSuperBlockOffset) -> u8 {
-        let bo = sbo.block_offset(0, 0).0;
-        self[bo.y][bo.x].cdef_index
-      }
     }
 
     unsafe impl Send for $name<'_> {}
@@ -268,18 +263,6 @@ impl TileBlocksMut<'_> {
     &mut self, bo: TileBlockOffset, bsize: BlockSize, idx: u8,
   ) {
     self.for_each(bo, bsize, |block| block.segmentation_idx = idx);
-  }
-
-  #[inline(always)]
-  pub fn set_cdef(&mut self, sbo: TileSuperBlockOffset, cdef_index: u8) {
-    let bo = sbo.block_offset(0, 0).0;
-    let bw = cmp::min(bo.x + MIB_SIZE, self.cols);
-    let bh = cmp::min(bo.y + MIB_SIZE, self.rows);
-    for y in bo.y..bh {
-      for x in bo.x..bw {
-        self[y][x].cdef_index = cdef_index;
-      }
-    }
   }
 }
 

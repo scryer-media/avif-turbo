@@ -594,15 +594,13 @@ impl<W: io::Write> UncompressedHeader for BitWriter<W, BigEndian> {
       assert!(fi.cdef_damping >= 3);
       assert!(fi.cdef_damping <= 6);
       self.write::<2, u8>(fi.cdef_damping - 3)?;
-      assert!(fi.cdef_bits < 4);
-      self.write::<2, u8>(fi.cdef_bits)?; // cdef bits
-      for i in 0..(1 << fi.cdef_bits) {
-        assert!(fi.cdef_y_strengths[i] < 64);
-        assert!(fi.cdef_uv_strengths[i] < 64);
-        self.write::<6, u8>(fi.cdef_y_strengths[i])?; // cdef y strength
-        if fi.sequence.chroma_sampling != ChromaSampling::Cs400 {
-          self.write::<6, u8>(fi.cdef_uv_strengths[i])?; // cdef uv strength
-        }
+      // One strength for the frame, so that no superblock names its own.
+      self.write::<2, u8>(0)?; // cdef bits
+      assert!(fi.cdef_y_strength < 64);
+      assert!(fi.cdef_uv_strength < 64);
+      self.write::<6, u8>(fi.cdef_y_strength)?; // cdef y strength
+      if fi.sequence.chroma_sampling != ChromaSampling::Cs400 {
+        self.write::<6, u8>(fi.cdef_uv_strength)?; // cdef uv strength
       }
     }
     Ok(())

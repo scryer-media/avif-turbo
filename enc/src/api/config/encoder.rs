@@ -62,8 +62,6 @@ pub struct EncoderConfig {
   /// Adjusts the quantizer to the picture, where `tune` is
   /// [`Tune::Psychovisual`]. Off by default.
   pub fit_quantizer: Option<QuantizerFit>,
-  /// Search frame-level CDEF strengths and damping on the deblocked picture.
-  pub cdef_search: bool,
   /// Whether the packet returns the decoded picture.
   ///
   /// The encoded bytes are the same without it, and the encoder then skips
@@ -145,7 +143,6 @@ impl EncoderConfig {
 
       quantizer: 100,
       fit_quantizer: None,
-      cdef_search: false,
       reconstruction: true,
       quant_matrices: false,
       shared_dc_quantizer: false,

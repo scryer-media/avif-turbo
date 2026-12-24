@@ -778,9 +778,9 @@ pub mod test {
         // middle-right tile
         let tb = &mut tbs[5];
         // block (0, 1)
-        tb[1][0].cdef_index = 11;
+        tb[1][0].segmentation_idx = 11;
         // block (7, 5)
-        tb[5][7].cdef_index = 3;
+        tb[5][7].segmentation_idx = 3;
       }
 
       {
@@ -798,8 +798,8 @@ pub mod test {
     assert_eq!(42, fb[3][4].segmentation_idx);
     assert_eq!(14, fb[5][8].segmentation_idx);
 
-    assert_eq!(11, fb[17][32].cdef_index);
-    assert_eq!(3, fb[21][39].cdef_index);
+    assert_eq!(11, fb[17][32].segmentation_idx);
+    assert_eq!(3, fb[21][39].segmentation_idx);
 
     assert_eq!(PredictionMode::PAETH_PRED, fb[34][19].mode);
     assert_eq!(8, fb[33][17].segmentation_idx);

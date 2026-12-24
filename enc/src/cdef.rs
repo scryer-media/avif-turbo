@@ -17,9 +17,6 @@ use crate::util::{clamp, msb, CastFromPrimitive, Pixel};
 use crate::cpu_features::CpuFeatureLevel;
 use std::cmp;
 
-mod search;
-pub(crate) use search::search_frame_cdef;
-
 cfg_if::cfg_if! {
   if #[cfg(nasm_x86_64)] {
     pub(crate) use crate::asm::x86::cdef::*;
@@ -400,39 +397,20 @@ pub fn cdef_analyze_superblock<T: Pixel>(
 /// - If called with invalid parameters
 pub fn cdef_filter_superblock<T: Pixel>(
   fi: &FrameInvariants<T>, input: &Frame<T>, output: &mut TileMut<'_, T>,
-  blocks: &TileBlocks<'_>, tile_sbo: TileSuperBlockOffset, cdef_index: u8,
+  blocks: &TileBlocks<'_>, tile_sbo: TileSuperBlockOffset,
   cdef_dirs: &CdefDirections,
 ) {
   let rect = *output.planes[0].rect();
-  filter_superblock_with_strengths(
-    fi,
-    input,
-    output,
-    blocks,
-    tile_sbo,
-    cdef_dirs,
-    PlaneOffset { x: rect.x, y: rect.y },
-    fi.cdef_damping,
-    fi.cdef_y_strengths[cdef_index as usize],
-    fi.cdef_uv_strengths[cdef_index as usize],
-  );
-}
-
-fn filter_superblock_with_strengths<T: Pixel>(
-  fi: &FrameInvariants<T>, input: &Frame<T>, output: &mut TileMut<'_, T>,
-  blocks: &TileBlocks<'_>, tile_sbo: TileSuperBlockOffset,
-  cdef_dirs: &CdefDirections, input_origin: PlaneOffset, damping: u8,
-  cdef_y_strength: u8, cdef_uv_strength: u8,
-) {
   let bit_depth = fi.sequence.bit_depth;
   let coeff_shift = fi.sequence.bit_depth as i32 - 8;
-  let cdef_damping = i32::from(damping);
-  let cdef_pri_y_strength = (cdef_y_strength / CDEF_SEC_STRENGTHS) as i32;
-  let mut cdef_sec_y_strength = (cdef_y_strength % CDEF_SEC_STRENGTHS) as i32;
-  let cdef_pri_uv_strength = (cdef_uv_strength / CDEF_SEC_STRENGTHS) as i32;
+  let cdef_damping = fi.cdef_damping as i32;
+  let cdef_pri_y_strength = (fi.cdef_y_strength / CDEF_SEC_STRENGTHS) as i32;
+  let mut cdef_sec_y_strength =
+    (fi.cdef_y_strength % CDEF_SEC_STRENGTHS) as i32;
+  let cdef_pri_uv_strength = (fi.cdef_uv_strength / CDEF_SEC_STRENGTHS) as i32;
   let planes = if fi.sequence.chroma_sampling == Cs400 { 1 } else { 3 };
   let mut cdef_sec_uv_strength =
-    (cdef_uv_strength % CDEF_SEC_STRENGTHS) as i32;
+    (fi.cdef_uv_strength % CDEF_SEC_STRENGTHS) as i32;
   if cdef_sec_y_strength == 3 {
     cdef_sec_y_strength += 1;
   }
@@ -440,10 +418,8 @@ fn filter_superblock_with_strengths<T: Pixel>(
     cdef_sec_uv_strength += 1;
   }
 
-  let input_xoffset =
-    input_origin.x + tile_sbo.plane_offset(&input.planes[0].cfg).x;
-  let input_yoffset =
-    input_origin.y + tile_sbo.plane_offset(&input.planes[0].cfg).y;
+  let input_xoffset = rect.x + tile_sbo.plane_offset(&input.planes[0].cfg).x;
+  let input_yoffset = rect.y + tile_sbo.plane_offset(&input.planes[0].cfg).y;
   let input_xavail = input.planes[0].cfg.width as isize - input_xoffset;
   let input_yavail = input.planes[0].cfg.height as isize - input_yoffset;
 
@@ -458,12 +434,9 @@ fn filter_superblock_with_strengths<T: Pixel>(
 
   // Slightly harder than in dav1d; we're not always doing full-frame.
   let have_top_p =
-    if tile_sbo.0.y as isize + input_origin.y > 0 { CDEF_HAVE_TOP } else { 0 };
-  let have_left_p = if tile_sbo.0.x as isize + input_origin.x > 0 {
-    CDEF_HAVE_LEFT
-  } else {
-    0
-  };
+    if tile_sbo.0.y as isize + rect.y > 0 { CDEF_HAVE_TOP } else { 0 };
+  let have_left_p =
+    if tile_sbo.0.x as isize + rect.x > 0 { CDEF_HAVE_LEFT } else { 0 };
   let mut edges = have_top_p | CDEF_HAVE_BOTTOM;
 
   // Each direction block is 8x8 in y, potentially smaller if subsampled in chroma
@@ -633,12 +606,9 @@ pub fn cdef_filter_tile<T: Pixel>(
       // Tile's own offset is added to this in order to address into
       // the input Frame.
       let tile_sbo = TileSuperBlockOffset(SuperBlockOffset { x: fbx, y: fby });
-      let cdef_index = tb.get_cdef(tile_sbo);
       let cdef_dirs = cdef_analyze_superblock(fi, input, tb, tile_sbo);
 
-      cdef_filter_superblock(
-        fi, input, output, tb, tile_sbo, cdef_index, &cdef_dirs,
-      );
+      cdef_filter_superblock(fi, input, output, tb, tile_sbo, &cdef_dirs);
     }
   }
 }

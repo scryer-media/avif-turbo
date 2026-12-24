@@ -68,7 +68,7 @@ fn slot(bsize: BlockSize, bo: TileBlockOffset) -> (usize, u64) {
 }
 
 /// What the symbols of a superblock are written to. They are kept apart
-/// before and after the place of the CDEF index when that is decided later.
+/// before and after the place of the CDEF index when they are recorded.
 pub(crate) struct Output<'a, W> {
   pub(crate) before: &'a mut W,
   pub(crate) after: Option<&'a mut W>,
