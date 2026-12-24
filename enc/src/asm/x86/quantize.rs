@@ -1653,3 +1653,112 @@ unsafe fn dequantize_with_matrix_hbd_avx2(
     quant = ac;
   }
 }
+
+/// The sums of the squared errors of every eighth coefficient, each error
+/// weighted by 32 over its entry of the matrix.
+///
+/// Each lane does the operations of the scalar code in its order, without a
+/// fused multiply and add, so the sums are the same to the last bit.
+pub(crate) fn coeff_error_lanes<T: Coefficient>(
+  coeffs: &[T], rcoeffs: Option<&[T]>, matrix: Option<&[u8]>,
+  cpu: CpuFeatureLevel,
+) -> [f32; 8] {
+  assert!(cpu >= QUANTIZE_AC_LEVEL);
+  let n = coeffs.len() & !7;
+  assert!(rcoeffs.is_none_or(|r| r.len() >= n));
+  assert!(matrix.is_none_or(|m| m.len() >= n));
+  let c = coeffs.as_ptr();
+  let r = rcoeffs.map(|r| r.as_ptr());
+  let m = matrix.map(|m| m.as_ptr());
+  // SAFETY: every load lies in the first `n` elements of slices checked above
+  // to hold them, `T` is the type its pixel type names, and the CPU has the
+  // features of the level each kernel is run at.
+  unsafe {
+    match <T::Pixel as Pixel>::type_enum() {
+      PixelType::U8 => {
+        let (c, r) = (c as *const i16, r.map(|r| r as *const i16));
+        if cpu >= CpuFeatureLevel::AVX2 {
+          coeff_error_lanes_avx2(c, r, m, n)
+        } else {
+          coeff_error_lanes_sse4(c, r, m, n)
+        }
+      }
+      PixelType::U16 => {
+        let (c, r) = (c as *const i32, r.map(|r| r as *const i32));
+        if cpu >= CpuFeatureLevel::AVX2 {
+          coeff_error_lanes_avx2(c, r, m, n)
+        } else {
+          coeff_error_lanes_sse4(c, r, m, n)
+        }
+      }
+    }
+  }
+}
+
+/// # Safety
+///
+/// The pointers are to `n` elements each, `n` is a multiple of eight, and the
+/// CPU has SSE4.1.
+#[target_feature(enable = "sse4.1")]
+unsafe fn coeff_error_lanes_sse4<C: Lanes>(
+  coeffs: *const C, rcoeffs: Option<*const C>, matrix: Option<*const u8>,
+  n: usize,
+) -> [f32; 8] {
+  let unit = _mm_set1_ps(32.);
+  let mut sums = [_mm_setzero_ps(); 2];
+  for i in (0..n).step_by(8) {
+    let (mut c0, mut c1) = C::load_sse4(coeffs.add(i));
+    if let Some(r) = rcoeffs {
+      let (r0, r1) = C::load_sse4(r.add(i));
+      c0 = _mm_sub_epi32(c0, r0);
+      c1 = _mm_sub_epi32(c1, r1);
+    }
+    let mut errors = [_mm_cvtepi32_ps(c0), _mm_cvtepi32_ps(c1)];
+    if let Some(m) = matrix {
+      let m = _mm_loadl_epi64(m.add(i) as *const __m128i);
+      let steps =
+        [_mm_cvtepu8_epi32(m), _mm_cvtepu8_epi32(_mm_srli_si128::<4>(m))];
+      for (e, step) in errors.iter_mut().zip(steps) {
+        *e = _mm_div_ps(_mm_mul_ps(*e, unit), _mm_cvtepi32_ps(step));
+      }
+    }
+    for (sum, e) in sums.iter_mut().zip(errors) {
+      *sum = _mm_add_ps(*sum, _mm_mul_ps(e, e));
+    }
+  }
+  let mut out = [0.; 8];
+  _mm_storeu_ps(out.as_mut_ptr(), sums[0]);
+  _mm_storeu_ps(out.as_mut_ptr().add(4), sums[1]);
+  out
+}
+
+/// `coeff_error_lanes_sse4`, on eight lanes.
+///
+/// # Safety
+///
+/// The pointers are to `n` elements each, `n` is a multiple of eight, and the
+/// CPU has AVX2.
+#[target_feature(enable = "avx2")]
+unsafe fn coeff_error_lanes_avx2<C: Lanes>(
+  coeffs: *const C, rcoeffs: Option<*const C>, matrix: Option<*const u8>,
+  n: usize,
+) -> [f32; 8] {
+  let unit = _mm256_set1_ps(32.);
+  let mut sum = _mm256_setzero_ps();
+  for i in (0..n).step_by(8) {
+    let mut c = C::load_avx2(coeffs.add(i));
+    if let Some(r) = rcoeffs {
+      c = _mm256_sub_epi32(c, C::load_avx2(r.add(i)));
+    }
+    let mut e = _mm256_cvtepi32_ps(c);
+    if let Some(m) = matrix {
+      let m = _mm_loadl_epi64(m.add(i) as *const __m128i);
+      let step = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(m));
+      e = _mm256_div_ps(_mm256_mul_ps(e, unit), step);
+    }
+    sum = _mm256_add_ps(sum, _mm256_mul_ps(e, e));
+  }
+  let mut out = [0.; 8];
+  _mm256_storeu_ps(out.as_mut_ptr(), sum);
+  out
+}

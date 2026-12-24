@@ -32,7 +32,8 @@ use crate::predict::{
   RAV1E_INTRA_MODES,
 };
 use crate::quantize::{
-  dequantize, dequantize_with_matrix, quant_matrix, QuantizationContext,
+  coeff_error, dequantize, dequantize_with_matrix, quant_matrix,
+  QuantizationContext,
 };
 use crate::rdo::{
   distortion_scale, spatiotemporal_scale, DistortionScale, PartitionParameters,
@@ -42,9 +43,7 @@ use crate::tiling::*;
 use crate::transform::{
   forward_transform, inverse_transform_add, TxSize, TxType,
 };
-use crate::util::{
-  slice_assume_init_mut, Aligned, CastFromPrimitive, Coefficient, Pixel,
-};
+use crate::util::{slice_assume_init_mut, Aligned, CastFromPrimitive, Pixel};
 
 /// How much of its SATD a bit is worth when candidates are ranked, against
 /// the square root of lambda.
@@ -334,43 +333,6 @@ fn take_residual<T: Pixel>(
   );
 }
 
-/// The squared error of the coefficients. Each error counts less by as much
-/// as the matrix makes its step coarser.
-///
-/// libaom: av1_block_error_qm, with the reciprocal of the matrix of the
-/// decoder for that of the encoder.
-fn coeff_error<C: Coefficient>(
-  coeffs: &[C], rcoeffs: Option<&[C]>, matrix: Option<&[u8]>,
-) -> f32 {
-  const LANES: usize = 8;
-  let mut sums = [0f32; LANES];
-  let mut add = |errors: [f32; LANES]| {
-    for (sum, e) in sums.iter_mut().zip(errors) {
-      *sum += e * e;
-    }
-  };
-  let c = coeffs.as_chunks::<LANES>().0;
-  let zero = [C::cast_from(0); LANES];
-  let r = rcoeffs.map(|r| &r.as_chunks::<LANES>().0[..c.len()]);
-  let error = |i: usize| -> [f32; LANES] {
-    let r = r.map_or(&zero, |r| &r[i]);
-    std::array::from_fn(|k| {
-      (i32::cast_from(c[i][k]) - i32::cast_from(r[k])) as f32
-    })
-  };
-  if let Some(m) = matrix {
-    for (i, m) in m.as_chunks::<LANES>().0[..c.len()].iter().enumerate() {
-      let e = error(i);
-      add(std::array::from_fn(|k| e[k] * 32. / f32::from(m[k])));
-    }
-  } else {
-    for i in 0..c.len() {
-      add(error(i));
-    }
-  }
-  sums.iter().sum()
-}
-
 /// Transforms and quantizes the residual of one unit, counts its bits, and
 /// gives its error, weighted by the square of `scale`. Nothing is
 /// reconstructed.
@@ -442,11 +404,11 @@ fn weigh_unit<T: Pixel>(
   );
 
   let error = if eob == 0 {
-    coeff_error(&coeffs[..coded], None, matrix)
+    coeff_error(&coeffs[..coded], None, matrix, cpu)
   } else {
     let rcoeffs = &mut rcoeffs.data[..coded];
     let rcoeffs = dequantize_unit(fi, at, qidx, qcoeffs, eob, matrix, rcoeffs);
-    coeff_error(&coeffs[..coded], Some(rcoeffs), matrix)
+    coeff_error(&coeffs[..coded], Some(rcoeffs), matrix, cpu)
   };
   let shift = 2 * (3 - crate::quantize::get_log_tx_scale(tx_size));
   f64::from(error) / f64::from(1u32 << shift) * f64::from(scale * scale)

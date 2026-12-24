@@ -9,6 +9,7 @@
 
 #![allow(non_upper_case_globals)]
 
+mod error;
 mod levels;
 mod matrices;
 mod tables;
@@ -23,6 +24,7 @@ cfg_if::cfg_if! {
   }
 }
 
+pub(crate) use error::coeff_error;
 pub(crate) use levels::{quant_matrix_levels, QM_LEVEL_FLAT};
 pub(crate) use matrices::quant_matrix;
 pub use tables::*;
