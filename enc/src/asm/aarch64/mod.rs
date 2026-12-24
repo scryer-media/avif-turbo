@@ -9,5 +9,6 @@
 
 pub mod cdef;
 pub mod dist;
+pub mod lrf;
 pub mod predict;
 pub mod transform;
