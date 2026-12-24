@@ -462,9 +462,11 @@ fn description_tiff(text: &[u8]) -> Vec<u8> {
 /// quality used below. The cards carry 5 bits of noise per channel, so
 /// these sit well under what a photograph reaches. A card of a few pixels
 /// whose alpha leaves only one or two opaque reaches less at quality 60.
+/// Quality 85 is used at speed 4, whose quantization matrices spend less on
+/// such noise.
 fn least_psnr(quality: u8, few_opaque_pixels: bool) -> f64 {
     match (quality, few_opaque_pixels) {
-        (85, _) => 31.0,
+        (85, _) => 30.0,
         (75, _) => 28.0,
         (60, false) => 27.0,
         (60, true) => 23.0,
@@ -624,12 +626,13 @@ fn quality_maps_to_these_quantizers() {
 
 /// The base quantizer index some encodes write for this card. It is lower
 /// than the configured quantizer because rav1e lowers a key frame's quantizer and, under psychovisual
-/// tuning, scales it by the picture's activity; speed does not change it.
+/// tuning, scales it by the picture's activity, and because the speeds that
+/// weight the quantizer make it finer.
 #[test]
 fn encodes_write_these_base_quantizers() {
     let (w, h) = (96, 64);
     let rgba = test_card(w, h, 12);
-    let cases: [(u8, u8, u8, u32); 3] = [(4, 85, 99, 68), (6, 85, 99, 68), (7, 80, 121, 97)];
+    let cases: [(u8, u8, u8, u32); 3] = [(4, 85, 99, 62), (6, 85, 99, 64), (7, 80, 121, 92)];
     for (speed, quality, quantizer, base_q_idx) in cases {
         assert_eq!(quality_to_quantizer(f32::from(quality)), quantizer);
         let file = pool(1).install(|| encode(&rgba, w, h, speed, quality, None).unwrap());
@@ -699,6 +702,7 @@ fn settings_fields(s: &SpeedSettings) -> Vec<(&'static str, String)> {
             "fine_directional_intra",
             format!("{:?}", s.prediction.fine_directional_intra),
         ),
+        ("screening", format!("{:?}", s.screening.is_some())),
         ("direct", format!("{:?}", s.direct)),
     ]
 }
@@ -707,7 +711,7 @@ fn settings_fields(s: &SpeedSettings) -> Vec<(&'static str, String)> {
 /// per-speed setting changes the output, so it must change this table too.
 #[test]
 fn speeds_use_these_settings() {
-    let cases: [(u8, u8, usize, [&str; 19]); 4] = [
+    let cases: [(u8, u8, usize, [&str; 20]); 4] = [
         (
             4,
             85,
@@ -720,16 +724,17 @@ fn speeds_use_these_settings() {
                 "Reduced",
                 "Simple",
                 "false",
-                "true",
+                "false",
                 "BLOCK_8X8",
-                "PartitionRange { min: BLOCK_4X4, max: BLOCK_16X16 }",
-                "true",
-                "true",
+                "PartitionRange { min: BLOCK_8X8, max: BLOCK_32X32 }",
                 "false",
                 "true",
-                "true",
+                "false",
+                "false",
+                "false",
                 "true",
                 "Simple",
+                "true",
                 "true",
                 "None",
             ],
@@ -746,9 +751,9 @@ fn speeds_use_these_settings() {
                 "Reduced",
                 "Simple",
                 "false",
-                "true",
+                "false",
                 "BLOCK_8X8",
-                "PartitionRange { min: BLOCK_8X8, max: BLOCK_16X16 }",
+                "PartitionRange { min: BLOCK_8X8, max: BLOCK_32X32 }",
                 "false",
                 "true",
                 "false",
@@ -756,6 +761,7 @@ fn speeds_use_these_settings() {
                 "false",
                 "true",
                 "Simple",
+                "true",
                 "true",
                 "None",
             ],
@@ -772,9 +778,9 @@ fn speeds_use_these_settings() {
                 "Reduced",
                 "Simple",
                 "false",
-                "true",
+                "false",
                 "BLOCK_8X8",
-                "PartitionRange { min: BLOCK_8X8, max: BLOCK_16X16 }",
+                "PartitionRange { min: BLOCK_8X8, max: BLOCK_32X32 }",
                 "false",
                 "true",
                 "false",
@@ -783,6 +789,7 @@ fn speeds_use_these_settings() {
                 "true",
                 "Simple",
                 "false",
+                "true",
                 "None",
             ],
         ),
@@ -808,6 +815,7 @@ fn speeds_use_these_settings() {
                 "false",
                 "false",
                 "Simple",
+                "false",
                 "false",
                 "Some(DirectSettings { fewer_modes: false, flat: 800, close_layouts: 10, close_modes: 0 })",
             ],

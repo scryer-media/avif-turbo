@@ -23,6 +23,7 @@ mod planar;
 mod planar_tests;
 #[cfg(test)]
 mod reconstruction_tests;
+mod screening;
 mod small;
 mod still;
 #[cfg(test)]

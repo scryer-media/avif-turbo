@@ -17,14 +17,16 @@
 // - The transform search is pruned, and the rate of coefficients comes from
 //   cost tables.
 // - Loop restoration stops at speed 3, not 8.
-// - The search of a split is bounded by the cost of the whole block.
 // - Partitions are searched from the smallest block up to speed 3, and as
 //   halves of a 16x16 at speed 2.
 // - Speeds 8 to 10 decide blocks directly, down to 8x8, and run CDEF.
+// - Speeds 4 to 7 screen the modes and blocks up to 32x32 of a picture.
 
 //! Maps speed and quality to encoder settings.
 
 use rav1e::prelude::*;
+
+use super::{screening::screening, still::Format};
 
 /// The quantizer for a quality from 1 to 100.
 pub(super) fn quality_to_quantizer(quality: f32) -> u8 {
@@ -49,16 +51,15 @@ pub(super) fn speed_settings(speed: u8, quantizer: u8) -> (SpeedSettings, usize)
     let max_block = if quality_below_80 { 16 } else { 64 };
     let mut s = SpeedSettings::from_preset(speed);
     s.fast_deblock = speed >= 7 && !quality_below_80;
-    s.transform.reduced_tx_set = speed == 4 || speed >= 8;
+    s.transform.reduced_tx_set = speed >= 8;
     s.transform.tx_domain_rate = false;
     s.direct = super::direct::settings(speed);
     s.partition.encode_bottomup = speed <= 3;
     if speed == 2 {
         s.partition.non_square_partition_max_threshold = BlockSize::BLOCK_16X16;
     }
-    s.partition.bound_split_search = (4..=7).contains(&speed);
-    s.transform.rdo_tx_decision = speed <= 4 && !quality_below_80;
-    s.transform.prune_tx_search = speed <= 4;
+    s.transform.rdo_tx_decision = speed <= 3 && !quality_below_80;
+    s.transform.prune_tx_search = speed <= 3;
     s.transform.coeff_rate_tables = speed <= 7;
     s.cdef = quality_above_55;
     s.lrf = quality_above_55 && speed <= 3;
@@ -86,6 +87,12 @@ pub(super) fn speed_settings(speed: u8, quantizer: u8) -> (SpeedSettings, usize)
         16 => BlockSize::BLOCK_16X16,
         32 => BlockSize::BLOCK_32X32,
         _ => BlockSize::BLOCK_64X64,
+    };
+    s.screening = screening(speed, usize::MAX, Format::RGBA8);
+    let (min, max) = if s.screening.is_some() {
+        (8, 32)
+    } else {
+        (min, max)
     };
     s.partition.partition_range = PartitionRange::new(block(min), block(max));
     let min_tile = match speed {

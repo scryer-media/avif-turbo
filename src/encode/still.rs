@@ -20,6 +20,8 @@
 // - The settings are adjusted to the size of the picture.
 // - The encoder does not finish its decoded picture, which nothing reads.
 // - An owned RGBA8 buffer is turned into planes in its own memory.
+// - Quantizer matrices and the DC step of chroma are set by speed, and the
+//   quantizer is made finer to suit them.
 // - Failures map to this crate's error type.
 
 //! One AV1 still through the encoder.
@@ -28,6 +30,7 @@ use rav1e::prelude::*;
 
 use super::{
     clean::Cleaner,
+    screening::{fitted_quantizer, weighted_quantizer},
     small::for_size,
     tuning::{quality_to_quantizer, speed_settings},
 };
@@ -104,6 +107,7 @@ pub(super) fn encoder<T: Pixel>(
     let (speed_settings, _) = speed_settings(speed, quantizer);
     // No `with_threads`: rav1e would build its own pool. With none, its
     // parallel work runs on the caller's Rayon pool.
+    let weighted = weighted_quantizer(speed, format.role);
     let config = Config::new().with_encoder_config(EncoderConfig {
         width,
         height,
@@ -118,10 +122,12 @@ pub(super) fn encoder<T: Pixel>(
                 matrix_coefficients: format.matrix,
             },
         ),
-        quantizer: quantizer.into(),
+        quantizer: fitted_quantizer(quantizer, speed, format.role).into(),
         tune: Tune::Psychovisual,
         tiles,
-        speed_settings: for_size(speed_settings, width, height),
+        speed_settings: for_size(speed_settings, speed, width, height, format),
+        quant_matrices: weighted,
+        shared_dc_quantizer: weighted,
         reconstruction: false,
         ..EncoderConfig::with_speed_preset(speed)
     });
