@@ -659,7 +659,7 @@ mod kernel_test {
               .iter()
               .zip(&want.1)
               .skip(1)
-              .filter(|(&c, &level)| {
+              .filter(|&(&c, &level)| {
                 let abs = i32::cast_from(c).abs() << qc.log_tx_scale;
                 i32::cast_from(level).abs() == 2
                   && abs + (qc.ac_offset0 as i32) < 2 * q

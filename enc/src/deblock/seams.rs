@@ -133,7 +133,7 @@ impl<T: Pixel> Seams<T> {
   /// seams that have both sides now. The tiles may come in any order.
   pub fn add(
     &mut self, index: usize, borders: TileBorders<T>,
-  ) -> impl Iterator<Item = Seam<T>> {
+  ) -> impl Iterator<Item = Seam<T>> + use<T> {
     let TileBorders { left, right, top, bottom } = borders;
     let sides = [
       (left, index, 0, false),

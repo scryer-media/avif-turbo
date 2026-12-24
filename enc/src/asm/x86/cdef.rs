@@ -223,7 +223,7 @@ pub(crate) unsafe fn cdef_filter_block<T: Pixel>(
   }
 }
 
-extern {
+unsafe extern {
   fn rav1e_cdef_filter_4x4_avx2(
     dst: *mut u8, dst_stride: isize, tmp: *const u16, tmp_stride: isize,
     pri_strength: i32, sec_strength: i32, dir: i32, damping: i32,
@@ -262,7 +262,7 @@ cpu_function_lookup_table!(
   [SSE4_1, AVX2]
 );
 
-extern {
+unsafe extern {
   fn rav1e_cdef_filter_4x4_16bpc_ssse3(
     dst: *mut u16, stride: isize, left: *const [u16; 2], top: *const u16,
     bottom: *const u16, pri_strength: i32, sec_strength: i32, dir: i32,
@@ -408,7 +408,7 @@ pub(crate) fn cdef_find_dir<T: Pixel>(
   dir
 }
 
-extern {
+unsafe extern {
   fn rav1e_cdef_dir_8bpc_ssse3(
     tmp: *const u8, tmp_stride: isize, var: *mut u32,
   ) -> i32;

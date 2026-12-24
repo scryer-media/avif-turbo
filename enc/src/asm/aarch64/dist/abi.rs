@@ -2,7 +2,7 @@
 
 use super::{SATD_FNS_NEON, SATD_HBD_FNS_NEON};
 
-extern {
+unsafe extern {
   fn rav1e_test_kernel_abi(
     kernel: *const (), args: *const usize, expected: *const u64,
     observed: *mut u64,

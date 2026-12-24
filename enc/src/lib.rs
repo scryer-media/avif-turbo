@@ -35,6 +35,7 @@
 
 #![allow(missing_abi)]
 #![allow(unused_unsafe)]
+#![allow(unsafe_op_in_unsafe_fn)]
 
 #[cfg(test)]
 #[macro_use]

@@ -44,7 +44,9 @@ impl<T: Pixel> StreamedEncoder<T> {
   }
 
   /// The rows of luma of each row of tiles, which start superblocks.
-  pub fn tile_rows(&self) -> impl ExactSizeIterator<Item = Range<usize>> {
+  pub fn tile_rows(
+    &self,
+  ) -> impl ExactSizeIterator<Item = Range<usize>> + use<T> {
     let ti = self.fi.sequence.tiling;
     let (step, height) =
       (ti.tile_height_sb << ti.sb_size_log2, self.fi.height);

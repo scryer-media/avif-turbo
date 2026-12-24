@@ -11,7 +11,7 @@ use crate::data::Data;
 use crate::intops::{inv_recenter, ulog2};
 
 #[cfg(all(feature = "asm", target_feature = "sse2"))]
-extern "C" {
+unsafe extern "C" {
     fn dav1d_msac_decode_bool_sse2(s: *mut MsacAsmContext, f: c_uint) -> c_uint;
     fn dav1d_msac_decode_bool_equi_sse2(s: *mut MsacAsmContext) -> c_uint;
     fn dav1d_msac_decode_bool_adapt_sse2(s: *mut MsacAsmContext, cdf: *mut u16) -> c_uint;
@@ -34,7 +34,7 @@ extern "C" {
 }
 
 #[cfg(all(feature = "asm", target_arch = "x86_64"))]
-extern "C" {
+unsafe extern "C" {
     fn dav1d_msac_decode_symbol_adapt16_avx2(
         s: &mut MsacAsmContext,
         cdf: *mut u16,
@@ -44,7 +44,7 @@ extern "C" {
 }
 
 #[cfg(all(feature = "asm", target_feature = "neon"))]
-extern "C" {
+unsafe extern "C" {
     fn dav1d_msac_decode_bool_neon(s: *mut MsacAsmContext, f: c_uint) -> c_uint;
     fn dav1d_msac_decode_bool_equi_neon(s: *mut MsacAsmContext) -> c_uint;
     fn dav1d_msac_decode_bool_adapt_neon(s: *mut MsacAsmContext, cdf: *mut u16) -> c_uint;
@@ -1156,7 +1156,7 @@ mod tests {
         use std::ffi::{c_int, c_void};
         use std::{ptr, slice};
 
-        extern "C" {
+        unsafe extern "C" {
             fn mmap(
                 addr: *mut c_void,
                 len: usize,

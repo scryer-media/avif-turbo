@@ -2,7 +2,7 @@
 
 use crate::cpu_features::CpuFeatureLevel;
 
-extern {
+unsafe extern {
   fn rav1e_test_kernel_abi(
     kernel: *const (), args: *const usize, expected: *const u64,
     observed: *mut u64, xinuse: usize,
@@ -101,7 +101,7 @@ pub(crate) fn levels() -> impl Iterator<Item = CpuFeatureLevel> {
     .filter(move |&level| level != CpuFeatureLevel::RUST && level <= top)
 }
 
-extern {
+unsafe extern {
   fn rav1e_test_clobber_r12();
 }
 
@@ -126,7 +126,7 @@ fn trampoline_detects_a_clobbered_general_register_x86_abi() {
 mod win64 {
   use super::check;
 
-  extern {
+  unsafe extern {
     fn rav1e_test_clobber_xmm15();
   }
 
@@ -152,7 +152,7 @@ mod win64 {
 mod sysv {
   use super::{check, xinuse_supported};
 
-  extern {
+  unsafe extern {
     fn rav1e_test_dirty_ymm();
     fn rav1e_test_overwrite_canary();
   }
