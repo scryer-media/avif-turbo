@@ -49,3 +49,25 @@ pub use encode::{
 };
 pub use error::{Av1Error, DecodeError, EncodeError, FourCc, Limit, Malformed, Unsupported};
 pub use plane::{Channel, Layout, Samples};
+
+/// Whether this build encodes and decodes with assembly kernels on this
+/// processor.
+///
+/// False on a processor that is neither x86-64 nor AArch64, and when the
+/// environment variable `RAV1E_CPU_TARGET` turns the encoder's kernels off.
+/// Files and pictures are the same either way; only the time differs.
+pub fn uses_assembly() -> bool {
+    use rav1e::config::CpuFeatureLevel;
+    CpuFeatureLevel::default() != CpuFeatureLevel::RUST && rav1d::uses_assembly()
+}
+
+/// Every x86-64 and AArch64 processor has at least SSE2 or NEON, so only a
+/// build that left the assembly out answers false there.
+#[test]
+fn the_build_uses_assembly_where_there_is_some() {
+    if std::env::var_os("RAV1E_CPU_TARGET").is_some() {
+        return;
+    }
+    let expected = cfg!(any(target_arch = "x86_64", target_arch = "aarch64"));
+    assert_eq!(uses_assembly(), expected);
+}
