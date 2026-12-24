@@ -357,7 +357,7 @@ impl Default for CDFContextLog {
   fn default() -> Self {
     Self {
       small: CDFContextLogPartition::new(1 << 14),
-      large: CDFContextLogPartition::new(1 << 9),
+      large: CDFContextLogPartition::new(1 << 11),
       keeps: true,
       held: true,
       #[cfg(debug_assertions)]

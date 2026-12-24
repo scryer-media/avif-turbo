@@ -2238,6 +2238,8 @@ struct TileBuffers<T: Pixel> {
   coeff_costs: Option<Box<CoeffCosts>>,
   w_pre_cdef: WriterBase<WriterRecorder>,
   w_post_cdef: WriterBase<WriterRecorder>,
+  /// What the bytes of a tile are collected in, with their carries.
+  stream: Vec<u16>,
   /// The reconstruction, where the frame has none.
   rec: Option<TileFrame<T>>,
 }
@@ -2253,6 +2255,7 @@ impl<T: Pixel> Default for TileBuffers<T> {
       // behind.
       w_pre_cdef: WriterRecorder::with_capacity(1 << 14),
       w_post_cdef: WriterRecorder::with_capacity(1 << 14),
+      stream: Vec::with_capacity(1 << 16),
       rec: None,
     }
   }
@@ -2276,9 +2279,10 @@ impl<T: Pixel> BufferPool<T> {
   }
 }
 
-fn encode_tile_group<T: Pixel>(
+/// Codes the tiles of the frame, and returns the bytes of each.
+fn encode_tiles<T: Pixel>(
   fi: &mut FrameInvariants<T>, fs: &mut FrameState<T>,
-) -> Vec<u8> {
+) -> Vec<Vec<u8>> {
   let planes =
     if fi.sequence.chroma_sampling == ChromaSampling::Cs400 { 1 } else { 3 };
   let mut blocks = FrameBlocks::new(fi.w_in_b, fi.h_in_b);
@@ -2326,6 +2330,7 @@ fn encode_tile_group<T: Pixel>(
         let mut cdf = CDFContext::new(fi.base_q_idx);
         let mut buffers = pool.take();
         let mut own_rec = buffers.rec.take();
+        let stream = mem::take(&mut buffers.stream);
         let (mut w, edges) = {
           let mut ctx = ctx;
           if !keep_rec {
@@ -2340,14 +2345,16 @@ fn encode_tile_group<T: Pixel>(
             &mut buffers,
             &mut cdf,
             &mut ctx.tb,
-            WriterEncoder::new(),
+            WriterEncoder::with_buffer(stream),
             None,
             keep_rec && !one_tile,
           )
         };
+        let tile = w.done();
         buffers.rec = own_rec;
+        buffers.stream = w.into_buffer();
         pool.give_back(buffers);
-        (w.done(), edges)
+        (tile, edges)
       })
       .unzip();
     tile_edges = edges;
@@ -2481,17 +2488,24 @@ fn encode_tile_group<T: Pixel>(
   debug_assert!(max_tile_size_bytes > 0 && max_tile_size_bytes <= 4);
   fs.max_tile_size_bytes = max_tile_size_bytes;
 
-  build_raw_tile_group(&ti, tiles, max_tile_size_bytes)
+  tiles
 }
 
-fn build_raw_tile_group(
-  ti: &TilingInfo, raw_tiles: Vec<Vec<u8>>, max_tile_size_bytes: u32,
-) -> Vec<u8> {
+/// The length of the tile group that `write_tile_group` makes of `tiles`.
+fn tile_group_len(tiles: &[Vec<u8>], max_tile_size_bytes: u32) -> usize {
+  let sizes = (tiles.len() - 1) * max_tile_size_bytes as usize;
+  let header = usize::from(tiles.len() > 1);
+  header + sizes + tiles.iter().map(Vec::len).sum::<usize>()
+}
+
+/// Appends the tiles to `packet` as one tile group. Each is freed once it is
+/// written.
+fn write_tile_group(
+  packet: &mut Vec<u8>, ti: &TilingInfo, raw_tiles: Vec<Vec<u8>>,
+  max_tile_size_bytes: u32,
+) {
   // <https://aomediacodec.github.io/av1-spec/#general-tile-group-obu-syntax>
-  let sizes = raw_tiles.len() * max_tile_size_bytes as usize;
-  let len = 1 + sizes + raw_tiles.iter().map(Vec::len).sum::<usize>();
-  let mut raw = Vec::with_capacity(len);
-  let mut bw = BitWriter::endian(&mut raw, BigEndian);
+  let mut bw = BitWriter::endian(packet, BigEndian);
   if ti.cols * ti.rows > 1 {
     // tile_start_and_end_present_flag
     bw.write_bit(false).unwrap();
@@ -2505,7 +2519,6 @@ fn build_raw_tile_group(
     }
     bw.write_bytes(&raw_tile).unwrap();
   }
-  raw
 }
 
 pub struct SBSQueueEntry {
@@ -2810,7 +2823,8 @@ pub fn encode_frame<T: Pixel>(
     fs.segmentation = SegmentationState::default();
     segmentation_optimize(fi, fs);
   }
-  let tile_group = encode_tile_group(fi, fs);
+  let tiles = encode_tiles(fi, fs);
+  let tile_group_len = tile_group_len(&tiles, fs.max_tile_size_bytes);
 
   write_key_frame_obus(&mut packet, fi).unwrap();
 
@@ -2838,7 +2852,7 @@ pub fn encode_frame<T: Pixel>(
 
   {
     let mut bw1 = BitWriter::endian(&mut buf1, BigEndian);
-    bw1.write_uleb128((buf2.len() + tile_group.len()) as u64).unwrap();
+    bw1.write_uleb128((buf2.len() + tile_group_len) as u64).unwrap();
   }
   packet.write_all(&buf1).unwrap();
   buf1.clear();
@@ -2846,7 +2860,10 @@ pub fn encode_frame<T: Pixel>(
   packet.write_all(&buf2).unwrap();
   buf2.clear();
 
-  packet.reserve_exact(tile_group.len());
-  packet.write_all(&tile_group).unwrap();
+  packet.reserve_exact(tile_group_len);
+  let start = packet.len();
+  let ti = &fi.sequence.tiling;
+  write_tile_group(&mut packet, ti, tiles, fs.max_tile_size_bytes);
+  assert_eq!(packet.len() - start, tile_group_len);
   packet
 }

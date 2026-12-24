@@ -244,6 +244,12 @@ impl WriterEncoder {
   pub const fn new() -> WriterBase<WriterEncoder> {
     WriterBase::new(WriterEncoder { precarry: Vec::new(), low: 0 })
   }
+
+  /// An encoder that writes into `buffer`, whose content it drops.
+  pub(crate) fn with_buffer(mut buffer: Vec<u16>) -> WriterBase<Self> {
+    buffer.clear();
+    WriterBase::new(WriterEncoder { precarry: buffer, low: 0 })
+  }
 }
 
 /// The Counter stores nothing we write to it, it merely counts the
@@ -469,6 +475,11 @@ impl WriterBase<WriterRecorder> {
 
 /// Done implementation specific to the Encoder
 impl WriterBase<WriterEncoder> {
+  /// The buffer of an encoder that is done, for another one.
+  pub(crate) fn into_buffer(self) -> Vec<u16> {
+    self.s.precarry
+  }
+
   /// Take the part of the range that starts at `l` and is `r` wide.
   #[inline(always)]
   fn narrow(&mut self, l: u32, r: u16) {
