@@ -52,7 +52,7 @@ pub struct SpeedSettings {
   /// Decides square blocks of 8 to 32 samples with the screened search,
   /// which transforms only the modes that rank first by SATD. It needs
   /// `coeff_rate_tables`, and gives way to `rdo_tx_decision` and to
-  /// transform-domain rate and distortion. No preset turns it on.
+  /// transform-domain distortion. No preset turns it on.
   pub screening: Option<ScreeningSettings>,
 
   /// Decides blocks from what prediction leaves of the source, and codes

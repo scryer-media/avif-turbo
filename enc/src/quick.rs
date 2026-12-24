@@ -157,7 +157,6 @@ pub(crate) fn applies<T: Pixel>(
     && s.transform.coeff_rate_tables
     && !s.transform.rdo_tx_decision
     && !fi.use_tx_domain_distortion
-    && !fi.use_tx_domain_rate
 }
 
 #[derive(Copy, Clone)]
