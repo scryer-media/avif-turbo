@@ -118,8 +118,6 @@ mod tables;
 mod with_offset;
 mod wrap_fn_ptr;
 
-use std::mem;
-
 pub use rust_api::*;
 
 #[cfg(feature = "bitdepth_16")]
@@ -151,26 +149,11 @@ fn get_num_threads(s: &Rav1dSettings) -> u16 {
 
 #[cold]
 pub(crate) fn rav1d_open(s: &Rav1dSettings) -> Rav1dContext {
-    // On 32-bit systems, extremely large frame sizes can cause overflows in
-    // `rav1d_decode_frame` alloc size calculations. Prevent that from occuring
-    // by enforcing a maximum frame size limit, chosen to roughly correspond to
-    // the largest size possible to decode without exhausting virtual memory.
-    let frame_size_limit =
-        if mem::size_of::<usize>() < 8 && s.frame_size_limit.wrapping_sub(1) >= 8192 * 8192 {
-            8192 * 8192
-        } else {
-            s.frame_size_limit
-        };
-
     Rav1dContext {
         dsp: Rav1dDSPContext::get(),
         n_threads: get_num_threads(s),
         apply_grain: s.apply_grain,
-        operating_point: s.operating_point.get(), // TODO propagate `InRange`
-        all_layers: s.all_layers,
-        frame_size_limit,
-        strict_std_compliance: s.strict_std_compliance,
-        inloop_filters: s.inloop_filters,
+        frame_size_limit: s.frame_size_limit,
     }
 }
 
@@ -189,54 +172,15 @@ impl Rav1dPicture {
     }
 }
 
-fn output_image(c: &Rav1dContext, state: &mut Rav1dState, out: &mut Rav1dPicture) -> Rav1dResult {
-    let mut res = Ok(());
-
-    let use_cache = !c.all_layers && state.max_spatial_id != 0;
-    let r#in = if !use_cache {
-        &mut state.out
-    } else {
-        &mut state.cache
-    };
-    if !c.apply_grain || !r#in.p.has_grain() {
-        *out = mem::take(&mut r#in.p);
-    } else {
-        res = rav1d_apply_grain(out, &r#in.p);
+fn output_image(c: &Rav1dContext, r#in: Rav1dPicture) -> Rav1dResult<Rav1dPicture> {
+    if !c.apply_grain || !r#in.has_grain() {
+        return Ok(r#in);
     }
-    let _ = mem::take(r#in);
-
-    if use_cache && state.out.p.data.is_some() {
-        state.cache = mem::take(&mut state.out);
-    }
-    res
-}
-
-fn output_picture_ready(c: &Rav1dContext, state: &mut Rav1dState, drain: bool) -> bool {
-    if !c.all_layers && state.max_spatial_id != 0 {
-        if state.out.p.data.is_some() && state.cache.p.data.is_some() {
-            if state.max_spatial_id == state.cache.p.frame_hdr.as_ref().unwrap().spatial_id
-                || state.out.new_temporal_unit
-            {
-                return true;
-            }
-            state.cache = mem::take(&mut state.out);
-            return false;
-        } else {
-            if state.cache.p.data.is_some() && drain {
-                return true;
-            } else {
-                if state.out.p.data.is_some() {
-                    state.cache = mem::take(&mut state.out);
-                    return false;
-                }
-            }
-        }
-    }
-    state.out.p.data.is_some()
+    rav1d_apply_grain(&r#in)
 }
 
 fn gen_picture(c: &Rav1dContext, state: &mut Rav1dState) -> Rav1dResult {
-    if output_picture_ready(c, state, false) {
+    if state.out.is_some() {
         return Ok(());
     }
     let Some(mut r#in) = state.in_0.take() else {
@@ -247,8 +191,7 @@ fn gen_picture(c: &Rav1dContext, state: &mut Rav1dState) -> Rav1dResult {
         if let Ok(len) = len {
             r#in = r#in.split_at(len).1;
         }
-        // Note that [`output_picture_ready`] doesn't read [`Rav1dState::in_0`].
-        if output_picture_ready(c, state, false) {
+        if state.out.is_some() {
             // Restore into `state` when there's still data left.
             if !r#in.is_empty() {
                 state.in_0 = Some(r#in);
@@ -285,29 +228,26 @@ pub(crate) fn rav1d_send_data(
 pub(crate) fn rav1d_get_picture(
     c: &Rav1dContext,
     state: &mut Rav1dState,
-    out: &mut Rav1dPicture,
-) -> Rav1dResult {
+) -> Rav1dResult<Rav1dPicture> {
     gen_picture(c, state)?;
-    if !output_picture_ready(c, state, true) {
-        return Err(Rav1dError::TryAgain);
-    }
-    output_image(c, state, out)
+    let out = state.out.take().ok_or(Rav1dError::TryAgain)?;
+    output_image(c, out)
 }
 
-/// Writes `in_0` with the film grain its header asks for to `out`.
-fn rav1d_apply_grain(out: &mut Rav1dPicture, in_0: &Rav1dPicture) -> Rav1dResult {
-    *out = in_0.new_like(in_0.p.w)?;
+/// Returns a copy of `in_0` with the film grain its header asks for.
+fn rav1d_apply_grain(in_0: &Rav1dPicture) -> Rav1dResult<Rav1dPicture> {
+    let mut out = in_0.new_like(in_0.p.w)?;
     let bpc = out.p.bpc;
     let dsp = Rav1dBitDepthDSPContext::get(bpc).ok_or(Rav1dError::UnsupportedBitstream)?;
     let fg = &dsp.fg;
     match bpc {
         #[cfg(feature = "bitdepth_8")]
-        8 => fg_apply::rav1d_apply_grain::<BitDepth8>(fg, out, in_0),
+        8 => fg_apply::rav1d_apply_grain::<BitDepth8>(fg, &mut out, in_0),
         #[cfg(feature = "bitdepth_16")]
-        10 | 12 => fg_apply::rav1d_apply_grain::<BitDepth16>(fg, out, in_0),
+        10 | 12 => fg_apply::rav1d_apply_grain::<BitDepth16>(fg, &mut out, in_0),
         _ => {}
     }
-    Ok(())
+    Ok(out)
 }
 
 /// Forgets the stream, but not the tiles of a frame that is not complete.
@@ -317,8 +257,7 @@ pub(crate) fn rav1d_flush(state: &mut Rav1dState) {
     state.content_light = None;
     state.mastering_display = None;
     state.in_0 = None;
-    state.out = Default::default();
-    state.cache = Default::default();
+    state.out = None;
 }
 
 /// Whether this build dispatches to assembly kernels on this processor.

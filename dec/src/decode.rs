@@ -43,7 +43,7 @@ use crate::msac::{
     MsacContext,
 };
 use crate::pal::Rav1dPalDSPContext;
-use crate::picture::{Rav1dOutputPicture, Rav1dPicture};
+use crate::picture::Rav1dPicture;
 use crate::qm::DAV1D_QM_TBL;
 use crate::refmvs::{
     rav1d_refmvs_find, rav1d_refmvs_init_frame, rav1d_refmvs_splat, rav1d_refmvs_tile_sbrow_init,
@@ -1615,28 +1615,6 @@ fn read_restoration_info(
     }
 }
 
-// modeled after the equivalent function in aomdec:decodeframe.c
-fn check_trailing_bits_after_symbol_coder(msac: &MsacContext) -> Result<(), ()> {
-    // check marker bit (single 1), followed by zeroes
-    let n_bits = -(msac.cnt + 14);
-    assert!(n_bits <= 0); // this assumes we errored out when cnt <= -15 in caller
-    let n_bytes = (n_bits + 7) >> 3;
-    let trailing_bytes_offset = msac.buf_index().wrapping_add_signed(n_bytes as isize - 1);
-    let trailing_bytes = &msac.data()[trailing_bytes_offset..];
-    let pattern = 128 >> ((n_bits - 1) & 7);
-    // use x + (x - 1) instead of 2x - 1 to avoid overflow
-    if (trailing_bytes[0] & (pattern + (pattern - 1))) != pattern {
-        return Err(());
-    }
-
-    // check remainder zero bytes
-    if trailing_bytes[1..].iter().any(|&x| x != 0) {
-        return Err(());
-    }
-
-    return Ok(());
-}
-
 fn rav1d_decode_tile_sbrow(
     c: &Rav1dContext,
     t: &mut Rav1dTaskContext,
@@ -1795,12 +1773,6 @@ fn rav1d_decode_tile_sbrow(
         return Err(());
     }
 
-    if c.strict_std_compliance
-        && (t.b.y >> f.sb_shift) + 1
-            >= f.frame_hdr().tiling.row_start_sb[tile_row as usize + 1].into()
-    {
-        return check_trailing_bits_after_symbol_coder(&ts.context.try_lock().unwrap().msac);
-    }
     Ok(())
 }
 
@@ -2072,7 +2044,7 @@ fn rav1d_decode_frame_main(
         // and a frame that uses intra block copy has no filters.
         decode_tiles_on_threads(c, t, f, n_threads)?;
         for sby in 0..f.sbh {
-            (bd_fn.filter_sbrow)(c, f, t, sby);
+            (bd_fn.filter_sbrow)(f, t, sby);
         }
         return Ok(());
     }
@@ -2090,7 +2062,7 @@ fn rav1d_decode_frame_main(
                 rav1d_decode_tile_sbrow(c, t, f).map_err(|()| Rav1dError::InvalidArgument)?;
             }
             // loopfilter + cdef + restoration
-            (bd_fn.filter_sbrow)(c, f, t, sby);
+            (bd_fn.filter_sbrow)(f, t, sby);
         }
     }
 
@@ -2126,13 +2098,11 @@ pub fn rav1d_submit_frame(c: &Rav1dContext, state: &mut Rav1dState) -> Rav1dResu
     f.frame_hdr = None;
     f.tiles.clear();
 
-    if res.is_err() {
-        state.out = Default::default();
-    }
-    res
+    state.out = Some(res?);
+    Ok(())
 }
 
-fn submit_frame(c: &Rav1dContext, state: &mut Rav1dState) -> Rav1dResult {
+fn submit_frame(c: &Rav1dContext, state: &mut Rav1dState) -> Rav1dResult<Rav1dPicture> {
     let f = &mut state.f;
     mem::swap(&mut f.tiles, &mut state.tiles);
     let seq_hdr = state.seq_hdr.clone().ok_or(Rav1dError::InvalidArgument)?;
@@ -2192,9 +2162,5 @@ fn submit_frame(c: &Rav1dContext, state: &mut Rav1dState) -> Rav1dResult {
 
     rav1d_decode_frame(c, &mut state.t, f)?;
 
-    state.out = Rav1dOutputPicture {
-        p: f.sr_cur.clone(),
-        new_temporal_unit: mem::take(&mut state.new_temporal_unit),
-    };
-    Ok(())
+    Ok(f.sr_cur.clone())
 }

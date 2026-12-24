@@ -318,10 +318,8 @@ impl From<Rav1dTransferCharacteristicsKind> for pixel::TransferCharacteristic {
 pub struct Rav1dTransferCharacteristics(pub u8);
 
 impl Rav1dTransferCharacteristics {
-    pub const _RESERVED_0: Self = Self(0);
     pub const BT709: Self = Self(1);
     pub const UNKNOWN: Self = Self(2);
-    pub const _RESERVED_3: Self = Self(3);
     pub const BT470M: Self = Self(4);
     pub const BT470BG: Self = Self(5);
     pub const BT601: Self = Self(6);
@@ -406,7 +404,6 @@ impl Rav1dMatrixCoefficients {
     pub const IDENTITY: Self = Self(0);
     pub const BT709: Self = Self(1);
     pub const UNKNOWN: Self = Self(2);
-    pub const _RESERVED_3: Self = Self(3);
     pub const FCC: Self = Self(4);
     pub const BT470BG: Self = Self(5);
     pub const BT601: Self = Self(6);
@@ -518,20 +515,6 @@ pub enum Rav1dProfile {
     Main = 0,
     High = 1,
     Professional = 2,
-}
-
-impl From<Rav1dProfile> for u8 {
-    fn from(value: Rav1dProfile) -> Self {
-        value as u8
-    }
-}
-
-impl TryFrom<u8> for Rav1dProfile {
-    type Error = ();
-
-    fn try_from(value: u8) -> Result<Self, Self::Error> {
-        Self::from_repr(value as usize).ok_or(())
-    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -864,7 +847,6 @@ pub struct Rav1dFrameSize {
 pub struct Rav1dFrameHeader {
     pub size: Rav1dFrameSize,
     pub film_grain: Rav1dFilmGrainData,
-    pub spatial_id: u8,
     pub show_frame: bool,
     pub disable_cdf_update: bool,
     pub allow_screen_content_tools: bool,

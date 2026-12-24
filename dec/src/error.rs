@@ -6,14 +6,6 @@ use std::fmt::{self, Display, Formatter};
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[non_exhaustive]
 pub enum Rav1dError {
-    /// Any other error.
-    Other,
-
-    /// No entity.
-    ///
-    /// No Sequence Header OBUs were found in the buffer.
-    NoEntity,
-
     /// Try again.
     ///
     /// If this is returned by [`Decoder::send_data`](crate::Decoder::send_data), then there
@@ -60,8 +52,6 @@ impl Rav1dError {
             Rav1dError::OutOfMemory => "Not enough memory available",
             Rav1dError::UnsupportedBitstream => "Unsupported bitstream",
             Rav1dError::NeedsReference => "The frame needs another frame",
-            Rav1dError::Other => "Other error",
-            Rav1dError::NoEntity => "No sequence header found",
             Rav1dError::OutOfRange => "Out of range",
         }
     }

@@ -42,7 +42,6 @@ use crate::in_range::InRange;
 use crate::internal::{Rav1dContext, Rav1dState};
 use crate::picture::Rav1dPicture;
 pub use crate::picture::RAV1D_PICTURE_ALIGNMENT as PICTURE_ALIGNMENT;
-pub use crate::settings::Rav1dInloopFilterType as InloopFilterType;
 use crate::settings::Rav1dSettings;
 use crate::{rav1d_flush, rav1d_get_picture, rav1d_open, rav1d_send_data};
 
@@ -88,47 +87,12 @@ impl Settings {
         self.inner.apply_grain
     }
 
-    /// Returns [`Rav1dError::InvalidArgument`], and changes nothing, for more than 31.
-    pub fn set_operating_point(&mut self, operating_point: u8) -> Result<(), Rav1dError> {
-        self.inner.operating_point =
-            InRange::new(operating_point).ok_or(Rav1dError::InvalidArgument)?;
-        Ok(())
-    }
-
-    pub fn get_operating_point(&self) -> u8 {
-        self.inner.operating_point.get()
-    }
-
-    pub fn set_all_layers(&mut self, all_layers: bool) {
-        self.inner.all_layers = all_layers;
-    }
-
-    pub fn get_all_layers(&self) -> bool {
-        self.inner.all_layers
-    }
-
     pub fn set_frame_size_limit(&mut self, frame_size_limit: u32) {
         self.inner.frame_size_limit = frame_size_limit;
     }
 
     pub fn get_frame_size_limit(&self) -> u32 {
         self.inner.frame_size_limit
-    }
-
-    pub fn set_strict_std_compliance(&mut self, strict_std_compliance: bool) {
-        self.inner.strict_std_compliance = strict_std_compliance;
-    }
-
-    pub fn get_strict_std_compliance(&self) -> bool {
-        self.inner.strict_std_compliance
-    }
-
-    pub fn set_inloop_filters(&mut self, inloop_filters: InloopFilterType) {
-        self.inner.inloop_filters = inloop_filters;
-    }
-
-    pub fn get_inloop_filters(&self) -> InloopFilterType {
-        self.inner.inloop_filters
     }
 }
 
@@ -202,8 +166,7 @@ impl Decoder {
     /// If this returns `Err(`[`Rav1dError::TryAgain`]`)` then further data has to be sent to the decoder
     /// before further decoded frames become available.
     pub fn get_picture(&mut self) -> Result<Picture, Rav1dError> {
-        let mut pic = Rav1dPicture::default();
-        rav1d_get_picture(&self.ctx, &mut self.state, &mut pic)?;
+        let pic = rav1d_get_picture(&self.ctx, &mut self.state)?;
 
         Ok(Picture {
             inner: Arc::new(pic),
@@ -391,11 +354,4 @@ fn settings_out_of_range_are_refused() {
         );
     }
     assert_eq!(settings.get_n_threads(), 256);
-
-    settings.set_operating_point(31).unwrap();
-    assert_eq!(
-        settings.set_operating_point(32),
-        Err(Rav1dError::InvalidArgument)
-    );
-    assert_eq!(settings.get_operating_point(), 31);
 }

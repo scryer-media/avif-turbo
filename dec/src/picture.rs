@@ -421,11 +421,3 @@ impl Rav1dPicture {
         })
     }
 }
-
-/// A picture that is ready for the caller.
-#[derive(Default)]
-pub(crate) struct Rav1dOutputPicture {
-    pub p: Rav1dPicture,
-    /// This is the first frame after a temporal delimiter.
-    pub new_temporal_unit: bool,
-}

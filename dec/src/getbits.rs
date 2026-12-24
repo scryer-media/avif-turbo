@@ -165,17 +165,6 @@ impl<'a> GetBits<'a> {
         self.bits_left == 0
     }
 
-    pub const fn pending_bits(&self) -> u64 {
-        self.state
-    }
-
-    pub fn get_bytes(&mut self, n: usize) -> &[u8] {
-        assert_eq!(self.bits_left, 0);
-        let i = self.index;
-        self.index += n;
-        &self.data[i..][..n]
-    }
-
     pub fn set_remaining_len(&mut self, len: usize) -> Option<()> {
         self.data = self.data.get(..self.index.checked_add(len)?)?;
         Some(())

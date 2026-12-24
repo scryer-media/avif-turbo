@@ -31,7 +31,7 @@ use crate::lr_apply::LrRestorePlanes;
 use crate::mc::Rav1dMCDSPContext;
 use crate::msac::{MsacContext, Rav1dMsacDSPContext};
 use crate::pal::Rav1dPalDSPContext;
-use crate::picture::{Rav1dOutputPicture, Rav1dPicture};
+use crate::picture::Rav1dPicture;
 use crate::recon::{
     rav1d_backup_ipred_edge, rav1d_copy_pal_block_uv, rav1d_copy_pal_block_y, rav1d_filter_sbrow,
     rav1d_read_pal_plane, rav1d_read_pal_uv, rav1d_recon_b_inter, rav1d_recon_b_intra,
@@ -40,7 +40,6 @@ use crate::recon::{
 };
 use crate::refmvs::{RefMvsFrame, RefmvsTile};
 use crate::relaxed_atomic::RelaxedAtomic;
-use crate::settings::Rav1dInloopFilterType;
 
 #[derive(Default)]
 pub struct Rav1dDSPContext {
@@ -186,13 +185,11 @@ pub(crate) struct Rav1dState {
 
     /// Data that is still to be parsed.
     pub in_0: Option<Data>,
-    // decoded output picture queue
-    pub out: Rav1dOutputPicture,
-    pub cache: Rav1dOutputPicture,
+    /// The decoded picture that the caller has not taken yet.
+    pub out: Option<Rav1dPicture>,
 
+    /// The layers of the first operating point. OBUs of others are skipped.
     pub operating_point_idc: c_uint,
-    pub max_spatial_id: u8,
-    pub new_temporal_unit: bool,
 
     /// The frame that is being decoded, and buffers for the next one.
     pub f: Rav1dFrameData,
@@ -214,10 +211,7 @@ impl Rav1dState {
             mastering_display: Default::default(),
             in_0: Default::default(),
             out: Default::default(),
-            cache: Default::default(),
             operating_point_idc: Default::default(),
-            max_spatial_id: Default::default(),
-            new_temporal_unit: Default::default(),
             f,
             t: Rav1dTaskContext::new()?,
         })
@@ -231,11 +225,7 @@ pub(crate) struct Rav1dContext {
     /// How many threads decode the tiles of a frame. At least 1.
     pub n_threads: u16,
     pub apply_grain: bool,
-    pub operating_point: u8,
-    pub all_layers: bool,
     pub frame_size_limit: c_uint,
-    pub strict_std_compliance: bool,
-    pub inloop_filters: Rav1dInloopFilterType,
 }
 
 pub(crate) struct Rav1dFrameContextBdFn {

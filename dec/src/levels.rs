@@ -47,10 +47,6 @@ pub enum TxfmSize {
     R64x16 = 18,
 }
 
-impl TxfmSize {
-    pub const _NUM_RECT: usize = Self::COUNT;
-}
-
 impl DefaultValue for TxfmSize {
     const DEFAULT: Self = Self::S4x4;
 }
@@ -124,7 +120,6 @@ impl BlockLevel {
 pub type TxfmType = u8;
 pub const N_TX_TYPES_PLUS_LL: usize = 17;
 pub const WHT_WHT: TxfmType = 16;
-pub const _N_TX_TYPES: usize = 16;
 pub const H_FLIPADST: TxfmType = 15;
 pub const V_FLIPADST: TxfmType = 14;
 pub const H_ADST: TxfmType = 13;
