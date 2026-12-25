@@ -12,6 +12,8 @@ keywords = ["avif", "av1", "image", "encoder", "decoder"]
 categories = ["multimedia::images", "multimedia::encoding", "encoding"]
 
 # The licences of the encoder and of the decoder are in their folders in `src`.
+# With `include`, Cargo does not read `.gitignore`, so the files that a desktop,
+# an editor or a patch tool leaves under `src` are refused here by name.
 include = [
     "/src",
     "/build.rs",
@@ -21,6 +23,18 @@ include = [
     "/README.md",
     "/CHANGELOG.md",
     "/CONTRIBUTORS.md",
+    "!.DS_Store",
+    "!._*",
+    "!Thumbs.db",
+    "!desktop.ini",
+    "!*~",
+    "!.#*",
+    "!*.swp",
+    "!*.swo",
+    "!*.bak",
+    "!*.orig",
+    "!*.rej",
+    "!*.tmp",
 ]
 
 [workspace]
