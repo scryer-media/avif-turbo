@@ -26,9 +26,11 @@ env:
 # Every check is a command of `cargo xtask ci`, which runs it the same way on
 # any machine.
 jobs:
-  # A change that touches only Markdown or docs/ builds no Rust. README.md
-  # holds doctests, so a change to it still runs those, in `docs`.
-  # A run started by hand checks everything.
+  # Rust is built only for a change to the code or to a workflow: the crate,
+  # its tests, tools and tasks, the fuzz targets, the manifests, the toolchain
+  # and lint settings, and .github/workflows. README.md holds doctests, so a
+  # change to it runs those, in `docs`. Any other change, to documents or to
+  # .gitignore, runs `hygiene` alone. A run started by hand checks everything.
   changes:
     name: changes
     runs-on: ubuntu-24.04
@@ -57,7 +59,8 @@ jobs:
           readme=true
           if [ -n "$base" ] && git cat-file -e "$base^{commit}" 2>/dev/null; then
             files="$(git diff --name-only "$base" HEAD)"
-            if ! printf '%s\n' "$files" | grep -qvE '(^docs/|\.md$)'; then
+            code='^(src/|tests/|tools/|xtask/|fuzz/|benches/|examples/|\.cargo/|\.github/(workflows|actions)/|build\.rs$|Cargo\.(toml|lock)$|rust-toolchain(\.toml)?$|rustfmt\.toml$|clippy\.toml$)'
+            if ! printf '%s\n' "$files" | grep -vE '\.md$' | grep -qE "$code"; then
               rust=false
             fi
             if ! printf '%s\n' "$files" | grep -qx 'README.md'; then
