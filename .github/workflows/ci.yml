@@ -316,10 +316,60 @@ jobs:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
       - run: cargo run --locked --quiet -p xtask -- ci miri
 
+  # The library compiled for phones and tablets. Nothing is linked or run:
+  # this finds code that does not build there.
+  android:
+    name: android
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+      # The x86-64 assembly is NASM's. ARM64 is assembled by the C compiler,
+      # which for Android is the NDK's.
+      - run: sudo apt-get update && sudo apt-get install -y nasm
+      - name: Use the NDK's compiler
+        run: |
+          bin="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          {
+            echo "CC_aarch64_linux_android=$bin/aarch64-linux-android24-clang"
+            echo "AR_aarch64_linux_android=$bin/llvm-ar"
+            echo "CC_armv7_linux_androideabi=$bin/armv7a-linux-androideabi24-clang"
+            echo "AR_armv7_linux_androideabi=$bin/llvm-ar"
+            echo "CC_x86_64_linux_android=$bin/x86_64-linux-android24-clang"
+            echo "AR_x86_64_linux_android=$bin/llvm-ar"
+          } >> "$GITHUB_ENV"
+      - run: cargo run --locked --quiet -p xtask -- ci android
+
+  ios:
+    name: ios
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
+      # The simulator of an Intel Mac takes the x86-64 assembly, which is NASM's.
+      - run: brew install nasm
+      - run: cargo run --locked --quiet -p xtask -- ci ios
+
   ci-complete:
     name: ci-complete
     if: always()
-    needs: [changes, hygiene, fmt, clippy, docs, msrv, test, test-scalar, tools, wasm, fuzz-build, miri]
+    needs: [changes, hygiene, fmt, clippy, docs, msrv, test, test-scalar, tools, wasm, fuzz-build, miri, android, ios]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
