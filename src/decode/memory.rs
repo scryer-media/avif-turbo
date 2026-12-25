@@ -8,6 +8,7 @@ use crate::av1::dec::FrameMemory;
 use super::{
     Still, av1_failed,
     bands::{self, HANDED_ROWS, Turns},
+    pixels::{self, PIXEL_ROWS},
     planes::Format,
     settings_for,
     still::stills_at_once,
@@ -45,6 +46,8 @@ pub enum DecodeOutput {
     Planes,
     /// [`Still::decode_rows`]: a few rows of the planes at a time.
     Rows,
+    /// [`Still::decode_pixel_rows`]: a few rows of RGBA8 at a time.
+    PixelRows,
 }
 
 /// The most bytes that decoding `still` to `output` takes on `threads`
@@ -72,6 +75,14 @@ pub(super) fn estimate(
         let out = still.rgba_len() as u64 * buffers;
         Ok::<_, DecodeError>(sum([decode, (row + out).saturating_mul(sample)]))
     };
+    let rows = || {
+        let color = color.rows(Format::color(&still.color, still.cicp.full_range), threads)?;
+        let alpha = match (&alpha, &still.alpha) {
+            (Some(alpha), Some(header)) => alpha.rows(Format::alpha(header), threads)?,
+            _ => 0,
+        };
+        Ok::<_, DecodeError>((color, alpha))
+    };
     let needed = match output {
         DecodeOutput::WriteRgba8 => write(1, 0)?,
         DecodeOutput::WriteRgba16 => write(2, 0)?,
@@ -90,13 +101,27 @@ pub(super) fn estimate(
             most
         }
         DecodeOutput::Rows => {
-            let full_range = still.cicp.full_range;
-            let color = color.rows(Format::color(&still.color, full_range), threads)?;
-            let alpha = match (&alpha, &still.alpha) {
-                (Some(alpha), Some(header)) => alpha.rows(Format::alpha(header), threads)?,
-                _ => 0,
-            };
+            let (color, alpha) = rows()?;
             color.max(alpha)
+        }
+        // The whole picture is made first, as `to_rgba8` makes it.
+        DecodeOutput::PixelRows if !pixels::come_in_order(still) => write(1, 1)?,
+        DecodeOutput::PixelRows => {
+            let (color, alpha) = rows()?;
+            let (width, height) = (still.file.color.width, still.file.color.height);
+            let (_, view) = still.view.rows(0..height as usize);
+            let is_whole = view.is_whole(width as usize);
+            let row = if is_whole { 0 } else { u64::from(width) * 4 };
+            let shown = u64::from(still.width());
+            let band = shown * 4 * u64::from(still.height()).min(PIXEL_ROWS as u64);
+            // The alpha is there in full before the colour is decoded.
+            let plane = if still.has_alpha() {
+                shown * u64::from(still.height())
+            } else {
+                0
+            };
+            let color = sum([color, row, band]);
+            sum([plane, color.max(sum([alpha, width.into()]))])
         }
     };
     Ok(sum([needed, SMALL]))

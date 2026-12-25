@@ -175,13 +175,24 @@ impl<'a> PlaneRows<'a> {
     }
 }
 
-/// The caller of a decode wants no more rows. Why is known where it was asked.
-pub(super) struct Refused;
+/// What ends a decode whose caller wants no more rows. Why is known where it
+/// was asked, and this is not the reason.
+pub(super) fn refused() -> DecodeError {
+    Av1Error::NoPicture.into()
+}
 
-type Take<'t> = dyn FnMut(&CodedRows<'_>) -> Result<(), Refused> + 't;
+type Take<'t> = dyn FnMut(&CodedRows<'_>) -> Result<(), DecodeError> + 't;
+
+/// Refuses a grid of tiles whose chroma does not make up one plane.
+pub(super) fn check_grid(image: &Image<'_>, format: Format) -> Result<(), DecodeError> {
+    let columns = image.columns.max(1) as usize;
+    let tile = image.coded.first().ok_or(Av1Error::Planes)?;
+    let tile_size = (tile.width as usize, tile.height as usize);
+    format.check_grid(columns, image.cells.len().div_ceil(columns), tile_size)
+}
 
 /// Decodes `image` and hands its rows to `take` from the top down, each once,
-/// until it refuses. The error that is returned then is not the reason.
+/// until that fails.
 pub(super) fn hand_out(
     image: &Image<'_>,
     header: &SequenceHeader,
@@ -189,10 +200,7 @@ pub(super) fn hand_out(
     threads: u16,
     take: &mut Take<'_>,
 ) -> Result<(), DecodeError> {
-    let columns = image.columns.max(1) as usize;
-    let tile = image.coded.first().ok_or(Av1Error::Planes)?;
-    let tile_size = (tile.width as usize, tile.height as usize);
-    format.check_grid(columns, image.cells.len().div_ceil(columns), tile_size)?;
+    check_grid(image, format)?;
     let picture = CodedRows {
         width: image.width,
         height: image.height,
@@ -201,7 +209,7 @@ pub(super) fn hand_out(
         rows: 0..0,
         planes: Vec::new(),
     };
-    if columns == 1 {
+    if image.columns <= 1 {
         one_below_the_other(image, header, &picture, threads, take)
     } else {
         side_by_side(image, header, &picture, threads, take)
@@ -672,7 +680,7 @@ impl CodedRows<'_> {
             rows,
             ..*self
         };
-        take(&given).map_err(|Refused| Av1Error::NoPicture.into())
+        take(&given)
     }
 }
 

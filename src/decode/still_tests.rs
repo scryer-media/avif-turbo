@@ -59,11 +59,44 @@ fn same_as_the_picture(file: &[u8], case: &str) {
         still.write_rgba8(&mut actual, alpha).expect(case);
         picture.write_rgba8(&mut expected, alpha).expect(case);
         assert!(actual == expected, "{case}, {alpha:?}");
+        for threads in [1, 4] {
+            let still = read(file, u64::MAX).expect(case).with_threads(threads);
+            let expected = still.to_rgba8(alpha).expect(case);
+            let actual = pixels_joined(&still, alpha, case);
+            assert!(actual == expected, "{case}, {alpha:?}, rows, {threads}");
+        }
         let (mut actual, mut expected) = (vec![1; still.rgba_len()], vec![2; still.rgba_len()]);
         still.write_rgba16(&mut actual, alpha).expect(case);
         picture.write_rgba16(&mut expected, alpha).expect(case);
         assert!(actual == expected, "{case}, {alpha:?}, 16 bits");
     }
+}
+
+/// The pixels that [`Still::decode_pixel_rows`] hands out, put together.
+fn pixels_joined(still: &Still<'_>, alpha: AlphaOutput, case: &str) -> Vec<u8> {
+    let mut joined = Vec::new();
+    let mut next = 0;
+    let result = still.decode_pixel_rows(alpha, |rows| {
+        let size = (rows.width(), rows.height());
+        assert_eq!(size, (still.width(), still.height()), "{case}");
+        assert_eq!(rows.rows().start, next, "{case}");
+        assert!(!rows.rows().is_empty(), "{case}");
+        next = rows.rows().end;
+        assert_eq!(rows.stride(), still.width() as usize * 4, "{case}");
+        let len = rows.rows().len() * rows.stride();
+        assert_eq!(rows.pixels().len(), len, "{case}");
+        for (y, row) in rows.rows().zip(rows.pixels().chunks(rows.stride())) {
+            assert_eq!(rows.row(y), Some(row), "{case}");
+        }
+        assert_eq!(rows.row(next), None, "{case}");
+        let above = rows.rows().start.checked_sub(1);
+        assert_eq!(above.and_then(|y| rows.row(y)), None, "{case}");
+        joined.extend_from_slice(rows.pixels());
+        Ok::<_, DecodeError>(())
+    });
+    assert_eq!(result, Ok(()), "{case}");
+    assert_eq!(next, still.height(), "{case}");
+    joined
 }
 
 /// The samples of a row, as wide as the widest there are.
@@ -292,6 +325,11 @@ fn grids_are_the_same_on_threads() {
                 let mut actual = vec![1; still.rgba_len()];
                 still.write_rgba8(&mut actual, alpha).unwrap();
                 assert!(actual == expected, "{name}, {alpha:?}, {threads} threads");
+                let actual = pixels_joined(&still, alpha, name);
+                assert!(
+                    actual == expected,
+                    "{name}, {alpha:?}, {threads} threads, rows"
+                );
             }
         }
     }
@@ -365,6 +403,9 @@ fn the_same_files_are_refused() {
         };
         assert_eq!(actual, Err(expected));
         let actual = read(file, max_pixels).and_then(|still| still.decode_rows(|_| Ok(())));
+        assert_eq!(actual, Err(expected));
+        let actual = read(file, max_pixels)
+            .and_then(|still| still.decode_pixel_rows(AlphaOutput::Straight, |_| Ok(())));
         assert_eq!(actual, Err(expected));
     };
     let file =
@@ -533,6 +574,59 @@ fn the_caller_can_stop_at_any_rows() {
             });
             assert_eq!(result, Err(Stop(40 + last)));
             assert_eq!(calls, last);
+        }
+    }
+}
+
+/// The same with rows of pixels, whether they come while the picture is
+/// decoded or after.
+#[test]
+fn the_caller_can_stop_at_any_rows_of_pixels() {
+    let color = coded(75, 151, 8, ChromaSampling::Cs420);
+    let alpha = coded(75, 151, 10, ChromaSampling::Cs400);
+    let single = |properties: &[Vec<u8>], translucent| {
+        let mut item = Item::av1(1, &color, 75, 151);
+        for property in properties {
+            item = item.with(property.clone(), true);
+        }
+        let mut file = TestFile::single(item);
+        if translucent {
+            let alpha = Item::av1(2, &alpha, 75, 151).with(alpha_type(), true);
+            file.items.push(alpha);
+            file = file.refer(AUXL, 2, &[1]);
+        }
+        file.build()
+    };
+    let files = [
+        single(&[], false),
+        single(&[], true),
+        single(&[boxed(IMIR, &[1])], true),
+        single(&[boxed(IROT, &[1])], false),
+        tiled(2, 2, 130, ChromaSampling::Cs420, (120, 201)),
+    ];
+    for (at, file) in files.iter().enumerate() {
+        for threads in [1, 4] {
+            let still = read(file, u64::MAX).unwrap().with_threads(threads);
+            let mut count = 0;
+            let result = still.decode_pixel_rows(AlphaOutput::Straight, |_| {
+                count += 1;
+                Ok::<_, DecodeError>(())
+            });
+            assert_eq!(result, Ok(()));
+            assert!(count > 3, "file {at}: {count}");
+            for last in 1..=count {
+                let mut calls = 0;
+                let result = still.decode_pixel_rows(AlphaOutput::Straight, |_| {
+                    calls += 1;
+                    if calls == last {
+                        Err(Stop(40 + last))
+                    } else {
+                        Ok(())
+                    }
+                });
+                assert_eq!(result, Err(Stop(40 + last)), "file {at}");
+                assert_eq!(calls, last, "file {at}");
+            }
         }
     }
 }

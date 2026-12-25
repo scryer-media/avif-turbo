@@ -73,6 +73,7 @@ and options. They differ in how much of the picture is in memory at once.
 | --- | --- |
 | to a new RGBA buffer | `Still::to_rgba8`, `Still::to_rgba16` |
 | into your own buffer | `Still::write_rgba8`, `Still::write_rgba16` |
+| a few rows of RGBA8 at a time | `Still::decode_pixel_rows` |
 | a few rows of planes at a time | `Still::decode_rows` |
 | to planes that stay in memory | `decode` or `Still::decode`, then `Picture::color_planes` and `Picture::alpha_plane` |
 

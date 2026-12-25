@@ -152,6 +152,11 @@ changes that lower its memory use on still pictures), under `src/av1/enc/`, and
   beside the RGBA. `Still::decode` gives the planes as before, and
   `Still::decode_rows` hands them out in bands (`CodedRows`, `PlaneRows`,
   `Samples`); an error its closure returns ends the decode and comes back.
+- `Still::decode_pixel_rows` hands out the RGBA8 pixels of the shown picture a
+  few rows at a time while it is decoded (`PixelRows`). They are the bytes of
+  `Still::to_rgba8`. Alpha is held whole, a byte a pixel, and so are the
+  pixels of a picture that is turned or mirrored from top to bottom.
+  `DecodeOutput::PixelRows` is its memory estimate.
 - `decode` no longer copies the AV1 data out of the file.
 - The conversion to RGBA has NEON kernels for 4:2:0 and 4:2:2, and SSE4.1
   and AVX2 kernels on x86-64.

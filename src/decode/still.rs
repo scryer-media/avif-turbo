@@ -11,11 +11,11 @@ use std::{
 use crate::av1::dec::{FrameMemory, Rav1dError, RowDecoder, Rows, Scratch};
 
 use super::{
-    AlphaOutput, CodedRows, DecodeLimits, Layer, Picture, adjustment, av1_failed,
-    bands::{self, Refused},
-    check, check_planes,
+    AlphaOutput, CodedRows, DecodeLimits, Layer, Picture, adjustment, av1_failed, bands, check,
+    check_planes,
     convert::{AlphaScale, Conversion, Matrix, Output, Planes},
     memory::{self, DecodeOutput},
+    pixels::{self, PixelRows},
     planes::Format,
     settings_for,
     view::View,
@@ -43,10 +43,10 @@ pub struct Still<'a> {
     pub(super) color: SequenceHeader,
     pub(super) alpha: Option<SequenceHeader>,
     pub(super) cicp: Cicp,
-    matrix: Matrix,
+    pub(super) matrix: Matrix,
     pub(super) view: View,
     limits: DecodeLimits,
-    threads: u16,
+    pub(super) threads: u16,
 }
 
 /// Reads the container of an AVIF still, without decoding the picture.
@@ -191,6 +191,7 @@ impl Still<'_> {
         if self.limits.max_memory() == u64::MAX {
             return Ok(());
         }
+        // None of the others takes less than each of these.
         let outputs = [
             DecodeOutput::WriteRgba8,
             DecodeOutput::Planes,
@@ -432,7 +433,7 @@ impl Still<'_> {
         let result = self.hand_out(&mut |rows| {
             take(rows).map_err(|error| {
                 reason = Some(error);
-                Refused
+                bands::refused()
             })
         });
         match reason {
@@ -443,7 +444,7 @@ impl Still<'_> {
 
     fn hand_out(
         &self,
-        take: &mut dyn FnMut(&CodedRows<'_>) -> Result<(), Refused>,
+        take: &mut dyn FnMut(&CodedRows<'_>) -> Result<(), DecodeError>,
     ) -> Result<(), DecodeError> {
         self.check_memory(DecodeOutput::Rows)?;
         let format = Format::color(&self.color, self.cicp.full_range);
@@ -452,6 +453,83 @@ impl Still<'_> {
             bands::hand_out(image, header, Format::alpha(header), self.threads, take)?;
         }
         Ok(())
+    }
+
+    /// Decodes the picture and hands `take` its pixels as RGBA8, a few rows at
+    /// a time. Joined they are the bytes that [`Self::to_rgba8`] gives, on any
+    /// number of threads. `take` is called on the caller's thread.
+    ///
+    /// The rows are those of the shown picture, after the file's crop, rotation
+    /// and mirroring. They come from the top down and each once. How many come
+    /// at a time may change from one call to the next; there are never more
+    /// than 16.
+    ///
+    /// What is held besides the rows that are handed out depends on the file:
+    ///
+    /// - An opaque picture is converted while it is decoded, and only the rows
+    ///   that the decoder works on are held, as in [`Self::decode_rows`]. A crop
+    ///   and a mirroring from left to right change nothing about that.
+    /// - Alpha is decoded before the colour, and held as one byte for each pixel
+    ///   of the shown picture.
+    /// - A picture that is turned, by a quarter, a half or three quarters, or
+    ///   mirrored from top to bottom has its first row decoded late. All of its
+    ///   RGBA8 pixels are made first, as [`Self::to_rgba8`] makes them, and then
+    ///   handed out. So are those of a grid whose tiles cut through chroma
+    ///   samples.
+    ///
+    /// [`Self::memory_estimate`] tells these apart.
+    ///
+    /// ```
+    /// use avif_turbo::{AlphaOutput, DecodeError, EncodeOptions, encode_rgba8, read};
+    ///
+    /// let file = encode_rgba8(&[90; 40 * 30 * 4], 40, 30, &EncodeOptions::new(8, 80))?;
+    /// let still = read(&file, 1_000_000)?;
+    /// let mut joined = Vec::new();
+    /// still.decode_pixel_rows(AlphaOutput::Straight, |rows| {
+    ///     assert_eq!(rows.pixels().len(), rows.rows().len() * 40 * 4);
+    ///     joined.extend_from_slice(rows.pixels());
+    ///     Ok::<_, DecodeError>(())
+    /// })?;
+    /// assert_eq!(joined, still.to_rgba8(AlphaOutput::Straight)?);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Refuses what [`Self::write_rgba8`] refuses in a file, some of it only
+    /// after rows were handed out, and gives [`DecodeError::OutOfMemory`] when
+    /// there is no memory for what is held. When `take` fails it is not called
+    /// again, and its error comes back.
+    pub fn decode_pixel_rows<E: From<DecodeError>>(
+        &self,
+        alpha: AlphaOutput,
+        mut take: impl FnMut(&PixelRows<'_>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let mut reason = None;
+        let result = self.hand_out_pixels(alpha, &mut |rows| {
+            take(rows).map_err(|error| {
+                reason = Some(error);
+                bands::refused()
+            })
+        });
+        match reason {
+            Some(error) => Err(error),
+            None => Ok(result?),
+        }
+    }
+
+    fn hand_out_pixels(
+        &self,
+        alpha: AlphaOutput,
+        take: &mut pixels::Take<'_>,
+    ) -> Result<(), DecodeError> {
+        self.check_memory(DecodeOutput::PixelRows)?;
+        if pixels::come_in_order(self) {
+            return pixels::hand_out(self, alpha, take);
+        }
+        let mut out = zeroed(self.rgba_len())?;
+        self.write::<u8>(&mut out, alpha, None)?;
+        pixels::hand_out_whole(&self.view, &out, take)
     }
 
     /// Holds the decode to the limit on memory as `counted`, unless that was
@@ -517,10 +595,10 @@ impl std::fmt::Debug for Still<'_> {
 
 /// Pixels of the coded picture that lie side by side.
 #[derive(Clone, Copy)]
-struct Span {
-    x: usize,
-    y: usize,
-    len: usize,
+pub(super) struct Span {
+    pub x: usize,
+    pub y: usize,
+    pub len: usize,
 }
 
 /// How the colour or the alpha of a picture gets to the caller's buffer.
@@ -802,7 +880,7 @@ pub(super) fn rows_of<T>(
 }
 
 /// The caller's buffer, addressed by the pixels of the coded picture.
-struct Canvas<'a, T> {
+pub(super) struct Canvas<'a, T> {
     view: View,
     out: &'a mut [T],
     /// One row of the coded picture; empty when `out` is laid out like it.
@@ -811,7 +889,7 @@ struct Canvas<'a, T> {
 
 impl<'a, T: Output> Canvas<'a, T> {
     /// `width` is that of the coded picture.
-    fn new(view: View, width: usize, out: &'a mut [T]) -> Self {
+    pub fn new(view: View, width: usize, out: &'a mut [T]) -> Self {
         let scratch = if view.is_whole(width) {
             Vec::new()
         } else {
@@ -822,7 +900,7 @@ impl<'a, T: Output> Canvas<'a, T> {
 
     /// Has `write` work on the pixels at `at`, which has to set every sample
     /// unless they are to `load`.
-    fn with(&mut self, at: Span, load: bool, write: impl FnOnce(&mut [T])) {
+    pub fn with(&mut self, at: Span, load: bool, write: impl FnOnce(&mut [T])) {
         if self.scratch.is_empty() {
             let start = (at.y * self.view.width + at.x) * 4;
             write(&mut self.out[start..][..at.len * 4]);

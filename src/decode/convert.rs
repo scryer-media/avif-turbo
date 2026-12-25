@@ -2,9 +2,15 @@
 
 use std::marker::PhantomData;
 
+use zerocopy::AsBytes;
+
 use crate::av1::dec::{Picture as Planar, PixelLayout, PlanarImageComponent, Rows};
 
-use crate::error::{Av1Error, DecodeError, Unsupported};
+use super::CodedRows;
+use crate::{
+    error::{Av1Error, DecodeError, Unsupported},
+    plane::{Channel, Layout, Samples},
+};
 
 /// How a picture's three planes make red, green and blue, by the
 /// `MatrixCoefficients` of ITU-T H.273.
@@ -1047,6 +1053,37 @@ impl<'a> Planes<'a> {
         )
     }
 
+    /// Row 0 is the first of `rows`.
+    pub fn of_coded(rows: &'a CodedRows<'_>) -> Result<Self, DecodeError> {
+        let layout = match rows.layout() {
+            Layout::I400 => PixelLayout::I400,
+            Layout::I420 => PixelLayout::I420,
+            Layout::I422 => PixelLayout::I422,
+            Layout::I444 => PixelLayout::I444,
+        };
+        Self::new(
+            (rows.width() as usize, rows.rows().len()),
+            rows.bit_depth().into(),
+            layout,
+            |component| {
+                let channel = match component {
+                    PlanarImageComponent::Y if rows.is_alpha() => Channel::Alpha,
+                    PlanarImageComponent::Y => Channel::Luma,
+                    PlanarImageComponent::U => Channel::Cb,
+                    PlanarImageComponent::V => Channel::Cr,
+                };
+                let Some(plane) = rows.plane(channel) else {
+                    return (&[], 0);
+                };
+                let stride = plane.stride() as u32;
+                match plane.samples() {
+                    Samples::U8(samples) => (samples, stride),
+                    Samples::U16(samples) => (samples.as_bytes(), stride * 2),
+                }
+            },
+        )
+    }
+
     fn new(
         (width, height): (usize, usize),
         bit_depth: usize,
@@ -1141,19 +1178,37 @@ impl<'a> Planes<'a> {
     /// The luma of an alpha picture into every fourth sample of `row`.
     pub fn alpha_row<T: Output>(&self, scale: &AlphaScale, y: usize, row: &mut [T]) {
         let pixels = row.as_chunks_mut::<4>().0;
-        let luma = self.luma_row(y, pixels.len());
+        let len = pixels.len();
+        self.scaled_luma(scale, y, len, pixels.iter_mut().map(|pixel| &mut pixel[3]));
+    }
+
+    /// The same into every sample of `row`.
+    pub fn alpha_samples<T: Output>(&self, scale: &AlphaScale, y: usize, row: &mut [T]) {
+        self.scaled_luma(scale, y, row.len(), row.iter_mut());
+    }
+
+    /// The first `len` luma samples of row `y`, each into one of `out`.
+    #[inline(always)]
+    fn scaled_luma<'o, T: Output + 'o>(
+        &self,
+        scale: &AlphaScale,
+        y: usize,
+        len: usize,
+        out: impl Iterator<Item = &'o mut T>,
+    ) {
+        let luma = self.luma_row(y, len);
         if self.high_bit_depth {
-            for (pixel, &sample) in pixels.iter_mut().zip(luma.as_chunks::<2>().0) {
-                pixel[3] = scale.scaled(sample.value());
+            for (out, &sample) in out.zip(luma.as_chunks::<2>().0) {
+                *out = scale.scaled(sample.value());
             }
         } else if scale.offset == 0 {
             // Full range in 8 bits is the value itself, without a division.
-            for (pixel, &sample) in pixels.iter_mut().zip(luma) {
-                pixel[3] = T::pack(sample.into(), T::bits(8));
+            for (out, &sample) in out.zip(luma) {
+                *out = T::pack(sample.into(), T::bits(8));
             }
         } else {
-            for (pixel, &sample) in pixels.iter_mut().zip(luma) {
-                pixel[3] = scale.scaled(sample.into());
+            for (out, &sample) in out.zip(luma) {
+                *out = scale.scaled(sample.into());
             }
         }
     }

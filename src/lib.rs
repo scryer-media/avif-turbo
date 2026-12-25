@@ -27,6 +27,9 @@
 //!   crop, rotation and mirroring that the file asks for are applied. The
 //!   planes are converted while they are decoded, and are not held whole
 //!   beside the pixels unless the picture is coded with intra block copy.
+//! - [`Still::decode_pixel_rows`] hands out the same pixels as RGBA8, a few rows
+//!   at a time. The picture is not held whole unless it is turned or mirrored
+//!   from top to bottom; of one with alpha, the alpha is.
 //! - [`Still::decode_rows`] hands out the planes as they are stored, a few rows
 //!   at a time.
 //! - [`Still::decode`] keeps all planes in a [`Picture`], which can be converted
@@ -132,7 +135,7 @@ struct Readme;
 pub use container::{Cicp, Rotation, Transform};
 pub use decode::{
     AlphaOutput, CodedPlane, CodedPlanes, CodedRows, DecodeLimits, DecodeOutput, Picture,
-    PlaneRows, Still, decode, read,
+    PixelRows, PlaneRows, Still, decode, read,
 };
 pub use encode::{
     EncodeOptions, InputPlane, InputPlaneRows, InputRows, MAX_DIMENSION, MAX_PIXELS, PlanarFormat,
@@ -162,6 +165,7 @@ const _: () = {
     shared::<Still<'_>>();
     shared::<CodedPlanes<'_>>();
     shared::<CodedRows<'_>>();
+    shared::<PixelRows<'_>>();
     shared::<EncodeOptions<'_>>();
     shared::<PlanarImage<'_>>();
     shared::<InputRows<'_>>();

@@ -30,13 +30,14 @@ use random::Random;
 /// small picture have a size of their own.
 const SLACK: u64 = 1 << 20;
 const THREADS: [u16; 2] = [1, 4];
-const OUTPUTS: [DecodeOutput; 6] = [
+const OUTPUTS: [DecodeOutput; 7] = [
     DecodeOutput::WriteRgba8,
     DecodeOutput::WriteRgba16,
     DecodeOutput::ToRgba8,
     DecodeOutput::ToRgba16,
     DecodeOutput::Planes,
     DecodeOutput::Rows,
+    DecodeOutput::PixelRows,
 ];
 
 /// The allocator, with a record of the bytes that are in use.
@@ -117,6 +118,7 @@ fn decode(still: Still<'_>, output: DecodeOutput) -> Result<(), DecodeError> {
         DecodeOutput::ToRgba16 => still.to_rgba16(straight).map(drop),
         DecodeOutput::Planes => still.decode().map(drop),
         DecodeOutput::Rows => still.decode_rows(|_| Ok(())),
+        DecodeOutput::PixelRows => still.decode_pixel_rows(straight, |_| Ok(())),
         _ => unreachable!("no test for {output:?}"),
     }
 }
@@ -262,6 +264,12 @@ fn estimates_hold_for_grids() {
         let color = grid(&av1_of(&planar(Layout::I444, 10, tile, false)));
         let file = files::file(&color, Some(&grid(&alpha)), &files::views(color.size));
         check(&format!("{columns}x{rows} stills, alpha, turned"), &file);
+
+        // Without the turn the rows stay in order.
+        let mut views = files::views(color.size);
+        views.remove(1);
+        let file = files::file(&color, Some(&grid(&alpha)), &views);
+        check(&format!("{columns}x{rows} stills, alpha, mirrored"), &file);
     }
     for name in [
         "tiles-444-10.obu",
@@ -272,6 +280,22 @@ fn estimates_hold_for_grids() {
         let (av1, tile) = stream(name);
         let image = grid(2, 2, tile, vec![av1; 4]);
         check(&format!("2x2 {name}"), &files::file(&image, None, &[]));
+    }
+}
+
+/// Rows of pixels are there to not hold the picture.
+#[test]
+fn rows_of_pixels_take_less_than_the_picture() {
+    let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
+    let size = (1280, 720);
+    let pixels = u64::from(size.0) * u64::from(size.1);
+    for alpha in [false, true] {
+        let file = planar(Layout::I420, 8, size, alpha);
+        check(&format!("1280x720, alpha {alpha}"), &file);
+        let still = read(&file, DecodeLimits::default()).unwrap();
+        let taken = measure(still, DecodeOutput::PixelRows);
+        let held = if alpha { pixels } else { 0 };
+        assert!(taken < held + pixels, "alpha {alpha}: took {taken}");
     }
 }
 

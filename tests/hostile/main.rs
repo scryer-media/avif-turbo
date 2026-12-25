@@ -163,6 +163,20 @@ fn check_file(file: &[u8]) -> Result<(), DecodeError> {
             still.write_rgba8(&mut pixels, AlphaOutput::Straight)?;
             Ok(pixels)
         });
+        let shown = still(threads).and_then(|still| {
+            let mut pixels = Vec::new();
+            still.decode_pixel_rows(AlphaOutput::Straight, |rows| {
+                pixels.extend_from_slice(rows.pixels());
+                Ok::<_, DecodeError>(())
+            })?;
+            Ok(pixels)
+        });
+        assert!(
+            shown.as_ref().ok() == direct.as_ref().ok(),
+            "{threads} threads: {:?} converted, {:?} in rows of pixels",
+            direct.as_ref().err(),
+            shown.as_ref().err()
+        );
         let rows = still(threads).and_then(|still| {
             let mut planes = Planes::new();
             still.decode_rows(|rows| {

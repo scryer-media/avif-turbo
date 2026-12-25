@@ -7,6 +7,7 @@ mod bands;
 mod convert;
 mod limits;
 mod memory;
+mod pixels;
 mod planes;
 #[cfg(all(test, repository, not(target_family = "wasm")))]
 mod reference_tests;
@@ -23,6 +24,7 @@ pub use self::{
     bands::{CodedRows, PlaneRows},
     limits::DecodeLimits,
     memory::DecodeOutput,
+    pixels::PixelRows,
     planes::{CodedPlane, CodedPlanes},
     still::{Still, read},
 };

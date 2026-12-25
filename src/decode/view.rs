@@ -112,6 +112,27 @@ impl View {
         )
     }
 
+    /// Each row of the shown picture lies in one row of the decoded one, and
+    /// they come in the same order.
+    pub fn keeps_rows(&self) -> bool {
+        self.right.1 == 0 && self.down == (0, 1)
+    }
+
+    /// Which rows of the shown picture lie in rows `decoded` of the decoded
+    /// one, and the view of those alone, in a picture whose first row is the
+    /// first of them. Only for a view that keeps rows.
+    pub fn rows(&self, decoded: Range<usize>) -> (Range<usize>, Self) {
+        let top = self.origin.1 as usize;
+        let shown = |y: usize| y.saturating_sub(top).min(self.height);
+        let shown = shown(decoded.start)..shown(decoded.end);
+        let part = Self {
+            height: shown.len(),
+            origin: (self.origin.0, 0),
+            ..*self
+        };
+        (shown, part)
+    }
+
     /// A step right in the shown picture is a step down or up in the
     /// decoded one.
     pub fn is_sideways(&self) -> bool {
@@ -190,6 +211,48 @@ mod tests {
                 assert_eq!(actual, expected, "{transforms:?}, row {y} from {x}");
             }
         }
+    }
+
+    /// Whatever rows are decoded at a time, their view shows what the whole
+    /// one shows of them.
+    #[test]
+    fn rows_have_a_view_of_their_own() {
+        use Transform::*;
+        let crop = Crop {
+            left: 1,
+            top: 2,
+            width: 3,
+            height: 3,
+        };
+        for transforms in [&[][..], &[FlipHorizontal], &[crop], &[crop, FlipHorizontal]] {
+            let view = View::new(5, 6, transforms);
+            assert!(view.keeps_rows(), "{transforms:?}");
+            for step in [1, 2, 4, 6] {
+                let mut next = 0;
+                for top in (0..6).step_by(step) {
+                    let (shown, part) = view.rows(top..6.min(top + step));
+                    if shown.is_empty() {
+                        continue;
+                    }
+                    assert_eq!(shown.start, next, "{transforms:?}");
+                    next = shown.end;
+                    assert_eq!((part.width, part.height), (view.width, shown.len()));
+                    let first = view.source(0, shown.start).1;
+                    assert!((top..top + step).contains(&first), "{transforms:?}");
+                    for (at, y) in shown.enumerate() {
+                        for x in 0..view.width {
+                            let (column, row) = part.source(x, at);
+                            assert_eq!((column, first + row), view.source(x, y));
+                        }
+                    }
+                }
+                assert_eq!(next, view.height, "{transforms:?}");
+            }
+        }
+        for transform in [FlipVertical, Rotate(Quarter), Rotate(Half)] {
+            assert!(!View::new(5, 6, &[transform]).keeps_rows(), "{transform:?}");
+        }
+        assert!(View::new(5, 6, &[Rotate(Half), FlipVertical]).keeps_rows());
     }
 
     #[test]

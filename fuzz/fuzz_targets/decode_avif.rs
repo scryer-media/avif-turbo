@@ -1,7 +1,8 @@
 //! No file may make the decode calls panic, hang or touch memory they do not
 //! own, and every picture they return converts to RGBA8 at the size it says.
-//! Converting while decoding and decoding first give the same pixels, and the
-//! rows of planes handed out while decoding are those of the whole planes.
+//! Converting while decoding, by rows or whole, and decoding first give the
+//! same pixels, and the rows of planes handed out while decoding are those of
+//! the whole planes.
 
 #![no_main]
 
@@ -61,6 +62,14 @@ fn same_pixels(still: &Still<'_>, picture: &Picture) {
             .write_rgba8(&mut direct, alpha)
             .expect("the picture decodes");
         assert!(direct == rgba, "other pixels, {alpha:?}");
+        let mut rows = Vec::with_capacity(rgba.len());
+        still
+            .decode_pixel_rows(alpha, |band| {
+                rows.extend_from_slice(band.pixels());
+                Ok::<_, DecodeError>(())
+            })
+            .expect("the picture decodes");
+        assert!(rows == rgba, "other pixels by rows, {alpha:?}");
     }
 }
 
