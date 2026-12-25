@@ -26,6 +26,38 @@ env:
 # Every check is a command of `cargo xtask ci`, which runs it the same way on
 # any machine.
 jobs:
+  # Whether the change touches the code or a workflow. Any other change, to
+  # documents, to `.gitignore` or of nothing but the crate's version, skips the
+  # jobs that build the code and runs `hygiene` alone;
+  # `.github/scripts/changed.py` has the rule. A change to `README.md` runs
+  # `docs`, where its examples are compiled. A run started by hand checks
+  # everything.
+  changes:
+    name: changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      rust: ${{ steps.changed.outputs.code }}
+      readme: ${{ steps.changed.outputs.readme }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: changed
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BASE: ${{ github.event.before }}
+          HEAD: ${{ github.sha }}
+        run: |
+          case "$EVENT" in
+            pull_request) python3 .github/scripts/changed.py "$PR_BASE" "$HEAD" >> "$GITHUB_OUTPUT" ;;
+            push) python3 .github/scripts/changed.py "$PUSH_BASE" "$HEAD" >> "$GITHUB_OUTPUT" ;;
+            *) printf 'code=true\nreadme=true\n' >> "$GITHUB_OUTPUT" ;;
+          esac
+          cat "$GITHUB_OUTPUT"
+
   hygiene:
     name: hygiene
     runs-on: ubuntu-24.04
@@ -61,6 +93,8 @@ jobs:
   # own.
   fmt:
     name: fmt
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -75,6 +109,8 @@ jobs:
 
   clippy:
     name: clippy
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -91,6 +127,8 @@ jobs:
 
   docs:
     name: docs
+    needs: changes
+    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.readme == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -102,11 +140,18 @@ jobs:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
       - name: Install NASM
         run: sudo apt-get update && sudo apt-get install -y nasm
-      - run: cargo run --locked --quiet -p xtask -- ci docs
+      - if: needs.changes.outputs.rust == 'true'
+        run: cargo run --locked --quiet -p xtask -- ci docs
+      # README.md reaches the build only through its doctests, which the test
+      # job runs when Rust changed.
+      - if: needs.changes.outputs.rust != 'true'
+        run: cargo run --locked --quiet -p xtask -- ci doctests
 
   # The oldest Rust that Cargo.toml names builds the crate, its tools and tests.
   msrv:
     name: msrv
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -128,6 +173,8 @@ jobs:
   # samples are compared with the same recorded values everywhere.
   test:
     name: test (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -165,6 +212,8 @@ jobs:
   # The same tests and the same recorded values, without the assembly.
   test-scalar:
     name: test (ubuntu-24.04, scalar)
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -185,6 +234,8 @@ jobs:
   # need it is tested; the reference decoder is built with its assembly.
   tools:
     name: tools
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -205,6 +256,8 @@ jobs:
   # tested with them against the same recorded values.
   wasm:
     name: wasm
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -223,6 +276,8 @@ jobs:
   # Builds the fuzz targets, with their sanitizer; it runs none.
   fuzz-build:
     name: fuzz-build
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -244,6 +299,8 @@ jobs:
   # next job are there for.
   miri:
     name: miri
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -262,10 +319,22 @@ jobs:
   ci-complete:
     name: ci-complete
     if: always()
-    needs: [hygiene, fmt, clippy, docs, msrv, test, test-scalar, tools, wasm, fuzz-build, miri]
+    needs: [changes, hygiene, fmt, clippy, docs, msrv, test, test-scalar, tools, wasm, fuzz-build, miri]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
+      # A job may be skipped only when `changes` said it has nothing to check.
       - env:
           RESULTS: ${{ toJSON(needs) }}
-        run: python3 -c 'import json, os; assert all(j["result"] == "success" for j in json.loads(os.environ["RESULTS"]).values()), os.environ["RESULTS"]'
+        run: |
+          python3 - <<'PY'
+          import json, os
+          needs = json.loads(os.environ["RESULTS"])
+          changes = needs["changes"]
+          assert changes["result"] == "success", needs
+          rust = changes["outputs"]["rust"] == "true"
+          readme = changes["outputs"]["readme"] == "true"
+          for name, job in needs.items():
+              runs = name in ("changes", "hygiene") or rust or (name == "docs" and readme)
+              assert job["result"] == ("success" if runs else "skipped"), (name, needs)
+          PY

@@ -1,11 +1,10 @@
 # Benchmarks
 
-What encoding and decoding cost beside the C libraries, measured on
-2026-12-24.
+What encoding and decoding cost beside the C libraries.
 
 ## What was measured
 
-- `avif-turbo` at commit `f804bc33e` (tree `7d710456`).
+- `avif-turbo` at commit `00df59d1e` (tree `545367ab`).
 - libaom 3.15.3 at `ff56526e`, with its assembly, in its all-intra mode.
 - dav1d, the C library, with its assembly.
 - Machine: an Apple M-series Mac, AArch64, with other programs running.
@@ -29,9 +28,9 @@ and file size are summed over the set. Peak memory is the most a process held
 at any time, its input included, and the largest of the set is given.
 
 ```sh
-avif-bench compare encode --match-quality --tune iq --runs 3 --threads 1 \
+avif-bench compare encode --match-quality --tune iq --runs 5 --threads 1 \
   --speed S --quality Q --cpu-used C <files>
-avif-bench compare decode --runs 5 <files>
+avif-bench compare decode --runs 9 <files>
 ```
 
 `avif-bench` is built with `--features dav1d-asm` for the second, so that dav1d
@@ -59,16 +58,16 @@ is that of `avif-bench`.
 
 | Set | avif-turbo | libaom | CPU s, avif-turbo | CPU s, libaom | Peak MB, avif-turbo | Peak MB, libaom | kB, avif-turbo | kB, libaom |
 | --- | --- | --- | --: | --: | --: | --: | --: | --: |
-| posters | speed 4, quality 85 | cpu-used 4 | 0.161 | 1.103 | 5.5 | 15.0 | 113.4 | 106.2 |
-| thumbnails | speed 4, quality 85 | cpu-used 4 | 0.022 | 0.135 | 4.9 | 9.3 | 15.65 | 15.15 |
-| backgrounds | speed 7, quality 80 | cpu-used 6 | 0.391 | 1.189 | 8.6 | 46.7 | 539.8 | 510.4 |
-| large backdrops | speed 7, quality 80 | cpu-used 6 | 2.536 | 6.247 | 40.5 | 242.4 | 3765 | 3650 |
-| large posters | speed 4, quality 85 | cpu-used 4 | 4.513 | 34.79 | 30.0 | 314.2 | 3296 | 3178 |
-| large posters | speed 6, quality 85 | cpu-used 6 | 2.327 | 4.608 | 30.6 | 179.8 | 3316 | 3324 |
-| large backdrops | speed 10, quality 80 | cpu-used 9 | 1.135 | 1.250 | 41.3 | 241.6 | 4110 | 4212 |
+| posters | speed 4, quality 85 | cpu-used 4 | 0.204 | 1.455 | 5.5 | 15.3 | 113.3 | 107.1 |
+| thumbnails | speed 4, quality 85 | cpu-used 4 | 0.025 | 0.172 | 4.8 | 9.4 | 15.67 | 15.38 |
+| backgrounds | speed 7, quality 80 | cpu-used 6 | 0.456 | 1.454 | 8.6 | 46.8 | 539.5 | 510.4 |
+| large backdrops | speed 7, quality 80 | cpu-used 6 | 3.186 | 8.314 | 41.5 | 242.3 | 3702 | 3634 |
+| large posters | speed 4, quality 85 | cpu-used 4 | 4.855 | 38.82 | 30.5 | 313.5 | 3250 | 3099 |
+| large posters | speed 6, quality 85 | cpu-used 6 | 2.453 | 5.014 | 29.7 | 180.3 | 3304 | 3305 |
+| large backdrops | speed 10, quality 80 | cpu-used 9 | 0.959 | 1.219 | 41.8 | 241.0 | 3964 | 4085 |
 
-At speeds 4 and 7 libaom's files are 3% to 6% smaller. At speeds 6 and 10 those
-of `avif-turbo` are the smaller ones.
+At speeds 4 and 7 libaom's files are 2% to 5% smaller. At speed 6 the two are
+the same size, and at speed 10 those of `avif-turbo` are 3% smaller.
 
 ## Encoding, libaom with its default tuning
 
@@ -76,13 +75,13 @@ The same sets and speeds, against libaom's all-intra mode with no `tune` given.
 
 | Set | avif-turbo | libaom | CPU s, avif-turbo | CPU s, libaom | kB, avif-turbo | kB, libaom |
 | --- | --- | --- | --: | --: | --: | --: |
-| posters | speed 4, quality 85 | cpu-used 4 | 0.178 | 1.270 | 113.4 | 123.5 |
-| thumbnails | speed 4, quality 85 | cpu-used 4 | 0.020 | 0.133 | 15.65 | 16.18 |
-| backgrounds | speed 7, quality 80 | cpu-used 6 | 0.403 | 1.331 | 539.8 | 614.6 |
-| large backdrops | speed 7, quality 80 | cpu-used 6 | 2.879 | 6.974 | 3765 | 4081 |
-| large posters | speed 4, quality 85 | cpu-used 4 | 4.108 | 32.44 | 3296 | 3447 |
-| large posters | speed 6, quality 85 | cpu-used 6 | 2.186 | 4.056 | 3316 | 3651 |
-| large backdrops | speed 10, quality 80 | cpu-used 9 | 0.900 | 0.971 | 4110 | 4646 |
+| posters | speed 4, quality 85 | cpu-used 4 | 0.199 | 1.473 | 113.3 | 125.1 |
+| thumbnails | speed 4, quality 85 | cpu-used 4 | 0.026 | 0.169 | 15.67 | 16.14 |
+| backgrounds | speed 7, quality 80 | cpu-used 6 | 0.386 | 1.359 | 539.5 | 614.6 |
+| large backdrops | speed 7, quality 80 | cpu-used 6 | 2.435 | 6.275 | 3702 | 4072 |
+| large posters | speed 4, quality 85 | cpu-used 4 | 4.362 | 35.37 | 3250 | 3402 |
+| large posters | speed 6, quality 85 | cpu-used 6 | 2.452 | 4.738 | 3304 | 3669 |
+| large backdrops | speed 10, quality 80 | cpu-used 9 | 0.853 | 1.034 | 3964 | 4551 |
 
 The files of `avif-turbo` are the smaller ones in every row.
 
@@ -90,8 +89,8 @@ The files of `avif-turbo` are the smaller ones in every row.
 
 | Set | CPU s, avif-turbo | CPU s, dav1d | Peak MB, avif-turbo | Peak MB, dav1d |
 | --- | --: | --: | --: | --: |
-| large posters | 0.338 | 0.355 | 29.7 | 52.2 |
-| large backdrops | 0.506 | 0.537 | 39.8 | 69.1 |
+| large posters | 0.287 | 0.317 | 29.9 | 51.7 |
+| large backdrops | 0.441 | 0.476 | 39.9 | 68.6 |
 
 ## Reading the figures
 

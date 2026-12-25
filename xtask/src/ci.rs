@@ -19,6 +19,7 @@ cargo xtask ci <check>...
                which has to be installed
   test         tests of the crate and the reference decoder, with the assembly
                of this machine
+  doctests     the examples in the crate's documentation and README alone
   test-scalar  the same tests with the encoder kept to its portable code, and
                those of the crate built without assembly or vector kernels
   test-levels  the tests of the crate once for each CPU level with assembly
@@ -330,6 +331,7 @@ pub fn ci(args: impl Iterator<Item = String>) -> ExitCode {
             "docs" => all(DOCS),
             "msrv" => msrv(),
             "test" => all(TEST),
+            "doctests" => all(&TEST[1..]),
             "test-scalar" => all(TEST_SCALAR),
             "test-levels" => test_levels(),
             "tools" => all(TOOLS),

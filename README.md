@@ -134,17 +134,17 @@ file size are summed over the set, and peak memory is the largest.
 
 | Pictures | avif-turbo | libaom | CPU s, avif-turbo | CPU s, libaom | Peak MB, avif-turbo | Peak MB, libaom | kB, avif-turbo | kB, libaom |
 | --- | --- | --- | --: | --: | --: | --: | --: | --: |
-| posters, 250 wide | speed 4, quality 85 | cpu-used 4 | 0.161 | 1.103 | 5.5 | 15.0 | 113.4 | 106.2 |
-| thumbnails, 70 wide | speed 4, quality 85 | cpu-used 4 | 0.022 | 0.135 | 4.9 | 9.3 | 15.65 | 15.15 |
-| backgrounds, 1280 wide | speed 7, quality 80 | cpu-used 6 | 0.391 | 1.189 | 8.6 | 46.7 | 539.8 | 510.4 |
-| backdrops, 3840x2160 | speed 7, quality 80 | cpu-used 6 | 2.536 | 6.247 | 40.5 | 242.4 | 3765 | 3650 |
-| posters, 2000x3000 | speed 4, quality 85 | cpu-used 4 | 4.513 | 34.79 | 30.0 | 314.2 | 3296 | 3178 |
-| posters, 2000x3000 | speed 6, quality 85 | cpu-used 6 | 2.327 | 4.608 | 30.6 | 179.8 | 3316 | 3324 |
-| backdrops, 3840x2160 | speed 10, quality 80 | cpu-used 9 | 1.135 | 1.250 | 41.3 | 241.6 | 4110 | 4212 |
+| posters, 250 wide | speed 4, quality 85 | cpu-used 4 | 0.204 | 1.455 | 5.5 | 15.3 | 113.3 | 107.1 |
+| thumbnails, 70 wide | speed 4, quality 85 | cpu-used 4 | 0.025 | 0.172 | 4.8 | 9.4 | 15.67 | 15.38 |
+| backgrounds, 1280 wide | speed 7, quality 80 | cpu-used 6 | 0.456 | 1.454 | 8.6 | 46.8 | 539.5 | 510.4 |
+| backdrops, 3840x2160 | speed 7, quality 80 | cpu-used 6 | 3.186 | 8.314 | 41.5 | 242.3 | 3702 | 3634 |
+| posters, 2000x3000 | speed 4, quality 85 | cpu-used 4 | 4.855 | 38.82 | 30.5 | 313.5 | 3250 | 3099 |
+| posters, 2000x3000 | speed 6, quality 85 | cpu-used 6 | 2.453 | 5.014 | 29.7 | 180.3 | 3304 | 3305 |
+| backdrops, 3840x2160 | speed 10, quality 80 | cpu-used 9 | 0.959 | 1.219 | 41.8 | 241.0 | 3964 | 4085 |
 
 `avif-turbo` takes less CPU time and memory in every row. At speeds 4 and 7
-libaom's files are 3% to 6% smaller; at speeds 6 and 10 those of `avif-turbo` are
-the smaller ones.
+libaom's files are 2% to 5% smaller; at speed 6 the two are the same size, and
+at speed 10 those of `avif-turbo` are 3% smaller.
 
 Decoding to RGBA8, one thread, against
 [dav1d](https://code.videolan.org/videolan/dav1d), the C library with its
@@ -152,8 +152,8 @@ assembly:
 
 | Pictures | CPU s, avif-turbo | CPU s, dav1d | Peak MB, avif-turbo | Peak MB, dav1d |
 | --- | --: | --: | --: | --: |
-| posters, 2000x3000 | 0.338 | 0.355 | 29.7 | 52.2 |
-| backdrops, 3840x2160 | 0.506 | 0.537 | 39.8 | 69.1 |
+| posters, 2000x3000 | 0.287 | 0.317 | 29.9 | 51.7 |
+| backdrops, 3840x2160 | 0.441 | 0.476 | 39.9 | 68.6 |
 
 The machine, an Apple M-series Mac, was doing other work at the time, so the
 ratios are more reliable than the seconds. Eight pictures are a small sample.

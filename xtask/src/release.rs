@@ -14,12 +14,14 @@ const CHANGELOG: &str = "CHANGELOG.md";
 const README: &str = "README.md";
 
 const USAGE: &str = "\
-cargo xtask release [--dry-run] [--publish] [--skip-tests]
+cargo xtask release [--dry-run] [--publish] [--any-branch] [--skip-tests]
 
   --dry-run     report every problem, change nothing; works on any branch and
                 on a dirty tree
   --publish     after tagging, `cargo publish` from this machine, then push
                 the tag (the first release, before trusted publishing exists)
+  --any-branch  cut the release from the branch that is checked out, where
+                it would have to be main
   --skip-tests  leave out native tests and doctests; CI on the release commit
                 and the workflow's own verify job both run them";
 
@@ -39,11 +41,12 @@ impl Release {
 }
 
 pub fn release(args: impl Iterator<Item = String>) -> ExitCode {
-    let (mut dry_run, mut publish, mut skip_tests) = (false, false, false);
+    let (mut dry_run, mut publish, mut any_branch, mut skip_tests) = (false, false, false, false);
     for arg in args {
         match arg.as_str() {
             "--dry-run" => dry_run = true,
             "--publish" => publish = true,
+            "--any-branch" => any_branch = true,
             "--skip-tests" => skip_tests = true,
             "-h" | "--help" => {
                 println!("{USAGE}");
@@ -59,14 +62,14 @@ pub fn release(args: impl Iterator<Item = String>) -> ExitCode {
         dry_run,
         problems: 0,
     };
-    match run.cut(publish, skip_tests) {
+    match run.cut(publish, any_branch, skip_tests) {
         Ok(()) if run.problems == 0 => ExitCode::SUCCESS,
         _ => ExitCode::FAILURE,
     }
 }
 
 impl Release {
-    fn cut(&mut self, publish: bool, skip_tests: bool) -> Result<(), ()> {
+    fn cut(&mut self, publish: bool, any_branch: bool, skip_tests: bool) -> Result<(), ()> {
         let root = repo_root();
         env::set_current_dir(&root).expect("enter the repository root");
 
@@ -81,8 +84,14 @@ impl Release {
         println!("release: {CRATE} {version}");
 
         let branch = capture("git", &["branch", "--show-current"]).unwrap_or_default();
-        if branch != "main" {
-            self.problem(&format!("on '{branch}', releases are cut from main"))?;
+        if branch.is_empty() {
+            self.problem("HEAD is detached, releases are cut from a branch")?;
+        } else if any_branch {
+            println!("release: cutting from '{branch}'");
+        } else if branch != "main" {
+            self.problem(&format!(
+                "on '{branch}', releases are cut from main; --any-branch cuts one here"
+            ))?;
         }
         let dirty = capture("git", &["status", "--porcelain"]).unwrap_or_default();
         if !dirty.is_empty() {

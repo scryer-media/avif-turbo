@@ -43,9 +43,8 @@ impl Operation {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Implementation {
-    /// The codec of this repository. Files of before it was renamed have the
-    /// other name.
-    #[serde(rename = "avif-turbo", alias = "dav1fe")]
+    /// The codec of this repository.
+    #[serde(rename = "avif-turbo")]
     AvifTurbo,
     /// The C decoder, with its assembly only in a `dav1d-asm` build.
     Dav1d,
