@@ -119,15 +119,16 @@ pub(crate) const fn to_index(bsize: BlockSize) -> usize {
   bsize as usize & (DIST_FNS_LENGTH - 1)
 }
 
+/// What `get_satd` makes of `source` against the DC, V and H predictions from
+/// its sides, for a block of 8x8 or more: `dc` is the sample of the first, and
+/// `left` ends at the sample beside the first row. `None` where there is no
+/// kernel for it.
+///
 /// # Panics
 ///
 /// - If in `check_asm` mode, panics on mismatch between native and ASM results.
 #[inline(always)]
 #[allow(clippy::let_and_return)]
-/// What `get_satd` makes of `source` against the DC, V and H predictions from
-/// its sides, for a block of 8x8 or more: `dc` is the sample of the first, and
-/// `left` ends at the sample beside the first row. `None` where there is no
-/// kernel for it.
 pub fn satd_of_sides<T: Pixel>(
   source: &PlaneRegion<'_, T>, above: &[T], left: &[T],
   dc: impl FnOnce() -> T, w: usize, h: usize, cpu: CpuFeatureLevel,
