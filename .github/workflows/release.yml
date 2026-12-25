@@ -92,7 +92,7 @@ jobs:
           manifest="$(cargo pkgid -p "$CRATE" | sed 's/.*[#@]//')"
           echo "manifest $manifest, releasing $VERSION"
           test "$manifest" = "$VERSION"
-      - name: The changelog has a dated section for this version
+      - name: The changelog has a section for this version
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |

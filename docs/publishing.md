@@ -22,7 +22,8 @@ ways:
    ```
 
    which runs the checks, creates the signed tag, runs `cargo publish` and
-   then pushes the tag. The workflow sees the version on crates.io, skips its
+   then pushes the tag. It is run on `main`; `--any-branch` cuts the release
+   from the branch that is checked out instead. The workflow sees the version on crates.io, skips its
    own upload and creates the GitHub release.
 2. **Turn on trusted publishing** at
    `https://crates.io/crates/avif-turbo/settings/new-trusted-publisher`:
