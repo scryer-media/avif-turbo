@@ -8,8 +8,7 @@ changes that lower its memory use on still pictures), under `src/av1/enc/`, and
 [rav1d](https://github.com/memorysafety/rav1d) at `570ea3be` (1.1.1), under
 `src/av1/dec/`.
 
-- The crate is named `avif-turbo` and its library `avif_turbo`. It was `dav1fe`
-  before its first release.
+- The crate is named `avif-turbo` and its library `avif_turbo`.
 - Both are private modules of this crate. Their manifests, build scripts, lock
   files, continuous integration files and toolchain pins are removed; the
   repository has one of each. `build.rs` assembles the kernels of both.
@@ -145,111 +144,71 @@ changes that lower its memory use on still pictures), under `src/av1/enc/`, and
 
 ## 0.1.0
 
-- The crate is renamed from `dav1fe` to `avif-turbo`; code uses `avif_turbo`.
-- `read` opens an AVIF still without decoding it and returns a `Still`.
-  `Still::write_rgba8` and `Still::write_rgba16` decode straight into the
-  caller's buffer a few rows at a time, so the full-size planes never exist
-  beside the RGBA. `Still::decode` gives the planes as before, and
-  `Still::decode_rows` hands them out in bands (`CodedRows`, `PlaneRows`,
-  `Samples`); an error its closure returns ends the decode and comes back.
-- `Still::decode_pixel_rows` hands out the RGBA8 pixels of the shown picture a
-  few rows at a time while it is decoded (`PixelRows`). They are the bytes of
-  `Still::to_rgba8`. Alpha is held whole, a byte a pixel, and so are the
-  pixels of a picture that is turned or mirrored from top to bottom.
-  `DecodeOutput::PixelRows` is its memory estimate.
-- `decode` no longer copies the AV1 data out of the file.
-- The conversion to RGBA has NEON kernels for 4:2:0 and 4:2:2, and SSE4.1
-  and AVX2 kernels on x86-64.
-- The speeds are set anew and every file changes. Speeds 3 to 7 use the
-  screened search, speeds 8 to 10 the direct one; speed 2 weighs every mode
-  and transform, and speed 1 is the same as speed 2. Speed 3 divides
-  blocks further than speed 4 (smaller transforms, and halves of 8x8 and
-  16x16 blocks): files are 1% to 5% smaller at the same score.
-- Every speed weights the quantizer with quantization matrices and fits it to
-  the detail and the film grain in the picture, so that a quality number gives about the same
-  SSIMULACRA 2 score as before in a smaller file. Alpha is not weighted.
-- A mask has a finer quantizer than its picture at speeds 3 to 10, which
-  bounds the error at the edges of a logo.
-- The crate builds for `wasm32-unknown-unknown` and `wasm32-wasip1`. With
-  `-C target-feature=+simd128` it has vector kernels there, those of the
-  encoder and the decoder and its own for the conversion from and to RGBA.
-  Without threads any number of them that is asked for is taken for one.
-- `Still::with_threads`: decode on several threads. `Still::write_rgba8` and
-  `Still::write_rgba16` decode the stills of a grid at the same time.
-- Fixed: 10 and 12-bit pictures that use intra block copy with subsampled
-  chroma decoded with wrong chroma on x86-64 CPUs without AVX2, and pictures
-  of 16 columns or fewer that ask for super-resolution now decode as dav1d
-  decodes them.
+The first release.
 
-- `encode_planes`: encode planes of 8, 10 or 12 bits in 4:4:4, 4:2:2, 4:2:0
-  or 4:0:0, with an optional alpha plane, a colour description and optional
-  ICC, Exif and XMP data.
-- `encode_rgba8_rows` and `encode_planes_rows`: encode a picture whose rows
-  are asked for a few at a time, so that the caller need not hold all of
-  it. The files are those of `encode_rgba8` and `encode_planes`.
-- `RowEncoder`: encode a picture whose rows are handed over as they are made,
-  any number at a time, for a source that calls out with its rows. It takes
-  RGBA8, or RGB8 for a source without alpha, holds what `encode_rgba8_rows`
-  holds and writes the file of `encode_rgba8`.
-- `EncodeError::RowLength` and `EncodeError::RowCount`, which `RowEncoder`
-  gives for rows that are not whole and for too many or too few of them.
-- `DecodeError` gives the `Malformed`, `Unsupported` or `Av1Error` inside it
-  as its `source`, and leaves it out of its own message.
-- `AlphaOutput` can be matched without a wildcard, and its default is
-  `Straight`.
-- Fixed: `encode_rgba8` and `encode_rgba8_reread` counted the opaque rows above
-  the first transparent pixel twice when they fitted the quantizer of a picture
-  with several rows of tiles, so that some translucent pictures had another
-  file than `encode_rgba8_rows` gives.
-- `encode_rgba8_reread`: as `encode_rgba8_rows`, but the rows are asked for
-  two or three times, and at speeds 4 to 10 only the planes of the tiles being
-  coded are held. `encode_planes_reread` does the same for planes. `encode_rgba8`
-  with borrowed or translucent pixels and `encode_planes` hold no more either,
-  besides the pixels of the caller.
-- The clean-up of colour under transparent pixels takes less time.
-- RGBA8 is turned into planes by NEON code, and by SSE4.1 and AVX2 code on
-  x86-64. The bytes written are the same.
-- `Picture::color_planes` and `Picture::alpha_plane`: the decoded planes as
-  the file stores them, with `Picture::transforms` listing the crop, turn
-  and mirror to apply.
-- `Picture::write_rgba16`: RGBA with 16-bit samples at the file's precision.
-- `EncodeOptions::with_icc_profile` and `EncodeOptions::with_xmp`.
-- `EncodeOptions::with_threads`: encode on several threads. The default is
-  one, the caller's, where the encode used the current Rayon pool or the
-  global one before. When asked for more on a thread of a Rayon pool, the
-  encode uses that pool.
-- `read` and `decode` take `DecodeLimits`, which bound the pixels, the width
-  and the height, in place of a number of pixels. A `u64` still converts.
-  `DecodeError::TooLarge` holds `limits` in place of `max_pixels`.
-- `Still::decode_rows` returns the error type of its closure, which is any
-  that is made from a `DecodeError`, as the functions that encode rows do.
-  `Stop` and `DecodeError::Stopped` are removed.
-- `Transform::Rotate` holds a `Rotation` in place of a number, and `Transform`
-  may gain variants.
-- `Av1Error::Decoder`, which nothing returned, is removed.
-- `to_rgba8` and `to_rgba16` on `Still` and `Picture` return the pixels in a
-  buffer of their own. `layout` on both gives the chroma layout.
-- `Cicp::SRGB`, `Cicp::DISPLAY_P3`, `Cicp::BT2100_PQ` and `Cicp::BT2100_HLG`.
-- `DecodeLimits::with_max_memory` bounds the memory of a decode, and
-  `Still::memory_estimate` says how much one takes at most for each
-  `DecodeOutput`, on the threads that are set. Both go by an estimate made
-  from the headers. A decode over the limit is refused with
-  `DecodeError::TooMuchMemory`. There is no such limit by default.
-- An empty Exif payload is left out of the file, as an empty ICC profile and
-  an empty XMP packet are. Files made with an empty Exif change: they had an
-  Exif item with nothing but its four-byte offset. When a file is read, an
-  empty ICC profile gives `None`, as Exif and XMP without a payload do.
-- `Malformed`, `Unsupported` and `Av1Error` implement `std::error::Error`,
-  `PlanarFormat` has getters, `SamplesMut` has `len` and `is_empty`, slices
-  convert to `Samples`, and the small value types implement `Hash`.
+Reading:
 
-The first version of the fork.
+- `read` opens an AVIF still without decoding it and returns a `Still`;
+  `decode` reads and decodes in one call. Both read grids, crop, rotation and
+  mirror, ICC profiles, Exif and XMP, in 8, 10 and 12 bits and in 4:4:4,
+  4:2:2, 4:2:0 and monochrome. An image sequence gives its primary still. A
+  file that needs frames predicted from other frames is refused with an
+  error that says so.
+- `Still::write_rgba8` and `Still::write_rgba16` decode straight into the
+  caller's buffer a few rows at a time, with straight or premultiplied alpha
+  (`AlphaOutput`), so the full-size planes never exist beside the RGBA.
+  `Still::to_rgba8` and `Still::to_rgba16` return the pixels in a buffer of
+  their own.
+- `Still::decode_pixel_rows` hands out the RGBA8 pixels of the shown picture
+  a few rows at a time while it is decoded (`PixelRows`).
+- `Still::decode` gives the planes as the file stores them (`Picture`,
+  `Picture::color_planes`, `Picture::alpha_plane`), with
+  `Picture::transforms` listing the crop, turn and mirror to apply.
+  `Still::decode_rows` hands the planes out in bands (`CodedRows`,
+  `PlaneRows`, `Samples`); an error its closure returns ends the decode and
+  comes back.
+- Colour is converted by the matrix the file names (identity, BT.709, FCC,
+  BT.601, SMPTE 240M, YCgCo, BT.2020 non-constant luminance). One that a
+  per-pixel matrix cannot express is refused as `Unsupported::Matrix`.
+- `DecodeLimits` bounds the pixels, the width and the height of a picture,
+  and `DecodeLimits::with_max_memory` the memory of a decode.
+  `Still::memory_estimate` says how much a decode takes at most for each
+  `DecodeOutput`, from the headers alone. A decode over the limit is refused
+  with `DecodeError::TooMuchMemory`.
+- `Still::with_threads` decodes on several threads. The default is one.
+
+Writing:
 
 - `encode_rgba8` writes an AVIF still from RGBA8 pixels, with an alpha item
-  when the picture is translucent and an optional Exif item.
-- `decode` reads an AVIF still, including grids, crop, rotation and mirror,
-  ICC profiles, Exif and XMP, and writes RGBA8 with straight or premultiplied
-  alpha. It converts by the colour matrix the file names (identity, BT.709,
-  FCC, BT.601, SMPTE 240M, YCgCo, BT.2020 non-constant luminance) and
-  refuses, as `Unsupported::Matrix`, one that a per-pixel matrix cannot
-  express.
+  when the picture is translucent. `encode_planes` takes planes of 8, 10 or
+  12 bits in 4:4:4, 4:2:2, 4:2:0 or 4:0:0, with an optional alpha plane and a
+  colour description (`PlanarImage`, `PlanarFormat`, `Cicp`).
+- `encode_rgba8_rows` and `encode_planes_rows` ask for the rows of a picture
+  a few at a time, so that the caller need not hold all of it.
+  `encode_rgba8_reread` and `encode_planes_reread` ask for them two or three
+  times and at speeds 4 to 10 hold only the planes of the tiles being coded.
+  `RowEncoder` takes RGBA8 or RGB8 rows as its caller makes them, any number
+  at a time. All of them write the file that `encode_rgba8` or
+  `encode_planes` writes.
+- Speeds run from 1, the smallest files, to 10, the fastest. Every speed
+  weights the quantizer with quantization matrices and fits it to the detail
+  and the film grain in the picture. A mask has a finer quantizer than its
+  picture at speeds 3 to 10, which bounds the error at the edges of a logo.
+- `EncodeOptions::with_icc_profile`, `with_exif` and `with_xmp` add
+  metadata; an empty payload is left out of the file.
+  `EncodeOptions::with_threads` encodes on several threads. The default is
+  one.
+- Colour under fully transparent pixels is cleaned up before it is coded.
+
+Both:
+
+- NEON kernels on AArch64, SSE4.1 and AVX2 kernels on x86-64, chosen when
+  the program runs, in the codec and in the conversion from and to RGBA. The
+  portable code gives the same bytes and samples. `uses_assembly` says
+  whether a build has kernels.
+- The crate builds for `wasm32-unknown-unknown` and `wasm32-wasip1`, with
+  `simd128` kernels when built with `-C target-feature=+simd128`. Without
+  threads any number of them that is asked for is taken for one.
+- Errors are `DecodeError` and `EncodeError`. A `DecodeError` gives the
+  `Malformed`, `Unsupported` or `Av1Error` inside it as its `source`.
+- The minimum Rust version is 1.94.
