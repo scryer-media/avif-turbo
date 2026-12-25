@@ -15,6 +15,8 @@ cargo xtask ci <check>...
   fmt          formatting of every crate
   clippy       lints of the crate, its tools and the fuzz targets
   docs         the crate's documentation, without warnings
+  msrv         everything compiles with the oldest Rust the crate names,
+               which has to be installed
   test         tests of the crate and the reference decoder, with the assembly
                of this machine
   test-scalar  the same tests with the encoder kept to its portable code, and
@@ -326,6 +328,7 @@ pub fn ci(args: impl Iterator<Item = String>) -> ExitCode {
             "fmt" => fmt(),
             "clippy" => all(CLIPPY),
             "docs" => all(DOCS),
+            "msrv" => msrv(),
             "test" => all(TEST),
             "test-scalar" => all(TEST_SCALAR),
             "test-levels" => test_levels(),
@@ -502,6 +505,26 @@ fn nightly() -> String {
         .find_map(|line| line.strip_prefix("channel = "))
         .expect("a channel in fuzz/rust-toolchain.toml");
     channel.trim_matches('"').to_owned()
+}
+
+/// The oldest compiler the crate says it builds with.
+fn minimum() -> String {
+    let file = include_str!("../../Cargo.toml");
+    let version = file
+        .lines()
+        .find_map(|line| line.strip_prefix("rust-version = "))
+        .expect("a rust-version in Cargo.toml");
+    version.trim_matches('"').to_owned()
+}
+
+/// Compiles everything with the oldest compiler.
+fn msrv() -> bool {
+    let args = ["check", "--locked", "--workspace", "--all-targets"];
+    let mut command = Command::new("cargo");
+    let version = minimum();
+    println!("ci: RUSTUP_TOOLCHAIN='{version}'");
+    command.args(args).env("RUSTUP_TOOLCHAIN", version);
+    run(&mut command, &args)
 }
 
 /// Runs a few tests in Miri.

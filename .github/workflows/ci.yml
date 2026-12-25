@@ -17,6 +17,8 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   RUST_TOOLCHAIN: 1.97.1
+  # The rust-version of Cargo.toml.
+  MINIMUM_TOOLCHAIN: "1.94"
   # The compiler fuzz/rust-toolchain.toml names, which Miri and the sanitizer
   # are run with too.
   FUZZ_TOOLCHAIN: nightly-2026-11-23
@@ -101,6 +103,25 @@ jobs:
       - name: Install NASM
         run: sudo apt-get update && sudo apt-get install -y nasm
       - run: cargo run --locked --quiet -p xtask -- ci docs
+
+  # The oldest Rust that Cargo.toml names builds the crate, its tools and tests.
+  msrv:
+    name: msrv
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: ${{ env.MINIMUM_TOOLCHAIN }}
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - name: Install NASM
+        run: sudo apt-get update && sudo apt-get install -y nasm
+      - run: cargo run --locked --quiet -p xtask -- ci msrv
 
   # The tests of the crate and the reference decoder, on every platform with its
   # assembly. The encoder's bytes and the decoder's
@@ -273,7 +294,7 @@ jobs:
   ci-complete:
     name: ci-complete
     if: always()
-    needs: [hygiene, fmt, clippy, docs, test, test-scalar, tools, wasm, fuzz-build, miri, asan]
+    needs: [hygiene, fmt, clippy, docs, msrv, test, test-scalar, tools, wasm, fuzz-build, miri, asan]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
