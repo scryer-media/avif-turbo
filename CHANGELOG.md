@@ -143,7 +143,7 @@ changes that lower its memory use on still pictures), under `src/av1/enc/`, and
 - The minimum Rust version of the `avif-turbo` crate is 1.94 and its edition is
   2024.
 
-## 0.1.0 (unreleased)
+## 0.1.0
 
 - The crate is renamed from `dav1fe` to `avif-turbo`; code uses `avif_turbo`.
 - `read` opens an AVIF still without decoding it and returns a `Still`.
