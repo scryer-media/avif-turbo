@@ -26,8 +26,8 @@ env:
 # Every check is a command of `cargo xtask ci`, which runs it the same way on
 # any machine.
 jobs:
-  # A change that touches only Markdown or docs/ builds no Rust. README.md is
-  # the crate's front page and holds doctests, so it still gets `docs`.
+  # A change that touches only Markdown or docs/ builds no Rust. README.md
+  # holds doctests, so a change to it still runs those, in `docs`.
   # A run started by hand checks everything.
   changes:
     name: changes
@@ -149,8 +149,10 @@ jobs:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
       - name: Install NASM
         run: sudo apt-get update && sudo apt-get install -y nasm
-      - run: cargo run --locked --quiet -p xtask -- ci docs
-      # The test job runs the doctests when Rust changed.
+      - if: needs.changes.outputs.rust == 'true'
+        run: cargo run --locked --quiet -p xtask -- ci docs
+      # README.md reaches the build only through its doctests, which the test
+      # job runs when Rust changed.
       - if: needs.changes.outputs.rust != 'true'
         run: cargo run --locked --quiet -p xtask -- ci doctests
 
