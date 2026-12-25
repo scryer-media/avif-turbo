@@ -32,6 +32,8 @@ cargo xtask ci <check>...
                installed for the compiler of the fuzz targets
   asan         runs the tests with AddressSanitizer, with the same compiler:
                those of the portable code, then those of the assembly
+  asan-portable, asan-kernels
+               one half of asan
 
 x86-64 needs NASM. Nothing here needs libaom.";
 
@@ -331,7 +333,9 @@ pub fn ci(args: impl Iterator<Item = String>) -> ExitCode {
             "wasm" => wasm(),
             "fuzz" => fuzz(),
             "miri" => miri(),
-            "asan" => asan(),
+            "asan" => asan(ASAN_FLAGS),
+            "asan-portable" => asan(&ASAN_FLAGS[..1]),
+            "asan-kernels" => asan(&ASAN_FLAGS[1..]),
             other => {
                 eprintln!("ci: unknown check '{other}'\n\n{USAGE}");
                 return ExitCode::from(2);
@@ -515,7 +519,7 @@ fn miri() -> bool {
 
 /// Runs the tests with AddressSanitizer. A target has to be named, or build
 /// scripts and procedural macros would be built with it too.
-fn asan() -> bool {
+fn asan(builds: &[&str]) -> bool {
     let version = Command::new("rustc").arg("-vV").output();
     let version = String::from_utf8(version.expect("run rustc").stdout).expect("text");
     let host = version
@@ -525,7 +529,7 @@ fn asan() -> bool {
     let mut args = ASAN.to_vec();
     args.push(host);
     let mut passed = true;
-    for flags in ASAN_FLAGS {
+    for flags in builds {
         let mut command = Command::new("cargo");
         command.args(&args).env("RUSTUP_TOOLCHAIN", nightly());
         println!("ci: RUSTFLAGS='{flags}'");

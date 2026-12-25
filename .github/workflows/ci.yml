@@ -239,9 +239,18 @@ jobs:
       - run: cargo run --locked --quiet -p xtask -- ci miri
 
   asan:
-    name: asan
+    name: asan (${{ matrix.build }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: ${{ matrix.minutes }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Portable code alone is several times slower than the kernels.
+          - build: portable
+            minutes: 180
+          - build: kernels
+            minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -257,7 +266,9 @@ jobs:
       - uses: taiki-e/install-action@b6b84cf49ebfe0176417bdce007c624f0db37f20 # v2.86.2
         with:
           tool: cargo-nextest@0.9.143
-      - run: cargo run --locked --quiet -p xtask -- ci asan
+      - run: cargo run --locked --quiet -p xtask -- ci "asan-${MATRIX_BUILD}"
+        env:
+          MATRIX_BUILD: ${{ matrix.build }}
 
   ci-complete:
     name: ci-complete
