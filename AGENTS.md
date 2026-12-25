@@ -136,8 +136,9 @@ The imported code uses `unsafe` and assembly, and new code may. Each `unsafe`
 block written or changed here carries a written safety argument.
 [docs/unsafe.md](docs/unsafe.md) counts the kinds there are and says what
 checks each; a change that adds a kind, or a way to check one, updates it.
-`cargo xtask ci miri` and `cargo xtask ci asan` run in CI. Do not suppress a
-failure in one of those lanes.
+`cargo xtask ci miri` runs in CI on every push, and `cargo xtask ci asan`
+every night and on request, in its own workflow. Do not suppress a failure
+in one of those lanes.
 
 ## Repository hygiene
 
