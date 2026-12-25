@@ -1,0 +1,102 @@
+//! Settings that depend on the size of the picture.
+
+use crate::av1::enc::prelude::SpeedSettings;
+
+use super::{
+    screening::screening,
+    slow,
+    still::{Format, StillRole},
+};
+
+/// `settings`, which are those of `speed` for any size, for a picture of this
+/// one.
+pub(super) fn for_size(
+    mut settings: SpeedSettings,
+    speed: u8,
+    width: usize,
+    height: usize,
+    format: Format,
+) -> SpeedSettings {
+    let pixels = width * height;
+    settings.screening =
+        screening(speed, pixels, format).or_else(|| slow::screening(speed, pixels, format));
+    settings.rate_weight = slow::rate_weight(speed, format);
+    settings.segment_slack = segment_slack(speed, format);
+    super::direct::for_size(&mut settings, speed, pixels, format);
+    settings
+}
+
+/// A block of a colour picture is coded with its neighbours' step when its own
+/// is this near. What names the step takes 1% to 2% of a file, and this saves
+/// some of that at the same score for no time.
+fn segment_slack(speed: u8, format: Format) -> f32 {
+    if speed >= 4 && matches!(format.role, StillRole::ColorPicture) {
+        1.05
+    } else {
+        1.
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::av1::enc::prelude::ChromaSampling;
+
+    use super::{
+        super::tuning::{quality_to_quantizer, speed_settings},
+        Format, for_size,
+    };
+
+    fn settings(speed: u8, width: usize, height: usize) -> super::SpeedSettings {
+        let (settings, _) = speed_settings(speed, quality_to_quantizer(85.));
+        for_size(settings, speed, width, height, Format::RGBA8)
+    }
+
+    #[test]
+    fn small_pictures_are_split_to_4x4_and_large_ones_at_speed_3() {
+        let split = |speed, width, height| {
+            settings(speed, width, height)
+                .screening
+                .is_some_and(|s| s.split_8x8.is_some())
+        };
+        for speed in 3..=7 {
+            assert!(split(speed, 250, 375));
+            assert_eq!(split(speed, 500, 750), speed <= 6);
+            assert_eq!(split(speed, 2000, 3000), speed == 3);
+        }
+        assert!(!split(2, 250, 375));
+        assert!(!split(8, 250, 375));
+    }
+
+    #[test]
+    fn speed_3_divides_blocks_in_more_ways_than_speed_4() {
+        for (width, height) in [(70, 105), (250, 375), (500, 750), (2000, 3000)] {
+            let of = |speed| settings(speed, width, height).screening.unwrap();
+            let (slower, faster) = (of(3), of(4));
+            assert!(slower.split_transforms.is_some());
+            assert_eq!(slower.halve_8x8.is_some(), width < 2000);
+            assert_eq!(slower.halve_16x16.is_some(), width > 250);
+            assert!(faster.halve_8x8.is_none() && faster.halve_16x16.is_none());
+            assert!(faster.split_transforms.is_none());
+        }
+    }
+
+    #[test]
+    fn subsampled_chroma_is_split_to_4x4_up_to_speed_4_only() {
+        for chroma_sampling in [ChromaSampling::Cs420, ChromaSampling::Cs422] {
+            let format = Format {
+                chroma_sampling,
+                ..Format::RGBA8
+            };
+            for speed in 3..=7 {
+                let split = |width, height| {
+                    let (settings, _) = speed_settings(speed, quality_to_quantizer(85.));
+                    for_size(settings, speed, width, height, format)
+                        .screening
+                        .is_some_and(|s| s.split_8x8.is_some())
+                };
+                assert_eq!(split(250, 375), speed <= 4);
+                assert!(!split(2000, 3000));
+            }
+        }
+    }
+}

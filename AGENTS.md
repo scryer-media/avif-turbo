@@ -1,20 +1,20 @@
-# Agent and contributor rules for dav1fe
+# Agent and contributor rules for avif-turbo
 
 These rules apply to every automated agent and every human contributor.
 
 ## What this repository is
 
-`dav1fe` reads and writes AVIF still pictures. It is a fork of two projects:
+`avif-turbo` reads and writes AVIF still pictures. It is a fork of two projects:
 
 - [rav1e](https://github.com/xiph/rav1e), the AV1 encoder, BSD 2-Clause, taken
   at `d37e52a0` (0.8.1 plus the changes that lower its memory use on still
-  pictures). It is in `enc/`.
+  pictures). It is in `src/av1/enc/`.
 - [rav1d](https://github.com/memorysafety/rav1d), the Rust port of the dav1d
-  AV1 decoder, BSD 2-Clause, taken at `570ea3be` (1.1.1). It is in `dec/`.
+  AV1 decoder, BSD 2-Clause, taken at `570ea3be` (1.1.1). It is in
+  `src/av1/dec/`.
 
 It is a hard fork: it is not rebased onto either project, nothing is sent
-back, and the code diverges for good. Both histories are kept, merged under
-their directories, so `git log` and `git blame` still name the original
+back, and the code diverges for good. Both histories are kept, so `git log` and `git blame` still name the original
 authors.
 
 The fork was made for one reason: **a small AVIF codec.** An AVIF still is one
@@ -26,11 +26,13 @@ still pictures: file size, speed and peak memory.
 
 ## Layout
 
-- `src/` is the `dav1fe` crate: the AVIF container and the public API.
-- `enc/` and `dec/` are the imported encoder and decoder, built as path
-  dependencies. Their code is reduced in place and folded into `src/`; when
-  that is done the two directories are gone and the crate has no path
-  dependency.
+- `src/` is the `avif-turbo` crate: the AVIF container, the public API and the
+  codec.
+- `src/av1/enc/` is the encoder, imported from rav1e, and `src/av1/dec/` the
+  decoder, imported from rav1d, both reduced. They are private modules that
+  share no code. Each keeps the formatting (`rustfmt.toml` in its folder) and
+  the lint list (`mod.rs`) it came with.
+- `build.rs` assembles the kernels: NASM on x86-64, the C compiler on AArch64.
 - `xtask/` holds the repository tasks. `docs/` holds written summaries.
 
 ## Scope
@@ -64,19 +66,29 @@ still pictures: file size, speed and peak memory.
 
 ## Licence and provenance
 
-The crate is BSD-2-Clause, as both sources are, with the Alliance for Open
-Media patent licence in `PATENTS`.
+The crate is `BSD-2-Clause AND BSD-3-Clause`, with the Alliance for Open Media
+patent licence in `PATENTS`. The code from rav1e, rav1d and dav1d, and the
+code written here, is BSD-2-Clause. The still-picture encoder settings and
+the clean-up of colour under transparent pixels come from the
+[ravif](https://github.com/kornelski/cavif-rs) crate, version 0.13.0, and are
+BSD-3-Clause, Kornel's; `LICENSE-BSD-3-Clause` is that crate's own licence
+file.
 
 - **Named sources only.** Code comes from rav1e or rav1d at the commits
   above, from a later commit of either that the change names, from dav1d,
-  libaom or libavif at a named commit, or is written here. All of those are
-  BSD 2-Clause. The AV1 and AVIF specifications, ISO/IEC 14496-12 and
+  libaom or libavif at a named commit, from ravif 0.13.0, or is written here.
+  All but ravif are BSD 2-Clause. The AV1 and AVIF specifications, ISO/IEC 14496-12 and
   ISO/IEC 23008-12 may be read freely.
 - **Never from a copyleft, weak-copyleft or commercial implementation.** No
   code, table or structure is taken from an MPL, LGPL, GPL, AGPL or
   commercially licensed AVIF, HEIF or AV1 implementation, and none is opened
   as a reference while writing code here. `avif-parse` and `mp4parse` are
   MPL. A change that cannot show where its code came from is not merged.
+- **ravif-derived code stays in its own files.** Each starts with a header
+  naming ravif and its version, Kornel's copyright line and
+  `SPDX-License-Identifier: BSD-3-Clause`, and lists what was changed here.
+  Code written here does not go into those files, and theirs does not leave
+  them. `LICENSE-BSD-3-Clause` is ravif's own file; do not edit it.
 - **Ported code says so.** A file holding code ported from dav1d, libaom or
   libavif names the files it came from and the commit, keeps the copyright
   line, and lists what was changed here.
@@ -121,10 +133,12 @@ Media patent licence in `PATENTS`.
 ## Unsafe code
 
 The imported code uses `unsafe` and assembly, and new code may. Each `unsafe`
-block written or changed here carries a written safety argument. An
-inventory of what checks each kind of block, with Miri and sanitizer lanes,
-is added to `docs/` and to CI when the first code is folded into `src/`. Do
-not suppress a failure in one of those lanes.
+block written or changed here carries a written safety argument.
+[docs/unsafe.md](docs/unsafe.md) counts the kinds there are and says what
+checks each; a change that adds a kind, or a way to check one, updates it.
+`cargo xtask ci miri` runs in CI on every push, and `cargo xtask ci asan`
+every night and on request, in its own workflow. Do not suppress a failure
+in one of those lanes.
 
 ## Repository hygiene
 
@@ -138,13 +152,10 @@ not suppress a failure in one of those lanes.
   username and secrets. Keep it enabled: `git config core.hooksPath .githooks`.
 - Images are tracked only under `tests/`, and `tests/CREDITS.md` records
   where each came from and that it may be redistributed.
-- `cargo fmt -p dav1fe -p xtask`,
-  `cargo clippy --locked -p dav1fe -p xtask --all-targets --no-deps -- -D warnings`,
-  `cargo nextest run --locked -p dav1fe --no-fail-fast` and
-  `cargo test --doc --locked -p dav1fe` must pass before a commit is
-  proposed. Code under `enc/` and `dec/` keeps its own formatting and joins
-  these checks as it is folded into `src/`.
-- Any change to the `dav1fe` crate's code bumps its version, `Cargo.lock` and
+- `cargo xtask ci fmt clippy docs test` must pass before a commit is
+  proposed; `cargo xtask ci` lists every check CI runs, and CI runs them
+  through the same command.
+- Any change to the `avif-turbo` crate's code bumps its version, `Cargo.lock` and
   `CHANGELOG.md` in the same change.
 - Use `cargo nextest run --no-fail-fast` for test sweeps. Install
   `cargo-nextest` 0.9.143 as in CI. Run doctests separately with

@@ -1,0 +1,22 @@
+[package]
+name = "dav1d-oracle"
+description = "dav1d, built from C, behind safe calls: the decoder avif-turbo's samples are compared against"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.94"
+license = "BSD-2-Clause"
+publish = false
+build = "build.rs"
+
+[features]
+# Also builds dav1d's assembly, for 64-bit Arm and x86 (which needs `nasm`), so
+# that its times are those of dav1d as shipped. The samples are the same.
+asm = []
+
+[build-dependencies]
+cc = "1.0.79"
+
+# The streams the tests decode are written by the encoder in this repository,
+# whose own reconstruction says what the decoder has to give.
+[dev-dependencies]
+avif-turbo = { path = "../.." }

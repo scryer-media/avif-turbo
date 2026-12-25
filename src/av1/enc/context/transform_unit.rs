@@ -1,0 +1,1052 @@
+// Copyright (c) 2017-2022, The rav1e contributors. All rights reserved
+//
+// This source code is subject to the terms of the BSD 2 Clause License and
+// the Alliance for Open Media Patent License 1.0. If the BSD 2 Clause License
+// was not distributed with this source code in the LICENSE file, you can
+// obtain it at www.aomedia.org/license/software. If the Alliance for Open
+// Media Patent License 1.0 was not distributed with this source code in the
+// PATENTS file, you can obtain it at www.aomedia.org/license/patent.
+
+use super::*;
+use crate::av1::enc::cpu_features::CpuFeatureLevel;
+use crate::av1::enc::predict::PredictionMode;
+use crate::av1::enc::predict::PredictionMode::*;
+use crate::av1::enc::transform::TxType::*;
+use std::mem::MaybeUninit;
+
+cfg_if::cfg_if! {
+  if #[cfg(asm_neon)] {
+    use crate::av1::enc::asm::aarch64::coef as simd;
+  } else if #[cfg(nasm_x86_64)] {
+    use crate::av1::enc::asm::x86::coef as simd;
+  } else {
+    /// No vector kernels: levels and contexts are the scalar ones.
+    mod simd {
+      use super::*;
+      #[inline(always)]
+      pub fn txb_init_levels<T: Coefficient>(
+        _: &[T], _: usize, _: usize, _: &mut [u8], _: CpuFeatureLevel,
+      ) -> bool {
+        false
+      }
+      #[inline(always)]
+      pub fn nz_map_contexts_raster(
+        _: &[u8], _: usize, _: TxSize, _: TxClass,
+        _: &mut [u8], _: CpuFeatureLevel,
+      ) -> bool {
+        false
+      }
+    }
+  }
+}
+
+pub const MAX_TX_SIZE: usize = 64;
+
+pub const MAX_CODED_TX_SIZE: usize = 32;
+pub const MAX_CODED_TX_SQUARE: usize = MAX_CODED_TX_SIZE * MAX_CODED_TX_SIZE;
+
+pub const TX_SIZE_SQR_CONTEXTS: usize = 4; // Coded tx_size <= 32x32, so is the # of CDF contexts from tx sizes
+
+pub const TX_SETS: usize = 3;
+
+pub const INTRA_MODES: usize = 13;
+pub const UV_INTRA_MODES: usize = 14;
+
+// Number of transform types in each set type
+pub static num_tx_set: [usize; TX_SETS] = [1, 5, 7];
+pub static av1_tx_used: [[usize; TX_TYPES]; TX_SETS] = [
+  [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+  [1, 1, 1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0],
+  [1, 1, 1, 1, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0],
+];
+
+// Maps set types above to the indices of the coded CDFs
+static tx_set_index_intra: [i8; TX_SETS] = [0, 2, 1];
+
+pub static av1_tx_ind: [[usize; TX_TYPES]; TX_SETS] = [
+  [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+  [1, 3, 4, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+  [1, 5, 6, 4, 0, 0, 0, 0, 0, 0, 2, 3, 0, 0, 0, 0],
+];
+
+pub static max_txsize_rect_lookup: [TxSize; BlockSize::BLOCK_SIZES_ALL] = [
+  TX_4X4,   // 4x4
+  TX_4X8,   // 4x8
+  TX_8X4,   // 8x4
+  TX_8X8,   // 8x8
+  TX_8X16,  // 8x16
+  TX_16X8,  // 16x8
+  TX_16X16, // 16x16
+  TX_16X32, // 16x32
+  TX_32X16, // 32x16
+  TX_32X32, // 32x32
+  TX_32X64, // 32x64
+  TX_64X32, // 64x32
+  TX_64X64, // 64x64
+  TX_64X64, // 64x128
+  TX_64X64, // 128x64
+  TX_64X64, // 128x128
+  TX_4X16,  // 4x16
+  TX_16X4,  // 16x4
+  TX_8X32,  // 8x32
+  TX_32X8,  // 32x8
+  TX_16X64, // 16x64
+  TX_64X16, // 64x16
+];
+
+pub static sub_tx_size_map: [TxSize; TxSize::TX_SIZES_ALL] = [
+  TX_4X4,   // TX_4X4
+  TX_4X4,   // TX_8X8
+  TX_8X8,   // TX_16X16
+  TX_16X16, // TX_32X32
+  TX_32X32, // TX_64X64
+  TX_4X4,   // TX_4X8
+  TX_4X4,   // TX_8X4
+  TX_8X8,   // TX_8X16
+  TX_8X8,   // TX_16X8
+  TX_16X16, // TX_16X32
+  TX_16X16, // TX_32X16
+  TX_32X32, // TX_32X64
+  TX_32X32, // TX_64X32
+  TX_4X8,   // TX_4X16
+  TX_8X4,   // TX_16X4
+  TX_8X16,  // TX_8X32
+  TX_16X8,  // TX_32X8
+  TX_16X32, // TX_16X64
+  TX_32X16, // TX_64X16
+];
+
+#[inline]
+pub fn has_chroma(
+  bo: TileBlockOffset, bsize: BlockSize, subsampling_x: usize,
+  subsampling_y: usize, chroma_sampling: ChromaSampling,
+) -> bool {
+  if chroma_sampling == ChromaSampling::Cs400 {
+    return false;
+  };
+
+  let bw = bsize.width_mi();
+  let bh = bsize.height_mi();
+
+  ((bo.0.x & 0x01) == 1 || (bw & 0x01) == 0 || subsampling_x == 0)
+    && ((bo.0.y & 0x01) == 1 || (bh & 0x01) == 0 || subsampling_y == 0)
+}
+
+pub fn get_tx_set(tx_size: TxSize, use_reduced_set: bool) -> TxSet {
+  let tx_size_sqr_up = tx_size.sqr_up();
+  let tx_size_sqr = tx_size.sqr();
+
+  if tx_size_sqr_up.block_size() > BlockSize::BLOCK_32X32 {
+    return TxSet::TX_SET_DCTONLY;
+  }
+
+  if tx_size_sqr_up == TxSize::TX_32X32 {
+    TxSet::TX_SET_DCTONLY
+  } else if use_reduced_set || tx_size_sqr == TxSize::TX_16X16 {
+    TxSet::TX_SET_INTRA_2
+  } else {
+    TxSet::TX_SET_INTRA_1
+  }
+}
+
+pub fn get_tx_set_index(tx_size: TxSize, use_reduced_set: bool) -> i8 {
+  tx_set_index_intra[get_tx_set(tx_size, use_reduced_set) as usize]
+}
+
+static intra_mode_to_tx_type_context: [TxType; INTRA_MODES] = [
+  DCT_DCT,   // DC
+  ADST_DCT,  // V
+  DCT_ADST,  // H
+  DCT_DCT,   // D45
+  ADST_ADST, // D135
+  ADST_DCT,  // D113
+  DCT_ADST,  // D157
+  DCT_ADST,  // D203
+  ADST_DCT,  // D67
+  ADST_ADST, // SMOOTH
+  ADST_DCT,  // SMOOTH_V
+  DCT_ADST,  // SMOOTH_H
+  ADST_ADST, // PAETH
+];
+
+static uv2y: [PredictionMode; UV_INTRA_MODES] = [
+  DC_PRED,       // UV_DC_PRED
+  V_PRED,        // UV_V_PRED
+  H_PRED,        // UV_H_PRED
+  D45_PRED,      // UV_D45_PRED
+  D135_PRED,     // UV_D135_PRED
+  D113_PRED,     // UV_D113_PRED
+  D157_PRED,     // UV_D157_PRED
+  D203_PRED,     // UV_D203_PRED
+  D67_PRED,      // UV_D67_PRED
+  SMOOTH_PRED,   // UV_SMOOTH_PRED
+  SMOOTH_V_PRED, // UV_SMOOTH_V_PRED
+  SMOOTH_H_PRED, // UV_SMOOTH_H_PRED
+  PAETH_PRED,    // UV_PAETH_PRED
+  DC_PRED,       // CFL_PRED
+];
+
+pub fn uv_intra_mode_to_tx_type_context(pred: PredictionMode) -> TxType {
+  intra_mode_to_tx_type_context[uv2y[pred as usize] as usize]
+}
+
+// Level Map
+pub const TXB_SKIP_CONTEXTS: usize = 13;
+
+pub const EOB_COEF_CONTEXTS: usize = 9;
+
+const SIG_COEF_CONTEXTS_2D: usize = 26;
+const SIG_COEF_CONTEXTS_1D: usize = 16;
+pub const SIG_COEF_CONTEXTS_EOB: usize = 4;
+pub const SIG_COEF_CONTEXTS: usize =
+  SIG_COEF_CONTEXTS_2D + SIG_COEF_CONTEXTS_1D;
+
+pub const DC_SIGN_CONTEXTS: usize = 3;
+
+pub const LEVEL_CONTEXTS: usize = 21;
+
+pub const NUM_BASE_LEVELS: usize = 2;
+
+pub const BR_CDF_SIZE: usize = 4;
+pub const COEFF_BASE_RANGE: usize = 4 * (BR_CDF_SIZE - 1);
+
+pub const COEFF_CONTEXT_BITS: usize = 6;
+pub const COEFF_CONTEXT_MASK: usize = (1 << COEFF_CONTEXT_BITS) - 1;
+
+// Pad 4 extra columns to remove horizontal availability check.
+pub const TX_PAD_HOR_LOG2: usize = 2;
+pub const TX_PAD_HOR: usize = 4;
+// Pad 6 extra rows (2 on top and 4 on bottom) to remove vertical availability
+// check.
+pub const TX_PAD_TOP: usize = 2;
+pub const TX_PAD_BOTTOM: usize = 4;
+pub const TX_PAD_VER: usize = TX_PAD_TOP + TX_PAD_BOTTOM;
+// Pad 16 extra bytes to avoid reading overflow in SIMD optimization.
+const TX_PAD_END: usize = 16;
+pub const TX_PAD_2D: usize = (MAX_CODED_TX_SIZE + TX_PAD_HOR)
+  * (MAX_CODED_TX_SIZE + TX_PAD_VER)
+  + TX_PAD_END;
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum TxClass {
+  TX_CLASS_2D = 0,
+  TX_CLASS_HORIZ = 1,
+  TX_CLASS_VERT = 2,
+}
+
+pub static tx_type_to_class: [TxClass; TX_TYPES] = [
+  TX_CLASS_2D,    // DCT_DCT
+  TX_CLASS_2D,    // ADST_DCT
+  TX_CLASS_2D,    // DCT_ADST
+  TX_CLASS_2D,    // ADST_ADST
+  TX_CLASS_2D,    // FLIPADST_DCT
+  TX_CLASS_2D,    // DCT_FLIPADST
+  TX_CLASS_2D,    // FLIPADST_FLIPADST
+  TX_CLASS_2D,    // ADST_FLIPADST
+  TX_CLASS_2D,    // FLIPADST_ADST
+  TX_CLASS_2D,    // IDTX
+  TX_CLASS_VERT,  // V_DCT
+  TX_CLASS_HORIZ, // H_DCT
+  TX_CLASS_VERT,  // V_ADST
+  TX_CLASS_HORIZ, // H_ADST
+  TX_CLASS_VERT,  // V_FLIPADST
+  TX_CLASS_HORIZ, // H_FLIPADST
+];
+
+pub static eob_to_pos_small: [u8; 33] = [
+  0, 1, 2, // 0-2
+  3, 3, // 3-4
+  4, 4, 4, 4, // 5-8
+  5, 5, 5, 5, 5, 5, 5, 5, // 9-16
+  6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, // 17-32
+];
+
+pub static eob_to_pos_large: [u8; 17] = [
+  6, // place holder
+  7, // 33-64
+  8, 8, // 65-128
+  9, 9, 9, 9, // 129-256
+  10, 10, 10, 10, 10, 10, 10, 10, // 257-512
+  11, // 513-
+];
+
+pub static k_eob_group_start: [u16; 12] =
+  [0, 1, 2, 3, 5, 9, 17, 33, 65, 129, 257, 513];
+pub static k_eob_offset_bits: [u16; 12] = [0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+
+// The ctx offset table when TX is TX_CLASS_2D.
+// TX col and row indices are clamped to 4
+
+#[rustfmt::skip]
+pub static av1_nz_map_ctx_offset: [[[i8; 5]; 5]; TxSize::TX_SIZES_ALL] = [
+  // TX_4X4
+  [
+    [ 0,  1,  6,  6, 0],
+    [ 1,  6,  6, 21, 0],
+    [ 6,  6, 21, 21, 0],
+    [ 6, 21, 21, 21, 0],
+    [ 0,  0,  0,  0, 0]
+  ],
+  // TX_8X8
+  [
+    [ 0,  1,  6,  6, 21],
+    [ 1,  6,  6, 21, 21],
+    [ 6,  6, 21, 21, 21],
+    [ 6, 21, 21, 21, 21],
+    [21, 21, 21, 21, 21]
+  ],
+  // TX_16X16
+  [
+    [ 0,  1,  6,  6, 21],
+    [ 1,  6,  6, 21, 21],
+    [ 6,  6, 21, 21, 21],
+    [ 6, 21, 21, 21, 21],
+    [21, 21, 21, 21, 21]
+  ],
+  // TX_32X32
+  [
+    [ 0,  1,  6,  6, 21],
+    [ 1,  6,  6, 21, 21],
+    [ 6,  6, 21, 21, 21],
+    [ 6, 21, 21, 21, 21],
+    [21, 21, 21, 21, 21]
+  ],
+  // TX_64X64
+  [
+    [ 0,  1,  6,  6, 21],
+    [ 1,  6,  6, 21, 21],
+    [ 6,  6, 21, 21, 21],
+    [ 6, 21, 21, 21, 21],
+    [21, 21, 21, 21, 21]
+  ],
+  // TX_4X8
+  [
+    [ 0, 11, 11, 11, 0],
+    [11, 11, 11, 11, 0],
+    [ 6,  6, 21, 21, 0],
+    [ 6, 21, 21, 21, 0],
+    [21, 21, 21, 21, 0]
+  ],
+  // TX_8X4
+  [
+    [ 0, 16,  6,  6, 21],
+    [16, 16,  6, 21, 21],
+    [16, 16, 21, 21, 21],
+    [16, 16, 21, 21, 21],
+    [ 0,  0,  0,  0, 0]
+  ],
+  // TX_8X16
+  [
+    [ 0, 11, 11, 11, 11],
+    [11, 11, 11, 11, 11],
+    [ 6,  6, 21, 21, 21],
+    [ 6, 21, 21, 21, 21],
+    [21, 21, 21, 21, 21]
+  ],
+  // TX_16X8
+  [
+    [ 0, 16,  6,  6, 21],
+    [16, 16,  6, 21, 21],
+    [16, 16, 21, 21, 21],
+    [16, 16, 21, 21, 21],
+    [16, 16, 21, 21, 21]
+  ],
+  // TX_16X32
+  [
+    [ 0, 11, 11, 11, 11],
+    [11, 11, 11, 11, 11],
+    [ 6,  6, 21, 21, 21],
+    [ 6, 21, 21, 21, 21],
+    [21, 21, 21, 21, 21]
+  ],
+  // TX_32X16
+  [
+    [ 0, 16,  6,  6, 21],
+    [16, 16,  6, 21, 21],
+    [16, 16, 21, 21, 21],
+    [16, 16, 21, 21, 21],
+    [16, 16, 21, 21, 21]
+  ],
+  // TX_32X64
+  [
+    [ 0, 11, 11, 11, 11],
+    [11, 11, 11, 11, 11],
+    [ 6,  6, 21, 21, 21],
+    [ 6, 21, 21, 21, 21],
+    [21, 21, 21, 21, 21]
+  ],
+  // TX_64X32
+  [
+    [ 0, 16,  6,  6, 21],
+    [16, 16,  6, 21, 21],
+    [16, 16, 21, 21, 21],
+    [16, 16, 21, 21, 21],
+    [16, 16, 21, 21, 21]
+  ],
+  // TX_4X16
+  [
+    [ 0, 11, 11, 11, 0],
+    [11, 11, 11, 11, 0],
+    [ 6,  6, 21, 21, 0],
+    [ 6, 21, 21, 21, 0],
+    [21, 21, 21, 21, 0]
+  ],
+  // TX_16X4
+  [
+    [ 0, 16,  6,  6, 21],
+    [16, 16,  6, 21, 21],
+    [16, 16, 21, 21, 21],
+    [16, 16, 21, 21, 21],
+    [ 0,  0,  0,  0, 0]
+  ],
+  // TX_8X32
+  [
+    [ 0, 11, 11, 11, 11],
+    [11, 11, 11, 11, 11],
+    [ 6,  6, 21, 21, 21],
+    [ 6, 21, 21, 21, 21],
+    [21, 21, 21, 21, 21]
+  ],
+  // TX_32X8
+  [
+    [ 0, 16,  6,  6, 21],
+    [16, 16,  6, 21, 21],
+    [16, 16, 21, 21, 21],
+    [16, 16, 21, 21, 21],
+    [16, 16, 21, 21, 21]
+  ],
+  // TX_16X64
+  [
+    [ 0, 11, 11, 11, 11],
+    [11, 11, 11, 11, 11],
+    [ 6,  6, 21, 21, 21],
+    [ 6, 21, 21, 21, 21],
+    [21, 21, 21, 21, 21]
+  ],
+  // TX_64X16
+  [
+    [ 0, 16,  6,  6, 21],
+    [16, 16,  6, 21, 21],
+    [16, 16, 21, 21, 21],
+    [16, 16, 21, 21, 21],
+    [16, 16, 21, 21, 21]
+  ]
+];
+
+const NZ_MAP_CTX_0: usize = SIG_COEF_CONTEXTS_2D;
+const NZ_MAP_CTX_5: usize = NZ_MAP_CTX_0 + 5;
+const NZ_MAP_CTX_10: usize = NZ_MAP_CTX_0 + 10;
+
+pub static nz_map_ctx_offset_1d: [usize; 32] = [
+  NZ_MAP_CTX_0,
+  NZ_MAP_CTX_5,
+  NZ_MAP_CTX_10,
+  NZ_MAP_CTX_10,
+  NZ_MAP_CTX_10,
+  NZ_MAP_CTX_10,
+  NZ_MAP_CTX_10,
+  NZ_MAP_CTX_10,
+  NZ_MAP_CTX_10,
+  NZ_MAP_CTX_10,
+  NZ_MAP_CTX_10,
+  NZ_MAP_CTX_10,
+  NZ_MAP_CTX_10,
+  NZ_MAP_CTX_10,
+  NZ_MAP_CTX_10,
+  NZ_MAP_CTX_10,
+  NZ_MAP_CTX_10,
+  NZ_MAP_CTX_10,
+  NZ_MAP_CTX_10,
+  NZ_MAP_CTX_10,
+  NZ_MAP_CTX_10,
+  NZ_MAP_CTX_10,
+  NZ_MAP_CTX_10,
+  NZ_MAP_CTX_10,
+  NZ_MAP_CTX_10,
+  NZ_MAP_CTX_10,
+  NZ_MAP_CTX_10,
+  NZ_MAP_CTX_10,
+  NZ_MAP_CTX_10,
+  NZ_MAP_CTX_10,
+  NZ_MAP_CTX_10,
+  NZ_MAP_CTX_10,
+];
+
+// End of Level Map
+
+pub struct TXB_CTX {
+  pub txb_skip_ctx: usize,
+  pub dc_sign_ctx: usize,
+}
+
+impl ContextWriter<'_> {
+  /// # Panics
+  ///
+  /// - If an invalid combination of `tx_type` and `tx_size` is passed
+  pub fn write_tx_type<W: Writer>(
+    &mut self, w: &mut W, tx_size: TxSize, tx_type: TxType,
+    y_mode: PredictionMode, use_reduced_tx_set: bool,
+  ) {
+    let square_tx_size = tx_size.sqr();
+    let tx_set = get_tx_set(tx_size, use_reduced_tx_set);
+    let num_tx_types = num_tx_set[tx_set as usize];
+
+    if num_tx_types > 1 {
+      let tx_set_index = get_tx_set_index(tx_size, use_reduced_tx_set);
+      assert!(tx_set_index > 0);
+      assert!(av1_tx_used[tx_set as usize][tx_type as usize] != 0);
+
+      let intra_dir = y_mode;
+      // TODO: Once use_filter_intra is enabled,
+      // intra_dir =
+      // fimode_to_intradir[mbmi->filter_intra_mode_info.filter_intra_mode];
+
+      let s = av1_tx_ind[tx_set as usize][tx_type as usize] as u32;
+      if tx_set_index == 1 {
+        let cdf =
+          &self.fc.intra_tx_1_cdf[square_tx_size as usize][intra_dir as usize];
+        symbol_with_update!(self, w, s, cdf);
+      } else {
+        let cdf =
+          &self.fc.intra_tx_2_cdf[square_tx_size as usize][intra_dir as usize];
+        symbol_with_update!(self, w, s, cdf);
+      }
+    }
+  }
+
+  fn get_tx_size_context(
+    &self, bo: TileBlockOffset, bsize: BlockSize,
+  ) -> usize {
+    let max_tx_size = max_txsize_rect_lookup[bsize as usize];
+    let max_tx_wide = max_tx_size.width() as u8;
+    let max_tx_high = max_tx_size.height() as u8;
+    let has_above = bo.0.y > 0;
+    let has_left = bo.0.x > 0;
+    let above = self.bc.above_tx_context[bo.0.x] >= max_tx_wide;
+    let left = self.bc.left_tx_context[bo.y_in_sb()] >= max_tx_high;
+
+    if has_above && has_left {
+      return above as usize + left as usize;
+    };
+    if has_above {
+      return above as usize;
+    };
+    if has_left {
+      return left as usize;
+    };
+    0
+  }
+
+  pub fn write_tx_size_intra<W: Writer>(
+    &mut self, w: &mut W, bo: TileBlockOffset, bsize: BlockSize,
+    tx_size: TxSize,
+  ) {
+    fn tx_size_to_depth(tx_size: TxSize, bsize: BlockSize) -> usize {
+      let mut ctx_size = max_txsize_rect_lookup[bsize as usize];
+      let mut depth: usize = 0;
+      while tx_size != ctx_size {
+        depth += 1;
+        ctx_size = sub_tx_size_map[ctx_size as usize];
+        debug_assert!(depth <= MAX_TX_DEPTH);
+      }
+      depth
+    }
+    fn bsize_to_max_depth(bsize: BlockSize) -> usize {
+      let mut tx_size: TxSize = max_txsize_rect_lookup[bsize as usize];
+      let mut depth = 0;
+      while depth < MAX_TX_DEPTH && tx_size != TX_4X4 {
+        depth += 1;
+        tx_size = sub_tx_size_map[tx_size as usize];
+        debug_assert!(depth <= MAX_TX_DEPTH);
+      }
+      depth
+    }
+    fn bsize_to_tx_size_cat(bsize: BlockSize) -> usize {
+      let mut tx_size: TxSize = max_txsize_rect_lookup[bsize as usize];
+      debug_assert!(tx_size != TX_4X4);
+      let mut depth = 0;
+      while tx_size != TX_4X4 {
+        depth += 1;
+        tx_size = sub_tx_size_map[tx_size as usize];
+      }
+      debug_assert!(depth <= MAX_TX_CATS);
+
+      depth - 1
+    }
+
+    debug_assert!(bsize > BlockSize::BLOCK_4X4);
+
+    let tx_size_ctx = self.get_tx_size_context(bo, bsize);
+    let depth = tx_size_to_depth(tx_size, bsize);
+
+    let max_depths = bsize_to_max_depth(bsize);
+    let tx_size_cat = bsize_to_tx_size_cat(bsize);
+
+    debug_assert!(depth <= max_depths);
+    debug_assert!(!tx_size.is_rect() || bsize.is_rect_tx_allowed());
+
+    if tx_size_cat > 0 {
+      let cdf = &self.fc.tx_size_cdf[tx_size_cat - 1][tx_size_ctx];
+      symbol_with_update!(self, w, depth as u32, cdf);
+    } else {
+      let cdf = &self.fc.tx_size_8x8_cdf[tx_size_ctx];
+      symbol_with_update!(self, w, depth as u32, cdf);
+    }
+  }
+
+  #[inline]
+  pub const fn get_txsize_entropy_ctx(tx_size: TxSize) -> usize {
+    (tx_size.sqr() as usize + tx_size.sqr_up() as usize + 1) >> 1
+  }
+
+  /// Levels `min(|c|, 127)` of a coded block of `coeffs.len() / height`
+  /// columns. The scalar path leaves the pads as they are, so `levels` must
+  /// arrive zeroed; the vector kernels also write the pads.
+  /// The part of `buf` that the levels of a coded block of this size take,
+  /// with the pads after them, set to zero.
+  pub(crate) fn zeroed_levels(
+    buf: &mut [MaybeUninit<u8>; TX_PAD_2D], tx_size: TxSize,
+  ) -> &mut [u8] {
+    let coded = av1_get_coded_tx_size(tx_size);
+    let columns = coded.width() + TX_PAD_BOTTOM;
+    let len = columns * (coded.height() + TX_PAD_HOR) + TX_PAD_END;
+    init_slice_repeat_mut(&mut buf[..len], 0)
+  }
+
+  pub fn txb_init_levels<T: Coefficient>(
+    &self, coeffs: &[T], height: usize, levels: &mut [u8],
+    levels_stride: usize, cpu: CpuFeatureLevel,
+  ) {
+    debug_assert_eq!(levels_stride, height + TX_PAD_HOR);
+    if simd::txb_init_levels(
+      coeffs,
+      coeffs.len() / height,
+      height,
+      levels,
+      cpu,
+    ) {
+      return;
+    }
+    Self::txb_init_levels_scalar(coeffs, height, levels, levels_stride);
+  }
+
+  pub(crate) fn txb_init_levels_scalar<T: Coefficient>(
+    coeffs: &[T], height: usize, levels: &mut [u8], levels_stride: usize,
+  ) {
+    // Coefficients and levels are transposed from how they work in the spec
+    for (coeffs_col, levels_col) in
+      coeffs.chunks_exact(height).zip(levels.chunks_exact_mut(levels_stride))
+    {
+      for (coeff, level) in coeffs_col.iter().zip(levels_col) {
+        *level = coeff.abs().min(T::cast_from(127)).as_();
+      }
+    }
+  }
+
+  // Since the coefficients and levels are transposed in relation to how they
+  // work in the spec, use the log of block height in our calculations instead
+  // of block width.
+  #[inline]
+  pub const fn get_txb_bhl(tx_size: TxSize) -> usize {
+    av1_get_coded_tx_size(tx_size).height_log2()
+  }
+
+  /// Returns `(eob_pt, eob_extra)`
+  ///
+  /// # Panics
+  ///
+  /// - If `eob` is prior to the start of the group
+  #[inline]
+  pub fn get_eob_pos_token(eob: u16) -> (u32, u32) {
+    let t = if eob < 33 {
+      eob_to_pos_small[usize::from(eob)] as u32
+    } else {
+      let e = usize::from(cmp::min((eob - 1) >> 5, 16));
+      eob_to_pos_large[e] as u32
+    };
+    assert!(eob as i32 >= k_eob_group_start[t as usize] as i32);
+    let extra = eob as u32 - k_eob_group_start[t as usize] as u32;
+
+    (t, extra)
+  }
+
+  pub fn get_nz_mag(levels: &[u8], bhl: usize, tx_class: TxClass) -> usize {
+    // Levels are transposed from how they work in the spec
+
+    // May version.
+    // Note: AOMMIN(level, 3) is useless for decoder since level < 3.
+    let mut mag = cmp::min(3, levels[1]); // { 1, 0 }
+    mag += cmp::min(3, levels[(1 << bhl) + TX_PAD_HOR]); // { 0, 1 }
+
+    if tx_class == TX_CLASS_2D {
+      mag += cmp::min(3, levels[(1 << bhl) + TX_PAD_HOR + 1]); // { 1, 1 }
+      mag += cmp::min(3, levels[2]); // { 2, 0 }
+      mag += cmp::min(3, levels[(2 << bhl) + (2 << TX_PAD_HOR_LOG2)]); // { 0, 2 }
+    } else if tx_class == TX_CLASS_VERT {
+      mag += cmp::min(3, levels[2]); // { 2, 0 }
+      mag += cmp::min(3, levels[3]); // { 3, 0 }
+      mag += cmp::min(3, levels[4]); // { 4, 0 }
+    } else {
+      mag += cmp::min(3, levels[(2 << bhl) + (2 << TX_PAD_HOR_LOG2)]); // { 0, 2 }
+      mag += cmp::min(3, levels[(3 << bhl) + (3 << TX_PAD_HOR_LOG2)]); // { 0, 3 }
+      mag += cmp::min(3, levels[(4 << bhl) + (4 << TX_PAD_HOR_LOG2)]); // { 0, 4 }
+    }
+
+    mag as usize
+  }
+
+  fn get_nz_map_ctx_from_stats(
+    stats: usize,
+    coeff_idx: usize, // raster order
+    bhl: usize,
+    tx_size: TxSize,
+    tx_class: TxClass,
+  ) -> usize {
+    if (tx_class as u32 | coeff_idx as u32) == 0 {
+      return 0;
+    };
+
+    // Coefficients are transposed from how they work in the spec
+    let col: usize = coeff_idx >> bhl;
+    let row: usize = coeff_idx - (col << bhl);
+
+    let ctx = ((stats + 1) >> 1).min(4);
+
+    ctx
+      + match tx_class {
+        TX_CLASS_2D => {
+          // This is the algorithm to generate table av1_nz_map_ctx_offset[].
+          // const int width = tx_size_wide[tx_size];
+          // const int height = tx_size_high[tx_size];
+          // if (width < height) {
+          //   if (row < 2) return 11 + ctx;
+          // } else if (width > height) {
+          //   if (col < 2) return 16 + ctx;
+          // }
+          // if (row + col < 2) return ctx + 1;
+          // if (row + col < 4) return 5 + ctx + 1;
+          // return 21 + ctx;
+          av1_nz_map_ctx_offset[tx_size as usize][cmp::min(row, 4)]
+            [cmp::min(col, 4)] as usize
+        }
+        TX_CLASS_HORIZ => nz_map_ctx_offset_1d[col],
+        TX_CLASS_VERT => nz_map_ctx_offset_1d[row],
+      }
+  }
+
+  /// The context of the last coefficient, at `scan_idx` in scan order.
+  #[inline]
+  pub(crate) const fn eob_ctx(area: usize, scan_idx: usize) -> usize {
+    if scan_idx == 0 {
+      0
+    } else if scan_idx <= area / 8 {
+      1
+    } else if scan_idx <= area / 4 {
+      2
+    } else {
+      3
+    }
+  }
+
+  pub(crate) fn get_nz_map_ctx(
+    levels: &[u8], coeff_idx: usize, bhl: usize, area: usize, scan_idx: usize,
+    is_eob: bool, tx_size: TxSize, tx_class: TxClass,
+  ) -> usize {
+    if is_eob {
+      return Self::eob_ctx(area, scan_idx);
+    }
+
+    // Levels are transposed from how they work in the spec
+    let padded_idx = coeff_idx + ((coeff_idx >> bhl) << TX_PAD_HOR_LOG2);
+    let stats = Self::get_nz_mag(&levels[padded_idx..], bhl, tx_class);
+
+    Self::get_nz_map_ctx_from_stats(stats, coeff_idx, bhl, tx_size, tx_class)
+  }
+
+  /// Writes the contexts of the coefficients of `scan` but the last to their
+  /// raster positions in `contexts`, which holds the coded block. Other
+  /// positions may be written with values that are not contexts.
+  pub(crate) fn nz_map_contexts_raster(
+    levels: &[u8], scan: &[u16], tx_size: TxSize, tx_class: TxClass,
+    contexts: &mut [u8], cpu: CpuFeatureLevel,
+  ) {
+    let last = scan.len().saturating_sub(1);
+    // One or two 2D contexts are cheaper in scalar.
+    if (last > 1 || (last == 1 && tx_class != TX_CLASS_2D))
+      && simd::nz_map_contexts_raster(
+        levels, last, tx_size, tx_class, contexts, cpu,
+      )
+    {
+      return;
+    }
+    let bhl = Self::get_txb_bhl(tx_size);
+    for &pos in &scan[..last] {
+      let pos = usize::from(pos);
+      contexts[pos] =
+        Self::get_nz_map_ctx(levels, pos, bhl, 0, 0, false, tx_size, tx_class)
+          as u8;
+    }
+  }
+
+  /// The context of what a level is over the base levels, for the coefficient
+  /// at `coeff_idx` in raster order.
+  #[inline]
+  pub fn get_br_ctx(
+    levels: &[u8], coeff_idx: usize, bhl: usize, tx_class: TxClass,
+  ) -> usize {
+    BrContexts::new(bhl, tx_class).get(levels, coeff_idx)
+  }
+}
+
+/// `ContextWriter::get_br_ctx` for the coefficients of one block
+#[derive(Clone, Copy)]
+pub(crate) struct BrContexts {
+  bhl: usize,
+  stride: usize,
+  /// How far on the third neighbour is, after those one row and one column on
+  third: usize,
+  /// How many rows and columns are near DC
+  near: (usize, usize),
+}
+
+impl BrContexts {
+  #[inline]
+  pub(crate) const fn new(bhl: usize, tx_class: TxClass) -> Self {
+    let stride = (1 << bhl) + TX_PAD_HOR;
+    let (third, near) = match tx_class {
+      TX_CLASS_2D => (stride + 1, (2, 2)),
+      TX_CLASS_HORIZ => (stride << 1, (usize::MAX, 1)),
+      TX_CLASS_VERT => (2, (1, usize::MAX)),
+    };
+    BrContexts { bhl, stride, third, near }
+  }
+
+  #[inline(always)]
+  pub(crate) fn get(&self, levels: &[u8], coeff_idx: usize) -> usize {
+    // Coefficients and levels are transposed from how they work in the spec
+    let col = coeff_idx >> self.bhl;
+    let row = coeff_idx - (col << self.bhl);
+    let pos = col * self.stride + row;
+    let mag = usize::from(levels[pos + 1])
+      + usize::from(levels[pos + self.stride])
+      + usize::from(levels[pos + self.third]);
+    let near = (row < self.near.0) & (col < self.near.1);
+    let first = if near { 7 } else { 14 };
+    ((mag + 1) >> 1).min(6) + if coeff_idx == 0 { 0 } else { first }
+  }
+}
+
+#[cfg(test)]
+mod coef_kernel_tests {
+  use super::*;
+  use crate::av1::enc::transform::{valid_av1_transform, TX_TYPES};
+  use rand::{Rng, SeedableRng};
+  use rand_chacha::ChaChaRng;
+  use std::{assert, assert_eq};
+
+  fn tx_sizes() -> impl Iterator<Item = TxSize> {
+    (0..TxSize::TX_SIZES_ALL).map(|i| {
+      // SAFETY: TxSize is a fieldless u8 enum with TX_SIZES_ALL variants.
+      unsafe { std::mem::transmute::<u8, TxSize>(i as u8) }
+    })
+  }
+
+  /// Bytes the kernels may read or write after the top pad.
+  const fn levels_len(width: usize, height: usize) -> usize {
+    (width + TX_PAD_BOTTOM) * (height + TX_PAD_HOR) + 16
+  }
+
+  /// The level kernel must run wherever this build carries one for the host
+  /// CPU.
+  fn expect_init_kernel() -> bool {
+    cfg_if::cfg_if! {
+      if #[cfg(nasm_x86_64)] {
+        CpuFeatureLevel::default() >= CpuFeatureLevel::SSE4_1
+      } else {
+        cfg!(asm_neon)
+      }
+    }
+  }
+
+  /// The context kernel must run wherever this build carries one for the
+  /// host CPU.
+  /// Held to portable Rust (`RAV1E_CPU_TARGET=rust`), none runs.
+  fn expect_ctx_kernel(cpu: CpuFeatureLevel) -> bool {
+    cfg!(any(asm_neon, nasm_x86_64)) && cpu > CpuFeatureLevel::RUST
+  }
+
+  fn coeff_patterns<T: Coefficient>(
+    n: usize, rng: &mut ChaChaRng, max: i32,
+  ) -> Vec<Vec<T>> {
+    let mut out = Vec::new();
+    let pick = |rng: &mut ChaChaRng| -> i32 {
+      let v = match rng.random_range(0..100) {
+        0..=59 => 0,
+        60..=84 => rng.random_range(1..=2),
+        85..=94 => rng.random_range(3..=14),
+        95..=97 => rng.random_range(15..=200),
+        _ => rng.random_range(126..=max),
+      };
+      if rng.random() {
+        -v
+      } else {
+        v
+      }
+    };
+    for _ in 0..4 {
+      out.push((0..n).map(|_| T::cast_from(pick(rng))).collect());
+    }
+    for v in [0, 1, -2, 126, 127, -127, 128, -128, max, -max] {
+      out.push(vec![T::cast_from(v); n]);
+    }
+    out.push(
+      (0..n)
+        .map(|_| {
+          T::cast_from(if rng.random_range(0..20) == 0 {
+            rng.random_range(1..=5)
+          } else {
+            0
+          })
+        })
+        .collect(),
+    );
+    out
+  }
+
+  fn init_levels_matches_scalar<T: Coefficient>(max: i32) {
+    let cpu = CpuFeatureLevel::default();
+    let mut rng = ChaChaRng::seed_from_u64(0x1e7e15);
+    for tx_size in tx_sizes() {
+      let coded = av1_get_coded_tx_size(tx_size);
+      let (w, h) = (coded.width(), coded.height());
+      let stride = h + TX_PAD_HOR;
+      let len = levels_len(w, h);
+      for coeffs in coeff_patterns::<T>(w * h, &mut rng, max) {
+        let mut want = vec![0u8; len];
+        ContextWriter::txb_init_levels_scalar(&coeffs, h, &mut want, stride);
+        let mut got = vec![0xaau8; len];
+        let ran = simd::txb_init_levels(&coeffs, w, h, &mut got, cpu);
+        assert_eq!(ran, expect_init_kernel(), "{tx_size:?}");
+        if ran {
+          assert_eq!(got, want, "{tx_size:?}");
+        }
+      }
+    }
+  }
+
+  #[test]
+  fn coef_kernel_init_levels_i16() {
+    init_levels_matches_scalar::<i16>(i16::MAX as i32);
+  }
+
+  #[test]
+  fn coef_kernel_init_levels_i32() {
+    init_levels_matches_scalar::<i32>(i32::MAX);
+  }
+
+  /// The most negative coefficient has no scalar absolute value; the kernels
+  /// saturate it to level 127.
+  #[test]
+  fn coef_kernel_init_levels_saturate_min() {
+    fn check<T: Coefficient>(min: T) {
+      let cpu = CpuFeatureLevel::default();
+      for tx_size in tx_sizes() {
+        let coded = av1_get_coded_tx_size(tx_size);
+        let (w, h) = (coded.width(), coded.height());
+        let coeffs = vec![min; w * h];
+        let mut got = vec![0xaau8; levels_len(w, h)];
+        if simd::txb_init_levels(&coeffs, w, h, &mut got, cpu) {
+          let stride = h + TX_PAD_HOR;
+          for (i, &l) in got.iter().enumerate() {
+            let want = if i < w * stride && i % stride < h { 127 } else { 0 };
+            assert_eq!(l, want, "{tx_size:?} byte {i}");
+          }
+        }
+      }
+    }
+    check(i16::MIN);
+    check(i32::MIN);
+  }
+
+  /// For every transform size, scan, class and end of block, the kernel
+  /// contexts at the scan positions before the end match the scalar ones.
+  #[test]
+  fn coef_kernel_nz_map_contexts() {
+    let cpu = CpuFeatureLevel::default();
+    let mut rng = ChaChaRng::seed_from_u64(0xc0e7);
+    let mut checked = 0usize;
+    for tx_size in tx_sizes() {
+      let coded = av1_get_coded_tx_size(tx_size);
+      let (w, h) = (coded.width(), coded.height());
+      let stride = h + TX_PAD_HOR;
+      let bhl = ContextWriter::get_txb_bhl(tx_size);
+      let area = w * h;
+      let mut seen: Vec<(*const u16, TxClass)> = Vec::new();
+      for type_idx in 0..TX_TYPES {
+        // SAFETY: TxType is a fieldless u8 enum; 0..TX_TYPES excludes WHT.
+        let tx_type =
+          unsafe { std::mem::transmute::<u8, TxType>(type_idx as u8) };
+        if !valid_av1_transform(tx_size, tx_type) {
+          continue;
+        }
+        let tx_class = tx_type_to_class[tx_type as usize];
+        let scan = av1_scan_orders[tx_size as usize][tx_type as usize].scan;
+        if seen.contains(&(scan.as_ptr(), tx_class)) {
+          continue;
+        }
+        seen.push((scan.as_ptr(), tx_class));
+        for coeffs in coeff_patterns::<i32>(area, &mut rng, 1 << 20) {
+          let mut buf = [0u8; TX_PAD_2D];
+          let levels = &mut buf[TX_PAD_TOP * stride..];
+          ContextWriter::txb_init_levels_scalar(&coeffs, h, levels, stride);
+          let want: Vec<usize> = scan
+            .iter()
+            .map(|&pos| {
+              ContextWriter::get_nz_map_ctx(
+                levels,
+                usize::from(pos),
+                bhl,
+                area,
+                0,
+                false,
+                tx_size,
+                tx_class,
+              )
+            })
+            .collect();
+          let first = if tx_class == TX_CLASS_2D { 2 } else { 1 };
+          for last in first..area {
+            let mut raster = [0xeeu8; MAX_CODED_TX_SQUARE + 64];
+            let ran = simd::nz_map_contexts_raster(
+              levels,
+              last,
+              tx_size,
+              tx_class,
+              &mut raster[..area],
+              cpu,
+            );
+            assert!(
+              raster[area..].iter().all(|&c| c == 0xee),
+              "{tx_size:?} {tx_type:?} last={last}: written past the block"
+            );
+            assert_eq!(ran, expect_ctx_kernel(cpu), "{tx_size:?}");
+            if !ran {
+              break;
+            }
+            for (c, &pos) in scan[..last].iter().enumerate() {
+              assert_eq!(
+                usize::from(raster[usize::from(pos)]),
+                want[c],
+                "{tx_size:?} {tx_type:?} last={last} c={c} pos={pos}"
+              );
+            }
+            checked += 1;
+          }
+        }
+      }
+    }
+    if expect_ctx_kernel(cpu) {
+      assert!(checked > 0);
+    }
+  }
+}

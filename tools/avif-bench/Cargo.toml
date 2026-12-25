@@ -1,0 +1,29 @@
+[package]
+name = "avif-bench"
+description = "Measures what encoding and decoding AVIF stills costs, beside a reference implementation"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.94"
+# BSD-3-Clause is for src/codec/bt601.rs alone, which says where it is from.
+license = "BSD-2-Clause AND BSD-3-Clause"
+publish = false
+
+[features]
+# Compares decoding with dav1d as shipped, not with its portable C.
+dav1d-asm = ["dav1d-oracle/asm"]
+
+[dependencies]
+aom-oracle = { path = "../aom-oracle" }
+dav1d-oracle = { path = "../dav1d-oracle" }
+avif-turbo = { path = "../.." }
+
+# Readers of the source images; PNG is also what the scoring program reads.
+png = "0.17.16"
+zune-jpeg = "0.5.15"
+
+# The measurements a child process hands back, and the --json file.
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

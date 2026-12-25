@@ -9,13 +9,9 @@ use std::{env, process::ExitCode};
 use crate::cmd::{capture, capture_all, cargo, read, repo_root, run, succeeds};
 
 /// The crate this repository publishes.
-const CRATE: &str = "dav1fe";
+const CRATE: &str = "avif-turbo";
 const CHANGELOG: &str = "CHANGELOG.md";
 const README: &str = "README.md";
-/// The imported encoder and decoder, reached by path until their code is
-/// folded into the crate. A released manifest cannot reach them that way,
-/// because crates.io has no such path.
-const SIBLING_DEPS: &[&str] = &["rav1e", "rav1d"];
 
 const USAGE: &str = "\
 cargo xtask release [--dry-run] [--publish] [--skip-tests]
@@ -141,19 +137,6 @@ impl Release {
             self.problem(&format!(
                 "{README} shows neither \"{version}\" nor \"{minor}\" in its dependency lines"
             ))?;
-        }
-
-        let manifest = read(&root, "Cargo.toml");
-        for dep in SIBLING_DEPS {
-            let by_path = manifest.lines().any(|line| {
-                line.strip_prefix(dep)
-                    .is_some_and(|rest| rest.trim_start().starts_with('=') && rest.contains("path"))
-            });
-            if by_path {
-                self.problem(&format!(
-                    "Cargo.toml still reaches {dep} by path; drop the path once that version is on crates.io"
-                ))?;
-            }
         }
 
         if skip_tests {

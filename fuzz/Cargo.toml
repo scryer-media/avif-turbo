@@ -1,0 +1,40 @@
+[package]
+name = "avif-turbo-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "BSD-2-Clause"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+dav1d-oracle = { path = "../tools/dav1d-oracle" }
+avif-turbo = { path = ".." }
+libfuzzer-sys = "0.4.13"
+
+# A workspace of its own: fuzzing needs a nightly compiler and its own lock
+# file.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "decode_av1"
+path = "fuzz_targets/decode_av1.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_av1_like_dav1d"
+path = "fuzz_targets/decode_av1_like_dav1d.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_avif"
+path = "fuzz_targets/decode_avif.rs"
+test = false
+doc = false
+bench = false

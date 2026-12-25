@@ -8,7 +8,7 @@ on:
       - main
 
 concurrency:
-  group: dav1fe-ci-${{ github.ref }}
+  group: avif-turbo-ci-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -17,7 +17,14 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   RUST_TOOLCHAIN: 1.97.1
+  # The rust-version of Cargo.toml.
+  MINIMUM_TOOLCHAIN: "1.94"
+  # The compiler fuzz/rust-toolchain.toml names, which Miri and the sanitizer
+  # are run with too.
+  FUZZ_TOOLCHAIN: nightly-2026-11-23
 
+# Every check is a command of `cargo xtask ci`, which runs it the same way on
+# any machine.
 jobs:
   hygiene:
     name: hygiene
@@ -31,11 +38,12 @@ jobs:
       - name: Reject committed images outside the test corpus
         run: |
           set -eu
-          # The images under tests/ are the decoding corpus and its reference
-          # output, and are tracked deliberately. tests/CREDITS.md says where
-          # each came from. enc/ and dec/ hold what their projects tracked.
-          if git ls-files | grep -Ei '\.(avif|webp|png|jpe?g|gif|bmp|tiff?|ppm|pgm|y4m|yuv)$' \
-              | grep -vE '^(tests|enc|dec)/' ; then
+          # The images and AV1 streams under tests/ are the decoding corpus,
+          # and are tracked deliberately. tests/CREDITS.md says where each
+          # came from. tests/dav1d-test-data holds dav1d's conformance
+          # streams.
+          if git ls-files | grep -Ei '\.(avif|obu|ivf|webp|png|jpe?g|gif|bmp|tiff?|ppm|pgm|y4m|yuv)$' \
+              | grep -vE '^tests/' ; then
             echo "images belong under tests/, with their origin in tests/CREDITS.md" >&2
             exit 1
           fi
@@ -49,8 +57,8 @@ jobs:
         run: |
           docker run --rm -v "$PWD:/repo:ro" zricethezav/gitleaks:v8.30.1 git /repo --redact --config=/repo/.gitleaks.toml
 
-  # `enc/` and `dec/` keep the formatting they were imported with, and are
-  # not linted, until their code is folded into the crate.
+  # The folders of the encoder and of the decoder have a rustfmt.toml of their
+  # own.
   fmt:
     name: fmt
     runs-on: ubuntu-24.04
@@ -59,11 +67,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: rustfmt
-      - run: cargo fmt -p dav1fe -p xtask --check
+      - run: cargo run --locked --quiet -p xtask -- ci fmt
 
   clippy:
     name: clippy
@@ -73,55 +81,51 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: clippy
-      # The x86-64 assembly is NASM's; ARM64 is assembled by the C compiler.
-      - name: Install NASM (Linux)
-        if: runner.os == 'Linux' && runner.arch == 'X64'
+      - name: Install NASM
         run: sudo apt-get update && sudo apt-get install -y nasm
-      - name: Install NASM (macOS)
-        if: runner.os == 'macOS' && runner.arch == 'X64'
-        run: brew install nasm
-      - name: Install NASM (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          choco install nasm -y --no-progress
-          Add-Content -Path $env:GITHUB_PATH -Value 'C:\Program Files\NASM'
-      - run: cargo clippy --locked -p dav1fe -p xtask --all-targets --no-deps -- -D warnings
+      - run: cargo run --locked --quiet -p xtask -- ci clippy
 
   docs:
     name: docs
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    env:
-      RUSTDOCFLAGS: -D warnings
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
-      # The x86-64 assembly is NASM's; ARM64 is assembled by the C compiler.
-      - name: Install NASM (Linux)
-        if: runner.os == 'Linux' && runner.arch == 'X64'
+      - name: Install NASM
         run: sudo apt-get update && sudo apt-get install -y nasm
-      - name: Install NASM (macOS)
-        if: runner.os == 'macOS' && runner.arch == 'X64'
-        run: brew install nasm
-      - name: Install NASM (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          choco install nasm -y --no-progress
-          Add-Content -Path $env:GITHUB_PATH -Value 'C:\Program Files\NASM'
-      - run: cargo doc --locked --no-deps -p dav1fe
+      - run: cargo run --locked --quiet -p xtask -- ci docs
 
-  # Builds the encoder and the decoder with their assembly on every platform,
-  # then runs the crate's tests.
+  # The oldest Rust that Cargo.toml names builds the crate, its tools and tests.
+  msrv:
+    name: msrv
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: ${{ env.MINIMUM_TOOLCHAIN }}
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - name: Install NASM
+        run: sudo apt-get update && sudo apt-get install -y nasm
+      - run: cargo run --locked --quiet -p xtask -- ci msrv
+
+  # The tests of the crate and the reference decoder, on every platform with its
+  # assembly. The encoder's bytes and the decoder's
+  # samples are compared with the same recorded values everywhere.
   test:
     name: test (${{ matrix.os }})
     strategy:
@@ -129,12 +133,15 @@ jobs:
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel, windows-2025]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 60
+    env:
+      # The reference decoder is C11. Read on Windows only.
+      CC_x86_64_pc_windows_msvc: clang-cl
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
       # The x86-64 assembly is NASM's; ARM64 is assembled by the C compiler.
@@ -153,13 +160,109 @@ jobs:
       - uses: taiki-e/install-action@b6b84cf49ebfe0176417bdce007c624f0db37f20 # v2.86.2
         with:
           tool: cargo-nextest@0.9.143
-      - run: cargo nextest run --locked -p dav1fe --no-fail-fast --no-tests=pass
-      - run: cargo test --doc --locked -p dav1fe --no-fail-fast
+      - run: cargo run --locked --quiet -p xtask -- ci test
+
+  # The same tests and the same recorded values, without the assembly.
+  test-scalar:
+    name: test (ubuntu-24.04, scalar)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - name: Install NASM
+        run: sudo apt-get update && sudo apt-get install -y nasm
+      - uses: taiki-e/install-action@b6b84cf49ebfe0176417bdce007c624f0db37f20 # v2.86.2
+        with:
+          tool: cargo-nextest@0.9.143
+      - run: cargo run --locked --quiet -p xtask -- ci test-scalar
+
+  # The reference encoder is built without libaom here, so only what does not
+  # need it is tested; the reference decoder is built with its assembly.
+  tools:
+    name: tools
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - name: Install NASM
+        run: sudo apt-get update && sudo apt-get install -y nasm
+      - uses: taiki-e/install-action@b6b84cf49ebfe0176417bdce007c624f0db37f20 # v2.86.2
+        with:
+          tool: cargo-nextest@0.9.143
+      - run: cargo run --locked --quiet -p xtask -- ci tools
+
+  # The crate on WebAssembly: built with and without its vector kernels, and
+  # tested with them against the same recorded values.
+  wasm:
+    name: wasm
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: wasm32-unknown-unknown,wasm32-wasip1
+      - uses: taiki-e/install-action@b6b84cf49ebfe0176417bdce007c624f0db37f20 # v2.86.2
+        with:
+          tool: cargo-nextest@0.9.143,wasmtime@47.0.3
+      - run: cargo run --locked --quiet -p xtask -- ci wasm
+
+  # Builds the fuzz targets, with their sanitizer; it runs none.
+  fuzz-build:
+    name: fuzz-build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: ${{ env.FUZZ_TOOLCHAIN }}
+      - name: Install NASM
+        run: sudo apt-get update && sudo apt-get install -y nasm
+      - run: cargo install cargo-fuzz --version 0.13.2 --locked
+      - run: cargo run --locked --quiet -p xtask -- ci fuzz
+
+  # Tests of the portable code in Miri. docs/unsafe.md says what this and the
+  # next job are there for.
+  miri:
+    name: miri
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: ${{ env.FUZZ_TOOLCHAIN }}
+          components: miri, rust-src
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - run: cargo run --locked --quiet -p xtask -- ci miri
 
   ci-complete:
     name: ci-complete
     if: always()
-    needs: [hygiene, fmt, clippy, docs, test]
+    needs: [hygiene, fmt, clippy, docs, msrv, test, test-scalar, tools, wasm, fuzz-build, miri]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

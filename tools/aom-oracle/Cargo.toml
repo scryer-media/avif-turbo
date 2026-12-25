@@ -1,0 +1,29 @@
+[package]
+name = "aom-oracle"
+description = "libaom's still-picture encoder, built from C, behind a safe call: the encoder avif-turbo is measured beside"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.94"
+license = "BSD-2-Clause"
+publish = false
+build = "build.rs"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(libaom)", "cfg(libaom_inspect)"] }
+
+[features]
+# Also builds libaom's decoder, with bitstream inspection: the function
+# `inspect` tells which tools a stream uses.
+inspect = []
+
+[build-dependencies]
+cc = "1.0.79"
+
+# Reads back what the tests encode.
+[dev-dependencies]
+dav1d-oracle = { path = "../dav1d-oracle" }
+
+# Writes the streams in `tests/streams` at the root of the repository.
+[[test]]
+name = "streams"
+required-features = ["inspect"]
