@@ -1,44 +1,25 @@
 # Publishing
 
-Releases are published by `.github/workflows/release.yml`, started one of two
-ways. Only the release owner can start one: the repository variable
-`RELEASE_OWNER_ID` holds that account's id, and for a run, a tag or a rerun
-of any other account every job is skipped.
+A release is one run of `.github/workflows/release.yml`, started from the
+Actions tab on `main`. It releases the version `Cargo.toml` has; none is typed.
+Nothing is tagged, pushed or published from a releaser's machine. Only the
+release owner can run it: the jobs are skipped for any other account, and for
+a rerun that another account starts.
 
-- **From GitHub Actions** (the usual way): run the `release` workflow on
-  `main`. It releases the version `Cargo.toml` has; none is typed. No local
-  signing or tagging is involved; the workflow creates the tag. See "Each
-  release" below.
-- **From a machine**, with `cargo xtask release`, which pushes a signed tag
-  that starts the workflow. The task (`xtask/src/main.rs`, plain Rust with no
-  dependencies, so it runs wherever `cargo` does) runs every check the
-  workflow runs, so a tag that reaches GitHub is one the workflow will accept.
+## Setup
 
-## One-time setup, before the first release
+- **Trusted publishing** at
+  `https://crates.io/crates/avif-turbo/settings`: repository owner
+  `scryer-media`, repository `avif-turbo`, workflow `release.yml`, environment
+  `crates-io`. No secrets are needed: the workflow gets a short-lived token
+  from crates.io through OIDC.
+- **The `crates-io` environment** of the GitHub repository allows the branch
+  `main` and has a required reviewer, who approves each publish.
+- **The repository variable `RELEASE_OWNER_ID`** holds the account id of the
+  release owner. Without it no job of the workflow runs.
 
-1. **Publish the first version from a machine with a crates.io token.**
-   crates.io only lets a workflow publish a crate that already exists, so the
-   first release is cut with
-
-   ```sh
-   cargo xtask release --publish
-   ```
-
-   which runs the checks, creates the signed tag, runs `cargo publish` and
-   then pushes the tag. It is run on `main`; `--any-branch` cuts the release
-   from the branch that is checked out instead. The workflow sees the version on crates.io, skips its
-   own upload and creates the GitHub release.
-2. **Turn on trusted publishing** at
-   `https://crates.io/crates/avif-turbo/settings/new-trusted-publisher`:
-   repository owner `scryer-media`, repository `avif-turbo`, workflow
-   `release.yml`, environment `crates-io`.
-3. **Create the `crates-io` environment** in the GitHub repository settings.
-   If it is restricted to refs, allow both the branch `main` (dispatched
-   releases) and the tags `v*` (pushed tags). No secrets are needed, the
-   workflow gets a short-lived token from crates.io through OIDC.
-
-The release workflow needs `contents: write` to create the GitHub release,
-which it requests for that job only.
+The release workflow needs `contents: write` to create the tag and the GitHub
+release, which it requests for that job only.
 
 ## Each release
 
@@ -49,32 +30,23 @@ which it requests for that job only.
      the divergence from rav1e and rav1d, not a release note);
    - commit, signed, and push. Wait for `ci` to go green on that commit.
 2. Actions → `release` → Run workflow, branch `main`, with `dry_run` left
-   on. The version is read from `Cargo.toml`. The run refuses a branch other
-   than `main`, a version below the newest on crates.io, a changelog section
-   missing or still marked unreleased, a tag `v<version>` at another
-   commit, a commit whose `ci-complete` is not green, a public API change
-   larger than the version bump (`cargo semver-checks`), and a crate that
-   does not package.
+   on. The run refuses a branch other than `main`, a version below the newest
+   on crates.io, a changelog section missing or still marked unreleased, a
+   tag `v<version>` at another commit, a commit whose push to `main` did not
+   pass `ci`, a public API change larger than the version bump
+   (`cargo semver-checks`), and a crate that does not package.
 3. Run it again with `dry_run` off. The publish job waits for the reviewer
    of the `crates-io` environment to approve it. It then publishes to
-   crates.io and creates
-   the tag `v<version>` at the commit it checked and the GitHub release with
-   the changelog section as its notes. A run that fails after the upload can
-   be rerun: a version already on crates.io, a tag already at that commit and
-   a release that already exists are all taken as done.
+   crates.io, and the tag `v<version>` and the GitHub release are created at
+   the commit that was checked, with the changelog section as the notes.
 
-From a machine instead, after step 1: `cargo xtask release --dry-run`, then
-`cargo xtask release`. The dry run
-works on any branch and on a dirty tree, and lists everything a real run
-would refuse rather than stopping at the first. A real run refuses a dirty
-tree, an unsigned HEAD, a branch other than `main`, a changelog section
-missing or still marked unreleased, a README that shows neither the version
-nor its major.minor, and a tag that
-already exists. It then runs the tests in release mode (`--skip-tests`
-leaves them to CI and to the workflow's `verify` job) and a
-`cargo publish --dry-run`, creates the signed tag `v<version>` and pushes
-it.
+A run that fails can be repeated: a version already on crates.io, a tag
+already at that commit and a release that already exists are taken as done.
 
-The workflow then verifies the tag against the manifest, tests, publishes to
-crates.io and creates the GitHub release with the changelog section as its
-notes.
+## Checking on a machine
+
+`cargo xtask release --dry-run` makes the checks that need no GitHub: the
+branch, a clean tree, a signed HEAD, the changelog section, a README that
+shows the version or its major.minor, the tests in release mode
+(`--skip-tests` leaves them to CI) and a `cargo publish --dry-run`. It lists
+everything it finds and changes nothing.
