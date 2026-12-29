@@ -10,6 +10,8 @@ pub(crate) struct Rav1dSettings {
     pub apply_grain: bool,
     /// The most pixels a frame may have. 0 for no limit.
     pub frame_size_limit: c_uint,
+    /// The width and height a frame must have. 0 for any.
+    pub frame_size: [c_uint; 2],
 }
 
 impl Default for Rav1dSettings {
@@ -18,6 +20,7 @@ impl Default for Rav1dSettings {
             n_threads: InRange::new(1).unwrap(),
             apply_grain: true,
             frame_size_limit: 0,
+            frame_size: [0; 2],
         }
     }
 }

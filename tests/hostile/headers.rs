@@ -616,6 +616,116 @@ pub fn change(obus: &mut [Obu], random: &mut Random) -> Option<String> {
     Some(says)
 }
 
+/// A still of one frame, with the full headers in place of the reduced ones: a
+/// sequence header for each size in `sequences`, and a frame that gives its
+/// size itself when there is an `own`.
+///
+/// The frame keeps its tiles when it has the size it had. Else it asks for as
+/// few as it can, and its data ends with the header.
+pub fn in_full(av1: &[u8], sequences: &[(u32, u32)], own: Option<(u32, u32)>) -> Vec<u8> {
+    let put = |bits: &mut Vec<bool>, value: u32, count: u32| {
+        bits.extend((0..count).rev().map(|bit| value >> bit & 1 != 0));
+    };
+    let put_size = |bits: &mut Vec<bool>, (width, height): (u32, u32)| {
+        put(bits, width - 1, 16);
+        put(bits, height - 1, 16);
+    };
+    let mut old = Sequence::default();
+    let mut obus = Vec::new();
+    for obu in split(av1) {
+        let mut read = reader(&obu.payload);
+        if obu.kind == SEQUENCE {
+            old = sequence(&mut read).expect("a reduced header");
+            let size_bits = read.values["width_bits"][0] + read.values["height_bits"][0] + 2;
+            let (head, tools) = read.bits.split_at(18 + size_bits as usize);
+            for &size in sequences {
+                let mut bits = head[..3].to_vec();
+                // A still, whose header is not the reduced one, without times,
+                // and with one operating point that names no layers.
+                put(&mut bits, 1 << 20, 21);
+                bits.extend(&head[5..10]);
+                if read.values["level"][0] > 7 {
+                    bits.push(false);
+                }
+                put(&mut bits, 15 << 4 | 15, 8);
+                put_size(&mut bits, size);
+                bits.push(false);
+                bits.extend(&tools[..3]);
+                // No tools of other frames, and the frame chooses the two that
+                // are for screen content.
+                put(&mut bits, 0b11, 7);
+                bits.extend(&tools[3..]);
+                obus.push(Obu {
+                    kind: SEQUENCE,
+                    payload: bytes(bits, true),
+                });
+            }
+            continue;
+        }
+        if obu.kind != FRAME {
+            assert_ne!(obu.kind, FRAME_HEADER, "a frame in one OBU");
+            obus.push(obu);
+            continue;
+        }
+        frame(&mut read, &old);
+        assert!(!old.super_resolution && read.values["other_render_size"] == [0]);
+        let data = &obu.payload[read.bits.len().div_ceil(8)..];
+        let mut values = read.values;
+        let (width, height) = own.or(sequences.last().copied()).expect("a size");
+        let is_same = (width, height) == (old.width, old.height);
+        if !is_same {
+            values.insert("uniform_tiles", VecDeque::from([1]));
+            for name in [
+                "more_columns",
+                "more_rows",
+                "probabilities_of",
+                "tile_size_bytes",
+            ] {
+                values.insert(name, VecDeque::from([0]));
+            }
+        }
+        let mut write = Fields {
+            source: Source::Change {
+                random: &mut Random(0),
+                changed: Vec::new(),
+            },
+            values,
+            bits: Vec::new(),
+        };
+        let new = Sequence {
+            width,
+            height,
+            ..old
+        };
+        frame(&mut write, &new);
+        let screen_content = usize::from(write.bits[1]);
+        let (head, rest) = write.bits.split_at(2 + screen_content);
+        let (tools, rest) = rest.split_at(1 + screen_content);
+        // A key frame that is shown.
+        let mut bits = vec![false, false, false, true];
+        bits.extend(head);
+        bits.push(own.is_some());
+        if let Some(size) = own {
+            put_size(&mut bits, size);
+        }
+        bits.extend(tools);
+        if !head[0] {
+            // No later frame starts from its probabilities.
+            bits.push(true);
+        }
+        bits.extend(rest);
+        let mut payload = bytes(bits, false);
+        if is_same {
+            payload.extend(data);
+        }
+        obus.push(Obu {
+            kind: FRAME,
+            payload,
+        });
+    }
+    join(&obus)
+}
+
 fn bytes(mut bits: Vec<bool>, trailing_bit: bool) -> Vec<u8> {
     if trailing_bit {
         bits.push(true);

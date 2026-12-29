@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     codec::{self, Av1, Done, Encoded, Implementation, Operation, Settings},
+    private,
     source::Input,
     usage,
 };
@@ -91,7 +92,7 @@ pub fn run(request: &Request, input: &Input) -> Result<(Sample, Option<Encoded>)
         return read_reply(&spawn(&argument, input, None)?);
     }
     let path = env::temp_dir().join(format!("avif-bench-{}.rgba", process::id()));
-    let written = File::create_new(&path).and_then(|mut file| write_input(&mut file, input));
+    let written = private::create_file(&path).and_then(|mut file| write_input(&mut file, input));
     let output = written
         .map_err(|error| format!("{}: {error}", path.display()))
         .and_then(|()| spawn(&argument, input, Some(&path)));

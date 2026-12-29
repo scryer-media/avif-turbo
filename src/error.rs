@@ -111,6 +111,8 @@ pub enum EncodeError {
     Quality(u8),
     /// The encoded file would not fit the container's 32-bit offsets.
     TooLarge,
+    /// There is no memory to put the file together.
+    OutOfMemory,
     /// The AV1 encoder refused the configuration it was given.
     Configuration,
     /// The AV1 encoder failed while encoding.
@@ -169,6 +171,7 @@ impl fmt::Display for EncodeError {
             Self::Speed(speed) => write!(f, "AVIF speed {speed} is outside 1 to 10"),
             Self::Quality(quality) => write!(f, "AVIF quality {quality} is outside 1 to 100"),
             Self::TooLarge => f.write_str("encoded AVIF exceeds 4 GiB"),
+            Self::OutOfMemory => f.write_str("out of memory while writing AVIF"),
             Self::Configuration => f.write_str("AV1 encoder refused its configuration"),
             Self::Encoder => f.write_str("AV1 encoder failed"),
         }
@@ -247,7 +250,7 @@ pub enum Malformed {
     /// An item has no data.
     EmptyItem(u32),
     /// An item's data lies outside the file, or adds up to more than the
-    /// file holds.
+    /// file holds, alone or with that of the tiles before it in a grid.
     ItemData(u32),
     /// An item is associated with a property that does not exist.
     PropertyIndex(u16),

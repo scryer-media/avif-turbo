@@ -22,6 +22,7 @@
 mod files;
 mod headers;
 mod random;
+mod sizes;
 
 use std::{
     alloc::{GlobalAlloc, Layout, System},

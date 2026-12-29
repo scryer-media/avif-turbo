@@ -31,6 +31,13 @@ use crate::{
 /// little more is held than they have in common.
 pub(super) const HANDED_ROWS: u32 = 16;
 
+/// The most bytes that are copied for the stills of a row to be decoded in
+/// turns. Data in pieces is put together for the decoder, and in turns all of
+/// the row's is there at once. That is to save memory, so there is no point to
+/// it where the copies take a good deal; one after the other each still has its
+/// copy to itself.
+pub(super) const MOST_COPIED: usize = 16 << 20;
+
 /// Some rows of the colour or of the alpha of a picture, plane by plane, as
 /// the file stores them: before any [`Transform`](crate::Transform), and
 /// before the matrix. [`Still::decode_rows`](crate::Still::decode_rows) hands
@@ -283,10 +290,18 @@ fn side_by_side(
                 }),
             }
         }
-        let data = (stills.iter())
-            .map(|shown| shown.still.data.joined())
-            .collect::<Result<Vec<_>, _>>()?;
-        if let Some(decoders) = in_turns(&stills, &data, picture, threads)? {
+        // The data is not touched before it is known to be of use.
+        let copied = stills.iter().map(|shown| shown.still.data.copy_len());
+        let copied = copied.fold(0, usize::saturating_add);
+        let data = if may_take_turns(tile, picture.format, picture.bit_depth, copied)? {
+            let data = stills.iter().map(|shown| shown.still.data.joined());
+            Some(data.collect::<Result<Vec<_>, _>>()?)
+        } else {
+            None
+        };
+        if let Some(data) = &data
+            && let Some(decoders) = in_turns(&stills, data, threads)?
+        {
             let turns = Turns::new(&stills, decoders, bands, scratches);
             (bands, scratches) = turns.run(top, threads, take)?;
         } else {
@@ -318,15 +333,8 @@ struct Shown<'i, 'f> {
 fn in_turns<'d>(
     stills: &[Shown<'_, '_>],
     data: &'d [Cow<'_, [u8]>],
-    picture: &CodedRows<'_>,
     threads: usize,
 ) -> Result<Option<Vec<RowDecoder<'d>>>, DecodeError> {
-    let Some(Shown { still, .. }) = stills.first() else {
-        return Ok(None);
-    };
-    if !turns_pay(still, picture.format, picture.bit_depth)? {
-        return Ok(None);
-    }
     for (Shown { still, .. }, data) in stills.iter().zip(data) {
         let frame = FrameMemory::new(data, &settings_for(still, 1)?).map_err(av1_failed)?;
         if !takes_turns(&frame, stills.len(), threads) {
@@ -339,13 +347,21 @@ fn in_turns<'d>(
     decoders.collect::<Result<_, _>>().map(Some)
 }
 
-/// Whether stills like `still` side by side take less memory in turns than one
-/// after the other.
-pub(super) fn turns_pay(
+/// Whether stills like `still` side by side, whose data takes `copied` bytes of
+/// copies together, may be decoded in turns. This is settled from sizes alone,
+/// before any of the data is copied.
+pub(super) fn may_take_turns(
     still: &CodedImage<'_>,
     format: Format,
     bit_depth: u8,
+    copied: usize,
 ) -> Result<bool, DecodeError> {
+    Ok(copied <= MOST_COPIED && turns_pay(still, format, bit_depth)?)
+}
+
+/// Whether stills like `still` side by side take less memory in turns than one
+/// after the other.
+fn turns_pay(still: &CodedImage<'_>, format: Format, bit_depth: u8) -> Result<bool, DecodeError> {
     /// What a decoder holds besides its rows, and a good deal more.
     const DECODER: usize = 128 << 10;
     /// Rows that are held of each still: the decoder's own, and those that

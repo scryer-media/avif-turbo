@@ -14,13 +14,13 @@
 use std::{
     env,
     ffi::OsStr,
-    fs::{self, File},
+    fs,
     io::BufWriter,
     path::{Path, PathBuf},
     process::{self, Command},
 };
 
-use crate::source::Input;
+use crate::{private, source::Input};
 
 pub const PROGRAM: &str = "ssimulacra2";
 
@@ -42,7 +42,7 @@ impl Scorer {
         };
         let directory = env::temp_dir().join(format!("avif-bench-{}", process::id()));
         // Fails when it exists, so that everything in it is this program's.
-        fs::create_dir(&directory).map_err(|error| failed(&directory, &error))?;
+        private::create_directory(&directory).map_err(|error| failed(&directory, &error))?;
         Ok(Some(Self { program, directory }))
     }
 
@@ -262,9 +262,10 @@ fn find(program: &Path, path: Option<&OsStr>) -> Option<PathBuf> {
         .and_then(|candidate| candidate.canonicalize().ok())
 }
 
-/// Without a colour profile, which the program takes as sRGB.
+/// Without a colour profile, which the program takes as sRGB. Replaces the image
+/// that was scored before.
 fn write_png(path: &Path, image: &Input, alpha: bool) -> Result<(), String> {
-    let file = File::create(path).map_err(|error| failed(path, &error))?;
+    let file = private::replace_file(path).map_err(|error| failed(path, &error))?;
     let mut encoder = png::Encoder::new(BufWriter::new(file), image.width, image.height);
     encoder.set_depth(png::BitDepth::Eight);
     encoder.set_compression(png::Compression::Fast);

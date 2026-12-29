@@ -93,6 +93,7 @@ mod curve;
 mod delta;
 mod matching;
 mod options;
+mod private;
 mod report;
 mod score;
 mod source;

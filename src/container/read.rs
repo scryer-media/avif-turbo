@@ -96,6 +96,16 @@ impl Image<'_> {
     }
 }
 
+impl<'a> CodedImage<'a> {
+    /// What tells this image from the others of a grid: where each piece of its
+    /// data lies, not the bytes in it, and what the container says of it.
+    fn identity(&self) -> impl Ord + use<'a> {
+        let pieces = self.data.pieces.iter();
+        let pieces: Vec<_> = pieces.map(|piece| (piece.as_ptr(), piece.len())).collect();
+        (pieces, self.width, self.height, self.depths)
+    }
+}
+
 /// An item's bytes: one or more pieces of the file.
 #[derive(Debug)]
 pub(crate) struct ItemData<'a> {
@@ -104,6 +114,11 @@ pub(crate) struct ItemData<'a> {
 }
 
 impl<'a> ItemData<'a> {
+    /// The item's bytes where they are in the file.
+    pub fn pieces(&self) -> &[&'a [u8]] {
+        &self.pieces
+    }
+
     /// The item's bytes, copied together only when they are in pieces.
     pub fn joined(&self) -> Result<Cow<'a, [u8]>, DecodeError> {
         if let [piece] = self.pieces[..] {
@@ -503,16 +518,7 @@ impl<'a> Meta<'a> {
         let described = self.describe(primary)?;
         let color = self.image(primary, &described)?;
 
-        // Alpha pictures by the item they belong to. The first one listed
-        // for an item counts.
-        let mut alphas = BTreeMap::new();
-        for reference in self.references.iter().filter(|r| r.kind == AUXL) {
-            if self.is_alpha(reference.from)? {
-                for &to in &reference.to {
-                    alphas.entry(to).or_insert(reference.from);
-                }
-            }
-        }
+        let alphas = self.alphas()?;
         let alpha_id = alphas.get(&primary).copied();
         let alpha = match alpha_id {
             Some(id) => Some(self.image(id, &self.describe(id)?)?),
@@ -551,6 +557,26 @@ impl<'a> Meta<'a> {
         })
     }
 
+    /// Alpha pictures by the item they belong to. The first one listed for an
+    /// item counts.
+    fn alphas(&self) -> Result<BTreeMap<u32, u32>, DecodeError> {
+        let mut alphas = BTreeMap::new();
+        // An item may refer to others many times; it is looked at once.
+        let mut known = BTreeMap::new();
+        for reference in self.references.iter().filter(|r| r.kind == AUXL) {
+            let is_alpha = match known.entry(reference.from) {
+                Entry::Occupied(entry) => *entry.get(),
+                Entry::Vacant(entry) => *entry.insert(self.is_alpha(reference.from)?),
+            };
+            if is_alpha {
+                for &to in &reference.to {
+                    alphas.entry(to).or_insert(reference.from);
+                }
+            }
+        }
+        Ok(alphas)
+    }
+
     /// The alpha of a grid whose tiles each have an alpha picture of their
     /// own, instead of the grid having one.
     fn tile_alpha(
@@ -579,8 +605,8 @@ impl<'a> Meta<'a> {
             if let Some(property) = self.property(association)?
                 && property.kind == AUXC
             {
-                let (_, _, mut body) = property.versioned(0)?;
-                return Ok([ALPHA_URN, ALPHA_URN_HEVC].contains(&body.string()));
+                let (_, _, body) = property.versioned(0)?;
+                return Ok(names_alpha(body.rest()));
             }
         }
         Ok(false)
@@ -637,7 +663,7 @@ impl<'a> Meta<'a> {
     }
 
     /// A grid picture of the coded images `tiles`, each read once however
-    /// many cells show it.
+    /// many cells show it, and however many items have the same data.
     fn tiled(
         &self,
         width: u32,
@@ -647,6 +673,8 @@ impl<'a> Meta<'a> {
     ) -> Result<Image<'a>, DecodeError> {
         let mut coded = Vec::new();
         let mut known = BTreeMap::new();
+        let mut known_data = BTreeMap::new();
+        let mut len = 0usize;
         let mut cells = Vec::with_capacity(tiles.len());
         for &tile in tiles {
             let at = match known.entry(tile) {
@@ -656,8 +684,26 @@ impl<'a> Meta<'a> {
                     if item.kind != AV01 {
                         return Err(Unsupported::ItemType(item.kind).into());
                     }
-                    coded.push(self.coded(tile, &self.describe(tile)?)?);
-                    *entry.insert(coded.len() - 1)
+                    let image = self.coded(tile, &self.describe(tile)?)?;
+                    let at = match known_data.entry(image.identity()) {
+                        Entry::Occupied(same) => *same.get(),
+                        Entry::Vacant(new) => {
+                            // Data may overlap without being the same. All of
+                            // it is held to the size of the file, so that the
+                            // work on the tiles is too. Tiles that share
+                            // nothing cannot add up to more. Nor can those that
+                            // have their sequence header in common: the boxes
+                            // take some 50 bytes for each tile, more than the
+                            // header of a still does.
+                            len = len.saturating_add(image.data.len);
+                            if len > self.file.len() {
+                                return Err(Malformed::ItemData(tile).into());
+                            }
+                            coded.push(image);
+                            *new.insert(coded.len() - 1)
+                        }
+                    };
+                    *entry.insert(at)
                 }
             };
             cells.push(at);
@@ -769,6 +815,15 @@ impl<'a> Meta<'a> {
         }
         Ok(described)
     }
+}
+
+/// Whether the type in an `auxC` property, which ends with a zero or with the
+/// box, is one of those of alpha. No more of it is looked at than they are long.
+fn names_alpha(body: &[u8]) -> bool {
+    [ALPHA_URN, ALPHA_URN_HEVC].iter().any(|urn| {
+        body.strip_prefix(*urn)
+            .is_some_and(|rest| matches!(rest.first(), None | Some(0)))
+    })
 }
 
 fn read_pitm(pitm: RawBox<'_>) -> Result<u32, DecodeError> {
@@ -1001,5 +1056,27 @@ impl<'a> Described<'a> {
             self.transforms.push(transform);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_types_of_alpha_name_alpha() {
+        for urn in [ALPHA_URN, ALPHA_URN_HEVC] {
+            assert!(names_alpha(urn), "a type may end with its box");
+            assert!(names_alpha(&[urn, &[0]].concat()));
+            // What follows the type is of no concern here.
+            assert!(names_alpha(&[urn, b"\0subtype"].concat()));
+            assert!(!names_alpha(&[urn, b"2\0"].concat()));
+            assert!(!names_alpha(&[urn, &[b'x'; 5000]].concat()));
+            assert!(!names_alpha(&urn[..urn.len() - 1]));
+            assert!(!names_alpha(&[&[0], urn].concat()));
+        }
+        assert!(!names_alpha(&[]));
+        assert!(!names_alpha(b"urn:other\0"));
+        assert!(!names_alpha(&[b'u'; 5000]));
     }
 }

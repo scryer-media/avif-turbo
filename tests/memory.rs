@@ -352,3 +352,78 @@ fn a_refused_decode_takes_little_memory() {
     let taken = MOST.load(SeqCst) - before;
     assert!(taken < 64 << 10, "took {taken}");
 }
+
+/// `file` with the data of each item in two extents.
+fn fragmented(file: &[u8]) -> Vec<u8> {
+    let find = |kind: &[u8; 4]| file.windows(4).position(|at| at == kind).unwrap();
+    let (meta, iloc) = (find(b"meta"), find(b"iloc"));
+    let word = |at: usize| u32::from_be_bytes(file[at..at + 4].try_into().unwrap());
+    // The type, the version, the field widths and the count come first.
+    let entries = iloc + 12;
+    let count = u32::from(u16::from_be_bytes([file[iloc + 10], file[iloc + 11]]));
+    let added = count * 8;
+    let end = entries + count as usize * 16;
+    let mut out = file[..entries].to_vec();
+    for entry in file[entries..end].as_chunks::<16>().0 {
+        let at = |at: usize| u32::from_be_bytes(entry[at..at + 4].try_into().unwrap());
+        // What is not in the `meta` box moves with its end.
+        let moved = if entry[3] == 0 { added } else { 0 };
+        let (start, len) = (at(8) + moved, at(12));
+        out.extend([&entry[..6], &[0, 2]].concat());
+        for part in [start, len / 2, start + len / 2, len - len / 2] {
+            out.extend(part.to_be_bytes());
+        }
+    }
+    out.extend(&file[end..]);
+    for kind in [meta, iloc] {
+        out[kind - 4..kind].copy_from_slice(&(word(kind - 4) + added).to_be_bytes());
+    }
+    out
+}
+
+/// `av1` behind an OBU of padding of `len` bytes.
+fn padded(av1: &[u8], len: usize) -> Vec<u8> {
+    let size = [0, 7, 14, 21].map(|shift| (len >> shift) as u8 & 0x7F | 0x80);
+    let size = [size[0], size[1], size[2], size[3] & 0x7F];
+    [&[15 << 3 | 2][..], &size, &vec![0; len], av1].concat()
+}
+
+/// Data in pieces is copied for the decoder. In turns the copies of a row are
+/// there together, which is not done when they are large.
+#[test]
+fn estimates_hold_for_data_in_pieces() {
+    let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
+    let tile = (384, 512);
+    let av1 = av1_of(&planar(Layout::I420, 8, tile, false));
+    for len in [100, 6 << 20] {
+        let tiles = vec![padded(&av1, len); 3];
+        let row = files::file(&grid(3, 1, tile, tiles), None, &[]);
+        let row = fragmented(&row);
+        check(&format!("3x1 in pieces, {len} bytes of padding"), &row);
+        let still = read(&row, DecodeLimits::default()).unwrap();
+        let taken = measure(still, DecodeOutput::Rows);
+        // Large copies are there one at a time, not all three.
+        assert!(taken < len as u64 + (3 << 20), "{len}: took {taken}");
+    }
+}
+
+#[test]
+fn data_in_pieces_is_not_copied_to_be_refused() {
+    let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
+    let size = (64, 64);
+    let av1 = padded(&av1_of(&planar(Layout::I420, 8, size, false)), 4 << 20);
+    let file = fragmented(&files::file(&Image::single(av1, size), None, &[]));
+    let most = |limits| {
+        let before = USED.load(SeqCst);
+        MOST.store(before, SeqCst);
+        let result = read(&file, limits).map(drop);
+        (result, MOST.load(SeqCst) - before)
+    };
+    // Finding the sequence header takes no copy either.
+    let (result, taken) = most(DecodeLimits::default());
+    assert_eq!(result, Ok(()));
+    assert!(taken < 64 << 10, "took {taken}");
+    let (result, taken) = most(DecodeLimits::default().with_max_memory(1 << 20));
+    assert!(matches!(result, Err(DecodeError::TooMuchMemory { .. })));
+    assert!(taken < 64 << 10, "took {taken}");
+}

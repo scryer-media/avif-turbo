@@ -203,7 +203,6 @@ impl<'a> Stills<'a> {
         }
         let first = self.image.coded.first().ok_or(Av1Error::Planes)?;
         let threads: usize = threads.clamp(1, 256).into();
-        let pays = bands::turns_pay(first, format, self.header.bit_depth)?;
         // Bands and scratches are kept for the next row of the grid.
         let (mut held, mut most, mut scratches) = (0, 0, 0);
         let mut left = self.image.height;
@@ -216,7 +215,10 @@ impl<'a> Stills<'a> {
             let data = sum(frames.iter().map(|(_, data)| *data));
             let all = first.height.min(left).div_ceil(HANDED_ROWS);
             left = left.saturating_sub(first.height);
-            let in_turns = pays
+            let copied = usize::try_from(data).unwrap_or(usize::MAX);
+            let may_take_turns =
+                bands::may_take_turns(first, format, self.header.bit_depth, copied)?;
+            let in_turns = may_take_turns
                 && (frames.iter())
                     .all(|(frame, _)| bands::takes_turns(frame, cells.len(), threads));
             if in_turns {
@@ -231,7 +233,11 @@ impl<'a> Stills<'a> {
                 most = most.max(sum([data, sum(decoders)]));
             } else {
                 held = held.max(all);
-                most = most.max(one_after_the_other).max(data);
+                most = most.max(one_after_the_other);
+                if may_take_turns {
+                    // The copies are there while that is found out.
+                    most = most.max(data);
+                }
             }
         }
         let band = self.band(format)?.saturating_mul(held.into());

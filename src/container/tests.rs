@@ -5,7 +5,10 @@ use super::*;
 use crate::{
     av1::SequenceHeader,
     error::{DecodeError, Limit, Malformed, Unsupported},
-    testing::{Item, TestFile, alpha_type, av1c, be32, boxed, full, grid, ispe, nclx, pixi},
+    testing::{
+        Item, TestFile, alpha_type, av1c, be32, boxed, extents_of, full, grid, ispe, nclx, pixi,
+        share_data,
+    },
 };
 
 fn joined(image: &CodedImage<'_>) -> Vec<u8> {
@@ -626,4 +629,108 @@ fn a_grid_takes_the_alpha_of_its_tiles() {
     assert_eq!(joined(&alpha.coded[alpha.cells[1]]), b"alpha of 3");
     assert!(read(&file(&[])).unwrap().alpha.is_none());
     assert_eq!(refusal(&file(&[(4, 3)])), Malformed::GridCells.into());
+}
+
+/// A row of three tiles, items 2 to 4, whose data is given.
+fn row_of(tiles: [Item; 3]) -> TestFile {
+    let mut items = vec![Item::new(1, GRID, &grid(1, 3, 192, 64)).with(ispe(192, 64), false)];
+    items.extend(tiles);
+    TestFile {
+        items,
+        references: Vec::new(),
+    }
+    .refer(DIMG, 1, &[2, 3, 4])
+}
+
+#[test]
+fn items_with_the_same_data_are_one_image() {
+    let tile = |id, data: &[u8]| Item::av1(id, data, 64, 64);
+    // More than the file has, if it were counted for each.
+    let long = [b'a'; 4000];
+    let mut file = row_of([tile(2, &long), tile(3, b"x"), tile(4, b"another")]).build();
+    share_data(&mut file, 3, 2, 0);
+    let color = read(&file).unwrap().color;
+    assert_eq!((color.coded.len(), &color.cells[..]), (2, &[0, 0, 1][..]));
+    assert_eq!(joined(&color.coded[0]), long);
+    assert_eq!(joined(&color.coded[1]), b"another");
+
+    // In pieces too.
+    let split = |id, data: [&[u8]; 2]| Item {
+        extents: data.map(<[u8]>::to_vec).to_vec(),
+        ..tile(id, &[])
+    };
+    let tiles = [
+        split(2, [&long, b"end"]),
+        split(3, [b"x", b"y"]),
+        split(4, [b"z", b""]),
+    ];
+    let mut file = row_of(tiles).build();
+    share_data(&mut file, 3, 2, 0);
+    share_data(&mut file, 4, 2, 0);
+    let color = read(&file).unwrap().color;
+    assert_eq!((color.coded.len(), &color.cells[..]), (1, &[0; 3][..]));
+
+    // The same bytes in two places, or described in two ways, are not one.
+    let file = row_of([2, 3, 4].map(|id| tile(id, b"same"))).build();
+    assert_eq!(read(&file).unwrap().color.coded.len(), 3);
+    let deep = tile(3, b"x").with(pixi(&[10]), false);
+    let mut file = row_of([tile(2, b"same"), deep, tile(4, b"x")]).build();
+    share_data(&mut file, 3, 2, 0);
+    let color = read(&file).unwrap().color;
+    assert_eq!(color.cells, [0, 1, 2]);
+    assert_eq!(color.coded[1].depths, [10]);
+}
+
+#[test]
+fn tiles_that_overlap_are_held_to_the_size_of_the_file() {
+    let tile = |id, data: &[u8]| Item::av1(id, data, 64, 64);
+    let mut file = row_of([tile(2, &[b'a'; 4000]), tile(3, b"x"), tile(4, b"x")]).build();
+    assert!(read(&file).is_ok(), "nothing is shared");
+    // Each starts two bytes further on in the same run.
+    share_data(&mut file, 3, 2, 2);
+    share_data(&mut file, 4, 2, 4);
+    assert_eq!(refusal(&file), Malformed::ItemData(3).into());
+
+    // A start in common, as of a sequence header, is no reason to refuse.
+    let split = |id, first: &[u8]| Item {
+        extents: vec![first.to_vec(), vec![id as u8]],
+        ..tile(id, &[])
+    };
+    let header = [b'h'; 40];
+    let mut file = row_of([split(2, &header), split(3, b""), split(4, b"")]).build();
+    let first = extents_of(&file, 2).start;
+    let shared = file[first..first + 8].to_vec();
+    for item in [3, 4] {
+        let first = extents_of(&file, item).start;
+        file[first..first + 8].copy_from_slice(&shared);
+    }
+    let color = read(&file).unwrap().color;
+    assert_eq!(color.coded.len(), 3);
+    let expected = [&header[..], &[4]].concat();
+    assert_eq!(joined(&color.coded[2]), expected);
+}
+
+/// What an item is an auxiliary of is found once for the item, whether that is
+/// alpha or not.
+#[test]
+fn repeated_references_change_nothing() {
+    let unknown = full(AUXC, 0, &[b'u'; 1 << 16]);
+    let mut file = TestFile {
+        items: vec![
+            picture(),
+            Item::av1(8, b"depth", 40, 30).with(unknown, true),
+            Item::av1(9, b"alpha", 40, 30).with(alpha_type(), true),
+        ],
+        references: Vec::new(),
+    };
+    for _ in 0..60_000 {
+        file = file.refer(AUXL, 8, &[7]);
+    }
+    assert!(read(&file.build()).unwrap().alpha.is_none());
+    for _ in 0..3 {
+        file = file.refer(AUXL, 9, &[7]);
+    }
+    let file = file.build();
+    let alpha = read(&file).unwrap().alpha.unwrap();
+    assert_eq!(joined(&alpha.coded[0]), b"alpha");
 }

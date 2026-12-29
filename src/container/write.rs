@@ -108,6 +108,47 @@ fn put_pixi(out: &mut Vec<u8>, channels: u8, depth: u8) {
     });
 }
 
+/// The most bytes the boxes of a file take, without the ICC profile and what
+/// is in the `mdat` box.
+const BOXES: usize = 600;
+
+/// How much there is to write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Sizes {
+    /// The bytes of all extents: what is in the `mdat` box.
+    payload: usize,
+    /// The most bytes that come before the colour.
+    before_color: usize,
+}
+
+impl Sizes {
+    /// From the lengths of the extents, which end with the colour's. The
+    /// caller chooses some of the lengths, and one slice can be given more than
+    /// once, so their sum need not fit a `usize`.
+    fn new(
+        before_color: impl IntoIterator<Item = usize>,
+        color: usize,
+        icc: usize,
+    ) -> Result<Self, EncodeError> {
+        let sum = |a: usize, b: usize| a.checked_add(b).ok_or(EncodeError::TooLarge);
+        let others = before_color.into_iter().try_fold(0, sum)?;
+        let payload = sum(others, color)?;
+        if u32::try_from(sum(payload, icc)?).is_err() {
+            return Err(EncodeError::TooLarge);
+        }
+        Ok(Self {
+            payload,
+            before_color: sum(sum(others, icc)?, BOXES)?,
+        })
+    }
+}
+
+/// Makes room in `out` for exactly `len` bytes more.
+fn reserve(out: &mut Vec<u8>, len: usize) -> Result<(), EncodeError> {
+    out.try_reserve_exact(len)
+        .map_err(|_| EncodeError::OutOfMemory)
+}
+
 /// The property boxes of a file, in order.
 #[derive(Default)]
 struct Properties {
@@ -152,9 +193,20 @@ pub(crate) fn write(still: &Still<'_>, color_data: Vec<u8>) -> Result<Vec<u8>, E
         items.push((ALPHA_ID, vec![alpha.data]));
     }
     items.push((COLOR_ID, vec![&color_data]));
-    let payload: usize = items.iter().flat_map(|(_, e)| e).map(|e| e.len()).sum();
-    let others = payload - color_data.len();
-    let mut out = Vec::with_capacity(others + icc.map_or(0, <[u8]>::len) + 500);
+    // The colour comes last, and the rest goes before it.
+    let (_, before) = items.split_last().ok_or(EncodeError::Encoder)?;
+    let before = before.iter().flat_map(|(_, extents)| extents);
+    let icc_len = icc.map_or(0, <[u8]>::len);
+    // Nothing is copied before the sizes are known to fit.
+    let Sizes {
+        payload,
+        before_color,
+    } = Sizes::new(before.clone().map(|e| e.len()), color_data.len(), icc_len)?;
+    let mut out = Vec::new();
+    reserve(&mut out, before_color)?;
+    let mut properties = Properties::default();
+    // No more than `before_color`, so this does not overflow.
+    reserve(&mut properties.boxes, icc_len + BOXES)?;
     put_box(&mut out, FTYP, |out| {
         out.extend_from_slice(&BRAND_AVIF.0);
         out.extend_from_slice(&0u32.to_be_bytes());
@@ -225,7 +277,6 @@ pub(crate) fn write(still: &Still<'_>, color_data: Vec<u8>) -> Result<Vec<u8>, E
             });
         }
         put_box(out, IPRP, |out| {
-            let mut properties = Properties::default();
             let ispe = properties.add(false, |out| {
                 put_full_box(out, ISPE, 0, |out| {
                     out.extend_from_slice(&width.to_be_bytes());
@@ -283,10 +334,12 @@ pub(crate) fn write(still: &Still<'_>, color_data: Vec<u8>) -> Result<Vec<u8>, E
         });
     });
     let mdat_payload_start = out.len() + 8;
-    let file_len = mdat_payload_start + payload;
-    if u32::try_from(file_len).is_err() {
+    // The boxes are a few hundred bytes that `Sizes` did not count.
+    let file_len = mdat_payload_start.checked_add(payload);
+    if file_len.is_none_or(|len| u32::try_from(len).is_err()) {
         return Err(EncodeError::TooLarge);
     }
+    // So every offset and length from here on fits 32 bits.
     let mut next = mdat_payload_start as u32;
     let extents = items.iter().flat_map(|(_, extents)| extents);
     for (slot, extent) in offset_slots.into_iter().zip(extents.clone()) {
@@ -295,14 +348,74 @@ pub(crate) fn write(still: &Still<'_>, color_data: Vec<u8>) -> Result<Vec<u8>, E
     }
     out.extend_from_slice(&((8 + payload) as u32).to_be_bytes());
     out.extend_from_slice(&MDAT.0);
-    // The colour comes last, and the rest goes before it.
-    let (_, before) = items.split_last().ok_or(EncodeError::Encoder)?;
-    for extent in before.iter().flat_map(|(_, extents)| extents) {
+    for extent in before {
         out.extend_from_slice(extent);
     }
+    debug_assert!(out.len() <= before_color, "`BOXES` is too small");
     let mut file = color_data;
-    file.reserve_exact(out.len());
+    reserve(&mut file, out.len())?;
     file.splice(0..0, out);
     file.shrink_to_fit();
     Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MOST: usize = u32::MAX as usize;
+
+    #[test]
+    fn sizes_add_up() {
+        assert_eq!(
+            Sizes::new([4, 10, 20], 100, 7),
+            Ok(Sizes {
+                payload: 134,
+                before_color: 41 + BOXES,
+            })
+        );
+    }
+
+    /// Lengths that a file has no room for, or whose sum has no `usize`, are
+    /// refused, whichever part they belong to.
+    #[test]
+    fn sizes_past_32_bits_are_refused() {
+        let quarter = MOST / 4 + 1;
+        for (before, color, icc) in [
+            (vec![MOST], 1, 0),
+            (vec![1], MOST, 0),
+            (vec![MOST], 0, 1),
+            (vec![], 1, MOST),
+            (vec![quarter; 4], 0, 0),
+            (vec![quarter, quarter], quarter, quarter),
+            (vec![usize::MAX, 1], 0, 0),
+            (vec![usize::MAX], 1, 0),
+            (vec![], usize::MAX, 1),
+            (vec![isize::MAX as usize; 2], 2, 0),
+            (vec![isize::MAX as usize; 3], 0, 0),
+        ] {
+            assert_eq!(
+                Sizes::new(before.clone(), color, icc),
+                Err(EncodeError::TooLarge),
+                "{before:?}, {color}, {icc}"
+            );
+        }
+    }
+
+    /// The boxes are not counted yet at the limit itself: `write` does that.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn sizes_up_to_32_bits_are_not_refused() {
+        let sizes = Sizes::new([MOST - 3], 2, 1).unwrap();
+        assert_eq!(sizes.payload, MOST - 1);
+        assert_eq!(sizes.before_color, MOST - 2 + BOXES);
+    }
+
+    #[test]
+    fn room_there_cannot_be_is_an_error() {
+        let mut out = vec![1];
+        for len in [isize::MAX as usize, usize::MAX] {
+            assert_eq!(reserve(&mut out, len), Err(EncodeError::OutOfMemory));
+        }
+    }
 }

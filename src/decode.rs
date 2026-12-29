@@ -332,7 +332,7 @@ fn check(image: &Image<'_>, limits: DecodeLimits) -> Result<SequenceHeader, Deco
     within(width, height)?;
     let mut first: Option<SequenceHeader> = None;
     for coded in &image.coded {
-        let header = SequenceHeader::find(&coded.data.joined()?)?;
+        let header = SequenceHeader::find_in(coded.data.pieces())?;
         within(header.width.into(), header.height.into())?;
         if header.layered {
             return Err(Unsupported::Layered.into());
@@ -449,6 +449,8 @@ fn settings_for(image: &CodedImage<'_>, threads: u16) -> Result<Settings, Decode
     // The limit on the size was checked before this.
     let pixels = u64::from(image.width) * u64::from(image.height);
     settings.set_frame_size_limit(u32::try_from(pixels).unwrap_or(u32::MAX));
+    // Another shape of as many pixels is refused at the frame's header too.
+    settings.set_frame_size(image.width, image.height);
     Ok(settings)
 }
 
