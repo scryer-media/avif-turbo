@@ -100,6 +100,15 @@ impl Settings {
     pub fn get_frame_size_limit(&self) -> u32 {
         self.inner.frame_size_limit
     }
+
+    /// Sets the width and height a frame must have, as [`Picture::width`] and
+    /// [`Picture::height`] give them. 0, the default, is for any.
+    ///
+    /// A frame of another size gives [`Rav1dError::OutOfRange`] at its header,
+    /// before memory is taken for its samples.
+    pub fn set_frame_size(&mut self, width: u32, height: u32) {
+        self.inner.frame_size = [width, height];
+    }
 }
 
 /// A `rav1d` decoder instance.

@@ -2,7 +2,7 @@
 
 use std::ffi::{c_int, c_uint};
 use std::sync::Arc;
-use std::{array, cmp};
+use std::{array, cmp, iter};
 
 use crate::av1::dec::data::Data;
 use crate::av1::dec::decode::rav1d_submit_frame;
@@ -307,12 +307,17 @@ fn parse_frame_size(
     seqhdr: &Rav1dSequenceHeader,
     frame_size_override: bool,
     gb: &mut GetBits,
-) -> Rav1dFrameSize {
+) -> Rav1dResult<Rav1dFrameSize> {
     let width1;
     let height;
     if frame_size_override {
         width1 = gb.get_bits(seqhdr.width_n_bits.into()) as c_int + 1;
         height = gb.get_bits(seqhdr.height_n_bits.into()) as c_int + 1;
+        // A frame is no larger than its sequence says frames are, as in
+        // dav1d's `parse_frame_size` (`src/obu.c`, 1.5.5).
+        if width1 > seqhdr.max_width || height > seqhdr.max_height {
+            return Err(Rav1dError::OutOfRange);
+        }
     } else {
         width1 = seqhdr.max_width;
         height = seqhdr.max_height;
@@ -334,13 +339,13 @@ fn parse_frame_size(
         gb.get_bits(16);
     }
     let width = [width0, width1];
-    Rav1dFrameSize {
+    Ok(Rav1dFrameSize {
         width,
         height,
         super_res: Rav1dFrameHeaderSuperRes {
             width_scale_denominator,
         },
-    }
+    })
 }
 
 #[inline]
@@ -1058,7 +1063,7 @@ fn parse_frame_hdr(
             gb.get_bits(seqhdr.order_hint_n_bits.into());
         }
     }
-    let size = parse_frame_size(seqhdr, frame_size_override, gb);
+    let size = parse_frame_size(seqhdr, frame_size_override, gb)?;
     // A picture of 16 columns or fewer can ask for super-resolution and keep its width.
     let is_scaled = size.width[0] != size.width[1];
     let allow_intrabc = allow_screen_content_tools && !is_scaled && gb.get_bit();
@@ -1260,6 +1265,13 @@ fn parse_obus<'a>(
             if c.frame_size_limit != 0
                 && frame_hdr.size.width[1] as i64 * frame_hdr.size.height as i64
                     > c.frame_size_limit as i64
+            {
+                return Err(Rav1dError::OutOfRange);
+            }
+            // The size can be the frame's own or that of a later sequence header,
+            // so it is held to the one asked for here, before a picture is made.
+            let size = [frame_hdr.size.width[1], frame_hdr.size.height];
+            if iter::zip(size, c.frame_size).any(|(is, must)| must != 0 && is as i64 != must as i64)
             {
                 return Err(Rav1dError::OutOfRange);
             }

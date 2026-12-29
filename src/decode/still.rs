@@ -183,7 +183,18 @@ impl Still<'_> {
         if self.limits.max_memory() == u64::MAX {
             return Ok(());
         }
+        self.check_copies()?;
         self.within_memory(self.memory_estimate(output)?)
+    }
+
+    /// Refuses a still whose data, which is copied together when it is in
+    /// pieces, is over the limit on its own. The estimates need that copy
+    /// themselves, so this comes first.
+    fn check_copies(&self) -> Result<(), DecodeError> {
+        let images = std::iter::once(&self.file.color).chain(&self.file.alpha);
+        let copies = images.flat_map(|image| &image.coded);
+        let most = copies.map(|still| still.data.copy_len() as u64).max();
+        self.within_memory(most.unwrap_or(0))
     }
 
     /// Refuses a picture that is over the limit whatever it is decoded to.
@@ -191,6 +202,7 @@ impl Still<'_> {
         if self.limits.max_memory() == u64::MAX {
             return Ok(());
         }
+        self.check_copies()?;
         // None of the others takes less than each of these.
         let outputs = [
             DecodeOutput::WriteRgba8,

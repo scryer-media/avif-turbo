@@ -167,6 +167,7 @@ pub(crate) fn rav1d_open(s: &Rav1dSettings) -> Rav1dContext {
         n_threads: get_num_threads(s),
         apply_grain: s.apply_grain,
         frame_size_limit: s.frame_size_limit,
+        frame_size: s.frame_size,
     }
 }
 

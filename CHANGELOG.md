@@ -128,6 +128,10 @@ changes that lower its memory use on still pictures), under `src/av1/enc/`, and
   feature is gone. Where a pool cannot be started it codes on the calling
   thread.
 - The decoder checks the size a tile declares against the address space.
+- The decoder can be given the width and height a frame must have, and
+  refuses any other at the frame header, before memory is taken for the
+  picture. It also refuses a frame size larger than its sequence header
+  allows, as dav1d does.
 - The decoder's film grain tables have a fixed order, with the scaling table
   after the grain patterns and spare bytes after it. The x86 grain kernels
   load a few bytes around the entry they want, which reached outside the
@@ -141,6 +145,43 @@ changes that lower its memory use on still pictures), under `src/av1/enc/`, and
   beside the BSD 2-Clause text.
 - The minimum Rust version of the `avif-turbo` crate is 1.94 and its edition is
   2024.
+
+## 0.1.1
+
+Reading:
+
+- A frame whose size is not the one the file declares for its item is
+  refused as `Malformed::ImageSize` at its frame header, before memory is
+  taken for it. Before, it was refused after it was decoded, and a frame of
+  the same area and another shape could take memory beyond the limits on
+  width and height.
+- The sequence header of an item whose data is in several extents is read
+  without joining the item. It is read from the first 512 bytes of its
+  payload.
+- Items of a grid that have the same data, size and bit depths are one coded
+  image: it is inspected and decoded once. The data of a grid's distinct
+  images together may not be longer than the file; one that is longer is
+  refused as `Malformed::ItemData`.
+- With `DecodeLimits::with_max_memory`, an item in several extents that is
+  larger than the limit is refused as `DecodeError::TooMuchMemory` before it
+  is copied.
+- `Still::decode_rows` and `Still::decode_pixel_rows` no longer join the
+  data of every still of a grid row before choosing how to decode the row.
+  Stills side by side are decoded in turns only when the copies of their
+  data together are at most 16 MiB.
+- Each auxiliary item is classified once, however many references name it,
+  and its type is compared over the length of the alpha types only.
+
+Writing:
+
+- The sizes of a file are added up with checks before memory is reserved for
+  it. Metadata that cannot fit is refused as `EncodeError::TooLarge`, and
+  memory that cannot be had is `EncodeError::OutOfMemory`, which is new.
+  Before, very large metadata could panic on 32-bit targets.
+
+Tools:
+
+- `avif-bench` makes its temporary files readable by their owner only.
 
 ## 0.1.0
 

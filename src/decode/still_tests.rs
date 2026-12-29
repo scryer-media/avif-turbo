@@ -8,7 +8,7 @@ use crate::{
     Channel, EncodeOptions, Layout, Samples,
     container::{AUXL, CLAP, DIMG, GRID, IMIR, IROT, PREM},
     encode_rgba8,
-    testing::{Item, Still as Coded, TestFile, alpha_type, boxed, grid, ispe},
+    testing::{Item, Still as Coded, TestFile, alpha_type, boxed, grid, ispe, share_data},
 };
 
 /// The caller's own reason to stop.
@@ -699,6 +699,128 @@ fn threads_do_not_change_the_pixels() {
             assert!(joined == rows, "{name}, {threads} threads: other planes");
             let stopped = still.decode_rows(|_| Err(Stop(threads.into())));
             assert_eq!(stopped, Err(Stop(threads.into())));
+        }
+    }
+}
+
+/// Items with the same data are decoded once, and look like one item that is
+/// in as many cells.
+#[test]
+fn a_grid_of_items_that_share_data_is_the_same() {
+    let av1 = coded(64, 128, 8, ChromaSampling::Cs420);
+    let build = |others: &[u8], cells: &[u32]| {
+        let mut items = vec![Item::new(1, GRID, &grid(2, 2, 128, 256)).with(ispe(128, 256), false)];
+        items.push(Item::av1(2, &av1, 64, 128));
+        items.extend((3..6).map(|id| Item::av1(id, others, 64, 128)));
+        TestFile {
+            items,
+            references: Vec::new(),
+        }
+        .refer(DIMG, 1, cells)
+        .build()
+    };
+    let mut shared = build(b"x", &[2, 3, 4, 5]);
+    for item in 3..6 {
+        share_data(&mut shared, item, 2, 0);
+    }
+    assert_eq!(read(&shared, u64::MAX).unwrap().file.color.coded.len(), 1);
+    same_as_the_picture(&shared, "shared data");
+    let pixels = |file: &[u8]| decode(file, u64::MAX)?.to_rgba8(AlphaOutput::Straight);
+    let expected = pixels(&build(b"x", &[2; 4])).unwrap();
+    assert!(pixels(&shared).unwrap() == expected);
+    assert!(pixels(&build(&av1, &[2, 3, 4, 5])).unwrap() == expected);
+}
+
+/// `av1` behind `len` bytes of padding, in two extents.
+fn fragmented(id: u32, len: u32, av1: &[u8], (width, height): (u32, u32)) -> Item {
+    let mut size = [0x80; 4];
+    for (at, byte) in size.iter_mut().enumerate() {
+        *byte = (len >> (7 * at)) as u8 & 0x7F | if at < 3 { 0x80 } else { 0 };
+    }
+    let mut data = [&[15 << 3 | 2][..], &size, &vec![0; len as usize], av1].concat();
+    // The sequence header is cut too.
+    let rest = data.split_off(data.len() - av1.len() + 5);
+    Item {
+        extents: vec![data, rest],
+        ..Item::av1(id, &[], width, height)
+    }
+}
+
+#[test]
+fn data_in_pieces_is_held_to_the_limit_before_it_is_copied() {
+    let av1 = coded(75, 151, 8, ChromaSampling::Cs420);
+    let plain = TestFile::single(Item::av1(1, &av1, 75, 151)).build();
+    let len = 8 << 20;
+    let file = TestFile::single(fragmented(1, len, &av1, (75, 151))).build();
+    let copy = u64::from(len) + 5 + av1.len() as u64;
+    let limits = |most| DecodeLimits::default().with_max_memory(most);
+    let refused = |most| DecodeError::TooMuchMemory {
+        estimate: copy,
+        limits: limits(most),
+    };
+    // The copy alone is too much, and nothing else was worked out.
+    for most in [0, 1 << 20, copy - 1] {
+        assert_eq!(read(&file, limits(most)).err(), Some(refused(most)));
+    }
+    let pixels = |file: &[u8], limits| read(file, limits)?.to_rgba8(AlphaOutput::Straight);
+    let expected = pixels(&plain, limits(u64::MAX)).unwrap();
+    assert!(pixels(&file, limits(u64::MAX)).unwrap() == expected);
+    assert!(pixels(&file, limits(copy + (4 << 20))).unwrap() == expected);
+}
+
+/// Whether the stills of a row take turns is settled without their data.
+#[test]
+fn turns_are_taken_when_they_pay_and_copies_are_small() {
+    let still = |height: u32| {
+        let file = TestFile::single(Item::av1(1, b"no AV1", 512, height)).build();
+        let format = Format::color(&header(), true);
+        move |copied| {
+            let file = crate::container::read(&file).unwrap();
+            bands::may_take_turns(&file.color.coded[0], format, 8, copied).unwrap()
+        }
+    };
+    let tall = still(1024);
+    assert!(tall(0));
+    assert!(tall(bands::MOST_COPIED));
+    assert!(!tall(bands::MOST_COPIED + 1));
+    assert!(!tall(usize::MAX));
+    assert!(!still(64)(0));
+}
+
+fn header() -> SequenceHeader {
+    SequenceHeader::find(&coded(16, 16, 8, ChromaSampling::Cs420)).unwrap()
+}
+
+/// Rows of stills in pieces, of which some take turns and some do not.
+#[test]
+fn grids_of_stills_in_pieces_are_the_same() {
+    for (height, padding) in [(700, 9), (700, 9 << 20), (64, 9)] {
+        let av1 = coded(64, height, 10, ChromaSampling::Cs444);
+        let size = (64, height as u32);
+        let tiles = [
+            fragmented(2, padding, &av1, size),
+            fragmented(3, padding, &av1, size),
+        ];
+        let whole = [2, 3].map(|id| Item::av1(id, &av1, size.0, size.1));
+        let build = |tiles: [Item; 2]| {
+            let picture = (120, size.1 as u16);
+            let first = Item::new(1, GRID, &grid(1, 2, picture.0, picture.1))
+                .with(ispe(picture.0.into(), picture.1.into()), false);
+            let mut items = vec![first];
+            items.extend(tiles);
+            TestFile {
+                items,
+                references: Vec::new(),
+            }
+            .refer(DIMG, 1, &[2, 3])
+            .build()
+        };
+        let (file, whole) = (build(tiles), build(whole));
+        let case = format!("{height} rows, {padding} bytes of padding");
+        let expected = rows_joined(&read(&whole, u64::MAX).unwrap(), &case).unwrap();
+        for threads in [1, 4] {
+            let still = read(&file, u64::MAX).unwrap().with_threads(threads);
+            assert!(rows_joined(&still, &case).unwrap() == expected, "{case}");
         }
     }
 }

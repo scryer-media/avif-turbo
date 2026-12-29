@@ -8,6 +8,8 @@
 //! against the caller's limit, and the colour description read, before any
 //! picture is decoded.
 
+use std::{iter, slice};
+
 use crate::{container::Cicp, error::Av1Error};
 
 // Imported code keeps its own formatting, which `rustfmt.toml` in its folder
@@ -45,15 +47,30 @@ pub(crate) struct SequenceHeader {
 const OBU_SEQUENCE_HEADER: u8 = 1;
 /// CICP's code point for "not specified".
 const UNSPECIFIED: u16 = 2;
+/// The most bytes of a sequence header that are read. A valid one takes 393 at
+/// most to the end of its colour description: 32 operating points of 89 bits
+/// are nearly all of it. What says it is longer is a run of zeros in a `uvlc()`
+/// that no valid header has.
+const LONGEST_HEADER: usize = 512;
 
 impl SequenceHeader {
     /// The first sequence header in an item's OBUs.
-    pub fn find(mut data: &[u8]) -> Result<Self, Av1Error> {
-        while let Some((kind, payload, rest)) = next_obu(data) {
+    pub fn find(data: &[u8]) -> Result<Self, Av1Error> {
+        Self::find_in(&[data])
+    }
+
+    /// The same for an item whose bytes lie in `pieces`. They are not put
+    /// together: OBUs are skipped by their sizes, and of the header no more
+    /// than [`LONGEST_HEADER`] bytes are copied, when it lies in several.
+    pub fn find_in(pieces: &[&[u8]]) -> Result<Self, Av1Error> {
+        let mut data = Pieces::new(pieces);
+        while let Some((kind, size)) = data.obu() {
             if kind == OBU_SEQUENCE_HEADER {
+                let mut buffer = [0; LONGEST_HEADER];
+                let payload = data.first(size.min(LONGEST_HEADER), &mut buffer);
                 return Self::parse(payload).ok_or(Av1Error::SequenceHeader);
             }
-            data = rest;
+            data.skip(size);
         }
         Err(Av1Error::SequenceHeader)
     }
@@ -189,37 +206,99 @@ impl SequenceHeader {
     }
 }
 
-/// The first OBU of `data`: its type, its payload and what follows it.
-/// `None` when there is none, or its header is not valid.
-fn next_obu(data: &[u8]) -> Option<(u8, &[u8], &[u8])> {
-    let (&header, mut rest) = data.split_first()?;
-    if header & 0x80 != 0 {
-        return None;
+/// Bytes in several pieces, read front to back.
+struct Pieces<'a> {
+    /// What is left of the piece that is read.
+    piece: &'a [u8],
+    more: slice::Iter<'a, &'a [u8]>,
+    /// The bytes left in all of them.
+    left: usize,
+}
+
+impl<'a> Pieces<'a> {
+    fn new(pieces: &'a [&'a [u8]]) -> Self {
+        Self {
+            piece: &[],
+            more: pieces.iter(),
+            left: pieces.iter().map(|piece| piece.len()).sum(),
+        }
     }
-    if header & 4 != 0 {
-        rest = rest.get(1..)?;
-    }
-    let mut size = rest.len();
-    if header & 2 != 0 {
-        // leb128: seven bits a byte, at most eight bytes.
-        let mut value = 0u64;
-        let mut shift = 0;
+
+    fn byte(&mut self) -> Option<u8> {
         loop {
-            let (&byte, after) = rest.split_first()?;
-            rest = after;
-            value |= u64::from(byte & 0x7F) << shift;
-            if byte & 0x80 == 0 {
+            if let Some((&byte, rest)) = self.piece.split_first() {
+                self.piece = rest;
+                self.left -= 1;
+                return Some(byte);
+            }
+            self.piece = self.more.next()?;
+        }
+    }
+
+    /// Goes past `len` bytes, or to the end when there are fewer.
+    fn skip(&mut self, len: usize) {
+        let mut len = len.min(self.left);
+        self.left -= len;
+        while len > self.piece.len() {
+            len -= self.piece.len();
+            self.piece = self.more.next().copied().unwrap_or_default();
+        }
+        self.piece = &self.piece[len..];
+    }
+
+    /// The next `len` bytes, or as many as there are. They are copied to
+    /// `buffer`, which bounds them, only when they lie in several pieces.
+    fn first<'b>(&self, len: usize, buffer: &'b mut [u8; LONGEST_HEADER]) -> &'b [u8]
+    where
+        'a: 'b,
+    {
+        let len = len.min(self.left).min(buffer.len());
+        if let Some(whole) = self.piece.get(..len) {
+            return whole;
+        }
+        let mut filled = 0;
+        for piece in iter::once(&self.piece).chain(self.more.clone()) {
+            let count = piece.len().min(len - filled);
+            buffer[filled..][..count].copy_from_slice(&piece[..count]);
+            filled += count;
+            if filled == len {
                 break;
             }
-            shift += 7;
-            if shift == 56 {
-                return None;
-            }
         }
-        size = usize::try_from(value).ok()?;
+        &buffer[..filled]
     }
-    let (payload, rest) = rest.split_at_checked(size)?;
-    Some(((header >> 3) & 15, payload, rest))
+
+    /// Reads the header of the next OBU: its type, and the size of its payload,
+    /// which is there in full and comes next. `None` when there is no OBU, or
+    /// its header is not valid.
+    fn obu(&mut self) -> Option<(u8, usize)> {
+        let header = self.byte()?;
+        if header & 0x80 != 0 {
+            return None;
+        }
+        if header & 4 != 0 {
+            self.byte()?;
+        }
+        let mut size = self.left;
+        if header & 2 != 0 {
+            // leb128: seven bits a byte, at most eight bytes.
+            let mut value = 0u64;
+            let mut shift = 0;
+            loop {
+                let byte = self.byte()?;
+                value |= u64::from(byte & 0x7F) << shift;
+                if byte & 0x80 == 0 {
+                    break;
+                }
+                shift += 7;
+                if shift == 56 {
+                    return None;
+                }
+            }
+            size = usize::try_from(value).ok()?;
+        }
+        (size <= self.left).then_some(((header >> 3) & 15, size))
+    }
 }
 
 /// Reads bits, most significant first.
@@ -400,5 +479,79 @@ mod tests {
         assert!(SequenceHeader::find(&[0x0A; 1]).is_err());
         assert!(SequenceHeader::find(&[&[0x0A][..], &[0xFF; 12]].concat()).is_err());
         assert!(SequenceHeader::find(&[0x8A, 0]).is_err());
+    }
+
+    /// Wherever an item is cut in three, with pieces of no bytes too, its
+    /// header is the one of the item in one piece.
+    #[test]
+    fn a_header_in_pieces_is_read_like_a_whole_one() {
+        let data = [
+            obu(2, &[]),
+            obu(15, &[7; 5]),
+            // An OBU with an extension byte.
+            vec![15 << 3 | 6, 0, 1, 9],
+            obu(OBU_SEQUENCE_HEADER, &full_header(0x101)),
+            obu(6, &[1, 2, 3]),
+        ]
+        .concat();
+        let expected = SequenceHeader::find(&data).unwrap();
+        for first in 0..=data.len() {
+            for second in first..=data.len() {
+                let pieces = [&data[..first], &data[first..second], &[], &data[second..]];
+                assert_eq!(
+                    SequenceHeader::find_in(&pieces),
+                    Ok(expected),
+                    "cut at {first} and {second}"
+                );
+            }
+        }
+        let bytes: Vec<&[u8]> = data.chunks(1).collect();
+        assert_eq!(SequenceHeader::find_in(&bytes), Ok(expected));
+        // Cut short in the header, it is refused however it is split.
+        let short = &bytes[..data.len() - 5 - 2];
+        assert!(SequenceHeader::find_in(short).is_err());
+        assert!(SequenceHeader::find_in(&[]).is_err());
+    }
+
+    #[test]
+    fn a_header_is_read_to_a_fixed_length_only() {
+        // The longest valid header: every operating point has all its fields.
+        let mut fields = vec![(2, 3), (0, 2), (1, 1), (1, 32), (30, 32), (1, 1)];
+        fields.extend([(1, 32), (0, 31)]);
+        fields.extend([(1, 1), (31, 5), (1, 32), (31, 5), (31, 5)]);
+        fields.extend([(1, 1), (31, 5)]);
+        for _ in 0..32 {
+            fields.extend([(0, 12), (31, 5), (0, 1), (1, 1), (0, 32), (0, 32), (0, 1)]);
+            fields.extend([(1, 1), (9, 4)]);
+        }
+        fields.extend([
+            (15, 4),
+            (15, 4),
+            (999, 16),
+            (599, 16),
+            (1, 1),
+            (0, 7),
+            (0, 3),
+        ]);
+        fields.extend([(0, 4), (1, 1), (0, 2), (1, 1), (1, 1), (6, 3), (0, 3)]);
+        fields.extend([(1, 1), (1, 1), (0, 1), (1, 1), (9, 8), (16, 8), (9, 8)]);
+        fields.extend([(0, 1), (1, 1), (1, 1), (0, 2)]);
+        let payload = pack(&fields);
+        assert!((380..400).contains(&payload.len()), "{}", payload.len());
+        // Without a size, the payload runs to the end of the data.
+        let long = |payload: &[u8]| [&[OBU_SEQUENCE_HEADER << 3], payload].concat();
+        let data = long(&payload);
+        let header = SequenceHeader::find(&data).unwrap();
+        assert_eq!((header.width, header.height), (1000, 600));
+        assert_eq!(header.cicp.transfer, 16);
+        let pieces: Vec<&[u8]> = data.chunks(7).collect();
+        assert_eq!(SequenceHeader::find_in(&pieces), Ok(header));
+
+        // A `uvlc()` that starts with more zeros than any number has.
+        let start = pack(&[(2, 3), (0, 2), (1, 1), (1, 32), (30, 32), (1, 1), (0, 1)]);
+        let mut endless = [start, vec![0; LONGEST_HEADER]].concat();
+        endless.extend(vec![0xFF; 1000]);
+        let refused = Err(Av1Error::SequenceHeader);
+        assert_eq!(SequenceHeader::find(&long(&endless)), refused);
     }
 }

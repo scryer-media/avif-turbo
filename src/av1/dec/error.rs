@@ -28,7 +28,7 @@ pub enum Rav1dError {
 
     /// Out of range.
     ///
-    /// The frame size is larger than the limit.
+    /// The frame size is larger than the limit, or not the one that was asked for.
     OutOfRange,
 
     /// Unsupported bitstream.

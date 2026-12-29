@@ -221,6 +221,8 @@ pub(crate) struct Rav1dContext {
     pub n_threads: u16,
     pub apply_grain: bool,
     pub frame_size_limit: c_uint,
+    /// The width and height a frame must have. 0 for any.
+    pub frame_size: [c_uint; 2],
 }
 
 pub(crate) struct Rav1dFrameContextBdFn {

@@ -266,3 +266,31 @@ impl TestFile {
         full(META, 0, &parts.concat())
     }
 }
+
+/// Where the extents of `item` are written in a file that [`TestFile`] built,
+/// eight bytes each.
+pub(crate) fn extents_of(file: &[u8], item: u32) -> std::ops::Range<usize> {
+    let word = |at: usize| u32::from_be_bytes(file[at..at + 4].try_into().unwrap());
+    let iloc = file.windows(4).position(|kind| kind == ILOC.0).unwrap();
+    // Past the type, the version, the field widths and the count.
+    let mut at = iloc + 14;
+    loop {
+        let count = usize::from(u16::from_be_bytes([file[at + 8], file[at + 9]]));
+        let extents = at + 10..at + 10 + count * 8;
+        if word(at) == item {
+            return extents;
+        }
+        at = extents.end;
+    }
+}
+
+/// Has `item` take its data from where `source` has it, less the first `skip`
+/// bytes of the first extent. Both have as many extents.
+pub(crate) fn share_data(file: &mut [u8], item: u32, source: u32, skip: u32) {
+    let mut extents = file[extents_of(file, source)].to_vec();
+    let (words, _) = extents.as_chunks_mut::<4>();
+    words[0] = (u32::from_be_bytes(words[0]) + skip).to_be_bytes();
+    words[1] = (u32::from_be_bytes(words[1]) - skip).to_be_bytes();
+    let to = extents_of(file, item);
+    file[to].copy_from_slice(&extents);
+}
