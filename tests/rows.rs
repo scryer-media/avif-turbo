@@ -95,11 +95,16 @@ fn same_samples(rows: &Rows<'_>, picture: &Picture) -> bool {
     })
 }
 
-#[test]
-fn rows_are_those_of_the_picture() {
+/// The streams are shared out over this many tests, which run side by side.
+/// As one test they took longer than all the others of the crate together.
+const PARTS: usize = 8;
+
+/// Every unit whose place in [`units`] leaves `part` when divided by [`PARTS`].
+fn rows_are_those_of_the_picture(part: usize) {
     let mut in_parts = 0;
     let mut wrong = Vec::new();
-    for (name, data) in units() {
+    let units = units().enumerate().filter(|(at, _)| at % PARTS == part);
+    for (_, (name, data)) in units {
         for (apply_grain, n_threads) in [(false, 1), (true, 1), (false, 4)] {
             let mut settings = Settings::new();
             settings.set_apply_grain(apply_grain);
@@ -121,7 +126,33 @@ fn rows_are_those_of_the_picture() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-    assert!(in_parts > 500, "only {in_parts} pictures came in parts");
+    assert!(
+        in_parts > 500 / PARTS as u32,
+        "only {in_parts} pictures came in parts"
+    );
+}
+
+macro_rules! rows_are_those_of_the_picture {
+    ($($name:ident: $part:expr,)*) => {
+        $(
+            #[test]
+            fn $name() {
+                rows_are_those_of_the_picture($part);
+            }
+        )*
+        const _: () = assert!([$($part),*].len() == PARTS);
+    };
+}
+
+rows_are_those_of_the_picture! {
+    rows_are_those_of_the_picture_1: 0,
+    rows_are_those_of_the_picture_2: 1,
+    rows_are_those_of_the_picture_3: 2,
+    rows_are_those_of_the_picture_4: 3,
+    rows_are_those_of_the_picture_5: 4,
+    rows_are_those_of_the_picture_6: 5,
+    rows_are_those_of_the_picture_7: 6,
+    rows_are_those_of_the_picture_8: 7,
 }
 
 /// Pictures of several tiles, by rows and as a whole, on more and on fewer threads
