@@ -11,7 +11,9 @@ name: release
 #   run tests the tag itself, then publishes the same way.
 #
 # Either way the publish job waits in the crates-io environment until its
-# reviewer approves the run.
+# reviewer approves the run, and only the release owner can start one: for a
+# run or a tag of anyone else, and for a rerun that someone else starts, every
+# job is skipped.
 #
 # crates.io's trusted publisher is registered to this file's name and the
 # crates-io environment, so both ways have to stay in this one workflow.
@@ -42,6 +44,10 @@ env:
 
 jobs:
   verify:
+    if: >-
+      github.repository == 'scryer-media/avif-turbo' &&
+      vars.RELEASE_OWNER_ID != '' && github.actor_id == vars.RELEASE_OWNER_ID &&
+      github.triggering_actor == github.actor
     name: verify
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -168,8 +174,11 @@ jobs:
     name: publish to crates.io
     needs: verify
     if: >-
-      !cancelled() && !inputs.dry_run
-      && needs.verify.result == 'success'
+      github.repository == 'scryer-media/avif-turbo' &&
+      vars.RELEASE_OWNER_ID != '' && github.actor_id == vars.RELEASE_OWNER_ID &&
+      github.triggering_actor == github.actor &&
+      !cancelled() && !inputs.dry_run &&
+      needs.verify.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     environment: crates-io
@@ -207,7 +216,11 @@ jobs:
   github-release:
     name: github release
     needs: [verify, publish]
-    if: ${{ !cancelled() && needs.publish.result == 'success' }}
+    if: >-
+      github.repository == 'scryer-media/avif-turbo' &&
+      vars.RELEASE_OWNER_ID != '' && github.actor_id == vars.RELEASE_OWNER_ID &&
+      github.triggering_actor == github.actor &&
+      !cancelled() && needs.publish.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

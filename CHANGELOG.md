@@ -162,6 +162,8 @@ Releasing:
 - A release started from the Actions tab takes its version from
   `Cargo.toml`; none is typed. It is refused when that is below the newest
   version on crates.io.
+- Only the release owner can start a release. The jobs of the `release`
+  workflow are skipped for a run or a pushed tag of any other account.
 
 ## 0.1.1
 

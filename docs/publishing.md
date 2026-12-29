@@ -1,7 +1,9 @@
 # Publishing
 
 Releases are published by `.github/workflows/release.yml`, started one of two
-ways:
+ways. Only the release owner can start one: the repository variable
+`RELEASE_OWNER_ID` holds that account's id, and for a run, a tag or a rerun
+of any other account every job is skipped.
 
 - **From GitHub Actions** (the usual way): run the `release` workflow on
   `main`. It releases the version `Cargo.toml` has; none is typed. No local
