@@ -157,6 +157,12 @@ Testing:
 - CI runs the tests on an Intel Mac for `main` and for a run started by hand,
   not for a pull request.
 
+Releasing:
+
+- A release started from the Actions tab takes its version from
+  `Cargo.toml`; none is typed. It is refused when that is below the newest
+  version on crates.io.
+
 ## 0.1.1
 
 Reading:
