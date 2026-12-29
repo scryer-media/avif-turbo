@@ -146,6 +146,17 @@ changes that lower its memory use on still pictures), under `src/av1/enc/`, and
 - The minimum Rust version of the `avif-turbo` crate is 1.94 and its edition is
   2024.
 
+## 0.1.2 (unreleased)
+
+Testing:
+
+- The test that holds the rows of every conformance stream to its picture is
+  eight tests that run side by side. As one it set how long a test run took.
+- `cargo xtask ci` has `test-scalar-encoder` and `test-scalar-portable`, the
+  halves of `test-scalar`, and CI runs each in a job of its own.
+- CI runs the tests on an Intel Mac for `main` and for a run started by hand,
+  not for a pull request.
+
 ## 0.1.1
 
 Reading:

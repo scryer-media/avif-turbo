@@ -171,6 +171,11 @@ jobs:
   # The tests of the crate and the reference decoder, on every platform with its
   # assembly. The encoder's bytes and the decoder's
   # samples are compared with the same recorded values everywhere.
+  #
+  # The Intel Mac takes three times as long as the others, a quarter of an hour
+  # of it to compile, so a pull request does without it: main and a run started
+  # by hand have it. On a pull request the x86-64 assembly runs on Linux and on
+  # Windows, and `ios` assembles it for a Mac's simulator.
   test:
     name: test (${{ matrix.os }})
     needs: changes
@@ -178,7 +183,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel, windows-2025]
+        os: >-
+          ${{ fromJSON(github.event_name == 'pull_request'
+          && '["ubuntu-24.04", "ubuntu-24.04-arm", "macos-15", "windows-2025"]'
+          || '["ubuntu-24.04", "ubuntu-24.04-arm", "macos-15", "macos-15-intel", "windows-2025"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     env:
@@ -209,11 +217,17 @@ jobs:
           tool: cargo-nextest@0.9.143
       - run: cargo run --locked --quiet -p xtask -- ci test
 
-  # The same tests and the same recorded values, without the assembly.
+  # The same tests and the same recorded values, without the assembly: with
+  # the encoder kept to its portable code, and with the crate built without
+  # any. Each is a build and a run of all the tests, so each has a job.
   test-scalar:
-    name: test (ubuntu-24.04, scalar)
+    name: test (ubuntu-24.04, scalar ${{ matrix.half }})
     needs: changes
     if: needs.changes.outputs.rust == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        half: [encoder, portable]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -228,7 +242,7 @@ jobs:
       - uses: taiki-e/install-action@b6b84cf49ebfe0176417bdce007c624f0db37f20 # v2.86.2
         with:
           tool: cargo-nextest@0.9.143
-      - run: cargo run --locked --quiet -p xtask -- ci test-scalar
+      - run: cargo run --locked --quiet -p xtask -- ci test-scalar-${{ matrix.half }}
 
   # The reference encoder is built without libaom here, so only what does not
   # need it is tested; the reference decoder is built with its assembly.

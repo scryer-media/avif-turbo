@@ -22,6 +22,8 @@ cargo xtask ci <check>...
   doctests     the examples in the crate's documentation and README alone
   test-scalar  the same tests with the encoder kept to its portable code, and
                those of the crate built without assembly or vector kernels
+  test-scalar-encoder, test-scalar-portable
+               one half of test-scalar
   test-levels  the tests of the crate once for each CPU level with assembly
                that this machine has, held to it
   tools        tests of the benchmark and the reference encoder, and of the
@@ -338,6 +340,8 @@ pub fn ci(args: impl Iterator<Item = String>) -> ExitCode {
             "test" => all(TEST),
             "doctests" => all(&TEST[1..]),
             "test-scalar" => all(TEST_SCALAR),
+            "test-scalar-encoder" => all(&TEST_SCALAR[..1]),
+            "test-scalar-portable" => all(&TEST_SCALAR[1..]),
             "test-levels" => test_levels(),
             "tools" => all(TOOLS),
             "wasm" => wasm(),
