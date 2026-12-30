@@ -1,6 +1,6 @@
 //! What dav1d decodes a still to, against what the encoder says it does.
 
-use crate::av1::enc::prelude::*;
+use crate::av1::enc::{FILTERED_BLOCKS, prelude::*};
 use dav1d_oracle::Options;
 
 use super::{
@@ -135,7 +135,7 @@ fn dav1d_decodes_to_the_encoders_reconstruction() {
         chroma_sampling,
         ..rgba8
     };
-    for speed in [2, 3, 4, 5, 6, 7, 8, 9, 10] {
+    for speed in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10] {
         // The quality decides whether transforms are searched.
         for quality in [60, 85] {
             // Less than a superblock, less than a block, and several tiles in
@@ -148,5 +148,20 @@ fn dav1d_decodes_to_the_encoders_reconstruction() {
                 check::<u16>(size, tiles, speed, quality, deep(12, ChromaSampling::Cs444));
             }
         }
+    }
+}
+
+/// The same at speed 1, where blocks of colour are predicted by filters, and
+/// at speed 2, where none is.
+#[test]
+fn dav1d_decodes_filtered_blocks() {
+    for (speed, filters) in [(1, true), (2, false)] {
+        let filtered = || FILTERED_BLOCKS.get();
+        let before = filtered();
+        check::<u8>((90, 70), 1, speed, 70, Format::RGBA8);
+        assert_eq!(filtered() > before, filters, "speed {speed}");
+        let before = filtered();
+        check::<u8>((90, 70), 1, speed, 70, Format::RGBA8.alpha());
+        assert_eq!(filtered(), before, "speed {speed}, alpha");
     }
 }

@@ -145,8 +145,23 @@ changes that lower its memory use on still pictures), under `src/av1/enc/`, and
   beside the BSD 2-Clause text.
 - The minimum Rust version of the `avif-turbo` crate is 1.94 and its edition is
   2024.
+- The encoder can write filter intra prediction, which rav1e does not have:
+  the five recursive filters of luma, in blocks of up to 32x32. The tables,
+  the syntax and the order of the search are from scryer-rav1e at `45c14b07`,
+  a later commit of rav1e's line. `PredictionSpeedSettings::filter_intra`
+  turns it on; no preset of rav1e's does.
+- The encoder's full search can choose each level by what it costs and what
+  it saves. `TransformSpeedSettings::level_choice` is the weight of a bit;
+  zero, the default, only rounds the levels.
 
 ## 0.1.2 (unreleased)
+
+Writing:
+
+- Speed 1 weighs every level of a colour picture by what it costs and what it
+  saves, in every mode it tries, and predicts luma by AV1's recursive filters
+  too. Its files change and it takes longer. Speeds 1 and 2 are no longer the
+  same; files at speeds 2 to 10, and alpha at every speed, are as before.
 
 Testing:
 

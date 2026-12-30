@@ -33,8 +33,8 @@ use crate::av1::enc::palette::{self, PaletteInfo};
 use crate::av1::enc::partition::PartitionType::*;
 use crate::av1::enc::partition::*;
 use crate::av1::enc::predict::{
-  luma_ac, AngleDelta, CflFit, IntraEdgeFilterParameters, IntraParam,
-  PredictionMode, RAV1E_INTRA_MODES,
+  luma_ac, AngleDelta, CflFit, FilterIntraMode, IntraEdgeFilterParameters,
+  IntraParam, PredictionMode, RAV1E_INTRA_MODES,
 };
 use crate::av1::enc::rdo_tables::*;
 use crate::av1::enc::tiling::*;
@@ -54,6 +54,17 @@ pub enum RDOType {
 }
 
 impl RDOType {
+  /// For coding again a block that was weighed, to have its pixels. The choice
+  /// of its levels reads the contexts of the transform blocks before, which
+  /// only writing them sets.
+  pub(crate) fn again<T: Pixel>(fi: &FrameInvariants<T>) -> Self {
+    if fi.config.speed_settings.transform.level_choice > 0. {
+      RDOType::PixelDistRealRate
+    } else {
+      RDOType::ReconOnly
+    }
+  }
+
   #[inline]
   pub const fn needs_tx_dist(self) -> bool {
     match self {
@@ -91,6 +102,7 @@ pub struct PartitionParameters {
   pub bsize: BlockSize,
   pub pred_mode_luma: PredictionMode,
   pub palette: PaletteInfo,
+  pub filter_intra: Option<FilterIntraMode>,
   pub pred_mode_chroma: PredictionMode,
   pub pred_cfl_params: CFLParams,
   pub angle_delta: AngleDelta,
@@ -109,6 +121,7 @@ impl Default for PartitionParameters {
       bsize: BlockSize::BLOCK_32X32,
       pred_mode_luma: PredictionMode::default(),
       palette: PaletteInfo::default(),
+      filter_intra: None,
       pred_mode_chroma: PredictionMode::default(),
       pred_cfl_params: CFLParams::default(),
       angle_delta: AngleDelta::default(),
@@ -813,11 +826,11 @@ fn decide_transform<T: Pixel>(
 ///
 /// Nothing is kept of a block with a palette.
 struct BlockMemo<T: Pixel> {
-  /// Transform decisions by luma mode and segment. The transform search
-  /// predicts without an angle delta, so its answer is the same for every
-  /// delta of a mode.
-  transforms: ArrayVec<(PredictionMode, u8, TxDecision), 16>,
-  /// Luma costs by mode, angle delta and segment, and with them the
+  /// Transform decisions by luma mode, filter and segment, all of which the
+  /// key has. The transform search predicts without an angle delta, so its
+  /// answer is the same for every delta of a mode, and the key has none.
+  transforms: ArrayVec<(PlaneKey, TxDecision), 16>,
+  /// Luma costs by mode, angle delta, filter and segment, and with them the
   /// transform. Only filled when the cost of a plane does not depend on what
   /// is coded before it.
   luma: ArrayVec<(PlaneKey, PlaneCost), 32>,
@@ -869,8 +882,8 @@ fn weigh_block<T: Pixel>(
     && !skip
     && cw.bc.palette(tile_bo).size == [0; 2];
   let reuse = keep && fi.config.speed_settings.transform.coeff_rate_tables;
-  let luma_key = (luma_mode, angle_delta.y, sidx);
-  let chroma_key = (chroma_mode, angle_delta.uv, sidx);
+  let luma_key = (luma_mode, angle_delta.y, cw.bc.filter_intra, sidx);
+  let chroma_key = (chroma_mode, angle_delta.uv, None, sidx);
 
   let known_chroma = if !is_chroma_block
     || fi.sequence.chroma_sampling == ChromaSampling::Cs400
@@ -1076,7 +1089,8 @@ fn weigh_block<T: Pixel>(
 
 #[inline]
 fn luma_chroma_mode_rdo<T: Pixel>(
-  luma_mode: PredictionMode, palette: &PaletteInfo, fi: &FrameInvariants<T>,
+  luma_mode: PredictionMode, palette: &PaletteInfo,
+  filter_intra: Option<FilterIntraMode>, fi: &FrameInvariants<T>,
   bsize: BlockSize, tile_bo: TileBlockOffset, ts: &mut TileStateMut<'_, T>,
   cw: &mut ContextWriter, rdo_type: RDOType,
   cw_checkpoint: &ContextWriterCheckpoint, best: &mut PartitionParameters,
@@ -1091,16 +1105,18 @@ fn luma_chroma_mode_rdo<T: Pixel>(
   let keep = rdo_type == RDOType::PixelDistRealRate && palette.size == [0; 2];
 
   cw.bc.set_palette(tile_bo, bsize, palette);
+  cw.bc.filter_intra = filter_intra;
 
   for sidx in select_segment(fi, ts, tile_bo, bsize, skip) {
     cw.bc.blocks.set_segmentation_idx(tile_bo, bsize, sidx);
 
+    let plain_key = (luma_mode, 0, filter_intra, sidx);
     let known = memo
       .transforms
       .iter()
-      .find(|d| palette.size[0] == 0 && d.0 == luma_mode && d.1 == sidx);
+      .find(|d| palette.size[0] == 0 && d.0 == plain_key);
     let TxDecision { tx_size, tx_type, .. } = if let Some(d) = known {
-      d.2
+      d.1
     } else {
       let Some(decision) = decide_transform(
         fi,
@@ -1111,15 +1127,15 @@ fn luma_chroma_mode_rdo<T: Pixel>(
         luma_mode,
         skip,
         best.rd_cost,
-        keep.then(|| (&mut *memo.trials, (luma_mode, 0, sidx))),
+        keep.then(|| (&mut *memo.trials, plain_key)),
       ) else {
         continue;
       };
       if palette.size[0] == 0 {
         // What does not fit is only worked out again.
-        let _ = memo.transforms.try_push((luma_mode, sidx, decision));
+        let _ = memo.transforms.try_push((plain_key, decision));
         if let Some(cost) = decision.cost {
-          let _ = memo.luma.try_push(((luma_mode, 0, sidx), cost));
+          let _ = memo.luma.try_push((plain_key, cost));
         }
       }
       decision
@@ -1155,6 +1171,7 @@ fn luma_chroma_mode_rdo<T: Pixel>(
           best.rd_cost = rd;
           best.pred_mode_luma = luma_mode;
           best.palette = *palette;
+          best.filter_intra = filter_intra;
           best.pred_mode_chroma = chroma_mode;
           best.angle_delta = angle_delta;
           best.skip = skip;
@@ -1163,8 +1180,8 @@ fn luma_chroma_mode_rdo<T: Pixel>(
           best.tx_type = tx_type;
           best.sidx = sidx;
           let trials = &mut *memo.trials;
-          let luma_key = (luma_mode, angle_delta.y, sidx);
-          let chroma_key = (chroma_mode, angle_delta.uv, sidx);
+          let luma_key = (luma_mode, angle_delta.y, filter_intra, sidx);
+          let chroma_key = (chroma_mode, angle_delta.uv, None, sidx);
           trials.luma.choose(keep.then_some(luma_key));
           trials.chroma.choose(keep.then_some(chroma_key));
         }
@@ -1257,6 +1274,7 @@ pub fn rdo_mode_decision<T: Pixel>(
   }
 
   cw.bc.set_palette(tile_bo, bsize, &best.palette);
+  cw.bc.filter_intra = best.filter_intra;
   let whole = quick && best.palette.size == [0; 2];
   if is_chroma_block && bsize.cfl_allowed() && !whole {
     cw.bc.blocks.set_segmentation_idx(tile_bo, bsize, best.sidx);
@@ -1268,7 +1286,9 @@ pub fn rdo_mode_decision<T: Pixel>(
     // Chroma is predicted from the luma that was chosen.
     let keep =
       rdo_type == RDOType::PixelDistRealRate && best.palette.size == [0; 2];
-    let luma_key = (best.pred_mode_luma, angle_delta.y, best.sidx);
+    let filter_intra = best.filter_intra;
+    let luma_key =
+      (best.pred_mode_luma, angle_delta.y, filter_intra, best.sidx);
     if keep && memo.trials.luma.best().holds(luma_key) {
       let luma = memo.trials.luma.best();
       luma.restore(&mut ts.rec, 0..1, tile_bo, bsize);
@@ -1287,10 +1307,11 @@ pub fn rdo_mode_decision<T: Pixel>(
         best.tx_size,
         best.tx_type,
         false,
-        RDOType::ReconOnly,
+        RDOType::again(fi),
         true,
         &mut limit,
       );
+      cw.rollback(&cw_checkpoint);
       if keep {
         let luma = &mut memo.trials.luma;
         luma.accept(luma_key, &ts.rec, 0..1, tile_bo, bsize);
@@ -1332,7 +1353,7 @@ pub fn rdo_mode_decision<T: Pixel>(
             best.angle_delta = angle_delta;
             best.has_coeff = has_coeff;
             best.pred_cfl_params = cfl;
-            let chroma_key = keep.then_some((chroma_mode, 0, best.sidx));
+            let chroma_key = keep.then_some((chroma_mode, 0, None, best.sidx));
             memo.trials.chroma.choose(chroma_key);
           }
         }
@@ -1375,6 +1396,7 @@ pub fn rdo_mode_decision<T: Pixel>(
     bsize,
     pred_mode_luma: best.pred_mode_luma,
     palette: best.palette,
+    filter_intra: best.filter_intra,
     pred_mode_chroma: best.pred_mode_chroma,
     pred_cfl_params: best.pred_cfl_params,
     angle_delta: best.angle_delta,
@@ -1419,6 +1441,7 @@ fn search_palette_luma<T: Pixel>(
     luma_chroma_mode_rdo(
       PredictionMode::DC_PRED,
       &info,
+      None,
       fi,
       bsize,
       tile_bo,
@@ -1610,6 +1633,7 @@ fn intra_frame_rdo_mode_decision<T: Pixel>(
     luma_chroma_mode_rdo(
       luma_mode,
       &PaletteInfo::default(),
+      None,
       fi,
       bsize,
       tile_bo,
@@ -1639,6 +1663,7 @@ fn intra_frame_rdo_mode_decision<T: Pixel>(
         luma_chroma_mode_rdo(
           best.pred_mode_luma,
           &PaletteInfo::default(),
+          None,
           fi,
           bsize,
           tile_bo,
@@ -1664,6 +1689,32 @@ fn intra_frame_rdo_mode_decision<T: Pixel>(
       let angle_delta_uv =
         if chroma_deltas == 1 { 0 } else { j - MAX_ANGLE_DELTA as i8 };
       best_angle_delta = angle_delta_rdo(best_angle_delta.y, angle_delta_uv);
+    }
+  }
+
+  // libaom: av1_rd_pick_intra_sby_mode weighs every filter once it has the
+  // best of the other modes and its angle. Here the chroma of that best goes
+  // with each.
+  if fi.sequence.enable_filter_intra && FilterIntraMode::allowed(bsize) {
+    let mode_set_chroma = [best.pred_mode_chroma];
+    let angle_delta = AngleDelta { y: 0, uv: best.angle_delta.uv };
+    for filter in FilterIntraMode::ALL {
+      luma_chroma_mode_rdo(
+        PredictionMode::DC_PRED,
+        &PaletteInfo::default(),
+        Some(filter),
+        fi,
+        bsize,
+        tile_bo,
+        ts,
+        cw,
+        rdo_type,
+        cw_checkpoint,
+        &mut best,
+        &mode_set_chroma,
+        angle_delta,
+        memo,
+      );
     }
   }
 

@@ -32,9 +32,11 @@ use crate::av1::enc::kept::{CodedPlanes, KeptBlock, KeptBlocks, KeptLevels};
 use crate::av1::enc::palette::{self, allow_palette, BlockDims, PaletteInfo};
 use crate::av1::enc::partition::*;
 use crate::av1::enc::predict::{
-  luma_ac, AngleDelta, IntraEdgeFilterParameters, IntraParam, PredictionMode,
+  luma_ac, AngleDelta, FilterIntraMode, IntraEdgeFilterParameters, IntraParam,
+  PredictionMode,
 };
 use crate::av1::enc::quantize::*;
+use crate::av1::enc::quick::{choose_levels, Place};
 use crate::av1::enc::rate::{QuantizerParameters, QSCALE};
 use crate::av1::enc::rdo::*;
 use crate::av1::enc::scan_order::av1_scan_orders;
@@ -76,6 +78,8 @@ pub struct Sequence {
   pub content_light: Option<ContentLight>,
   /// To turn on/off CDEF
   pub enable_cdef: bool,
+  /// Whether luma may be predicted by a filter
+  pub enable_filter_intra: bool,
   pub level_idx: u8,
   pub film_grain_params_present: bool,
   pub tiling: TilingInfo,
@@ -156,6 +160,7 @@ impl Sequence {
       mastering_display: config.mastering_display,
       content_light: config.content_light,
       enable_cdef: config.speed_settings.cdef && large_enough,
+      enable_filter_intra: config.speed_settings.prediction.filter_intra,
       level_idx: config.level_idx.unwrap_or(31),
       film_grain_params_present: config
         .film_grain_params
@@ -791,6 +796,11 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
     tx_size.sqr() <= TxSize::TX_32X32 || tx_type == TxType::DCT_DCT
   );
 
+  // What the transform type is coded with
+  let direction = match pred_intra_param {
+    IntraParam::Filter(filter) => filter.intra_direction(),
+    _ => mode,
+  };
   let plane_bsize = bsize.subsampled_size(xdec, ydec).unwrap();
 
   debug_assert!(
@@ -811,7 +821,7 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
     );
     let eob = known.next(qcoeffs);
     let has_coeff = write_levels(
-      fi, cfg, frame_bo, cw, w, p, tx_bo, qcoeffs, eob, mode, tx_size,
+      fi, cfg, frame_bo, cw, w, p, tx_bo, qcoeffs, eob, direction, tx_size,
       tx_type, bsize,
     );
     return (has_coeff, ScaledDistortion::zero());
@@ -908,6 +918,7 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
     return (false, ScaledDistortion::zero());
   }
 
+  let block_bo = ts.to_frame_block_offset(tile_partition_bo);
   let rec = &mut ts.rec.planes[p];
   let mut residual = Aligned::<[MaybeUninit<i16>; 64 * 64]>::uninit_array();
   let mut coeffs = Aligned::<[MaybeUninit<T::Coeff>; 64 * 64]>::uninit_array();
@@ -976,7 +987,15 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
   } else {
     None
   };
+  let choose = fi.config.speed_settings.transform.level_choice > 0.
+    && rdo_type.needs_coeff_rate();
   let eob = match matrix {
+    _ if choose => {
+      let at = Place { bo: tx_bo, bsize, plane: p, tx_size, xdec, ydec };
+      choose_levels(
+        fi, &ts.qc, cw, &at, block_bo, coeffs, qcoeffs, tx_type, qidx, matrix,
+      )
+    }
     Some(matrix) => {
       let cpu = fi.cpu_feature_level;
       ts.qc
@@ -991,7 +1010,7 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
     && (need_recon_pixel || rdo_type.needs_coeff_rate())
   {
     write_levels(
-      fi, cfg, frame_bo, cw, w, p, tx_bo, qcoeffs, eob, mode, tx_size,
+      fi, cfg, frame_bo, cw, w, p, tx_bo, qcoeffs, eob, direction, tx_size,
       tx_type, bsize,
     )
   } else {
@@ -1146,9 +1165,11 @@ pub(crate) fn encode_block_post_cdef<T: Pixel, W: Writer>(
     pred_mode_chroma: chroma_mode,
     angle_delta,
     pred_cfl_params: cfl,
+    filter_intra,
     sidx,
     ..
   } = *decision;
+  debug_assert_eq!(cw.bc.filter_intra, filter_intra);
   write_block_modes(
     fi,
     ts,
@@ -1164,9 +1185,12 @@ pub(crate) fn encode_block_post_cdef<T: Pixel, W: Writer>(
     tx_size,
   );
 
+  #[cfg(debug_assertions)]
+  let before = cw.bc.checkpoint(&tile_bo, fi.sequence.chroma_sampling);
+
   let of = (tile_bo, bsize, tx_size, tx_type);
-  let luma_key = (luma_mode, angle_delta.y, sidx);
-  let chroma_key = (chroma_mode, angle_delta.uv, sidx);
+  let luma_key = (luma_mode, angle_delta.y, filter_intra, sidx);
+  let chroma_key = (chroma_mode, angle_delta.uv, None, sidx);
   let [luma, chroma] = match kept {
     Some(kept) if !skip => kept.planes(of, luma_key, chroma_key),
     _ => [None; 2],
@@ -1230,19 +1254,25 @@ pub(crate) fn encode_block_post_cdef<T: Pixel, W: Writer>(
   }
   #[cfg(debug_assertions)]
   assert_kept_is_coded(
-    fi, ts, cw, decision, bsize, tile_bo, tx_size, tx_type, luma, chroma,
+    fi, ts, cw, &before, decision, bsize, tile_bo, tx_size, tx_type, luma,
+    chroma,
   );
   luma_has_coeff | chroma_has_coeff
 }
 
 /// Codes a block again without writing it, to check what its search kept.
+/// `before` has the contexts from before its coefficients.
 #[cfg(debug_assertions)]
 fn assert_kept_is_coded<T: Pixel>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
-  cw: &mut ContextWriter, decision: &PartitionParameters, bsize: BlockSize,
-  tile_bo: TileBlockOffset, tx_size: TxSize, tx_type: TxType,
-  luma: Option<&CodedPlanes<T>>, chroma: Option<&CodedPlanes<T>>,
+  cw: &mut ContextWriter, before: &BlockContextCheckpoint,
+  decision: &PartitionParameters, bsize: BlockSize, tile_bo: TileBlockOffset,
+  tx_size: TxSize, tx_type: TxType, luma: Option<&CodedPlanes<T>>,
+  chroma: Option<&CodedPlanes<T>>,
 ) {
+  let after = cw.bc.checkpoint(&tile_bo, fi.sequence.chroma_sampling);
+  cw.bc.rollback(before);
+  let rdo_type = RDOType::again(fi);
   let w = &mut WriterCounter::new();
   let mut again = CodedPlanes::default();
   if let Some(luma) = luma {
@@ -1260,11 +1290,16 @@ fn assert_kept_is_coded<T: Pixel>(
       tx_size,
       tx_type,
       false,
-      RDOType::ReconOnly,
+      rdo_type,
       true,
       &mut limit,
     );
-    let key = (decision.pred_mode_luma, decision.angle_delta.y, decision.sidx);
+    let key = (
+      decision.pred_mode_luma,
+      decision.angle_delta.y,
+      decision.filter_intra,
+      decision.sidx,
+    );
     again.finish(key, &ts.rec, 0..1, tile_bo, bsize);
     assert!(*luma == again, "the luma kept is not what is coded");
   }
@@ -1283,15 +1318,20 @@ fn assert_kept_is_coded<T: Pixel>(
       tx_size,
       false,
       decision.pred_cfl_params,
-      RDOType::ReconOnly,
+      rdo_type,
       true,
       &mut limit,
     );
-    let key =
-      (decision.pred_mode_chroma, decision.angle_delta.uv, decision.sidx);
+    let key = (
+      decision.pred_mode_chroma,
+      decision.angle_delta.uv,
+      None,
+      decision.sidx,
+    );
     again.finish(key, &ts.rec, 1..3, tile_bo, bsize);
     assert!(*chroma == again, "the chroma kept is not what is coded");
   }
+  cw.bc.rollback(&after);
 }
 
 /// Writes what a block says of itself between its CDEF index and its
@@ -1336,7 +1376,8 @@ pub fn write_block_modes<T: Pixel, W: Writer>(
     }
   }
 
-  if allow_palette(bsize) {
+  let has_palette = allow_palette(bsize);
+  if has_palette {
     cw.write_palette_mode_info(
       w,
       bsize,
@@ -1346,6 +1387,15 @@ pub fn write_block_modes<T: Pixel, W: Writer>(
       has_chroma(tile_bo, bsize, xdec, ydec, fi.sequence.chroma_sampling),
       fi.sequence.bit_depth,
     );
+  }
+  if fi.sequence.enable_filter_intra
+    && luma_mode == PredictionMode::DC_PRED
+    && FilterIntraMode::allowed(bsize)
+    && cw.bc.palette(tile_bo).size[0] == 0
+  {
+    cw.write_filter_intra(w, bsize);
+  }
+  if has_palette {
     write_palette_tokens(fi, ts, cw, w, bsize, tile_bo);
   }
 
@@ -1539,6 +1589,8 @@ pub fn write_luma_tx_blocks<T: Pixel, W: Writer>(
         &[],
         if palette_size[0] > 0 {
           IntraParam::Palette
+        } else if let Some(filter) = cw.bc.filter_intra {
+          IntraParam::Filter(filter)
         } else {
           IntraParam::AngleDelta(angle_delta)
         },
@@ -1682,6 +1734,13 @@ pub fn write_chroma_tx_blocks<T: Pixel, W: Writer>(
   (partition_has_coeff, tx_dist)
 }
 
+#[cfg(test)]
+thread_local! {
+  /// How often this thread coded a block whose luma is filtered.
+  pub(crate) static FILTERED_BLOCKS: std::cell::Cell<usize> =
+    const { std::cell::Cell::new(0) };
+}
+
 /// Codes a block as its search decided. Nothing around the block has changed
 /// since, or it was coded again as it was.
 pub fn encode_block_with_modes<T: Pixel, W: Writer>(
@@ -1709,6 +1768,11 @@ pub fn encode_block_with_modes<T: Pixel, W: Writer>(
   // rdo_tx_size_type().
   cw.bc.blocks.set_segmentation_idx(tile_bo, bsize, mode_decision.sidx);
   cw.bc.set_palette(tile_bo, bsize, &mode_decision.palette);
+  cw.bc.filter_intra = mode_decision.filter_intra;
+  #[cfg(test)]
+  if mode_decision.filter_intra.is_some() {
+    FILTERED_BLOCKS.set(FILTERED_BLOCKS.get() + 1);
+  }
 
   let (tx_size, tx_type) = if !mode_decision.skip && !mode_decision.has_coeff {
     skip = true;

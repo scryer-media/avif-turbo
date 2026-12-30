@@ -1,7 +1,8 @@
 //! The speeds that take more time than speed 4 for smaller files.
 //!
 //! Speed 3 screens as speed 4 does and then tries more. Speed 2 weighs every
-//! candidate in full, and speed 1 is the same.
+//! candidate in full, and speed 1 does that with levels chosen by what they
+//! cost and with filtered prediction.
 
 use crate::av1::enc::prelude::{ChromaSampling, ScreeningSettings};
 
@@ -67,4 +68,22 @@ pub(super) fn rate_weight(speed: u8, format: Format) -> f32 {
     } else {
         1.
     }
+}
+
+/// How much a bit counts when the levels of a colour picture are chosen, as a
+/// factor of lambda, or zero where they are only rounded. It is what speeds 4
+/// and 5 use, which choose the levels of the best candidate only. Speed 1
+/// chooses those of every candidate, which takes time.
+pub(super) fn level_choice(speed: u8, format: Format) -> f32 {
+    if speed <= 1 && matches!(format.role, StillRole::ColorPicture) {
+        0.5
+    } else {
+        0.
+    }
+}
+
+/// Whether the luma of a block may be predicted by a filter. A picture that
+/// allows it says of every block of DC prediction whether it is.
+pub(super) fn filter_intra(speed: u8, format: Format) -> bool {
+    speed <= 1 && matches!(format.role, StillRole::ColorPicture)
 }

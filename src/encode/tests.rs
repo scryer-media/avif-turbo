@@ -751,8 +751,9 @@ fn settings_fields(s: &SpeedSettings) -> Vec<(&'static str, String)> {
     ]
 }
 
+/// Before the settings that depend on the picture.
 #[test]
-fn speed_1_is_speed_2() {
+fn speed_1_starts_as_speed_2() {
     for quality in [40_u8, 70, 85] {
         let settings = |speed| {
             let (settings, min_tile) =

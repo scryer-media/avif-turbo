@@ -480,12 +480,14 @@ pub struct TXB_CTX {
 }
 
 impl ContextWriter<'_> {
+  /// `intra_dir` is the luma mode, or that which stands for its filter.
+  ///
   /// # Panics
   ///
   /// - If an invalid combination of `tx_type` and `tx_size` is passed
   pub fn write_tx_type<W: Writer>(
     &mut self, w: &mut W, tx_size: TxSize, tx_type: TxType,
-    y_mode: PredictionMode, use_reduced_tx_set: bool,
+    intra_dir: PredictionMode, use_reduced_tx_set: bool,
   ) {
     let square_tx_size = tx_size.sqr();
     let tx_set = get_tx_set(tx_size, use_reduced_tx_set);
@@ -495,11 +497,6 @@ impl ContextWriter<'_> {
       let tx_set_index = get_tx_set_index(tx_size, use_reduced_tx_set);
       assert!(tx_set_index > 0);
       assert!(av1_tx_used[tx_set as usize][tx_type as usize] != 0);
-
-      let intra_dir = y_mode;
-      // TODO: Once use_filter_intra is enabled,
-      // intra_dir =
-      // fimode_to_intradir[mbmi->filter_intra_mode_info.filter_intra_mode];
 
       let s = av1_tx_ind[tx_set as usize][tx_type as usize] as u32;
       if tx_set_index == 1 {

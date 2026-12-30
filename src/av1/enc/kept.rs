@@ -15,16 +15,16 @@
 
 use crate::av1::enc::context::{BlockOffset, TileBlockOffset};
 use crate::av1::enc::partition::{BlockEdges, BlockSize};
-use crate::av1::enc::predict::PredictionMode;
+use crate::av1::enc::predict::{FilterIntraMode, PredictionMode};
 use crate::av1::enc::tiling::{Area, TileMut};
 use crate::av1::enc::transform::{TxSize, TxType};
 use crate::av1::enc::util::Pixel;
 use std::mem;
 use std::ops::Range;
 
-/// The mode, the angle delta and the segment that luma or chroma is coded
-/// with.
-pub(crate) type PlaneKey = (PredictionMode, i8, u8);
+/// The mode, the angle delta, the filter and the segment that luma or chroma is
+/// coded with. Chroma has no filter.
+pub(crate) type PlaneKey = (PredictionMode, i8, Option<FilterIntraMode>, u8);
 
 /// The levels and the reconstruction of the luma of a block, or of its
 /// chroma.

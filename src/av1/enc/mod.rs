@@ -113,6 +113,9 @@ mod frame;
 mod header;
 mod kept;
 
+#[cfg(test)]
+pub(crate) use encoder::FILTERED_BLOCKS;
+
 /// Commonly used types and traits.
 pub mod prelude {
   pub use crate::av1::enc::activity::Texture;

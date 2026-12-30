@@ -207,13 +207,13 @@ struct Candidate {
 
 /// Block, plane and transform of the unit being tried.
 #[derive(Copy, Clone)]
-struct Place {
-  bo: TileBlockOffset,
-  bsize: BlockSize,
-  plane: usize,
-  tx_size: TxSize,
-  xdec: usize,
-  ydec: usize,
+pub(crate) struct Place {
+  pub bo: TileBlockOffset,
+  pub bsize: BlockSize,
+  pub plane: usize,
+  pub tx_size: TxSize,
+  pub xdec: usize,
+  pub ydec: usize,
 }
 
 impl Place {
@@ -283,12 +283,40 @@ fn satd<T: Pixel>(
   )
 }
 
-/// Quantizes with a matrix, and chooses each level between two. Gives the end
-/// of the block, and the rate of the levels where that is known.
+/// The matrix that leaves every step as it is.
+static FLAT_MATRIX: [u8; MAX_AREA] = [32; MAX_AREA];
+
+/// Quantizes a transform block of the full search, and chooses each level
+/// between two as `TransformSpeedSettings::level_choice` says. `block_bo` is
+/// where the block is in the frame. Gives the end of the transform block.
+pub(crate) fn choose_levels<T: Pixel>(
+  fi: &FrameInvariants<T>, qc: &QuantizationContext, cw: &ContextWriter,
+  at: &Place, block_bo: PlaneBlockOffset, coeffs: &[T::Coeff],
+  qcoeffs: &mut [T::Coeff], tx_type: TxType, qidx: u8, matrix: Option<&[u8]>,
+) -> u16 {
+  // The error of luma counts by the activity of the block, and that of chroma
+  // does not, as in the distortion the search compares.
+  let of_block = if at.plane == 0 {
+    spatiotemporal_scale(fi, block_bo, at.bsize)
+  } else {
+    distortion_scale(fi, BlockSize::BLOCK_8X8)
+  };
+  let scale = root(of_block) * root(fi.dist_scale[at.plane]);
+  let matrix = matrix.unwrap_or(&FLAT_MATRIX);
+  let choice = fi.config.speed_settings.transform.level_choice;
+  let (eob, _) = weigh_levels(
+    fi, qc, cw, at, coeffs, qcoeffs, tx_type, qidx, scale, matrix, choice,
+  );
+  eob
+}
+
+/// Quantizes with a matrix, and chooses each level between two. A bit counts
+/// `choice` times lambda against the error. Gives the end of the block, and
+/// the rate of the levels where that is known.
 fn weigh_levels<T: Pixel>(
   fi: &FrameInvariants<T>, qc: &QuantizationContext, cw: &ContextWriter,
   at: &Place, coeffs: &[T::Coeff], qcoeffs: &mut [T::Coeff], tx_type: TxType,
-  qidx: u8, scale: f32, matrix: &[u8],
+  qidx: u8, scale: f32, matrix: &[u8], choice: f32,
 ) -> (u16, Option<LevelRate>) {
   let tx_size = at.tx_size;
   let mut magnitudes = [MaybeUninit::uninit(); MAX_AREA];
@@ -305,7 +333,6 @@ fn weigh_levels<T: Pixel>(
   if eob == 0 {
     return (0, None);
   }
-  let screening = fi.config.speed_settings.screening.unwrap_or_default();
   let depth = fi.sequence.bit_depth;
   let ac = f32::from(
     crate::av1::enc::quantize::ac_q(qidx, fi.ac_delta_q[at.plane], depth)
@@ -315,8 +342,7 @@ fn weigh_levels<T: Pixel>(
     crate::av1::enc::quantize::dc_q(qidx, fi.dc_delta_q[at.plane], depth)
       .get(),
   );
-  let bit = screening.level_choice * fi.lambda as f32 * 64.
-    / (scale * scale * ac * ac * 512.);
+  let bit = choice * fi.lambda as f32 * 64. / (scale * scale * ac * ac * 512.);
   cw.optimize_levels(
     qcoeffs,
     magnitudes,
@@ -415,8 +441,9 @@ fn weigh_unit<T: Pixel>(
   let eob = match matrix {
     Some(m) if choose_levels => {
       let eob;
+      let choice = screening.level_choice;
       (eob, rate) = weigh_levels(
-        fi, &ts.qc, cw, at, coeffs, qcoeffs, tx_type, qidx, scale, m,
+        fi, &ts.qc, cw, at, coeffs, qcoeffs, tx_type, qidx, scale, m, choice,
       );
       eob
     }
@@ -638,6 +665,7 @@ fn decide_with<T: Pixel>(
   let sidx = pick_segment(fi, ts, cw, tile_bo, bsize);
   cw.bc.blocks.set_segmentation_idx(tile_bo, bsize, sidx);
   cw.bc.set_palette(tile_bo, bsize, &best.palette);
+  cw.bc.filter_intra = None;
   let qidx = get_qidx(fi, ts, cw, tile_bo);
 
   let frame_bo = ts.to_frame_block_offset(tile_bo);
@@ -1414,6 +1442,7 @@ pub(crate) fn code<T: Pixel, W: Writer>(
   }
   cw.bc.blocks.set_segmentation_idx(tile_bo, bsize, mode.sidx);
   cw.bc.set_palette(tile_bo, bsize, &mode.palette);
+  cw.bc.filter_intra = None;
   let skip = !mode.has_coeff;
   let w = if cw.bc.cdef_coded { &mut *w_post_cdef } else { &mut *w_pre_cdef };
   let cdef_coded =

@@ -21,6 +21,8 @@ pub(super) fn for_size(
     settings.screening =
         screening(speed, pixels, format).or_else(|| slow::screening(speed, pixels, format));
     settings.rate_weight = slow::rate_weight(speed, format);
+    settings.transform.level_choice = slow::level_choice(speed, format);
+    settings.prediction.filter_intra = slow::filter_intra(speed, format);
     settings.segment_slack = segment_slack(speed, format);
     super::direct::for_size(&mut settings, speed, pixels, format);
     settings
@@ -77,6 +79,19 @@ mod tests {
             assert_eq!(slower.halve_16x16.is_some(), width > 250);
             assert!(faster.halve_8x8.is_none() && faster.halve_16x16.is_none());
             assert!(faster.split_transforms.is_none());
+        }
+    }
+
+    #[test]
+    fn only_speed_1_chooses_levels_and_filters_in_the_full_search() {
+        for speed in 1..=10 {
+            let colour = settings(speed, 250, 375);
+            assert_eq!(colour.transform.level_choice > 0., speed == 1);
+            assert_eq!(colour.prediction.filter_intra, speed == 1);
+            let (alpha, _) = speed_settings(speed, quality_to_quantizer(85.));
+            let alpha = for_size(alpha, speed, 250, 375, Format::RGBA8.alpha());
+            assert_eq!(alpha.transform.level_choice, 0.);
+            assert!(!alpha.prediction.filter_intra);
         }
     }
 

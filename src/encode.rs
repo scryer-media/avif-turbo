@@ -101,7 +101,8 @@ impl<'a> EncodeOptions<'a> {
     /// `speed` runs from 1, the slowest and smallest, to 10; `quality` from
     /// 1 to 100, the best. Values outside those ranges are refused by the
     /// encode, with [`EncodeError::Speed`] and [`EncodeError::Quality`].
-    /// Speeds 1 and 2 are the same.
+    /// Speeds 1 and 2 weigh every mode. For a colour picture speed 1 also
+    /// weighs every level and predicts luma by filters.
     pub const fn new(speed: u8, quality: u8) -> Self {
         Self {
             speed,

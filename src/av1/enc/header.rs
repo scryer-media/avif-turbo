@@ -231,7 +231,7 @@ impl<W: io::Write> UncompressedHeader for BitWriter<W, BigEndian> {
     let seq = &fi.sequence;
 
     self.write_bit(false)?; // use_128x128_superblock
-    self.write_bit(false)?; // enable_filter_intra
+    self.write_bit(seq.enable_filter_intra)?;
     self.write_bit(true)?; // enable_intra_edge_filter
 
     // A reduced still picture header leaves out every inter coding tool.

@@ -267,6 +267,7 @@ impl fmt::Display for EncoderConfig {
         "rdo_tx_decision",
         self.speed_settings.transform.rdo_tx_decision.to_string(),
       ),
+      ("level_choice", self.speed_settings.transform.level_choice.to_string()),
       (
         "prediction_modes",
         self.speed_settings.prediction.prediction_modes.to_string(),
@@ -274,6 +275,10 @@ impl fmt::Display for EncoderConfig {
       (
         "fine_directional_intra",
         self.speed_settings.prediction.fine_directional_intra.to_string(),
+      ),
+      (
+        "filter_intra",
+        self.speed_settings.prediction.filter_intra.to_string(),
       ),
       ("direct", format!("{:?}", self.speed_settings.direct)),
     ];

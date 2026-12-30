@@ -10,6 +10,8 @@
 #![allow(non_upper_case_globals)]
 
 use crate::av1::enc::context::*;
+use crate::av1::enc::partition::BlockSize;
+use crate::av1::enc::predict::FilterIntraMode;
 use crate::av1::enc::transform::*;
 use crate::av1::enc::util::*;
 
@@ -474,6 +476,35 @@ pub static default_palette_size_cdf: [[[u16; PALETTE_SIZES];
     [1269, 5435, 10433, 18963, 21700, 25865],
   ]),
 ];
+
+pub static default_filter_intra_mode_cdf: [u16; FilterIntraMode::ALL.len()] =
+  cdf([8949, 12776, 17211, 29558]);
+
+pub static default_filter_intra_cdfs: [[u16; 2]; BlockSize::BLOCK_SIZES_ALL] =
+  cdf_2d([
+    [4621],
+    [6743],
+    [5893],
+    [7866],
+    [12551],
+    [9394],
+    [12408],
+    [14301],
+    [12756],
+    [22343],
+    [16384],
+    [16384],
+    [16384],
+    [16384],
+    [16384],
+    [16384],
+    [12770],
+    [10368],
+    [20229],
+    [18101],
+    [16384],
+    [16384],
+  ]);
 
 pub static default_palette_y_mode_cdfs: [[[u16; 2]; PALETTE_Y_MODE_CONTEXTS];
   PALETTE_BSIZE_CTXS] = cdf_3d([

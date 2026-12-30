@@ -107,10 +107,12 @@ impl Default for SpeedSettings {
         coeff_rate_tables: false,
         prune_tx_search: false,
         rdo_tx_decision: true,
+        level_choice: 0.,
       },
       prediction: PredictionSpeedSettings {
         prediction_modes: PredictionModesSetting::ComplexAll,
         fine_directional_intra: true,
+        filter_intra: false,
       },
       screening: None,
       direct: None,
@@ -202,6 +204,12 @@ pub struct TransformSpeedSettings {
   ///
   /// Enabled is slower.
   pub rdo_tx_decision: bool,
+
+  /// How much a bit counts against the error when the full search chooses each
+  /// level between two, as a factor of lambda. Every trial and what is coded
+  /// have their levels chosen so. At zero levels are only rounded. Needs
+  /// `coeff_rate_tables`. The screened search has a factor of its own.
+  pub level_choice: f32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -229,6 +237,12 @@ pub struct PredictionSpeedSettings {
 
   /// Use fine directional intra prediction
   pub fine_directional_intra: bool,
+
+  /// Weighs the five filters of luma in blocks of up to 32x32. The full search
+  /// alone does, and no preset turns it on.
+  ///
+  /// Enabled is slower.
+  pub filter_intra: bool,
 }
 
 /// What the screened search tries.

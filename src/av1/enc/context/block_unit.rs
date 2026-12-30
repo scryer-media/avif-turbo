@@ -18,7 +18,7 @@ use crate::av1::enc::palette::{
   palette_cache, wavefront, BlockDims, PaletteInfo, PALETTE_MAX_SIZE,
   PALETTE_MIN_SIZE,
 };
-use crate::av1::enc::predict::PredictionMode;
+use crate::av1::enc::predict::{FilterIntraMode, PredictionMode};
 
 pub const MAX_PLANES: usize = 3;
 
@@ -203,6 +203,9 @@ pub struct BlockContext<'a> {
   pub above_coeff_context: [[u8; COEFF_CONTEXT_MAX_WIDTH]; MAX_PLANES],
   pub left_coeff_context: [[u8; MIB_SIZE]; MAX_PLANES],
   pub blocks: &'a mut TileBlocksMut<'a>,
+  /// What filters the luma of the block that is being measured or coded. No
+  /// other block reads it.
+  pub filter_intra: Option<FilterIntraMode>,
   /// The palettes of the blocks in the current superblock and the one to its
   /// left, by position. Empty unless the search for palettes is on.
   palettes: Vec<PaletteInfo>,
@@ -230,6 +233,7 @@ impl<'a> BlockContext<'a> {
       ],
       left_coeff_context: [[0; MIB_SIZE]; MAX_PLANES],
       blocks,
+      filter_intra: None,
       palettes: Vec::new(),
     }
   }
@@ -640,6 +644,19 @@ impl ContextWriter<'_> {
       (bo.0.y % MIB_SIZE != 0).then(|| self.bc.palette(bo.with_offset(0, -1)));
     let left = (bo.0.x > 0).then(|| self.bc.palette(bo.with_offset(-1, 0)));
     palette_cache(above.as_ref(), left.as_ref(), plane)
+  }
+
+  /// Writes whether the luma of a block of DC prediction is filtered, and how.
+  pub fn write_filter_intra<W: Writer>(
+    &mut self, w: &mut W, bsize: BlockSize,
+  ) {
+    let filter = self.bc.filter_intra;
+    let cdf = &self.fc.filter_intra_cdfs[bsize as usize];
+    symbol_with_update!(self, w, filter.is_some() as u32, cdf);
+    if let Some(filter) = filter {
+      let cdf = &self.fc.filter_intra_mode_cdf;
+      symbol_with_update!(self, w, filter as u32, cdf);
+    }
   }
 
   /// Writes whether luma and chroma use a palette, and its colours.
