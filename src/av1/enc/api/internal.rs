@@ -46,13 +46,7 @@ pub(crate) fn measure_luma<T: Pixel>(
 /// Sets the quantizers of a frame whose luma was measured.
 pub(crate) fn choose_quantizers<T: Pixel>(fi: &mut FrameInvariants<T>) {
   let boosted = fi.config.speed_settings.variance_boost > 0;
-  let log_isqrt_mean_scale = if boosted {
-    // The superblocks are weighed by their quantizers alone.
-    fi.coded_frame_data.activity_scales.fill(Default::default());
-    0
-  } else {
-    fi.coded_frame_data.compute_distortion_scale()
-  };
+  let log_isqrt_mean_scale = fi.coded_frame_data.compute_distortion_scale();
   let config = &fi.config;
   let mut quantizer = config.quantizer as u8;
   if let Some(fit) = config.fit_quantizer {

@@ -64,8 +64,8 @@ pub struct SpeedSettings {
 
   /// Gives the superblocks whose luma varies little a finer quantizer, as
   /// SVT-AV1-HDR does for still pictures. From 1 to 4, the higher the finer;
-  /// zero, as in every preset, gives none. It takes the place of segments and
-  /// of the weight of a block by its activity.
+  /// zero, as in every preset, gives none. It takes the place of segments; a
+  /// block is still weighed by its activity.
   pub variance_boost: u8,
 
   /// Has rate count up to 1.56 times as much at middle quantizers, as

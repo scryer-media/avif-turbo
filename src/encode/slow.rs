@@ -117,12 +117,7 @@ pub(super) fn chroma_offsets(speed: u8, format: Format) -> bool {
 
 /// How much finer the quantizer of a superblock that varies little is.
 pub(super) fn variance_boost(speed: u8, format: Format) -> u8 {
-    if for_looks(speed, format) { 3 } else { 0 }
-}
-
-/// Whether the levels of luma stay the nearest, whatever they cost.
-pub(super) fn sharp_levels(speed: u8, format: Format) -> bool {
-    for_looks(speed, format)
+    if for_looks(speed, format) { 1 } else { 0 }
 }
 
 /// Whether each transform block of a block has a transform type of its own.

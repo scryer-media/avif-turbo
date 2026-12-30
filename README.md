@@ -83,8 +83,9 @@ The crate documentation has the memory each way to encode takes.
 
 Speed runs from 1, the slowest with the smallest files, to 10. Speeds 1 and 2
 weigh every mode, and for a colour picture speed 1 weighs every level,
-predicts luma by filters and counts the texture a block loses too; speeds 3 to
-7 rank the modes and try the best few; speeds 8 to 10 decide from the source.
+predicts luma by filters, counts the texture a block loses and divides
+blocks in every shape too; speeds 3 to 7 rank the modes and try the best few;
+speeds 8 to 10 decide from the source.
 Quality runs from 1 to 100, the best.
 
 ## Threads

@@ -224,7 +224,7 @@ fn round_to(index: u8, base: u8, res_log2: u8) -> u8 {
 }
 
 /// The multiplier of rate at a quantizer index.
-fn rate_multiplier(index: u8, bit_depth: usize) -> i64 {
+pub(crate) fn rate_multiplier(index: u8, bit_depth: usize) -> i64 {
   let q = f64::from(dc_q(index, 0, bit_depth).get());
   let multiplier = ((3.3 + 0.0015 * q) * q * q) as i64;
   let multiplier = match bit_depth {

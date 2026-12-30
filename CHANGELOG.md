@@ -78,9 +78,9 @@ changes that lower its memory use on still pictures), under `src/av1/enc/`, and
   mode by the SATD of its residual and the cost of its syntax, transforms
   only the few that rank first and keeps the coefficients of its choice. The
   direct search decides blocks and modes from the source. The top-down
-  partition search, the whole-frame CDEF strength search and loop restoration
-  are removed from the encoder, with their settings; the decoder keeps both
-  filters.
+  partition search, rav1e's whole-frame CDEF strength search and loop
+  restoration are removed from the encoder, with their settings; the decoder
+  keeps both filters.
 - The encoder can weight its quantizer with the AV1 quantization matrices,
   quantize the DC of chroma as finely as that of luma, and fit the quantizer
   to the texture of the picture (`EncoderConfig::fit_quantizer`, `Texture`).
@@ -161,19 +161,45 @@ changes that lower its memory use on still pictures), under `src/av1/enc/`, and
   of scryer-rav1e at `45c14b07`. They are in `src/av1/enc/svt/`, under
   BSD-3-Clause-Clear. The deblocking filter and its level search take a
   sharpness.
+- The encoder can give each superblock a quantizer of its own, which rav1e
+  does not write. `SpeedSettings::variance_boost` makes it finer where luma
+  varies little, as SVT-AV1-HDR at `22f52ae62` does for still pictures; here
+  the boost starts from a coarser quantizer, so the mean stays where the
+  quality put it, and a block is still weighed by its activity.
+  `TransformSpeedSettings::sharp_levels` and `SpeedSettings::still_lambda`
+  are derived from it too, and no speed uses them.
+- The encoder can choose the strengths of CDEF by the error each leaves
+  (`SpeedSettings::cdef_search`), divide blocks of 16x16 to 64x64 in the six
+  shapes of AV1 that rav1e leaves out (`PartitionSpeedSettings::extended`),
+  and give each transform block of a block its own transform type
+  (`TransformSpeedSettings::tx_type_per_block`). The searches are derived
+  from SVT-AV1-HDR at `22f52ae62`, and the contexts of the partition shapes
+  are from scryer-rav1e at `45c14b07`. A picture whose CDEF is searched is
+  held whole while it is encoded, not a row of tiles at a time.
+- Where the extended partitions are on, a block the search leaves without
+  coefficients is written with the transform size the search weighed it at.
+  rav1e chooses a size again, and a long block predicted whole can be far
+  from what was weighed.
 
 ## 0.1.2 (unreleased)
 
 Writing:
 
-- Speed 1 weighs every level of a colour picture by what it costs and what it
-  saves, in every mode it tries, and predicts luma by AV1's recursive filters
-  too. It also counts the texture a block loses or gains, raises a level
-  where a block comes out too smooth, sharpens the deblocking filter at fine
-  quantizers, and sets the chroma quantizers for still pictures. Its files
-  change and it takes longer: on six 6 to 8 megapixel pictures they are 2.4%
-  smaller at equal SSIMULACRA 2 and 2.1% smaller at equal PSNR, for a little
-  over twice the processor time. Speeds 1 and 2 are no longer the same; files
+- Speed 1 does much more for a colour picture. It weighs every level by
+  what it costs and what it saves, in every mode it tries, and predicts luma
+  by AV1's recursive filters too. It counts the texture a block loses or
+  gains, raises a level where a block comes out too smooth, sharpens the
+  deblocking filter at fine quantizers, and sets the chroma quantizers for
+  still pictures. It divides blocks in all ten shapes of AV1, gives each
+  transform block its own transform type, chooses the strengths of CDEF by
+  the error they leave, and gives the superblocks whose luma varies little a
+  finer quantizer. Its files change and it takes much longer: on six 6 to 8
+  megapixel pictures they are 7.9% smaller at equal SSIMULACRA 2 and 2.2%
+  smaller at equal PSNR, for about twelve times the processor time. Against
+  libaom 3.15.3 at `cpu-used` 0 they are 1.0% smaller at equal SSIMULACRA 2
+  than with its `iq` tune and 12.1% smaller than with its `psnr` tune. The
+  picture is held whole while it is encoded, which at these sizes is 55 to
+  100 MB where it was 22 to 47. Speeds 1 and 2 are no longer the same; files
   at speeds 2 to 10, and alpha at every speed, are as before.
 
 Testing:

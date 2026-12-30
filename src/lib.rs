@@ -55,7 +55,9 @@
 //! The figures are the most memory the whole process had resident, the
 //! caller's picture and about 4 MB of any process included, for one opaque
 //! photograph of each size at speed 7 and quality 80, with one thread on an
-//! AArch64 Mac. Each further thread adds the tiles it works on.
+//! AArch64 Mac. Each further thread adds the tiles it works on. Speed 1
+//! holds a colour picture whole while it encodes it, whichever function it
+//! comes through.
 //!
 //! - Rows that can be made twice, such as those of a resize from a smaller
 //!   picture or of a file that can be read again, take the least memory. The

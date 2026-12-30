@@ -487,7 +487,9 @@ impl<T: Pixel> FrameInvariants<T> {
   /// Gives the superblocks the quantizers `SpeedSettings::variance_boost` asks
   /// for, once `set_quantizers` has set those of the frame from `qps`. The
   /// index of the frame moves to the middle of theirs, and what depends on it
-  /// follows. The planes keep their distance from it.
+  /// follows. The planes keep their distance from it. The boost only makes
+  /// quantizers finer, so it starts from a coarser index, one that leaves
+  /// the mean of the superblocks at what the frame was given.
   pub(crate) fn boost_superblocks(&mut self, qps: &mut QuantizerParameters) {
     let strength = self.config.speed_settings.variance_boost;
     let data = &mut self.coded_frame_data;
@@ -498,14 +500,27 @@ impl<T: Pixel> FrameInvariants<T> {
       color.transfer_characteristics == TransferCharacteristics::SMPTE2084
     });
     let before = self.base_q_idx;
-    let boosted =
-      variance_boost::boost(&blocks, size, before, depth, strength, pq);
-
+    let boost =
+      |from| variance_boost::boost(&blocks, size, from, depth, strength, pq);
+    let (mut from, mut boosted) = (before, boost(before));
+    for _ in 0..2 {
+      let sum: usize = boosted.indices.iter().map(|&i| usize::from(i)).sum();
+      let count = boosted.indices.len().max(1);
+      let mean = ((sum + count / 2) / count) as i32;
+      let moved = i32::from(from) + i32::from(before) - mean;
+      let moved = moved.clamp(1, 255) as u8;
+      if moved == from {
+        break;
+      }
+      (from, boosted) = (moved, boost(moved));
+    }
+    let multiplier =
+      |index| variance_boost::rate_multiplier(index, depth) as f64;
     self.base_q_idx = boosted.base;
     let log_step = |index| blog64(ac_q(index, 0, depth).get().into());
     qps.log_target_q += log_step(boosted.base) - log_step(before);
     self.set_matrix_levels();
-    self.lambda *= boosted.lambda;
+    self.lambda *= boosted.lambda * multiplier(from) / multiplier(before);
     self.pick_strength_from_q(qps);
     let superblocks = boosted.indices.iter().map(|&qidx| {
       let weight = variance_boost::weight(qidx, boosted.base, depth);
@@ -1927,8 +1942,16 @@ pub fn encode_block_with_modes<T: Pixel, W: Writer>(
   let (tx_size, tx_types) = if !mode_decision.skip && !mode_decision.has_coeff
   {
     skip = true;
-    let mode_luma = mode_decision.pred_mode_luma;
-    rdo_tx_size_type(fi, ts, cw, bsize, tile_bo, mode_luma, skip)
+    if fi.config.speed_settings.partition.extended {
+      // A block is predicted one transform block at a time, so without
+      // coefficients it is still what the search weighed only at the size
+      // the search chose. A long part of an extended partition predicted
+      // whole can be far from it.
+      (mode_decision.tx_size, mode_decision.tx_types)
+    } else {
+      let mode_luma = mode_decision.pred_mode_luma;
+      rdo_tx_size_type(fi, ts, cw, bsize, tile_bo, mode_luma, skip)
+    }
   } else {
     (mode_decision.tx_size, mode_decision.tx_types)
   };
