@@ -187,9 +187,14 @@ Testing:
 
 Releasing:
 
-- A release started from the Actions tab takes its version from
-  `Cargo.toml`; none is typed. It is refused when that is below the newest
-  version on crates.io.
+- A release is one run of the `release` workflow, started from the Actions
+  tab on `main` by the release owner; the jobs are skipped for any other
+  account. It takes its version from `Cargo.toml`, is refused when that is
+  below the newest version on crates.io, waits for the reviewer of the
+  `crates-io` environment, and creates the tag itself. A pushed tag starts
+  nothing.
+- `cargo xtask release` only checks, with `--dry-run`. It does not tag, push
+  or publish.
 
 ## 0.1.1
 
