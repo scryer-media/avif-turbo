@@ -14,7 +14,7 @@ use super::{
     color::color_row,
     picture_tiles,
     rgba::{alpha_row, color_rows, is_opaque, split_alpha},
-    still::{Format, encoder, finish_av1, prepare_av1},
+    still::{encoder, finish_av1, prepare_av1},
     workers::Workers,
     wrap,
 };
@@ -127,8 +127,8 @@ impl<'a> RowEncoder<'a> {
         let tiles = picture_tiles(width, height, speed, quality, ChromaSampling::Cs444);
         let (w, h) = (width as usize, height as usize);
         let context = |format| encoder::<u8>(w, h, speed, quality, tiles, format, true);
-        let color = context(Format::RGBA8)?.new_frame();
-        let alpha = (pixel == 4).then(|| context(Format::RGBA8.alpha()));
+        let color = context(options.rgba8())?.new_frame();
+        let alpha = (pixel == 4).then(|| context(options.rgba8().alpha()));
         Ok(Self {
             options: *options,
             width,
@@ -249,9 +249,9 @@ impl<'a> RowEncoder<'a> {
             finish_av1(prepare_av1(encoder, frame)?)
         };
         let (color, alpha) = workers.join(
-            || encode(Format::RGBA8, color),
+            || encode(options.rgba8(), color),
             || {
-                let alpha = alpha.map(|alpha| encode(Format::RGBA8.alpha(), alpha));
+                let alpha = alpha.map(|alpha| encode(options.rgba8().alpha(), alpha));
                 alpha.transpose()
             },
         );

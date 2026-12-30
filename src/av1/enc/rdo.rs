@@ -17,6 +17,8 @@ use arrayvec::*;
 
 use crate::av1::enc::activity::ActivityScale;
 use crate::av1::enc::api::*;
+use crate::av1::enc::cfl_search;
+use crate::av1::enc::chroma_rank;
 use crate::av1::enc::context::*;
 use crate::av1::enc::cpu_features::CpuFeatureLevel;
 use crate::av1::enc::dist::*;
@@ -39,6 +41,7 @@ use crate::av1::enc::predict::{
   luma_ac, AngleDelta, CflFit, FilterIntraMode, IntraEdgeFilterParameters,
   IntraParam, PredictionMode, RAV1E_INTRA_MODES,
 };
+use crate::av1::enc::quick::{root, RANK_BIT_WEIGHT, ROUNDED_EXCESS};
 use crate::av1::enc::rdo_tables::*;
 use crate::av1::enc::svt::ac_bias::{self, SourceEnergies};
 use crate::av1::enc::svt::transform_types;
@@ -101,9 +104,26 @@ pub struct PartitionGroupParameters {
   pub rd_cost: f64,
   pub part_type: PartitionType,
   pub part_modes: ArrayVec<PartitionParameters, 4>,
+  /// The cost of the block if it is not divided, without that of the
+  /// partition, or zero if it is not known.
+  pub whole: f64,
+  /// How the block is coded, for its parent to code it again. Only with
+  /// `prune_by_costs`, and for square blocks.
+  pub coded: Vec<CodedBlock>,
   /// How many blocks in this one are divided in each extended shape.
   #[cfg(test)]
   pub extended: [usize; 6],
+}
+
+/// A square block as its search left it. Its quarters follow it, each with
+/// what it is divided in.
+#[derive(Clone)]
+pub struct CodedBlock {
+  pub bo: TileBlockOffset,
+  pub bsize: BlockSize,
+  pub partition: PartitionType,
+  /// The parts, unless they are quarters.
+  pub modes: ArrayVec<PartitionParameters, 4>,
 }
 
 #[derive(Clone, Debug)]
@@ -738,8 +758,10 @@ pub(crate) struct ChromaBound {
   /// What the writer told before the block, and the distortion of its luma.
   tell: u32,
   luma: ScaledDistortion,
-  /// The distortion of the first chroma plane, once it is coded.
+  /// The distortion of the first chroma plane, once it is coded, and what the
+  /// writer told then.
   first: ScaledDistortion,
+  first_tell: u32,
 }
 
 impl ChromaBound {
@@ -749,6 +771,7 @@ impl ChromaBound {
     &mut self, fi: &FrameInvariants<T>, tell: u32, first: ScaledDistortion,
   ) -> bool {
     self.first = first;
+    self.first_tell = tell;
     let mut distortion = self.luma;
     distortion += first;
     compute_rd_cost(fi, tell - self.tell, distortion) >= self.bound
@@ -775,6 +798,7 @@ pub fn rdo_tx_size_type<T: Pixel>(
     bsize,
     tile_bo,
     luma_mode,
+    0,
     skip,
     f64::MAX,
     None,
@@ -787,7 +811,7 @@ pub fn rdo_tx_size_type<T: Pixel>(
 struct TxDecision {
   tx_size: TxSize,
   tx_types: TxTypes,
-  /// Of the luma of the block without an angle delta, if a search ran.
+  /// Of the luma of the block at the angle searched, if a search ran.
   cost: Option<PlaneCost>,
 }
 
@@ -798,7 +822,7 @@ struct TxDecision {
 fn decide_transform<T: Pixel>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
   cw: &mut ContextWriter, bsize: BlockSize, tile_bo: TileBlockOffset,
-  luma_mode: PredictionMode, skip: bool, bound: f64,
+  luma_mode: PredictionMode, angle_delta: i8, skip: bool, bound: f64,
   mut keep: Option<(&mut BlockTrials<T>, PlaneKey)>,
 ) -> Option<TxDecision> {
   let mut tx_size = max_txsize_rect_lookup[bsize as usize];
@@ -853,6 +877,7 @@ fn decide_transform<T: Pixel>(
         cw,
         &mut cw_checkpoint,
         luma_mode,
+        angle_delta,
         bsize,
         tile_bo,
         tx_size,
@@ -873,7 +898,16 @@ fn decide_transform<T: Pixel>(
           cw.checkpoint(&tile_bo, fi.sequence.chroma_sampling)
         });
         decide_types_of_tx_blocks(
-          fi, ts, cw, checkpoint, luma_mode, bsize, tile_bo, tx_size, best_rd,
+          fi,
+          ts,
+          cw,
+          checkpoint,
+          luma_mode,
+          angle_delta,
+          bsize,
+          tile_bo,
+          tx_size,
+          best_rd,
           keep_trial,
         )
       } else {
@@ -883,6 +917,7 @@ fn decide_transform<T: Pixel>(
           cw,
           &mut cw_checkpoint,
           luma_mode,
+          angle_delta,
           bsize,
           tile_bo,
           tx_size,
@@ -937,13 +972,22 @@ fn decide_transform<T: Pixel>(
   })
 }
 
+#[cfg(test)]
+thread_local! {
+  /// How often this thread decided the transform of an angle by its own
+  /// prediction, where luma could then cost less than in the modes before.
+  pub(crate) static ANGLE_TRANSFORMS: std::cell::Cell<usize> =
+    const { std::cell::Cell::new(0) };
+}
+
 /// What is already known of one block, whichever mode is tried on it next.
 ///
 /// Nothing is kept of a block with a palette.
 struct BlockMemo<T: Pixel> {
   /// Transform decisions by luma mode, filter and segment, all of which the
-  /// key has. The transform search predicts without an angle delta, so its
-  /// answer is the same for every delta of a mode, and the key has none.
+  /// key has. They are of predictions without an angle delta, which stand for
+  /// every delta of a mode unless `angle_transforms` decides for each. Those
+  /// are used once, and not kept.
   transforms: ArrayVec<(PlaneKey, TxDecision), 16>,
   /// Luma costs by mode, angle delta, filter and segment, and with them the
   /// transform. Only filled when the cost of a plane does not depend on what
@@ -954,6 +998,9 @@ struct BlockMemo<T: Pixel> {
   /// The levels and the reconstruction of what may win. Not used where the
   /// trials do not reconstruct as the coding of a block does.
   trials: Box<BlockTrials<T>>,
+  /// Whether luma alone costs less than the block may, where chroma is
+  /// searched apart from it.
+  luma_fits: bool,
 }
 
 fn known_cost(
@@ -974,6 +1021,9 @@ struct BlockTrial {
   sidx: u8,
   /// Leaves chroma out of the cost, and what names its mode.
   luma_only: bool,
+  /// Only rounds the levels of chroma. The cost then ranks its mode, and
+  /// nothing of the trial is kept.
+  plain_chroma: bool,
 }
 
 /// The cost of a block, and whether it has coefficients, or `None` as soon as
@@ -1152,6 +1202,7 @@ fn weigh_block<T: Pixel>(
     return None;
   }
 
+  let mut deferred = false;
   let chroma = if let Some(chroma) = known_chroma {
     chroma
   } else {
@@ -1165,7 +1216,10 @@ fn weigh_block<T: Pixel>(
     limit.chroma = Some(ChromaBound {
       // DC prediction is tried with other luma modes too, which makes its
       // whole cost worth knowing.
-      bound: if reuse && chroma_mode == PredictionMode::DC_PRED {
+      bound: if reuse
+        && chroma_mode == PredictionMode::DC_PRED
+        && !trial.plain_chroma
+      {
         f64::INFINITY
       } else {
         best_rd
@@ -1173,7 +1227,9 @@ fn weigh_block<T: Pixel>(
       tell,
       luma: distortion,
       first: ScaledDistortion::zero(),
+      first_tell: 0,
     });
+    limit.plain = trial.plain_chroma;
     let start = wr.tell_frac();
     let (has_coeff, _) = write_chroma_tx_blocks(
       fi,
@@ -1204,19 +1260,22 @@ fn weigh_block<T: Pixel>(
       distortion: chroma_distortion,
       has_coeff,
     };
-    if reuse && !chroma_mode.is_cfl() {
+    deferred = limit.deferred;
+    if reuse && !chroma_mode.is_cfl() && !deferred {
       let _ = memo.chroma.try_push((chroma_key, chroma));
     }
     distortion += chroma.distortion;
     chroma
   };
 
+  #[cfg(test)]
+  chroma_rank::count(1, usize::from(deferred));
   let rd = compute_rd_cost(fi, wr.tell_frac() - tell, distortion);
   if keep && rd < best_rd {
     if known_luma.is_none() {
       memo.trials.luma.accept(luma_key, &ts.rec, 0..1, tile_bo, bsize);
     }
-    if known_chroma.is_none() {
+    if known_chroma.is_none() && !deferred {
       memo.trials.chroma.accept(chroma_key, &ts.rec, 1..3, tile_bo, bsize);
     }
   }
@@ -1255,15 +1314,24 @@ fn luma_chroma_mode_rdo<T: Pixel>(
   for sidx in select_segment(fi, ts, tile_bo, bsize, skip) {
     cw.bc.blocks.set_segmentation_idx(tile_bo, bsize, sidx);
 
-    let plain_key = (luma_mode, 0, filter_intra, sidx);
-    // The transform is searched without the angle delta. That the mode costs
-    // too much without one says nothing of the mode with it.
-    let transform_bound =
-      if luma_only && angle_delta.y != 0 { f64::MAX } else { best.rd_cost };
+    // An angle has the transform that goes with its own prediction, or that
+    // of the mode without a delta.
+    let own_transform = luma_only
+      && angle_delta.y != 0
+      && fi.config.speed_settings.prediction.angle_transforms;
+    let searched_delta = if own_transform { angle_delta.y } else { 0 };
+    let transform_key = (luma_mode, searched_delta, filter_intra, sidx);
+    // That the mode costs too much without a delta says nothing of the mode
+    // with it.
+    let transform_bound = if luma_only && angle_delta.y != searched_delta {
+      f64::MAX
+    } else {
+      best.rd_cost
+    };
     let known = memo
       .transforms
       .iter()
-      .find(|d| palette.size[0] == 0 && d.0 == plain_key);
+      .find(|d| palette.size[0] == 0 && d.0 == transform_key);
     let TxDecision { tx_size, tx_types, .. } = if let Some(d) = known {
       d.1
     } else {
@@ -1274,18 +1342,25 @@ fn luma_chroma_mode_rdo<T: Pixel>(
         bsize,
         tile_bo,
         luma_mode,
+        searched_delta,
         skip,
         transform_bound,
-        keep.then(|| (&mut *memo.trials, plain_key)),
+        keep.then(|| (&mut *memo.trials, transform_key)),
       ) else {
         continue;
       };
       if palette.size[0] == 0 {
         // What does not fit is only worked out again.
-        let _ = memo.transforms.try_push((plain_key, decision));
-        if let Some(cost) = decision.cost {
-          let _ = memo.luma.try_push((plain_key, cost));
+        if !own_transform {
+          let _ = memo.transforms.try_push((transform_key, decision));
         }
+        if let Some(cost) = decision.cost {
+          let _ = memo.luma.try_push((transform_key, cost));
+        }
+      }
+      #[cfg(test)]
+      if own_transform {
+        ANGLE_TRANSFORMS.set(ANGLE_TRANSFORMS.get() + 1);
       }
       decision
     };
@@ -1309,6 +1384,7 @@ fn luma_chroma_mode_rdo<T: Pixel>(
           tx_types,
           sidx,
           luma_only,
+          plain_chroma: false,
         },
         true,
         rdo_type,
@@ -1384,6 +1460,7 @@ pub fn rdo_mode_decision<T: Pixel>(
     luma: ArrayVec::new(),
     chroma: ArrayVec::new(),
     trials: ts.kept.trials(tile_bo, bsize),
+    luma_fits: false,
   };
   let mut best = if quick {
     crate::av1::enc::quick::decide(fi, ts, cw, bsize, tile_bo, budget)
@@ -1418,7 +1495,9 @@ pub fn rdo_mode_decision<T: Pixel>(
     );
   }
 
-  if best.rd_cost >= budget {
+  // Where luma leaves room for it, chroma may still be cheap enough if it is
+  // predicted from luma.
+  if best.rd_cost >= budget && !memo.luma_fits {
     ts.kept.hand_back(memo.trials);
     return best;
   }
@@ -1471,7 +1550,16 @@ pub fn rdo_mode_decision<T: Pixel>(
     }
     if fi.sequence.chroma_sampling != ChromaSampling::Cs400 {
       let edges = &mut memo.trials.edges;
-      let cfl = rdo_cfl_alpha(ts, tile_bo, bsize, best.tx_size, fi, edges);
+      let mut cfl = rdo_cfl_alpha(ts, tile_bo, bsize, best.tx_size, fi, edges);
+      if fi.config.speed_settings.prediction.cfl_by_cost
+        && rdo_type == RDOType::PixelDistRealRate
+        && !best.skip
+      {
+        cfl = cfl.and_then(|cfl| {
+          let from = &cw_checkpoint;
+          cfl_by_cost(fi, ts, cw, bsize, tile_bo, &best, cfl, from, &mut memo)
+        });
+      }
       if let Some(cfl) = cfl {
         // For CFL, tx-domain distortion is not an option, and luma should be
         // always reconstructed.
@@ -1491,6 +1579,7 @@ pub fn rdo_mode_decision<T: Pixel>(
             tx_types: best.tx_types,
             sidx: best.sidx,
             luma_only: false,
+            plain_chroma: false,
           },
           // The wide search holds it against modes with the same luma, whose
           // costs all have the partition in them.
@@ -1528,6 +1617,10 @@ pub fn rdo_mode_decision<T: Pixel>(
       fi, ts, cw, bsize, tile_bo, rdo_type, &mut best, &mut memo,
     );
     cw.bc.set_palette(tile_bo, bsize, &best.palette);
+  }
+  if best.rd_cost >= budget {
+    ts.kept.hand_back(memo.trials);
+    return best;
   }
   if best.palette.size != [0; 2] {
     if let Some(quick) = &mut ts.quick {
@@ -1659,6 +1752,7 @@ fn search_palette_chroma<T: Pixel>(
         tx_types: best.tx_types,
         sidx: best.sidx,
         luma_only: false,
+        plain_chroma: false,
       },
       false,
       rdo_type,
@@ -2047,6 +2141,7 @@ fn wide_mode_decision<T: Pixel>(
       weigh_luma(PredictionMode::DC_PRED, 0, Some(filter), &mut best);
     }
   }
+  memo.luma_fits = true;
 
   #[cfg(test)]
   let mut choices = mode_search::WIDE_CHOICES.get();
@@ -2097,7 +2192,21 @@ fn search_chroma_modes<T: Pixel>(
   cw.bc.set_palette(tile_bo, bsize, &best.palette);
   cw.bc.filter_intra = best.filter_intra;
   cw.bc.blocks.set_segmentation_idx(tile_bo, bsize, best.sidx);
-  mode_search::search_chroma(angles, luma_cost, budget, |mode, uv, bound| {
+  let settings = &fi.config.speed_settings.prediction;
+  let candidates = settings.rank_chroma_modes.then(|| {
+    let edges = &mut memo.trials.edges;
+    rank_chroma_modes(
+      fi,
+      ts,
+      cw,
+      bsize,
+      tile_bo,
+      best.pred_mode_luma,
+      angles,
+      edges,
+    )
+  });
+  let mut weigh = |mode, uv, bound, plain_chroma| {
     let angle_delta = AngleDelta { y: best.angle_delta.y, uv };
     let cost = weigh_block(
       fi,
@@ -2115,6 +2224,7 @@ fn search_chroma_modes<T: Pixel>(
         tx_types: best.tx_types,
         sidx: best.sidx,
         luma_only: false,
+        plain_chroma,
       },
       true,
       rdo_type,
@@ -2124,7 +2234,7 @@ fn search_chroma_modes<T: Pixel>(
     );
     cw.rollback(cw_checkpoint);
     let (rd, has_coeff) = cost?;
-    if rd < best.rd_cost {
+    if rd < best.rd_cost && !plain_chroma {
       best.rd_cost = rd;
       best.pred_mode_chroma = mode;
       best.angle_delta = angle_delta;
@@ -2133,7 +2243,104 @@ fn search_chroma_modes<T: Pixel>(
       memo.trials.chroma.choose(key);
     }
     Some(rd)
-  });
+  };
+  let Some(candidates) = candidates else {
+    mode_search::search_chroma(
+      angles,
+      luma_cost,
+      budget,
+      |mode, uv, bound| weigh(mode, uv, bound, false),
+    );
+    return;
+  };
+  // Choosing the levels takes something off the cost of rounded ones.
+  let loose = budget + (budget - luma_cost) * (ROUNDED_EXCESS - 1.);
+  let found =
+    chroma_rank::cheapest(&candidates, angles, loose, |mode, uv, bound| {
+      weigh(mode, uv, bound, true)
+    });
+  if let Some((mode, uv)) = found {
+    // This is what is kept and coded, and what the cost of the block is of.
+    weigh(mode, uv, budget, false);
+  }
+}
+
+/// The chroma modes that are worth weighing, by the transformed differences
+/// that the prediction of both planes leaves and by what naming the mode takes.
+fn rank_chroma_modes<T: Pixel>(
+  fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>, cw: &ContextWriter,
+  bsize: BlockSize, tile_bo: TileBlockOffset, luma_mode: PredictionMode,
+  angles: bool, edges: &mut BlockEdges<T>,
+) -> ArrayVec<(PredictionMode, i8), 4> {
+  let PlaneConfig { xdec, ydec, .. } = ts.input.planes[1].cfg;
+  let tx_size = bsize.largest_chroma_tx_size(xdec, ydec);
+  let bit_depth = fi.sequence.bit_depth;
+  let area = Area::BlockStartingAt { bo: tile_bo.0 };
+  let tile_rect = ts.tile_rect().decimated(xdec, ydec);
+  let weight = root(block_weight(fi, ts.to_frame_block_offset(tile_bo)));
+  // Rates are in eighths of a bit.
+  let per_eighth =
+    RANK_BIT_WEIGHT * (fi.lambda as f32).sqrt() / (1 << OD_BITRES) as f32;
+  let wr = WriterCounter::new();
+  chroma_rank::candidates(angles, |mode, delta| {
+    let luma = luma_mode as usize;
+    let mut bits = if bsize.cfl_allowed() {
+      wr.symbol_bits(mode as u32, &cw.fc.uv_mode_cfl_cdf[luma])
+    } else {
+      wr.symbol_bits(mode as u32, &cw.fc.uv_mode_cdf[luma])
+    };
+    if angles && mode.is_directional() {
+      let of = mode as usize - PredictionMode::V_PRED as usize;
+      let turned = i32::from(delta) + MAX_ANGLE_DELTA as i32;
+      bits += wr.symbol_bits(turned as u32, &cw.fc.angle_delta_cdf[of]);
+    }
+    let param = IntraParam::AngleDelta(delta);
+    let mut cost = bits as f32 * per_eighth;
+    for p in 1..3 {
+      let filter = mode.is_directional().then(|| {
+        IntraEdgeFilterParameters::new(
+          p,
+          ts.above_block_info(tile_bo, xdec, ydec),
+          ts.left_block_info(tile_bo, xdec, ydec),
+        )
+      });
+      let rec = &mut ts.rec.planes[p];
+      let edge = edges.get(
+        p,
+        &rec.as_const(),
+        tile_bo,
+        bsize,
+        tile_bo.plane_offset(rec.plane_cfg),
+        tx_size,
+        bit_depth,
+        Some(mode),
+        param,
+        ts.partition.goes_by_columns(),
+      );
+      let mut predicted = rec.subregion_mut(area);
+      mode.predict_intra(
+        tile_rect,
+        &mut predicted,
+        tx_size,
+        bit_depth,
+        &[0i16; 2],
+        param,
+        filter,
+        &edge,
+        fi.cpu_feature_level,
+      );
+      let satd = get_satd(
+        &ts.input_tile.planes[p].subregion(area),
+        &predicted.as_const(),
+        tx_size.width(),
+        tx_size.height(),
+        bit_depth,
+        fi.cpu_feature_level,
+      );
+      cost += satd as f32 * weight * root(fi.dist_scale[p]);
+    }
+    cost
+  })
 }
 
 /// `predicted_satd` of a block as if it were one transform block.
@@ -2290,6 +2497,82 @@ pub fn rdo_cfl_alpha<T: Pixel>(
   }
 }
 
+/// The factors of chroma from luma near `first` that cost the least with the
+/// luma of `best`, which is reconstructed, or `None` if the block costs far
+/// more with `first` than `best` does. Levels are only rounded to compare
+/// them. It leaves `cw` as `cw_checkpoint` has it.
+fn cfl_by_cost<T: Pixel>(
+  fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
+  cw: &mut ContextWriter, bsize: BlockSize, tile_bo: TileBlockOffset,
+  best: &PartitionParameters, first: CFLParams,
+  cw_checkpoint: &ContextWriterCheckpoint, memo: &mut BlockMemo<T>,
+) -> Option<CFLParams> {
+  let luma_key =
+    (best.pred_mode_luma, best.angle_delta.y, best.filter_intra, best.sidx);
+  let luma = known_cost(&memo.luma, luma_key)
+    .map_or(0., |luma| compute_rd_cost(fi, luma.rate, luma.distortion));
+  // Choosing the levels takes something off the cost of rounded ones.
+  let bound = (best.rd_cost - luma) * ROUNDED_EXCESS;
+
+  let (sign_cdf, alpha_cdf) = (cw.fc.cfl_sign_cdf, cw.fc.cfl_alpha_cdf);
+  let counter = WriterCounter::new();
+  let naming = |[u, v]: [i16; 2]| {
+    let cfl = CFLParams::from_alpha(u, v);
+    let mut bits = counter.symbol_bits(cfl.joint_sign(), &sign_cdf);
+    for (uv, factor) in [u, v].into_iter().enumerate() {
+      if factor != 0 {
+        let cdf = &alpha_cdf[cfl.context(uv)];
+        bits += counter.symbol_bits(cfl.index(uv), cdf);
+      }
+    }
+    compute_rd_cost(fi, bits, ScaledDistortion::zero())
+  };
+  let edges = &mut memo.trials.edges;
+  let weigh = |[u, v]: [i16; 2]| {
+    let wr = &mut WriterCounter::new();
+    let start = wr.tell_frac();
+    let mut limit = TrialLimit::none();
+    limit.edges = Some(&mut *edges);
+    limit.plain = true;
+    // Only to have the cost of the first plane apart from the second.
+    limit.chroma = Some(ChromaBound {
+      bound: f64::INFINITY,
+      tell: start,
+      luma: ScaledDistortion::zero(),
+      first: ScaledDistortion::zero(),
+      first_tell: start,
+    });
+    write_chroma_tx_blocks(
+      fi,
+      ts,
+      cw,
+      wr,
+      PredictionMode::UV_CFL_PRED,
+      0,
+      tile_bo,
+      bsize,
+      best.tx_size,
+      false,
+      CFLParams::from_alpha(u, v),
+      RDOType::PixelDistRealRate,
+      true,
+      &mut limit,
+    );
+    cw.rollback(cw_checkpoint);
+    let (first, between) = limit
+      .chroma
+      .map_or((ScaledDistortion::zero(), start), |c| (c.first, c.first_tell));
+    let second = compute_chroma_distortion(fi, ts, bsize, tile_bo, 2);
+    [
+      compute_rd_cost(fi, between - start, first),
+      compute_rd_cost(fi, wr.tell_frac() - between, second),
+    ]
+  };
+  let factors = [first.alpha(0), first.alpha(1)];
+  let [u, v] = cfl_search::cheapest(factors, bound, weigh, naming)?;
+  Some(CFLParams::from_alpha(u, v))
+}
+
 /// RDO-based transform type decision
 /// If `cw_checkpoint` is `None`, a checkpoint for cw's (`ContextWriter`) current
 /// state is created and stored for later use.
@@ -2303,8 +2586,9 @@ pub fn rdo_cfl_alpha<T: Pixel>(
 fn rdo_tx_type_decision<T: Pixel>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
   cw: &mut ContextWriter, cw_checkpoint: &mut Option<ContextWriterCheckpoint>,
-  mode: PredictionMode, bsize: BlockSize, tile_bo: TileBlockOffset,
-  tx_size: TxSize, tx_set: TxSet, tx_types: &[TxType], cur_best_rd: f64,
+  mode: PredictionMode, angle_delta: i8, bsize: BlockSize,
+  tile_bo: TileBlockOffset, tx_size: TxSize, tx_set: TxSet,
+  tx_types: &[TxType], cur_best_rd: f64,
   mut keep: Option<(&mut BlockTrials<T>, PlaneKey)>,
 ) -> (TxType, f64, PlaneCost) {
   let mut best_type = TxType::DCT_DCT;
@@ -2371,7 +2655,7 @@ fn rdo_tx_type_decision<T: Pixel>(
       cw,
       &mut wr,
       mode,
-      0,
+      angle_delta,
       tile_bo,
       bsize,
       tx_size,
@@ -2440,13 +2724,22 @@ fn rdo_tx_type_decision<T: Pixel>(
 fn decide_types_of_tx_blocks<T: Pixel>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
   cw: &mut ContextWriter, checkpoint: &ContextWriterCheckpoint,
-  mode: PredictionMode, bsize: BlockSize, tile_bo: TileBlockOffset,
-  tx_size: TxSize, bound: f64,
+  mode: PredictionMode, angle_delta: i8, bsize: BlockSize,
+  tile_bo: TileBlockOffset, tx_size: TxSize, bound: f64,
   mut keep: Option<(&mut BlockTrials<T>, PlaneKey)>,
 ) -> (TxTypes, f64, PlaneCost) {
   let record = keep.as_mut().map(|(trials, _)| trials.luma.trial.begin());
   let found = transform_types::search(
-    fi, ts, cw, mode, bsize, tile_bo, tx_size, bound, record,
+    fi,
+    ts,
+    cw,
+    mode,
+    angle_delta,
+    bsize,
+    tile_bo,
+    tx_size,
+    bound,
+    record,
   );
   cw.rollback(checkpoint);
   let Some((tx_types, rate, has_coeff)) = found else {

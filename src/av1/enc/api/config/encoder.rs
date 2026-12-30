@@ -73,6 +73,10 @@ pub struct EncoderConfig {
   /// Quantizes the DC of chroma as finely as the DC of luma at 4:4:4, where
   /// chroma otherwise takes a coarser step. Off by default.
   pub shared_dc_quantizer: bool,
+  /// Gives the DC and the AC of every plane the quantizer index of the frame,
+  /// and counts the error of every plane alike. It takes the place of
+  /// `shared_dc_quantizer`. Off by default.
+  pub one_quantizer_index: bool,
   /// Searches for blocks that few colours describe better than the other
   /// modes do, as in screenshots and drawings. Off by default. The search
   /// needs measured rates, so `tx_domain_rate` leaves it out.
@@ -149,6 +153,7 @@ impl EncoderConfig {
       reconstruction: true,
       quant_matrices: false,
       shared_dc_quantizer: false,
+      one_quantizer_index: false,
       palette: false,
       serial: false,
       tune: Tune::default(),
@@ -276,6 +281,14 @@ impl fmt::Display for EncoderConfig {
         self.speed_settings.partition.extended.to_string(),
       ),
       (
+        "bounded_blocks",
+        self.speed_settings.partition.bounded_blocks.to_string(),
+      ),
+      (
+        "prune_partitions_by_costs",
+        self.speed_settings.partition.prune_by_costs.to_string(),
+      ),
+      (
         "reduced_intra_types",
         self.speed_settings.transform.reduced_intra_types.to_string(),
       ),
@@ -296,11 +309,16 @@ impl fmt::Display for EncoderConfig {
       ("sharp_levels", self.speed_settings.transform.sharp_levels.to_string()),
       ("ac_bias", self.speed_settings.ac_bias.to_string()),
       ("deblock_sharpness", self.speed_settings.deblock_sharpness.to_string()),
+      ("key_frame_lambda", self.speed_settings.key_frame_lambda.to_string()),
       ("chroma_offsets", self.speed_settings.chroma_offsets.to_string()),
       ("variance_boost", self.speed_settings.variance_boost.to_string()),
       ("still_lambda", self.speed_settings.still_lambda.to_string()),
       ("cdef_search", self.speed_settings.cdef_search.to_string()),
       ("loop_restoration", self.speed_settings.loop_restoration.to_string()),
+      (
+        "restoration_by_stats",
+        self.speed_settings.restoration_by_stats.to_string(),
+      ),
       (
         "prediction_modes",
         self.speed_settings.prediction.prediction_modes.to_string(),
@@ -325,6 +343,15 @@ impl fmt::Display for EncoderConfig {
         "wide_mode_search",
         self.speed_settings.prediction.wide_mode_search.to_string(),
       ),
+      (
+        "angle_transforms",
+        self.speed_settings.prediction.angle_transforms.to_string(),
+      ),
+      (
+        "rank_chroma_modes",
+        self.speed_settings.prediction.rank_chroma_modes.to_string(),
+      ),
+      ("cfl_by_cost", self.speed_settings.prediction.cfl_by_cost.to_string()),
       ("direct", format!("{:?}", self.speed_settings.direct)),
     ];
     write!(

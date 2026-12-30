@@ -24,6 +24,7 @@
 // - An owned RGBA8 buffer is turned into planes in its own memory.
 // - Quantizer matrices and the DC step of chroma are set by speed, and the
 //   quantizer is made finer to suit them.
+// - A picture can be coded for squared error, for the tools of the repository.
 // - Failures map to this crate's error type.
 
 //! One AV1 still through the encoder.
@@ -33,6 +34,7 @@ use crate::av1::enc::prelude::*;
 use super::{
     color::color_row,
     screening::{base_quantizer, quantizer_fit, weighted_quantizer},
+    slow,
     small::for_size,
     tuning::{quality_to_quantizer, speed_settings},
 };
@@ -71,6 +73,9 @@ pub(super) struct Format {
     pub transfer: TransferCharacteristics,
     pub matrix: MatrixCoefficients,
     pub role: StillRole,
+    /// Codes the colour for squared error where the speed can, and not for how
+    /// it looks. See [`for_error`](super::slow::for_error).
+    pub for_error: bool,
 }
 
 impl Format {
@@ -83,6 +88,7 @@ impl Format {
         transfer: TransferCharacteristics::SRGB,
         matrix: MatrixCoefficients::BT601,
         role: StillRole::ColorPicture,
+        for_error: false,
     };
 
     /// The alpha plane that goes with a colour picture of this format.
@@ -110,7 +116,8 @@ pub(super) fn encoder<T: Pixel>(
     let (speed_settings, _) = speed_settings(speed, quantizer);
     // No `with_threads`: rav1e would build a pool for each still. With none,
     // the work it is not told to do serially runs on the current Rayon pool.
-    let weighted = weighted_quantizer(speed, format.role);
+    let weighted = weighted_quantizer(speed, format);
+    let for_error = slow::for_error(speed, format);
     let config = Config::new().with_encoder_config(EncoderConfig {
         width,
         height,
@@ -126,12 +133,17 @@ pub(super) fn encoder<T: Pixel>(
             },
         ),
         quantizer: base_quantizer(quantizer, speed, format.role).into(),
-        fit_quantizer: quantizer_fit(speed, format.role),
-        tune: Tune::Psychovisual,
+        fit_quantizer: quantizer_fit(speed, format),
+        tune: if for_error {
+            Tune::Psnr
+        } else {
+            Tune::Psychovisual
+        },
         tiles,
         speed_settings: for_size(speed_settings, speed, width, height, format),
         quant_matrices: weighted,
         shared_dc_quantizer: weighted,
+        one_quantizer_index: for_error,
         reconstruction: false,
         serial,
         ..EncoderConfig::with_speed_preset(speed)

@@ -3,7 +3,10 @@
 
 use crate::av1::enc::prelude::{ChromaSampling, QuantizerFit, ScreeningSettings, Texture};
 
-use super::still::{Format, StillRole};
+use super::{
+    slow,
+    still::{Format, StillRole},
+};
 
 /// The most pixels of a picture whose 8x8 blocks speeds 4 to 6 try to split:
 /// a poster 500 samples wide is one.
@@ -97,9 +100,10 @@ pub(super) fn screening(speed: u8, pixels: usize, format: Format) -> Option<Scre
 
 /// Whether the quantizer of a still is weighted for the eye: by a matrix for
 /// each plane, and with the DC of chroma as fine as that of luma. An alpha
-/// plane is not looked at, so it keeps an even step.
-pub(super) fn weighted_quantizer(speed: u8, role: StillRole) -> bool {
-    speed >= 1 && matches!(role, StillRole::ColorPicture)
+/// plane is not looked at, so it keeps an even step, and so does a picture that
+/// is coded for squared error.
+pub(super) fn weighted_quantizer(speed: u8, format: Format) -> bool {
+    speed >= 1 && matches!(format.role, StillRole::ColorPicture) && !slow::for_error(speed, format)
 }
 
 /// How much finer the quantizer of a weighted still is, by the quantizer its
@@ -164,10 +168,34 @@ const FINER_AT: [[f32; 3]; 9] = [
     [0., 0., 0.],
 ];
 
+/// How much coarser the quantizer is at speed 1 than at speed 2, by the
+/// quantizer the quality number stands for.
+///
+/// A bit counts for less at speed 1 (`SpeedSettings::key_frame_lambda`), so the
+/// same quantizer keeps more detail in a larger file. These steps keep the
+/// size a quality number gives within a few percent of what it was on four
+/// pictures of 6 to 8 megapixels.
+const COARSER: [(f32, f32); 6] = [
+    (0., 0.),
+    (33., 0.),
+    (66., 2.),
+    (128., 4.),
+    (210., 6.),
+    (255., 0.),
+];
+
 /// How much finer the quantizer of a mask is at the speeds that do not try
 /// every way to code a block. Its steps are even, and at quality 85 no sample
 /// of it may be off by more than 24.
 const FINER_MASK: f32 = 10.;
+
+/// What [`COARSER`] gives at `q`.
+fn coarser(q: f32) -> f32 {
+    COARSER.windows(2).find(|w| q <= w[1].0).map_or(0., |w| {
+        let ((from, a), (to, b)) = (w[0], w[1]);
+        a + (b - a) * (q - from) / (to - from)
+    })
+}
 
 /// The quantizer of a weighted still of this texture whose quality number
 /// stands for `quantizer`.
@@ -185,17 +213,19 @@ fn fitted_quantizer(quantizer: u8, texture: Texture, speed: u8) -> u8 {
         + (low - middle) * ((q - 128.) / 31.).clamp(0., 1.);
     let grain = texture.grain / (texture.grain + HALF_GRAIN);
     let finer = at(0) + at(1) * texture.smooth + at(2) * grain + more.clamp(-q / 10., q / 10.);
+    let coarser = if speed <= 1 { coarser(q) } else { 0. };
     // Zero would be lossless.
-    (q - finer).round().clamp(q.min(1.), 255.) as u8
+    (q - finer + coarser).round().clamp(q.min(1.), 255.) as u8
 }
 
 /// How the quantizer of a still is fitted to its picture, where it is.
-pub(super) fn quantizer_fit(speed: u8, role: StillRole) -> Option<QuantizerFit> {
-    if !weighted_quantizer(speed, role) {
+pub(super) fn quantizer_fit(speed: u8, format: Format) -> Option<QuantizerFit> {
+    if !weighted_quantizer(speed, format) {
         return None;
     }
     Some(match speed {
-        1 | 2 => |quantizer, texture| fitted_quantizer(quantizer, texture, 2),
+        1 => |quantizer, texture| fitted_quantizer(quantizer, texture, 1),
+        2 => |quantizer, texture| fitted_quantizer(quantizer, texture, 2),
         3 => |quantizer, texture| fitted_quantizer(quantizer, texture, 3),
         4 => |quantizer, texture| fitted_quantizer(quantizer, texture, 4),
         5 => |quantizer, texture| fitted_quantizer(quantizer, texture, 5),
@@ -233,6 +263,22 @@ mod tests {
                 assert_ne!(fitted_quantizer(1, texture, speed), 0);
             }
         }
+    }
+
+    #[test]
+    fn speed_1_has_a_coarser_quantizer_than_speed_2() {
+        let texture = Texture {
+            grain: 0.2,
+            smooth: 0.3,
+        };
+        for q in 0..=255 {
+            let of = |speed| fitted_quantizer(q, texture, speed);
+            let coarser = of(1).checked_sub(of(2));
+            assert!(coarser.is_some_and(|by| by <= 6), "{q}: {coarser:?}");
+        }
+        // That of quality 75.
+        let of = |speed| fitted_quantizer(128, texture, speed);
+        assert_eq!(of(1) - of(2), 4);
     }
 
     #[test]

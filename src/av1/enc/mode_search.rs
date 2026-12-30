@@ -53,7 +53,7 @@ const TURNED_ORDER: [PredictionMode; 8] = [
 ];
 
 // libaom: uv_rd_search_mode_order
-const CHROMA_ORDER: [PredictionMode; 13] = [
+pub(crate) const CHROMA_ORDER: [PredictionMode; 13] = [
   DC_PRED,
   H_PRED,
   V_PRED,

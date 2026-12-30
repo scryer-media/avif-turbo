@@ -1,6 +1,6 @@
 //! Settings that depend on the size of the picture.
 
-use crate::av1::enc::prelude::{BlockSize, SpeedSettings};
+use crate::av1::enc::prelude::{BlockSize, SegmentationLevel, SpeedSettings};
 
 use super::{
     screening::screening,
@@ -22,12 +22,18 @@ pub(super) fn for_size(
         screening(speed, pixels, format).or_else(|| slow::screening(speed, pixels, format));
     settings.cdef_search = slow::cdef_search(speed, format);
     settings.loop_restoration = slow::loop_restoration(speed, format);
+    settings.restoration_by_stats = slow::restoration_by_stats(speed, format);
     settings.transform.tx_type_per_block = slow::tx_type_per_block(speed, format);
     settings.partition.extended = slow::extended_partitions(speed, format);
+    settings.partition.bounded_blocks = slow::bounded_blocks(speed, format);
+    settings.partition.prune_by_costs = slow::partitions_by_costs(speed, format);
     let pruned = slow::pruned_search(speed, format);
     settings.prediction.prune_modes_by_gradient = pruned;
     settings.prediction.prune_modes_by_model = pruned;
     settings.prediction.wide_mode_search = slow::wide_mode_search(speed, format);
+    settings.prediction.angle_transforms = slow::angle_transforms(speed, format);
+    settings.prediction.rank_chroma_modes = slow::ranked_chroma_modes(speed, format);
+    settings.prediction.cfl_by_cost = slow::cfl_by_cost(speed, format);
     settings.transform.reduced_intra_types = pruned;
     settings.transform.fewer_square_sizes = pruned;
     settings.transform.bound_tx_blocks = pruned;
@@ -36,6 +42,7 @@ pub(super) fn for_size(
         settings.partition.partition_range.min = BlockSize::BLOCK_8X8;
     }
     settings.rate_weight = slow::rate_weight(speed, format);
+    settings.key_frame_lambda = slow::key_frame_lambda(speed, format);
     settings.transform.level_choice = slow::level_choice(speed, format);
     settings.prediction.filter_intra = slow::filter_intra(speed, format);
     settings.ac_bias = slow::ac_bias(speed, format);
@@ -44,6 +51,14 @@ pub(super) fn for_size(
     settings.chroma_offsets = slow::chroma_offsets(speed, format);
     settings.variance_boost = slow::variance_boost(speed, format);
     settings.segment_slack = segment_slack(speed, format);
+    if slow::for_error(speed, format) {
+        // Segments would have quantizers of their own by the activity in them.
+        settings.segmentation = SegmentationLevel::Disabled;
+        // The searches compare samples. The tuning for looks always does.
+        settings.transform.tx_domain_distortion = false;
+        // It is off at low qualities otherwise. libaom has it at all of them.
+        settings.cdef = true;
+    }
     super::direct::for_size(&mut settings, speed, pixels, format);
     settings
 }
@@ -61,7 +76,7 @@ fn segment_slack(speed: u8, format: Format) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use crate::av1::enc::prelude::{BlockSize, ChromaSampling};
+    use crate::av1::enc::prelude::{BlockSize, ChromaSampling, SegmentationLevel};
 
     use super::{
         super::tuning::{quality_to_quantizer, speed_settings},
@@ -125,6 +140,35 @@ mod tests {
     }
 
     #[test]
+    fn coding_for_squared_error_keeps_the_searches_of_speed_1() {
+        for speed in 0..=10 {
+            for looks in [Format::RGBA8, Format::RGBA8.alpha()] {
+                // A quality that has CDEF, and one that has none for looks.
+                for quality in [85., 40.] {
+                    let of = |for_error| {
+                        let format = Format { for_error, ..looks };
+                        let (preset, _) = speed_settings(speed, quality_to_quantizer(quality));
+                        for_size(preset, speed, 250, 375, format)
+                    };
+                    let mut expected = of(false);
+                    if speed <= 1 && matches!(looks.role, StillRole::ColorPicture) {
+                        expected.ac_bias = 0.;
+                        expected.transform.noise_norm = 0;
+                        expected.deblock_sharpness = 0;
+                        expected.chroma_offsets = false;
+                        expected.variance_boost = 0;
+                        expected.segmentation = SegmentationLevel::Disabled;
+                        expected.transform.tx_domain_distortion = false;
+                        expected.cdef = true;
+                    }
+                    let (found, expected) = (format!("{:?}", of(true)), format!("{expected:?}"));
+                    assert_eq!(found, expected, "speed {speed}, quality {quality}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn only_speed_1_prunes_the_full_search() {
         for speed in 0..=10 {
             for role in [Format::RGBA8, Format::RGBA8.alpha()] {
@@ -178,7 +222,7 @@ mod tests {
     }
 
     #[test]
-    fn only_speed_1_searches_every_mode() {
+    fn only_speed_1_searches_every_mode_and_weighs_as_libaom() {
         for speed in 0..=10 {
             for role in [Format::RGBA8, Format::RGBA8.alpha()] {
                 let (preset, _) = speed_settings(speed, quality_to_quantizer(85.));
@@ -186,6 +230,50 @@ mod tests {
                 let on = speed <= 1 && matches!(role.role, StillRole::ColorPicture);
                 assert!(!preset.prediction.wide_mode_search, "speed {speed}");
                 assert_eq!(sized.prediction.wide_mode_search, on, "speed {speed}");
+                for (settings, on) in [(preset, false), (sized, on)] {
+                    let found = [
+                        settings.prediction.angle_transforms,
+                        settings.key_frame_lambda,
+                        settings.prediction.cfl_by_cost,
+                    ];
+                    assert_eq!(found, [on; 3], "speed {speed}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_speed_1_ranks_before_it_weighs() {
+        for speed in 0..=10 {
+            for role in [Format::RGBA8, Format::RGBA8.alpha()] {
+                let (preset, _) = speed_settings(speed, quality_to_quantizer(85.));
+                let sized = for_size(preset, speed, 250, 375, role);
+                let on = speed <= 1 && matches!(role.role, StillRole::ColorPicture);
+                for (settings, on) in [(preset, false), (sized, on)] {
+                    let found = [
+                        settings.prediction.rank_chroma_modes,
+                        settings.restoration_by_stats,
+                    ];
+                    assert_eq!(found, [on; 2], "speed {speed}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_speed_1_bounds_and_prunes_partitions() {
+        for speed in 0..=10 {
+            for role in [Format::RGBA8, Format::RGBA8.alpha()] {
+                let (preset, _) = speed_settings(speed, quality_to_quantizer(85.));
+                let sized = for_size(preset, speed, 250, 375, role);
+                let on = speed <= 1 && matches!(role.role, StillRole::ColorPicture);
+                for (settings, on) in [(preset, false), (sized, on)] {
+                    let found = [
+                        settings.partition.bounded_blocks,
+                        settings.partition.prune_by_costs,
+                    ];
+                    assert_eq!(found, [on; 2], "speed {speed}");
+                }
             }
         }
     }

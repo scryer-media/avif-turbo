@@ -41,6 +41,8 @@ pub struct Options {
     tiles: Tiles,
     /// Of libaom.
     tune: Tune,
+    /// Of this repository's encoder.
+    for_error: bool,
     /// The program that scores.
     ssimulacra2: PathBuf,
     json: PathBuf,
@@ -54,13 +56,17 @@ impl Options {
         // What they may be depends on the encoder, which can come later.
         let (mut speed, mut levels) = (String::from("6"), None);
         let (mut threads, mut tiles) = (1, Tiles::Own);
-        let mut tune = None;
+        let (mut tune, mut for_error) = (None, false);
         let mut ssimulacra2 = PathBuf::from(score::PROGRAM);
         let mut json = None;
         let mut paths = Vec::new();
         while let Some(arg) = args.next() {
             if !arg.starts_with('-') {
                 paths.push(arg.into());
+                continue;
+            }
+            if arg == "--for-error" {
+                for_error = true;
                 continue;
             }
             let mut value = || args.next().ok_or_else(|| format!("{arg} takes a value"));
@@ -114,6 +120,9 @@ impl Options {
         if tune.is_some() && !libaom {
             return Err("--tune is for libaom".into());
         }
+        if for_error && libaom {
+            return Err("--for-error is for avif-turbo; libaom has --tune psnr".into());
+        }
         Ok(Self {
             encoder,
             threads,
@@ -121,6 +130,7 @@ impl Options {
             levels,
             tiles,
             tune: tune.unwrap_or_default(),
+            for_error,
             ssimulacra2,
             json: json.ok_or("--json says where the curves go")?,
             paths,
@@ -145,6 +155,7 @@ impl Options {
             Settings {
                 speed: self.speed,
                 quality: level,
+                for_error: self.for_error,
                 ..settings
             }
         }
@@ -174,6 +185,10 @@ pub struct Document {
     /// chosen lack it.
     #[serde(default)]
     pub tune: Option<Tune>,
+    /// Whether this repository's encoder aimed for the least squared error.
+    /// Files of before it could lack it.
+    #[serde(default)]
+    pub for_error: bool,
     pub debug_build: bool,
     pub os: String,
     pub arch: String,
@@ -186,7 +201,7 @@ impl Document {
     /// What was measured, in a line.
     pub fn describe(&self) -> String {
         format!(
-            "{}{} at speed {}{}, threads: {}",
+            "{}{} at speed {}{}{}, threads: {}",
             self.encoder.name(),
             self.version
                 .as_ref()
@@ -194,6 +209,11 @@ impl Document {
             self.speed,
             self.tune
                 .map_or(String::new(), |tune| format!(" tuned for {}", tune.name())),
+            if self.for_error {
+                " for squared error"
+            } else {
+                ""
+            },
             self.threads
         )
     }
@@ -296,6 +316,7 @@ pub fn run(options: &Options) -> Result<bool, String> {
         threads: options.threads,
         speed: options.speed,
         tune: libaom.then_some(options.tune),
+        for_error: options.for_error,
         debug_build: cfg!(debug_assertions),
         os: std::env::consts::OS.into(),
         arch: std::env::consts::ARCH.into(),
@@ -464,6 +485,14 @@ mod tests {
     }
 
     #[test]
+    fn codes_for_squared_error_when_asked() {
+        let of = |line: &str| parse(line).map(|o| o.settings(70, [0; 2]).for_error);
+        assert_eq!(of("--json o a.png"), Ok(false));
+        assert_eq!(of("--for-error --speed 1 --json o a.png"), Ok(true));
+        assert!(of("--for-error --encoder libaom --tiles 1x1 --json o a.png").is_err());
+    }
+
+    #[test]
     fn takes_the_tiles_of_the_same_place_on_the_ladder() {
         let point = |level, score, tiles_log2| Point {
             level,
@@ -486,6 +515,7 @@ mod tests {
             threads: 1,
             speed: 4,
             tune: None,
+            for_error: false,
             debug_build: false,
             os: String::new(),
             arch: String::new(),

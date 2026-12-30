@@ -91,7 +91,18 @@ pub(super) fn filter_intra(speed: u8, format: Format) -> bool {
 
 /// Whether the speed takes the time to code a picture for how it looks.
 fn for_looks(speed: u8, format: Format) -> bool {
-    speed <= 1 && matches!(format.role, StillRole::ColorPicture)
+    speed <= 1 && matches!(format.role, StillRole::ColorPicture) && !format.for_error
+}
+
+/// Whether a picture is coded for the least squared error, as libaom codes a
+/// still that it tunes for PSNR. Every way to search stays, and what trades
+/// error for looks goes: how activity, texture and variance weigh, the
+/// quantizer matrices, the quantizers that differ between planes, and how the
+/// quantizer is fitted to the picture. Only the tools of the repository ask
+/// for it, and only speed 1 heeds it, for colour.
+// libaom at ff56526e: av1_cx_iface.c, the defaults of all-intra usage
+pub(super) fn for_error(speed: u8, format: Format) -> bool {
+    speed <= 1 && matches!(format.role, StillRole::ColorPicture) && format.for_error
 }
 
 /// How much texture that is lost or added counts against a block. The samples
@@ -122,7 +133,7 @@ pub(super) fn variance_boost(speed: u8, format: Format) -> u8 {
 
 /// Whether each transform block of a block has a transform type of its own.
 pub(super) fn tx_type_per_block(speed: u8, format: Format) -> bool {
-    for_looks(speed, format)
+    speed <= 1 && matches!(format.role, StillRole::ColorPicture)
 }
 
 /// Whether the full search leaves out what libaom leaves out at its slowest
@@ -149,19 +160,61 @@ pub(super) fn wide_mode_search(speed: u8, format: Format) -> bool {
     speed <= 1 && matches!(format.role, StillRole::ColorPicture)
 }
 
+/// Whether each of those angles of luma has the transform that goes with its
+/// own prediction, and not that of its mode.
+pub(super) fn angle_transforms(speed: u8, format: Format) -> bool {
+    speed <= 1 && matches!(format.role, StillRole::ColorPicture)
+}
+
+/// Whether a bit counts as much as in libaom tuned for squared error, both
+/// between modes and between levels. It takes the place of [`rate_weight`] and
+/// of the factor of [`level_choice`], which are for how a picture looks.
+pub(super) fn key_frame_lambda(speed: u8, format: Format) -> bool {
+    speed <= 1 && matches!(format.role, StillRole::ColorPicture)
+}
+
+/// Whether that search ranks the modes of chroma by how well they predict, and
+/// weighs only the best few.
+pub(super) fn ranked_chroma_modes(speed: u8, format: Format) -> bool {
+    wide_mode_search(speed, format)
+}
+
+/// Whether how much of its luma a chroma plane is predicted from is chosen by
+/// what coding it costs, and not by the error of the prediction alone.
+pub(super) fn cfl_by_cost(speed: u8, format: Format) -> bool {
+    speed <= 1 && matches!(format.role, StillRole::ColorPicture)
+}
+
 /// Whether blocks are divided in every shape there is.
 pub(super) fn extended_partitions(speed: u8, format: Format) -> bool {
-    for_looks(speed, format)
+    speed <= 1 && matches!(format.role, StillRole::ColorPicture)
+}
+
+/// Whether each block is searched with what is left of the best partition so
+/// far, and given up once it costs more.
+pub(super) fn bounded_blocks(speed: u8, format: Format) -> bool {
+    wide_mode_search(speed, format)
+}
+
+/// Whether partitions are left out that the costs of others speak against.
+pub(super) fn partitions_by_costs(speed: u8, format: Format) -> bool {
+    pruned_search(speed, format)
 }
 
 /// Whether the strengths of CDEF are chosen by the error each leaves. The
 /// colour is then held as a whole, and not a row of tiles at a time.
 pub(super) fn cdef_search(speed: u8, format: Format) -> bool {
-    for_looks(speed, format)
+    speed <= 1 && matches!(format.role, StillRole::ColorPicture)
 }
 
 /// Whether the picture is restored after CDEF, with filters that are chosen by
 /// the error each leaves. It is held as a whole for that too.
 pub(super) fn loop_restoration(speed: u8, format: Format) -> bool {
-    for_looks(speed, format)
+    speed <= 1 && matches!(format.role, StillRole::ColorPicture)
+}
+
+/// Whether the size of the units it is restored in follows from statistics, so
+/// that only units of that size are filtered to choose from.
+pub(super) fn restoration_by_stats(speed: u8, format: Format) -> bool {
+    loop_restoration(speed, format)
 }

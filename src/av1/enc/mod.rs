@@ -80,10 +80,13 @@ mod cpu_features;
 
 mod activity;
 pub(crate) mod asm;
+mod chroma_rank;
 mod direct;
 mod dist;
 mod ec;
 mod partition;
+mod partition_models;
+mod partition_prune;
 mod predict;
 mod quantize;
 mod quick;
@@ -92,6 +95,7 @@ mod rdo_tables;
 #[macro_use]
 mod util;
 mod cdef;
+mod cfl_search;
 #[doc(hidden)]
 pub mod context;
 mod deblock;
@@ -121,15 +125,20 @@ mod api;
 mod frame;
 mod header;
 mod kept;
+mod key_frame_lambda;
 
 #[cfg(test)]
 pub(crate) use lrf::RestorationType;
 #[cfg(test)]
-pub(crate) use lrf_search::FORCED_RESTORATION;
+pub(crate) use lrf_search::{FORCED_RESTORATION, PLANES_BY_STATS};
 
 #[cfg(test)]
+pub(crate) use cfl_search::MOVED_FACTORS;
+#[cfg(test)]
+pub(crate) use chroma_rank::CHROMA_BY_RANK;
+#[cfg(test)]
 pub(crate) use encoder::{
-  EXTENDED_PARTITIONS, FILTERED_BLOCKS, MIXED_TRANSFORMS,
+  BLOCKS_GIVEN_UP, EXTENDED_PARTITIONS, FILTERED_BLOCKS, MIXED_TRANSFORMS,
   NAMED_CDEF_STRENGTHS, RESTORED_UNITS,
 };
 #[cfg(test)]
@@ -140,6 +149,10 @@ pub(crate) use level_prune::PLAIN_LEVELS;
 pub(crate) use mode_search::{CHROMA_OF_ITS_OWN, WIDE_CHOICES};
 #[cfg(test)]
 pub(crate) use model_prune::PREDICTIONS_RULED_OUT;
+#[cfg(test)]
+pub(crate) use partition_prune::PARTITIONS_RULED_OUT;
+#[cfg(test)]
+pub(crate) use rdo::ANGLE_TRANSFORMS;
 #[cfg(test)]
 pub(crate) use tx_type_prune::TRANSFORMS_RULED_OUT;
 

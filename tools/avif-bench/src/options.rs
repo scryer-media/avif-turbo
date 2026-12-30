@@ -29,6 +29,8 @@ encode:
   --feed NAME  how this repository's encoder gets the picture: owned (default),
                borrowed, rows (a few at a time, once) or reread (a few at a
                time, more than once)
+  --for-error  at speed 1, code for the least squared error and not for looks,
+               as libaom does with --tune psnr; other speeds do not change
   --save DIR   also write each AVIF file of this repository's encoder to DIR,
                which has to exist and be outside this repository; a file that
                exists is an error
@@ -58,6 +60,7 @@ curve, which encodes each image once at each of several qualities; --json,
   --levels A,B,...  the qualities on the scale of the encoder, --quality or
                     --cq-level above; four or more to compare the result
                     (default 60,70,75,80,85,90, or 13,18,22,26,30,34)
+  --for-error       avif-turbo only: as above
   --tiles-of A.json libaom only: the tiles each image had in this file of
                     curve, which needs as many levels
   --tiles CxR       libaom only: these tiles for every image
@@ -127,6 +130,7 @@ impl Options {
                 }
                 "--speed" if encode => options.settings.speed = number(1, 10)? as u8,
                 "--quality" if encode => options.settings.quality = number(1, 100)? as u8,
+                "--for-error" if encode => options.settings.for_error = true,
                 "--feed" if encode => {
                     options.settings.feed = args
                         .next()
@@ -242,6 +246,15 @@ mod tests {
         assert_eq!(tune("compare encode --tune iq a.png"), Ok(Tune::Iq));
         assert!(tune("compare encode --tune vmaf a.png").is_err());
         assert!(tune("encode --tune iq a.png").is_err());
+    }
+
+    #[test]
+    fn codes_for_squared_error_when_asked() {
+        let for_error = |line| parse(line).map(|options| options.settings.for_error);
+        assert_eq!(for_error("encode a.png"), Ok(false));
+        assert_eq!(for_error("encode --for-error a.png"), Ok(true));
+        assert_eq!(for_error("compare encode --for-error a.png"), Ok(true));
+        assert!(for_error("decode --for-error a.avif").is_err());
     }
 
     #[test]

@@ -26,6 +26,7 @@ use crate::av1::enc::encoder::{
   diff, encode_block_pre_cdef, get_qidx, write_block_modes, FrameInvariants,
 };
 use crate::av1::enc::frame::*;
+use crate::av1::enc::key_frame_lambda;
 use crate::av1::enc::partition::*;
 use crate::av1::enc::predict::{
   luma_ac, IntraEdgeFilterParameters, IntraParam, PredictionMode,
@@ -51,7 +52,7 @@ use crate::av1::enc::util::{
 
 /// How much of its SATD a bit is worth when candidates are ranked, against
 /// the square root of lambda.
-const RANK_BIT_WEIGHT: f32 = 0.8;
+pub(crate) const RANK_BIT_WEIGHT: f32 = 0.8;
 
 /// A directional mode is turned only when it ranks within this factor of the
 /// best mode.
@@ -61,7 +62,7 @@ const MAX_AREA: usize = 32 * 32;
 
 /// How much more a block may cost while its levels are only rounded than in
 /// the end.
-const ROUNDED_EXCESS: f64 = 1.06;
+pub(crate) const ROUNDED_EXCESS: f64 = 1.06;
 
 /// Every luma mode, and four angles more for each of the eight that have one.
 const MAX_RANKED: usize = INTRA_MODES + 8 * 4;
@@ -335,7 +336,14 @@ pub(crate) fn choose_levels<T: Pixel>(
     );
     (eob, None)
   } else {
-    let choice = settings.level_choice;
+    let choice = if fi.config.speed_settings.key_frame_lambda {
+      key_frame_lambda::level_weight(
+        at.plane,
+        fi.config.tune == crate::av1::enc::Tune::Psychovisual,
+      )
+    } else {
+      settings.level_choice
+    };
     weigh_levels(
       fi, qc, cw, at, coeffs, qcoeffs, tx_type, qidx, scale, weights, choice,
     )
@@ -667,7 +675,7 @@ const fn eighths(cost: u32) -> u32 {
   (cost + (1 << (8 - OD_BITRES))) >> (9 - OD_BITRES)
 }
 
-fn root(scale: DistortionScale) -> f32 {
+pub(crate) fn root(scale: DistortionScale) -> f32 {
   (scale.0 as f32 * (1. / 16384.)).sqrt()
 }
 

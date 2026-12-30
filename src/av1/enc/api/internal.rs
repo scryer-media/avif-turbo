@@ -67,6 +67,9 @@ pub(crate) fn choose_quantizers<T: Pixel>(fi: &mut FrameInvariants<T>) {
     let planes = chroma_indices(base, config.chroma_sampling, color);
     qps.set_chroma(planes, config.bit_depth);
   }
+  if config.one_quantizer_index {
+    qps.share_index();
+  }
   fi.set_quantizers(&qps);
   if boosted {
     fi.boost_superblocks(&mut qps);

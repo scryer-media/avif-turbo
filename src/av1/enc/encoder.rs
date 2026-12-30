@@ -30,11 +30,13 @@ use crate::av1::enc::ec::*;
 use crate::av1::enc::frame::*;
 use crate::av1::enc::header::*;
 use crate::av1::enc::kept::{CodedPlanes, KeptBlock, KeptBlocks, KeptLevels};
+use crate::av1::enc::key_frame_lambda;
 use crate::av1::enc::level_prune::has_plain_levels;
 use crate::av1::enc::lrf::{FrameRestoration, RestorationCoder};
 use crate::av1::enc::lrf_search;
 use crate::av1::enc::palette::{self, allow_palette, BlockDims, PaletteInfo};
 use crate::av1::enc::partition::*;
+use crate::av1::enc::partition_prune::{self, PartCosts};
 use crate::av1::enc::predict::{
   luma_ac, AngleDelta, FilterIntraMode, IntraEdgeFilterParameters, IntraParam,
   PredictionMode,
@@ -469,9 +471,17 @@ impl<T: Pixel> FrameInvariants<T> {
       self.ac_delta_q[pi] = (qps.ac_qi[pi] as i32 - base_q_idx) as i8;
     }
     self.set_matrix_levels();
-    self.lambda = qps.lambda
-      * f64::from(self.config.speed_settings.rate_weight)
-      * ((1 << (2 * (self.sequence.bit_depth - 8))) as f64);
+    let settings = &self.config.speed_settings;
+    let depth = self.sequence.bit_depth;
+    self.lambda = if settings.key_frame_lambda {
+      let looks = self.config.tune == Tune::Psychovisual;
+      key_frame_lambda::lambda(self.base_q_idx, depth)
+        * if looks { key_frame_lambda::FOR_LOOKS } else { 1. }
+    } else {
+      qps.lambda
+        * f64::from(settings.rate_weight)
+        * ((1 << (2 * (depth - 8))) as f64)
+    };
     self.dist_scale = qps.dist_scale.map(DistortionScale::from);
 
     self.pick_strength_from_q(qps);
@@ -738,6 +748,11 @@ pub struct TrialLimit<'a, T: Pixel> {
   pub(crate) edges: Option<&'a mut BlockEdges<T>>,
   /// Weighs the first chroma plane before the second is coded.
   pub(crate) chroma: Option<ChromaBound>,
+  /// Only rounds levels that are to be chosen by their rate. The trial then
+  /// ranks a way to code the block, and is not what is coded.
+  pub(crate) plain: bool,
+  /// Levels were rounded for `plain`. `record` is gone then.
+  pub(crate) deferred: bool,
 }
 
 /// The residual of a luma transform block. Its prediction reads nothing of the
@@ -797,6 +812,8 @@ impl<T: Pixel> TrialLimit<'_, T> {
       known: None,
       edges: None,
       chroma: None,
+      plain: false,
+      deferred: false,
     }
   }
 
@@ -1147,6 +1164,12 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
         ac_q(qidx, fi.ac_delta_q[p], fi.sequence.bit_depth).get(),
         fi.sequence.bit_depth,
       ));
+  let deferred = choose && limit.plain;
+  if deferred {
+    limit.deferred = true;
+    record = None;
+  }
+  let choose = choose && !deferred;
   let mut rate = None;
   let eob = match matrix {
     _ if choose => {
@@ -1958,6 +1981,10 @@ thread_local! {
   /// `PARTITION_HORZ_A` on. Those of a search that lost are not counted.
   pub(crate) static EXTENDED_PARTITIONS: std::cell::Cell<[usize; 6]> =
     const { std::cell::Cell::new([0; 6]) };
+  /// How many blocks the full search of this thread gave up, as they cost
+  /// more than they may.
+  pub(crate) static BLOCKS_GIVEN_UP: std::cell::Cell<usize> =
+    const { std::cell::Cell::new(0) };
 }
 
 /// Codes a block as its search decided. Nothing around the block has changed
@@ -2051,15 +2078,62 @@ pub fn encode_block_with_modes<T: Pixel, W: Writer>(
   ts.kept.put(tile_bo, bsize, kept);
 }
 
+/// Tells the contexts how a square block is divided.
+fn update_partition_context(
+  cw: &mut ContextWriter, bsize: BlockSize, tile_bo: TileBlockOffset,
+  partition: PartitionType,
+) {
+  if partition.is_extended() {
+    cw.bc.update_extended_partition_context(tile_bo, bsize, partition);
+  } else if bsize >= BlockSize::BLOCK_8X8
+    && (bsize == BlockSize::BLOCK_8X8
+      || partition != PartitionType::PARTITION_SPLIT)
+  {
+    let subsize = bsize.subsize(partition).unwrap();
+    cw.bc.update_partition_context(tile_bo, subsize, bsize);
+  }
+}
+
+/// Codes square blocks again as their search left them.
+fn encode_again<T: Pixel, W: Writer>(
+  fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
+  cw: &mut ContextWriter, w_pre_cdef: &mut W, w_post_cdef: &mut W,
+  blocks: &[CodedBlock],
+) {
+  for &CodedBlock { bo, bsize, partition, ref modes } in blocks {
+    if bsize >= BlockSize::BLOCK_8X8 {
+      let w: &mut W = if cw.bc.cdef_coded { w_post_cdef } else { w_pre_cdef };
+      cw.write_partition(w, bo, partition, bsize);
+    }
+    if partition.is_extended() {
+      ts.partition = partition;
+    }
+    for mode in modes {
+      encode_block_with_modes(
+        fi,
+        ts,
+        cw,
+        w_pre_cdef,
+        w_post_cdef,
+        mode.bsize,
+        mode.bo,
+        mode,
+      );
+    }
+    ts.partition = PartitionType::PARTITION_NONE;
+    update_partition_context(cw, bsize, bo, partition);
+  }
+}
+
 /// The cost of the block at `tile_bo` in the extended partition `shape`, and
 /// how each part is coded. The cost is infinite once it reaches `limit`, and
 /// the parts that are left are then missing. `first` is what is known of the
-/// first part.
+/// first part. With `bounded`, a part is given up once it alone does.
 fn search_extended_partition<T: Pixel, W: Writer>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
   cw: &mut ContextWriter, w_pre_cdef: &mut W, w_post_cdef: &mut W,
   shape: PartitionType, bsize: BlockSize, tile_bo: TileBlockOffset,
-  limit: f64, mut first: Option<PartitionParameters>,
+  limit: f64, bounded: bool, mut first: Option<PartitionParameters>,
 ) -> (f64, ArrayVec<PartitionParameters, 4>) {
   let w: &mut W = if cw.bc.cdef_coded { w_post_cdef } else { w_pre_cdef };
   let tell = w.tell_frac();
@@ -2072,9 +2146,20 @@ fn search_extended_partition<T: Pixel, W: Writer>(
   parts.retain(|(bo, _)| bo.0.x < ts.mi_width && bo.0.y < ts.mi_height);
   ts.partition = shape;
   for (i, &(bo, size)) in parts.iter().enumerate() {
+    let left = if bounded { limit - cost } else { f64::MAX };
+    if left <= 0. {
+      cost = f64::INFINITY;
+      break;
+    }
     let mode = first
       .take()
-      .unwrap_or_else(|| rdo_mode_decision(fi, ts, cw, size, bo, f64::MAX));
+      .unwrap_or_else(|| rdo_mode_decision(fi, ts, cw, size, bo, left));
+    if bounded && mode.rd_cost >= left {
+      #[cfg(test)]
+      BLOCKS_GIVEN_UP.set(BLOCKS_GIVEN_UP.get() + 1);
+      cost = f64::INFINITY;
+      break;
+    }
     cost += mode.rd_cost;
     modes.push(mode);
     if cost >= limit {
@@ -2114,11 +2199,23 @@ fn encode_partition_bottomup<T: Pixel, W: Writer>(
     rd_cost,
     part_type: PartitionType::PARTITION_INVALID,
     part_modes: ArrayVec::new(),
+    whole: 0.,
+    coded: Vec::new(),
     #[cfg(test)]
     extended: [0; 6],
   };
 
   if tile_bo.0.x >= ts.mi_width || tile_bo.0.y >= ts.mi_height {
+    return rdo_output;
+  }
+
+  let quick = crate::av1::enc::quick::applies(fi, bsize);
+  // libaom: use_best_rd_for_pruning
+  let bounded = fi.config.speed_settings.partition.bounded_blocks
+    && fi.config.speed_settings.prediction.wide_mode_search
+    && !quick;
+  if bounded && budget <= 0. {
+    rdo_output.rd_cost = f64::INFINITY;
     return rdo_output;
   }
 
@@ -2149,7 +2246,6 @@ fn encode_partition_bottomup<T: Pixel, W: Writer>(
     fi.partition_range.min
   };
   let can_split = (bsize > min && is_square) || must_split;
-  let quick = crate::av1::enc::quick::applies(fi, bsize);
   let shape = if quick && !must_split && can_split {
     if is_straddle_x || is_straddle_y {
       crate::av1::enc::quick::Shape::Split
@@ -2177,6 +2273,16 @@ fn encode_partition_bottomup<T: Pixel, W: Writer>(
     && !must_split
     && !quick
     && bsize >= BlockSize::BLOCK_16X16;
+  // The quarters then come first, and are coded again if they stay the best.
+  let by_costs = fi.config.speed_settings.partition.prune_by_costs
+    && can_split
+    && !must_split
+    && !quick;
+  let mut half_costs = [[0.; 2]; 2];
+  let mut quarter_costs = [0.; 4];
+  // How the quarters are coded, and whether that is what was coded last.
+  let mut quarters = Vec::new();
+  let mut quarters_stand = false;
   // What the extended partitions go by: the cost of the whole block and of its
   // halves, and the first part of each partition.
   let mut square_cost = f64::MAX;
@@ -2195,9 +2301,25 @@ fn encode_partition_bottomup<T: Pixel, W: Writer>(
       0.0
     };
 
-    let most = if quick { budget } else { f64::MAX };
-    let mode_decision = rdo_mode_decision(fi, ts, cw, bsize, tile_bo, most);
-    if quick && mode_decision.rd_cost >= budget {
+    let most = if quick {
+      budget
+    } else if bounded {
+      budget - cost
+    } else {
+      f64::MAX
+    };
+    let mode_decision = if bounded && most <= 0. {
+      None
+    } else {
+      let mode = rdo_mode_decision(fi, ts, cw, bsize, tile_bo, most);
+      let given_up = (quick || bounded) && mode.rd_cost >= most;
+      #[cfg(test)]
+      if given_up && bounded {
+        BLOCKS_GIVEN_UP.set(BLOCKS_GIVEN_UP.get() + 1);
+      }
+      (!given_up).then_some(mode)
+    };
+    if mode_decision.is_none() && (quick || !can_split) {
       // What contains the block is cheaper whole. Nothing is coded, which
       // no rounding of the sum of the costs may hide.
       rdo_output.rd_cost = f64::INFINITY;
@@ -2223,15 +2345,18 @@ fn encode_partition_bottomup<T: Pixel, W: Writer>(
       });
     }
 
-    rd_cost = mode_decision.rd_cost + cost;
-    // The search of a square block adds the cost of the partition as well.
-    square_cost = mode_decision.rd_cost - cost;
+    if let Some(mode_decision) = &mode_decision {
+      rd_cost = mode_decision.rd_cost + cost;
+      // The search of a square block adds the cost of the partition as well.
+      square_cost = mode_decision.rd_cost - cost;
+      rdo_output.whole = square_cost;
 
-    best_partition = PartitionType::PARTITION_NONE;
-    best_rd = rd_cost;
-    rdo_output.part_modes.push(mode_decision.clone());
+      best_partition = PartitionType::PARTITION_NONE;
+      best_rd = rd_cost;
+      rdo_output.part_modes.push(mode_decision.clone());
+    }
 
-    if !can_split {
+    if let Some(mode_decision) = mode_decision.filter(|_| !can_split) {
       if best_rd >= budget {
         rdo_output.rd_cost = f64::INFINITY;
         return rdo_output;
@@ -2283,6 +2408,9 @@ fn encode_partition_bottomup<T: Pixel, W: Writer>(
       partition_types.push(PartitionType::PARTITION_HORZ);
       partition_types.push(PartitionType::PARTITION_VERT);
     }
+    if by_costs && in_quarters {
+      partition_types.insert(0, PartitionType::PARTITION_SPLIT);
+    }
     if extended {
       use PartitionType::*;
       let PlaneConfig { xdec, ydec, .. } = ts.input.planes[1].cfg;
@@ -2300,9 +2428,18 @@ fn encode_partition_bottomup<T: Pixel, W: Writer>(
       }));
     }
     // The split comes last: where it wins, the block is coded already.
-    if in_quarters {
+    if in_quarters && !by_costs {
       partition_types.push(PartitionType::PARTITION_SPLIT);
     }
+
+    let both = [PartitionType::PARTITION_HORZ, PartitionType::PARTITION_VERT]
+      .iter()
+      .all(|half| partition_types.contains(half));
+    let source = Area::BlockStartingAt { bo: tile_bo.0 };
+    // Which halves are worth dividing again, and which strips a search.
+    let mut worth_dividing = None;
+    let mut worth_strips = None;
+    let mut whole_is_enough = false;
 
     for partition in partition_types {
       // (!has_rows || !has_cols) --> must_split
@@ -2320,6 +2457,9 @@ fn encode_partition_bottomup<T: Pixel, W: Writer>(
         has_rows || has_cols || (partition == PartitionType::PARTITION_SPLIT)
       );
 
+      if whole_is_enough {
+        break;
+      }
       let [horizontal, vertical] = &halves;
       if partition.is_extended()
         && partition_shapes::skips(
@@ -2331,10 +2471,45 @@ fn encode_partition_bottomup<T: Pixel, W: Writer>(
       {
         continue;
       }
+      if by_costs && partition.is_extended() {
+        let costs = PartCosts {
+          partition: if best_partition == PartitionType::PARTITION_INVALID {
+            PartitionType::PARTITION_NONE
+          } else {
+            best_partition
+          },
+          best: best_rd.min(budget),
+          halves: half_costs,
+          quarters: quarter_costs,
+        };
+        let source = ts.input_tile.planes[0].subregion(source);
+        let depth = fi.sequence.bit_depth;
+        let worth = if partition < PartitionType::PARTITION_HORZ_4 {
+          let first = PartitionType::PARTITION_HORZ_A as usize;
+          worth_dividing.get_or_insert_with(|| {
+            partition_prune::halves_to_divide(
+              &costs, bsize, &source, depth, both,
+            )
+          })[partition as usize - first]
+        } else {
+          let first = PartitionType::PARTITION_HORZ_4 as usize;
+          worth_strips.get_or_insert_with(|| {
+            let least = fi.partition_range.min;
+            let shorter = fi.width.min(fi.height);
+            partition_prune::strips_to_search(
+              &costs, bsize, &source, depth, both, least, shorter,
+            )
+          })[partition as usize - first]
+        };
+        if !worth {
+          continue;
+        }
+      }
 
       cw.rollback(&cw_checkpoint);
       w_pre_cdef.rollback(&w_pre_checkpoint);
       w_post_cdef.rollback(&w_post_checkpoint);
+      quarters_stand = false;
 
       if partition.is_extended() {
         let first = partition_shapes::same_first_part(partition)
@@ -2349,6 +2524,7 @@ fn encode_partition_bottomup<T: Pixel, W: Writer>(
           bsize,
           tile_bo,
           best_rd.min(budget),
+          bounded,
           first,
         );
         if partition == PartitionType::PARTITION_HORZ_A {
@@ -2358,6 +2534,10 @@ fn encode_partition_bottomup<T: Pixel, W: Writer>(
           best_rd = cost;
           best_partition = partition;
           rdo_output.part_modes = modes;
+          #[cfg(test)]
+          {
+            rdo_output.extended = [0; 6];
+          }
         }
         continue;
       }
@@ -2394,14 +2574,17 @@ fn encode_partition_bottomup<T: Pixel, W: Writer>(
       // If either of horz or vert partition types is being tested,
       // two partitioned rectangles, defined in 'partitions', of the current block
       // is passed to encode_partition_bottomup()
-      for offset in partitions {
+      for (i, offset) in partitions.into_iter().enumerate() {
         if offset.0.x >= ts.mi_width || offset.0.y >= ts.mi_height {
           continue;
         }
         // A child that takes the partition past the best is one too many.
-        let left =
-          if must_split { f64::MAX } else { best_rd.min(budget) - rd_cost };
-        let child_rdo_output = encode_partition_bottomup(
+        let left = if must_split && !bounded {
+          f64::MAX
+        } else {
+          best_rd.min(budget) - rd_cost
+        };
+        let mut child_rdo_output = encode_partition_bottomup(
           fi,
           ts,
           cw,
@@ -2419,23 +2602,39 @@ fn encode_partition_bottomup<T: Pixel, W: Writer>(
         }
 
         if extended && partition != PartitionType::PARTITION_SPLIT {
-          let halves = if partition == PartitionType::PARTITION_HORZ {
-            &mut halves[0]
+          let along = usize::from(partition != PartitionType::PARTITION_HORZ);
+          let halves = &mut halves[along];
+          if bounded && cost == f64::INFINITY {
+            // It costs this at least.
+            halves.cost += left.max(0.);
           } else {
-            &mut halves[1]
-          };
-          let mode = &child_rdo_output.part_modes[0];
-          halves.cost += mode.rd_cost;
-          halves.empty[halves.searched] = mode.skip || !mode.has_coeff;
+            let mode = &child_rdo_output.part_modes[0];
+            halves.cost += mode.rd_cost;
+            halves.empty[halves.searched] = mode.skip || !mode.has_coeff;
+            half_costs[along][halves.searched] = mode.rd_cost;
+            first_parts[partition as usize]
+              .get_or_insert_with(|| mode.clone());
+          }
           halves.searched += 1;
-          first_parts[partition as usize].get_or_insert_with(|| mode.clone());
+        }
+        if by_costs && partition == PartitionType::PARTITION_SPLIT {
+          quarter_costs[i] = child_rdo_output.whole;
+        }
+        if partition == PartitionType::PARTITION_SPLIT {
+          quarters.append(&mut child_rdo_output.coded);
         }
 
         if cost != f64::MAX {
           rd_cost += cost;
-          if !must_split && (rd_cost >= best_rd || rd_cost >= budget) {
+          if (!must_split || bounded)
+            && (rd_cost >= best_rd || rd_cost >= budget)
+          {
             assert!(cost != f64::MAX);
             early_exit = true;
+            whole_is_enough = by_costs
+              && partition == PartitionType::PARTITION_SPLIT
+              && best_partition == PartitionType::PARTITION_NONE
+              && partition_prune::whole_is_enough(i);
             break;
           } else if partition != PartitionType::PARTITION_SPLIT {
             child_modes.push(child_rdo_output.part_modes[0].clone());
@@ -2453,15 +2652,19 @@ fn encode_partition_bottomup<T: Pixel, W: Writer>(
         if partition != PartitionType::PARTITION_SPLIT {
           assert!(!child_modes.is_empty());
           rdo_output.part_modes = child_modes;
+        } else {
+          quarters_stand = true;
         }
       }
     }
 
     debug_assert!(
-      early_exit || best_partition != PartitionType::PARTITION_INVALID
+      early_exit
+        || bounded
+        || best_partition != PartitionType::PARTITION_INVALID
     );
 
-    if best_rd >= budget && !must_split {
+    if best_rd >= budget && (!must_split || bounded) {
       rdo_output.rd_cost = f64::INFINITY;
       return rdo_output;
     }
@@ -2503,28 +2706,44 @@ fn encode_partition_bottomup<T: Pixel, W: Writer>(
         );
       }
       ts.partition = PartitionType::PARTITION_NONE;
+    } else if !quarters_stand {
+      cw.rollback(&cw_checkpoint);
+      w_pre_cdef.rollback(&w_pre_checkpoint);
+      w_post_cdef.rollback(&w_post_checkpoint);
+      if extended {
+        ts.kept.forget_parts(bsize);
+      }
+      let w: &mut W = if cw.bc.cdef_coded { w_post_cdef } else { w_pre_cdef };
+      cw.write_partition(w, tile_bo, best_partition, bsize);
+      encode_again(fi, ts, cw, w_pre_cdef, w_post_cdef, &quarters);
     }
   } // if can_split {
 
   assert!(best_partition != PartitionType::PARTITION_INVALID);
 
+  #[cfg(test)]
   if best_partition.is_extended() {
-    cw.bc.update_extended_partition_context(tile_bo, bsize, best_partition);
-    #[cfg(test)]
-    {
-      let first = PartitionType::PARTITION_HORZ_A as usize;
-      rdo_output.extended[best_partition as usize - first] = 1;
+    let first = PartitionType::PARTITION_HORZ_A as usize;
+    rdo_output.extended[best_partition as usize - first] = 1;
+  }
+  if is_square {
+    update_partition_context(cw, bsize, tile_bo, best_partition);
+    if fi.config.speed_settings.partition.prune_by_costs {
+      let split = best_partition == PartitionType::PARTITION_SPLIT;
+      rdo_output.coded.push(CodedBlock {
+        bo: tile_bo,
+        bsize,
+        partition: best_partition,
+        modes: if split {
+          ArrayVec::new()
+        } else {
+          rdo_output.part_modes.clone()
+        },
+      });
+      if split {
+        rdo_output.coded.append(&mut quarters);
+      }
     }
-  } else if is_square
-    && bsize >= BlockSize::BLOCK_8X8
-    && (bsize == BlockSize::BLOCK_8X8
-      || best_partition != PartitionType::PARTITION_SPLIT)
-  {
-    cw.bc.update_partition_context(
-      tile_bo,
-      bsize.subsize(best_partition).unwrap(),
-      bsize,
-    );
   }
 
   rdo_output.rd_cost = best_rd;

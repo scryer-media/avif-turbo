@@ -24,6 +24,7 @@
 // - A block is given up by its rate; the caller weighs its error.
 // - The types may be those of `SearchedTypes`, and a block may be given up by
 //   its `Budget`.
+// - A directional prediction may be turned by a delta.
 
 //! Chooses a transform type for each transform block of a block.
 
@@ -64,8 +65,8 @@ const ORDER: [TxType; 7] = [
 /// rolls `cw` back.
 pub(crate) fn search<T: Pixel>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
-  cw: &mut ContextWriter, mode: PredictionMode, bsize: BlockSize,
-  tile_bo: TileBlockOffset, tx_size: TxSize, bound: f64,
+  cw: &mut ContextWriter, mode: PredictionMode, angle_delta: i8,
+  bsize: BlockSize, tile_bo: TileBlockOffset, tx_size: TxSize, bound: f64,
   mut record: Option<&mut CodedPlanes<T>>,
 ) -> Option<(TxTypes, u32, bool)> {
   let tx_set = get_tx_set(tx_size, fi.use_reduced_tx_set);
@@ -88,7 +89,7 @@ pub(crate) fn search<T: Pixel>(
   let mut budget = settings.bound_tx_blocks.then(|| Budget::new(bound));
   // The type that is tried, and the best of the transform block.
   let (mut trial, mut kept) = (CodedPlanes::default(), CodedPlanes::default());
-  let key = (mode, 0, cw.bc.filter_intra, 0);
+  let key = (mode, angle_delta, cw.bc.filter_intra, 0);
 
   for index in 0..across * down {
     let at = (index % across, index / across);
@@ -110,7 +111,7 @@ pub(crate) fn search<T: Pixel>(
         cw,
         wr,
         mode,
-        0,
+        angle_delta,
         tile_bo,
         bsize,
         tx_size,

@@ -30,6 +30,8 @@
 // - All sizes of a unit are tried for luma, and for the two planes of chroma
 //   together, which share theirs. Units of chroma may be half those of luma
 //   at 4:2:0 only.
+// - The size may be chosen by the errors that the statistics give, and only the
+//   units of that size filtered.
 
 //! The choice of the loop restoration filters of a frame: for each unit none,
 //! a Wiener filter or a self-guided one, by the squared error each leaves
@@ -172,6 +174,16 @@ impl WienerStats {
       }
     }
     reduced
+  }
+
+  /// The squared error with these taps, less that without a filter.
+  fn gain(&self, taps: [[i8; 3]; 2]) -> f64 {
+    let error = |taps: [[i8; 3]; 2]| {
+      let [vertical, horizontal] =
+        taps.map(|half| with_middle(half.map(|tap| f64::from(tap) / 128.)));
+      self.reduce(&horizontal, true).error(&vertical)
+    };
+    error(taps) - error([[0; 3]; 2])
   }
 
   /// The filter that leaves the least error, with five taps for chroma. It may
@@ -410,8 +422,8 @@ impl GuidedStats {
 }
 
 /// The set and the weights that leave the least error, by the statistics of
-/// each set.
-fn solve_guided(stats: &[GuidedStats; SETS]) -> RestorationFilter {
+/// each set, and that error, less the one without the filter.
+fn solve_guided(stats: &[GuidedStats; SETS]) -> (RestorationFilter, f64) {
   let mut best = (RestorationFilter::None, f64::INFINITY);
   for (set, stats) in stats.iter().enumerate() {
     let (xqd, error) = stats.solve(set);
@@ -419,7 +431,8 @@ fn solve_guided(stats: &[GuidedStats; SETS]) -> RestorationFilter {
       best = (RestorationFilter::SelfGuided { set: set as u8, xqd }, error);
     }
   }
-  best.0
+  best.1 /= f64::from(1 << (2 * SGRPROJ_RST_BITS));
+  best
 }
 
 /// Measures what the self-guided filter depends on in one cell after the other.
@@ -492,6 +505,11 @@ struct UnitChoices {
 }
 
 impl UnitChoices {
+  /// Those that filter, each with its error.
+  fn filters(&mut self) -> [&mut (RestorationFilter, u64); 2] {
+    [&mut self.wiener, &mut self.self_guided]
+  }
+
   /// The filters that units of a plane of this type may name.
   fn of(
     &self, kind: RestorationType,
@@ -533,6 +551,8 @@ struct PlaneInput<'a, T: Pixel> {
   source: &'a PlaneRegion<'a, T>,
   luma: bool,
   bit_depth: usize,
+  /// Whether the errors of the filters are those that the statistics give.
+  by_stats: bool,
 }
 
 /// One cell with its source, and which unit of each size it is in.
@@ -549,6 +569,55 @@ struct UnitStats {
 }
 
 impl<T: Pixel> PlaneInput<'_, T> {
+  /// The source of a cell, in rows of `CELL`.
+  fn source_of(&self, (x, y): (usize, usize), cell: &PaddedCell) -> Vec<u16> {
+    let mut source = vec![0; CELL * cell.height];
+    for (down, out) in source.chunks_mut(CELL).enumerate() {
+      let row = &self.source[y + down][x..][..cell.width];
+      for (out, &v) in out.iter_mut().zip(row) {
+        *out = u16::cast_from(v);
+      }
+    }
+    source
+  }
+
+  /// Filters a unit with what it may choose, for the errors to be exact.
+  fn filter_unit(
+    &self, grid: &UnitGrid, (row, col): (usize, usize),
+    mut choices: UnitChoices,
+  ) -> UnitChoices {
+    let mut errors = [0; 2];
+    let mut filter = CellFilter::default();
+    for stripe in 0..grid.stripes() {
+      if grid.row_of_stripe(stripe) != row {
+        continue;
+      }
+      for across in 0..grid.cells_across() {
+        if grid.col_of_cell(across) != col {
+          continue;
+        }
+        let place = grid.cell(stripe, across);
+        let cell = PaddedCell::new(self.deblocked, self.cdeffed, grid, &place);
+        let source = self.source_of((place.x, place.y), &cell);
+        let size = (cell.width, cell.height);
+        for ((chosen, _), sum) in
+          choices.filters().into_iter().zip(&mut errors)
+        {
+          if *chosen != RestorationFilter::None {
+            let filtered = filter.run(&cell, *chosen, self.bit_depth);
+            *sum += squared_error(filtered, &source, size);
+          }
+        }
+      }
+    }
+    for ((chosen, error), sum) in choices.filters().into_iter().zip(errors) {
+      if *chosen != RestorationFilter::None {
+        *error = sum >> (2 * (self.bit_depth - 8));
+      }
+    }
+    choices
+  }
+
   /// The choices of the units in the unit of the largest size at this place,
   /// which each smaller one is in as a whole.
   fn measure(
@@ -570,13 +639,7 @@ impl<T: Pixel> PlaneInput<'_, T> {
         let place = largest.cell(stripe, across);
         let cell =
           PaddedCell::new(self.deblocked, self.cdeffed, largest, &place);
-        let mut source = vec![0; CELL * cell.height];
-        for (y, out) in source.chunks_mut(CELL).enumerate() {
-          let row = &self.source[place.y + y][place.x..][..cell.width];
-          for (out, &v) in out.iter_mut().zip(row) {
-            *out = u16::cast_from(v);
-          }
-        }
+        let source = self.source_of((place.x, place.y), &cell);
         let mut wiener = WienerStats::new();
         wiener.add(&cell, &source, bit_depth);
         let guided = meter.measure(&cell, &source, bit_depth);
@@ -602,16 +665,20 @@ impl<T: Pixel> PlaneInput<'_, T> {
       }
     }
 
+    // What the statistics say that the filters of each unit take off its error.
+    let mut gains = Vec::with_capacity(units.len());
     let mut choices: Vec<_> = units
       .iter()
       .map(|(size, unit, stats)| {
+        let taps = stats.wiener.solve(self.luma);
+        let (guided, gain) = solve_guided(&stats.guided);
+        if self.by_stats {
+          gains.push([stats.wiener.gain(taps), gain]);
+        }
         let choices = UnitChoices {
           none: 0,
-          wiener: (
-            RestorationFilter::Wiener(stats.wiener.solve(self.luma)),
-            0,
-          ),
-          self_guided: (solve_guided(&stats.guided), 0),
+          wiener: (RestorationFilter::Wiener(taps), 0),
+          self_guided: (guided, 0),
         };
         (*size, *unit, choices)
       })
@@ -626,8 +693,22 @@ impl<T: Pixel> PlaneInput<'_, T> {
       for &unit in units {
         let choices = &mut choices[unit].2;
         choices.none += none;
+        if self.by_stats {
+          continue;
+        }
         choices.wiener.1 += error(choices.wiener.0);
         choices.self_guided.1 += error(choices.self_guided.0);
+      }
+    }
+    for ((_, _, choices), gains) in choices.iter_mut().zip(gains) {
+      let none = choices.none;
+      for (choice, gain) in choices.filters().into_iter().zip(gains) {
+        *choice = if gain < 0. {
+          // The conversion saturates at zero.
+          (choice.0, (none as f64 + gain) as u64)
+        } else {
+          (RestorationFilter::None, none)
+        };
       }
     }
     // Errors are compared on the scale of 8 bits.
@@ -741,17 +822,22 @@ pub(crate) fn search<T: Pixel>(
     .collect();
   let rd_mult = rd_mult(fi.base_q_idx, fi.sequence.bit_depth);
 
-  // The best of each size, by plane.
-  let planes: Vec<[(u64, PlaneRestoration); UNIT_SIZES.len()]> = (0
-    ..plane_count(fi))
+  let by_stats = fi.config.speed_settings.restoration_by_stats;
+  let input_of = |pli: usize| PlaneInput {
+    deblocked: &deblocked.planes[pli],
+    cdeffed: &cdeffed.planes[pli],
+    source: &source.planes[pli],
+    luma: pli == 0,
+    bit_depth: fi.sequence.bit_depth,
+    by_stats,
+  };
+
+  // The best of each size, by plane, and what its units chose from.
+  type Sizes<V> = [V; UNIT_SIZES.len()];
+  type Best = Sizes<(u64, PlaneRestoration)>;
+  let planes: Vec<(Best, Sizes<Vec<UnitChoices>>)> = (0..plane_count(fi))
     .map(|pli| {
-      let input = PlaneInput {
-        deblocked: &deblocked.planes[pli],
-        cdeffed: &cdeffed.planes[pli],
-        source: &source.planes[pli],
-        luma: pli == 0,
-        bit_depth: fi.sequence.bit_depth,
-      };
+      let input = input_of(pli);
       let grids = UNIT_SIZES.map(|size| UnitGrid::new(fi, pli, size));
       let measure = |i: usize| {
         input.measure(&grids, (i / grids[0].cols, i % grids[0].cols))
@@ -767,9 +853,10 @@ pub(crate) fn search<T: Pixel>(
       for (size, unit, choices) in measured.into_iter().flatten() {
         units[size][unit] = choices;
       }
-      std::array::from_fn(|size| {
+      let best = std::array::from_fn(|size| {
         choose_plane(&units[size], grids[size], pli, &tiles, rd_mult)
-      })
+      });
+      (best, units)
     })
     .collect();
 
@@ -788,23 +875,43 @@ pub(crate) fn search<T: Pixel>(
     }
   };
   let best = sizes.min_by_key(|&sizes| {
-    let cost = |(pli, plane): (usize, &[(u64, PlaneRestoration); 3])| {
-      plane[size_of(pli, sizes)].0
-    };
+    let cost =
+      |(pli, (plane, _)): (usize, &(Best, _))| plane[size_of(pli, sizes)].0;
     planes.iter().enumerate().map(cost).sum::<u64>()
   });
   let best = best.unwrap_or((0, 0));
+  let chosen = |(pli, (mut plane, units)): (usize, (Best, Sizes<Vec<_>>))| {
+    let size = size_of(pli, best);
+    let plane = std::mem::take(&mut plane[size].1);
+    if !by_stats || plane.kind == RestorationType::None {
+      return plane;
+    }
+    #[cfg(test)]
+    PLANES_BY_STATS.set(PLANES_BY_STATS.get() + 1);
+    // Now that the size is known its units are filtered.
+    let (input, grid, units) = (input_of(pli), plane.grid, &units[size]);
+    let filter = |i: usize| {
+      input.filter_unit(&grid, (i / grid.cols, i % grid.cols), units[i])
+    };
+    let units: Vec<_> = if fi.config.serial {
+      (0..units.len()).map(filter).collect()
+    } else {
+      (0..units.len()).into_par_iter().map(filter).collect()
+    };
+    choose_plane(&units, grid, pli, &tiles, rd_mult).1
+  };
   FrameRestoration {
-    planes: planes
-      .into_iter()
-      .enumerate()
-      .map(|(pli, mut plane)| std::mem::take(&mut plane[size_of(pli, best)].1))
-      .collect(),
+    planes: planes.into_iter().enumerate().map(chosen).collect(),
   }
 }
 
 #[cfg(test)]
 thread_local! {
+  /// How many planes this thread chose the unit size of by statistics, and then
+  /// filtered.
+  pub(crate) static PLANES_BY_STATS: std::cell::Cell<usize> =
+    const { std::cell::Cell::new(0) };
+
   /// What this thread restores frames with in place of what a search finds:
   /// planes of this type, with units of these sizes in luma and chroma.
   pub(crate) static FORCED_RESTORATION:
@@ -1003,7 +1110,7 @@ mod test {
       let made = RestorationFilter::SelfGuided { set, xqd };
       let source = filter.run(&cell, made, 10).to_vec();
       let stats = GuidedMeter::default().measure(&cell, &source, 10);
-      let found = solve_guided(&stats);
+      let (found, gain) = solve_guided(&stats);
       let left = squared_error(filter.run(&cell, found, 10), &source, size);
       let before = squared_error(
         filter.run(&cell, RestorationFilter::None, 10),
@@ -1018,6 +1125,11 @@ mod test {
         _ => unreachable!(),
       };
       assert!(error(found) <= error(made), "{found:?} for {made:?}");
+      // The samples are rounded, which the statistics leave out. That is a
+      // twelfth of a squared level for each.
+      let modelled = before as f64 + gain;
+      let off = (modelled - left as f64).abs();
+      assert!(off <= (size.0 * size.1) as f64 / 8., "{modelled} for {left}");
     }
   }
 
@@ -1050,6 +1162,7 @@ mod test {
       source: &source.as_region(),
       luma: true,
       bit_depth: 10,
+      by_stats: false,
     };
     let mut found = grids.map(|grid| vec![0; grid.rows * grid.cols]);
     for row in 0..grids[0].rows {
@@ -1062,6 +1175,67 @@ mod test {
       }
     }
     assert!(found.iter().flatten().all(|&n| n == 1), "{found:?}");
+  }
+
+  /// The errors that the statistics give are close to those of the filtered
+  /// units, which `filter_unit` finds again.
+  #[test]
+  fn statistics_give_the_errors_of_the_filters() {
+    let size = (331, 205);
+    let count = size.0 * size.1;
+    // A slope with faint noise, and a source that has less of it.
+    let slope = |i: usize| 300 + (i % size.0 + i / size.0) as u16 / 2;
+    let samples: Vec<_> = noise(count)
+      .iter()
+      .enumerate()
+      .map(|(i, v)| slope(i) + v % 48)
+      .collect();
+    let cleaner: Vec<_> = samples
+      .iter()
+      .enumerate()
+      .map(|(i, v)| slope(i) + (v - slope(i)) / 2 + 12)
+      .collect();
+    let plane = Plane::from_slice(&samples, size.0);
+    let source = Plane::from_slice(&cleaner, size.0);
+    let source = source.as_region();
+    let of = |by_stats| PlaneInput {
+      deblocked: &plane,
+      cdeffed: &plane,
+      source: &source,
+      luma: true,
+      bit_depth: 10,
+      by_stats,
+    };
+    let grids = UNIT_SIZES.map(|unit| UnitGrid::of_plane(size, (0, 0), unit));
+    let mut seen = 0;
+    let mut off_by = [0; UNIT_SIZES.len()];
+    for row in 0..grids[0].rows {
+      for col in 0..grids[0].cols {
+        let modelled = of(true).measure(&grids, (row, col));
+        let filtered = of(false).measure(&grids, (row, col));
+        assert_eq!(modelled.len(), filtered.len());
+        for (a, b) in modelled.into_iter().zip(filtered) {
+          let ((size, unit, mut a), (b_size, b_unit, mut b)) = (a, b);
+          assert_eq!((size, unit, a.none), (b_size, b_unit, b.none));
+          let place = (unit / grids[size].cols, unit % grids[size].cols);
+          let mut again = of(true).filter_unit(&grids[size], place, a);
+          for ((a, again), b) in
+            a.filters().into_iter().zip(again.filters()).zip(b.filters())
+          {
+            assert_eq!((a.0, &again), (b.0, &b));
+            let off = a.1.abs_diff(b.1);
+            // Rounding is a twelfth of a squared level of 10 bits for each
+            // sample, and these are on the scale of 8 bits.
+            off_by[size] += off;
+            seen += 1;
+          }
+        }
+      }
+    }
+    assert!(seen > 2 * grids[2].rows * grids[2].cols);
+    // Both filters of every unit.
+    let most = 2 * count as u64 / 8 / 16;
+    assert!(off_by.iter().all(|&off| off <= most), "{off_by:?} over {most}");
   }
 
   /// A filter is named where it saves more than its bits cost.

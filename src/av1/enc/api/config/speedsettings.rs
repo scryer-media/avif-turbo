@@ -39,6 +39,14 @@ pub struct SpeedSettings {
   /// Enabled is slower, and holds the whole picture and two reconstructions.
   pub loop_restoration: bool,
 
+  /// Chooses the size of the restoration units and what each plane may name by
+  /// the error that the statistics of the units give, and then filters only
+  /// the units of that size, to measure what may win. Does nothing without
+  /// `loop_restoration`. No preset turns it on.
+  ///
+  /// Enabled is faster.
+  pub restoration_by_stats: bool,
+
   /// Search level for segmentation.
   ///
   /// Full search is at least twice as slow.
@@ -47,6 +55,14 @@ pub struct SpeedSettings {
   /// How much the rate of a choice counts against its distortion, as a
   /// factor of what the quantizer asks for.
   pub rate_weight: f32,
+
+  /// Has a bit count against the squared error by the quantizer index as in
+  /// libaom, for a key frame that is tuned for that error: in the choice of
+  /// modes, in place of `rate_weight` and of what the quantizer of this encoder
+  /// asks for, and in the full search's choice of levels, in place of the
+  /// factor of `level_choice`. `level_choice` still says whether levels are
+  /// chosen at all. No preset turns it on.
+  pub key_frame_lambda: bool,
 
   /// How far the activity of a block may be from what its neighbours'
   /// segment stands for, as a factor, for the screened and the direct search
@@ -133,8 +149,10 @@ impl Default for SpeedSettings {
       cdef: true,
       cdef_search: false,
       loop_restoration: false,
+      restoration_by_stats: false,
       segmentation: SegmentationLevel::Complex,
       rate_weight: 1.,
+      key_frame_lambda: false,
       segment_slack: 1.,
       ac_bias: 0.,
       deblock_sharpness: 0,
@@ -144,6 +162,8 @@ impl Default for SpeedSettings {
       partition: PartitionSpeedSettings {
         non_square_partition_max_threshold: BlockSize::BLOCK_64X64,
         extended: false,
+        bounded_blocks: false,
+        prune_by_costs: false,
         partition_range: PartitionRange::new(
           BlockSize::BLOCK_4X4,
           BlockSize::BLOCK_64X64,
@@ -174,6 +194,9 @@ impl Default for SpeedSettings {
         prune_modes_by_gradient: false,
         prune_modes_by_model: false,
         wide_mode_search: false,
+        angle_transforms: false,
+        rank_chroma_modes: false,
+        cfl_by_cost: false,
       },
       screening: None,
       direct: None,
@@ -336,6 +359,20 @@ pub struct PartitionSpeedSettings {
   /// Enabled is slower.
   pub extended: bool,
 
+  /// Searches each block of the full search with what is left of the best
+  /// partition so far, and gives it up once it costs more. Only with
+  /// `wide_mode_search`. No preset turns it on.
+  ///
+  /// Enabled is faster.
+  pub bounded_blocks: bool,
+
+  /// Weighs the quarters of a block in the full search before its other
+  /// partitions, and leaves out those that the costs so far speak against. No
+  /// preset turns it on.
+  ///
+  /// Enabled is faster.
+  pub prune_by_costs: bool,
+
   /// Range of partition sizes that can be used. Larger ranges are slower.
   ///
   /// Must be based on square block sizes, so e.g. 8×4 isn't allowed here.
@@ -381,6 +418,28 @@ pub struct PredictionSpeedSettings {
   ///
   /// Enabled is slower.
   pub wide_mode_search: bool,
+
+  /// Decides the transform of luma for each angle by the prediction at that
+  /// angle, where the wide search otherwise takes that of the mode without a
+  /// delta. Only with `wide_mode_search`. No preset turns it on.
+  ///
+  /// Enabled is slower.
+  pub angle_transforms: bool,
+
+  /// Ranks every mode of chroma that `wide_mode_search` goes through by its
+  /// prediction, and weighs only the best few, with levels that are only
+  /// rounded until one has won. Does nothing without that search. No preset
+  /// turns it on.
+  ///
+  /// Enabled is faster.
+  pub rank_chroma_modes: bool,
+
+  /// Weighs how much of its luma a chroma plane is predicted from by what
+  /// coding it costs, near what leaves the least error, which is taken
+  /// otherwise. Only in the full search. No preset turns it on.
+  ///
+  /// Enabled is slower.
+  pub cfl_by_cost: bool,
 }
 
 /// What the screened search tries.

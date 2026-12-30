@@ -81,6 +81,21 @@ impl QuantizerParameters {
     }
   }
 
+  /// Gives every plane there is the index of the AC of luma, and has their
+  /// errors count alike.
+  // libaom at ff56526e: av1_set_quantizer, without a delta for any plane
+  pub(crate) fn share_index(&mut self) {
+    let index = self.ac_qi[0];
+    for p in 0..3 {
+      // A plane that is not there has zero.
+      if self.ac_qi[p] != 0 {
+        self.dc_qi[p] = index;
+        self.ac_qi[p] = index;
+      }
+    }
+    self.dist_scale = [1.; 3];
+  }
+
   // Computes the log quantizer of a key frame directly from the base
   // quantizer index.
   fn log_target_q(base_qi: u8, bit_depth: usize) -> i64 {
@@ -177,6 +192,23 @@ mod test {
       assert_eq!(qps.ac_qi[1..], [ac, ac + 20]);
       assert_eq!(qps.dist_scale[1], 1.);
       assert!(qps.dist_scale[2] < 1.);
+    }
+  }
+
+  #[test]
+  fn planes_can_share_an_index() {
+    for (sampling, chroma) in [
+      (ChromaSampling::Cs420, true),
+      (ChromaSampling::Cs444, true),
+      (ChromaSampling::Cs400, false),
+    ] {
+      let mut qps = QuantizerParameters::new(100, 10, sampling, 0, false);
+      let ac = qps.ac_qi[0];
+      qps.share_index();
+      let other = if chroma { ac } else { 0 };
+      assert_eq!(qps.dc_qi, [ac, other, other]);
+      assert_eq!(qps.ac_qi, [ac, other, other]);
+      assert_eq!(qps.dist_scale, [1.; 3]);
     }
   }
 }

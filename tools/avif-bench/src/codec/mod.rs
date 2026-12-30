@@ -142,6 +142,9 @@ pub struct Settings {
     pub speed: u8,
     pub quality: u8,
     pub feed: Feed,
+    /// Has this repository's encoder aim for the least squared error.
+    #[serde(default)]
+    pub for_error: bool,
     /// Speed and quality of libaom.
     pub cpu_used: u8,
     pub cq_level: u8,
@@ -158,6 +161,7 @@ impl Default for Settings {
             speed: 6,
             quality: 80,
             feed: Feed::default(),
+            for_error: false,
             cpu_used: 6,
             cq_level: cq_level(80),
             tune: Tune::default(),
@@ -356,14 +360,23 @@ pub fn run(
     }
 }
 
+fn options(settings: &Settings) -> EncodeOptions<'static> {
+    let options =
+        EncodeOptions::new(settings.speed, settings.quality).with_threads(settings.threads);
+    if settings.for_error {
+        avif_turbo::for_error(options)
+    } else {
+        options
+    }
+}
+
 /// Encodes a picture whose rows `fill` writes, given their numbers.
 pub fn encode_rows(
     (width, height): (u32, u32),
     settings: &Settings,
     fill: impl FnMut(Range<u32>, &mut [u8]) -> Result<(), Error>,
 ) -> Result<Done, Error> {
-    let options =
-        EncodeOptions::new(settings.speed, settings.quality).with_threads(settings.threads);
+    let options = options(settings);
     let file = match settings.feed {
         Feed::Reread => avif_turbo::encode_rgba8_reread(width, height, &options, fill)?,
         _ => avif_turbo::encode_rgba8_rows(width, height, &options, fill)?,
@@ -376,8 +389,7 @@ pub fn encode_rows(
 }
 
 fn encode(input: Input, settings: &Settings) -> Result<Vec<u8>, Error> {
-    let options =
-        EncodeOptions::new(settings.speed, settings.quality).with_threads(settings.threads);
+    let options = options(settings);
     let (width, height) = (input.width, input.height);
     let file = match settings.feed {
         Feed::Borrowed => avif_turbo::encode_rgba8(&input.bytes[..], width, height, &options)?,

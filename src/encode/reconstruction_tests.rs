@@ -1,19 +1,25 @@
 //! What dav1d decodes a still to, against what the encoder says it does.
 
 use crate::av1::enc::{
-    CHROMA_OF_ITS_OWN, EXTENDED_PARTITIONS, FILTERED_BLOCKS, FORCED_RESTORATION, MIXED_TRANSFORMS,
-    MODES_RULED_OUT, NAMED_CDEF_STRENGTHS, PLAIN_LEVELS, PREDICTIONS_RULED_OUT, RESTORED_UNITS,
-    RestorationType, TRANSFORMS_RULED_OUT, WIDE_CHOICES, prelude::*,
+    ANGLE_TRANSFORMS, BLOCKS_GIVEN_UP, CHROMA_BY_RANK, CHROMA_OF_ITS_OWN, EXTENDED_PARTITIONS,
+    FILTERED_BLOCKS, FORCED_RESTORATION, MIXED_TRANSFORMS, MODES_RULED_OUT, MOVED_FACTORS,
+    NAMED_CDEF_STRENGTHS, PARTITIONS_RULED_OUT, PLAIN_LEVELS, PLANES_BY_STATS,
+    PREDICTIONS_RULED_OUT, RESTORED_UNITS, RestorationType, TRANSFORMS_RULED_OUT, WIDE_CHOICES,
+    prelude::*,
 };
 use dav1d_oracle::Options;
+use std::ops::Range;
 
 use super::{
+    EncodeOptions, RowEncoder, encode_rgba8, encode_rgba8_reread, encode_rgba8_rows, for_error,
     planar::Sample,
     screening::{base_quantizer, quantizer_fit, weighted_quantizer},
+    slow,
     small::for_size,
     still::{Format, StillRole, encoder, finish_av1, prepare_av1},
     tuning::{quality_to_quantizer, speed_settings},
 };
+use crate::error::EncodeError;
 
 /// A slope with hard edges, over which every other square of 40 samples is
 /// noisy, so that flat, directional and busy blocks all occur.
@@ -95,7 +101,8 @@ fn encode<T: Sample>(
     let case = case(size, tiles, speed, quality, format);
     let quantizer = quality_to_quantizer(f32::from(quality));
     let colour = !matches!(format.role, StillRole::AlphaPlane);
-    let weighted = weighted_quantizer(speed, format.role);
+    let weighted = weighted_quantizer(speed, format);
+    let for_error = slow::for_error(speed, format);
     let mut speed_settings = for_size(
         speed_settings(speed, quantizer).0,
         speed,
@@ -117,12 +124,17 @@ fn encode<T: Sample>(
             matrix_coefficients: format.matrix,
         }),
         quantizer: base_quantizer(quantizer, speed, format.role).into(),
-        fit_quantizer: quantizer_fit(speed, format.role),
-        tune: Tune::Psychovisual,
+        fit_quantizer: quantizer_fit(speed, format),
+        tune: if for_error {
+            Tune::Psnr
+        } else {
+            Tune::Psychovisual
+        },
         tiles,
         speed_settings,
         quant_matrices: weighted,
         shared_dc_quantizer: weighted,
+        one_quantizer_index: for_error,
         reconstruction: true,
         ..EncoderConfig::with_speed_preset(speed)
     });
@@ -211,10 +223,11 @@ fn dav1d_decodes_filtered_blocks() {
 #[test]
 fn dav1d_decodes_each_setting_for_looks() {
     type Set = fn(&mut SpeedSettings);
-    let settings: [(&str, Set); 11] = [
+    let settings: [(&str, Set); 12] = [
         ("ac_bias", |s| s.ac_bias = 1.),
         ("noise_norm", |s| s.transform.noise_norm = 1),
         ("deblock_sharpness", |s| s.deblock_sharpness = 7),
+        ("key_frame_lambda", |s| s.key_frame_lambda = true),
         ("chroma_offsets", |s| s.chroma_offsets = true),
         ("variance_boost", |s| s.variance_boost = 3),
         ("sharp_levels", |s| {
@@ -233,6 +246,7 @@ fn dav1d_decodes_each_setting_for_looks() {
         s.ac_bias = 0.;
         s.transform.noise_norm = 0;
         s.deblock_sharpness = 0;
+        s.key_frame_lambda = false;
         s.chroma_offsets = false;
         s.variance_boost = 0;
         s.transform.sharp_levels = false;
@@ -340,6 +354,122 @@ fn dav1d_decodes_pruned_searches() {
     assert_eq!(none, [false; 6]);
 }
 
+/// Each way the full search ranks before it weighs, on its own and with the
+/// others: it does, and dav1d still decodes what is written to the
+/// reconstruction. No other speed or alpha does.
+#[test]
+fn dav1d_decodes_ranked_searches() {
+    type Set = fn(&mut SpeedSettings, bool);
+    const SETTINGS: [Set; 2] = [
+        |s, on| s.prediction.rank_chroma_modes = on,
+        |s, on| s.restoration_by_stats = on,
+    ];
+    fn during(encode: impl FnOnce()) -> [bool; 2] {
+        let ranked = || {
+            let [left_out, plain] = CHROMA_BY_RANK.get();
+            [left_out.min(plain), PLANES_BY_STATS.get()]
+        };
+        let before = ranked();
+        encode();
+        let after = ranked();
+        std::array::from_fn(|i| after[i] > before[i])
+    }
+    fn each<T: Sample>(tiles: usize, bit_depth: usize, chroma_sampling: ChromaSampling) {
+        let format = Format {
+            bit_depth,
+            chroma_sampling,
+            ..Format::RGBA8
+        };
+        let size = if tiles > 1 { (150, 70) } else { (150, 134) };
+        for quality in [60, 85] {
+            let case = case(size, tiles, 1, quality, format);
+            for on in [[false; 2], [true; 2], [true, false], [false, true]] {
+                let case = format!("{on:?}, {case}");
+                let found = during(|| {
+                    let packet = encode::<T>(size, tiles, 1, quality, format, |s| {
+                        for (set, on) in SETTINGS.iter().zip(on) {
+                            set(s, on);
+                        }
+                    });
+                    decodes_as_reconstructed(&packet, size, tiles, format, &case);
+                });
+                // Several tiles are searched on threads that count for themselves.
+                if tiles == 1 {
+                    assert_eq!(found, on, "{case}");
+                }
+            }
+        }
+    }
+    for chroma_sampling in [ChromaSampling::Cs420, ChromaSampling::Cs444] {
+        each::<u8>(1, 8, chroma_sampling);
+        each::<u16>(1, 10, chroma_sampling);
+    }
+    each::<u16>(2, 10, ChromaSampling::Cs420);
+    let none = during(|| {
+        check::<u8>((90, 70), 1, 2, 85, Format::RGBA8);
+        check::<u8>((90, 70), 1, 1, 85, Format::RGBA8.alpha());
+    });
+    assert_eq!(none, [false; 2]);
+}
+
+/// The search of the partitions with what each block may cost at most, and with
+/// those left out that cost too much: each does something, and dav1d still
+/// decodes what is written to the reconstruction. No other speed or alpha does.
+#[test]
+fn dav1d_decodes_partitions_searched_in_part() {
+    fn during(encode: impl FnOnce()) -> [usize; 4] {
+        let all = || {
+            let [quarters, halves, strips] = PARTITIONS_RULED_OUT.get();
+            [BLOCKS_GIVEN_UP.get(), quarters, halves, strips]
+        };
+        let before = all();
+        encode();
+        let after = all();
+        std::array::from_fn(|i| after[i] - before[i])
+    }
+    fn each<T: Sample>(tiles: usize, bit_depth: usize, chroma_sampling: ChromaSampling) {
+        let format = Format {
+            bit_depth,
+            chroma_sampling,
+            ..Format::RGBA8
+        };
+        let size = if tiles > 1 { (150, 70) } else { (150, 134) };
+        for quality in [60, 85] {
+            let case = case(size, tiles, 1, quality, format);
+            for on in [[false; 2], [true; 2], [true, false], [false, true]] {
+                let case = format!("{on:?}, {case}");
+                let found = during(|| {
+                    let packet = encode::<T>(size, tiles, 1, quality, format, |s| {
+                        [s.partition.bounded_blocks, s.partition.prune_by_costs] = on;
+                    });
+                    decodes_as_reconstructed(&packet, size, tiles, format, &case);
+                });
+                // Several tiles are searched on threads that count for themselves.
+                if tiles == 1 {
+                    let [bounded, pruned] = on;
+                    let found = found.map(|n| n > 0);
+                    // The models are not asked where chroma has no blocks for
+                    // the upright shapes, and nothing else rules strips out.
+                    let strips = pruned && chroma_sampling != ChromaSampling::Cs422;
+                    assert_eq!(found, [bounded, pruned, pruned, strips], "{case}");
+                }
+            }
+        }
+    }
+    for chroma_sampling in [ChromaSampling::Cs420, ChromaSampling::Cs444] {
+        each::<u8>(1, 8, chroma_sampling);
+        each::<u16>(1, 10, chroma_sampling);
+    }
+    each::<u8>(1, 8, ChromaSampling::Cs422);
+    each::<u16>(2, 10, ChromaSampling::Cs420);
+    each::<u8>(2, 8, ChromaSampling::Cs444);
+    let none = during(|| {
+        check::<u8>((90, 70), 1, 2, 85, Format::RGBA8);
+        check::<u8>((90, 70), 1, 1, 85, Format::RGBA8.alpha());
+    });
+    assert_eq!(none, [0; 4]);
+}
+
 /// Every mode at every angle, of luma and then of chroma, with the modes that
 /// predict badly left out and without. Chroma has modes that neither luma nor
 /// DC prediction has, and luma has angles of modes that are not the best
@@ -399,6 +529,171 @@ fn dav1d_decodes_every_mode() {
         check::<u8>((90, 70), 1, 1, 70, Format::RGBA8.alpha());
     });
     assert_eq!(none, [0; 3]);
+}
+
+/// What a block is weighed by: the transform of each angle, the rate that
+/// libaom counts, and how much of its luma chroma is predicted from.
+/// Each on its own and all of them, at each size of chroma, in one tile and in
+/// several. What each does is counted, and none of it happens without the
+/// setting, at speed 2 or in alpha.
+#[test]
+fn dav1d_decodes_what_is_weighed_as_in_libaom() {
+    /// Transforms of angles, and blocks predicted from more or less luma.
+    fn during(encode: impl FnOnce()) -> [usize; 2] {
+        let all = || [ANGLE_TRANSFORMS.get(), MOVED_FACTORS.get()];
+        let before = all();
+        encode();
+        let after = all();
+        std::array::from_fn(|i| after[i] - before[i])
+    }
+    fn each<T: Sample>(
+        bit_depth: usize,
+        chroma_sampling: ChromaSampling,
+        moved: &mut usize,
+    ) -> usize {
+        let mut other_angles = 0;
+        let format = Format {
+            bit_depth,
+            chroma_sampling,
+            ..Format::RGBA8
+        };
+        for (size, tiles) in [((150, 134), 1), ((150, 70), 2)] {
+            let case = case(size, tiles, 1, 60, format);
+            let with = |on: [bool; 3], moved: &mut usize| {
+                let case = format!("{on:?}, {case}");
+                let mut data = Vec::new();
+                let [angles, factors] = during(|| {
+                    let packet = encode::<T>(size, tiles, 1, 60, format, |s| {
+                        s.prediction.angle_transforms = on[0];
+                        s.key_frame_lambda = on[1];
+                        s.prediction.cfl_by_cost = on[2];
+                    });
+                    decodes_as_reconstructed(&packet, size, tiles, format, &case);
+                    data = packet.data;
+                });
+                // Several tiles are searched on threads that count for themselves.
+                if tiles == 1 {
+                    assert_eq!(angles > 0, on[0], "{case}");
+                }
+                assert!(on[2] || factors == 0, "{case}");
+                *moved += factors;
+                data
+            };
+            let none = with([false; 3], moved);
+            with([true; 3], moved);
+            other_angles += usize::from(with([true, false, false], moved) != none);
+            assert!(with([false, true, false], moved) != none, "{case}: rate");
+            with([false, false, true], moved);
+        }
+        other_angles
+    }
+    let (mut moved, mut other_angles) = (0, 0);
+    for chroma_sampling in [
+        ChromaSampling::Cs420,
+        ChromaSampling::Cs422,
+        ChromaSampling::Cs444,
+        ChromaSampling::Cs400,
+    ] {
+        other_angles += each::<u8>(8, chroma_sampling, &mut moved);
+        other_angles += each::<u16>(10, chroma_sampling, &mut moved);
+    }
+    assert!(other_angles > 0, "no angle has another transform");
+    assert!(moved > 0, "the search kept the factors of every block");
+    let none = during(|| {
+        check::<u8>((90, 70), 1, 2, 60, Format::RGBA8);
+        check::<u8>((90, 70), 1, 1, 60, Format::RGBA8.alpha());
+    });
+    assert_eq!(none, [0; 2]);
+}
+
+/// Pictures coded for squared error, with chroma of each size, at 8 and 10
+/// bits, in one tile and in two. Speed 1 writes other bytes for them, and the
+/// other speeds and alpha the same.
+#[test]
+fn dav1d_decodes_pictures_coded_for_squared_error() {
+    fn differ<T: Sample>(
+        size: (usize, usize),
+        tiles: usize,
+        speed: u8,
+        quality: u8,
+        looks: Format,
+    ) -> bool {
+        let error = Format {
+            for_error: true,
+            ..looks
+        };
+        check::<T>(size, tiles, speed, quality, error);
+        let of = |format| encode::<T>(size, tiles, speed, quality, format, |_| ()).data;
+        of(looks) != of(error)
+    }
+    for chroma_sampling in [
+        ChromaSampling::Cs420,
+        ChromaSampling::Cs422,
+        ChromaSampling::Cs444,
+        ChromaSampling::Cs400,
+    ] {
+        let of = |bit_depth| Format {
+            bit_depth,
+            chroma_sampling,
+            ..Format::RGBA8
+        };
+        for (size, tiles) in [((150, 134), 1), ((150, 70), 2)] {
+            for quality in [50, 85] {
+                let eight = differ::<u8>(size, tiles, 1, quality, of(8));
+                let ten = differ::<u16>(size, tiles, 1, quality, of(10));
+                assert!(eight && ten, "{size:?} {chroma_sampling:?} {quality}");
+            }
+        }
+    }
+    for speed in 2..=10 {
+        let same = !differ::<u8>((90, 70), 1, speed, 70, Format::RGBA8);
+        assert!(same, "speed {speed}");
+    }
+    for speed in 1..=10 {
+        let same = !differ::<u8>((90, 70), 1, speed, 70, Format::RGBA8.alpha());
+        assert!(same, "speed {speed}, alpha");
+    }
+}
+
+/// Only the switch of the repository has a picture coded for squared error, and
+/// then in every way in.
+#[test]
+fn only_the_tools_code_for_squared_error() {
+    let of = |speed| {
+        EncodeOptions::new(speed, 70)
+            .with_threads(2)
+            .with_exif(b"MM")
+            .with_icc_profile(b"icc")
+            .with_xmp(b"xmp")
+    };
+    assert!(!of(1).for_error && !of(1).rgba8().for_error);
+    assert!(for_error(of(1)).for_error && for_error(of(1)).rgba8().for_error);
+
+    let (width, height) = (70, 50);
+    let pixels: Vec<u8> = (0..width * height)
+        .flat_map(|i: u32| [i % 251, i / 7 % 256, i * 5 % 199, 255 - i % 9].map(|v| v as u8))
+        .collect();
+    let rows = |rows: Range<u32>, out: &mut [u8]| {
+        let row = width as usize * 4;
+        out.copy_from_slice(&pixels[rows.start as usize * row..rows.end as usize * row]);
+        Ok::<_, EncodeError>(())
+    };
+    let whole = |options: &EncodeOptions<'_>| {
+        encode_rgba8(&pixels[..], width, height, options).expect("it encodes")
+    };
+    for speed in [1, 2] {
+        let error = for_error(of(speed));
+        let file = whole(&error);
+        assert_eq!(file == whole(&of(speed)), speed == 2, "speed {speed}");
+        let read = encode_rgba8_rows(width, height, &error, rows);
+        assert!(read.expect("it encodes") == file, "speed {speed}, rows");
+        let read = encode_rgba8_reread(width, height, &error, rows);
+        assert!(read.expect("it encodes") == file, "speed {speed}, reread");
+        let mut encoder = RowEncoder::rgba8(width, height, &error).expect("an encoder");
+        encoder.push_rows(&pixels).expect("rows");
+        let pushed = encoder.finish().expect("it encodes");
+        assert!(pushed == file, "speed {speed}, pushed");
+    }
 }
 
 /// Superblocks with quantizers of their own, over several tiles, at each depth
@@ -568,9 +863,21 @@ fn dav1d_decodes_restoration_without_a_cdef_search() {
 
 /// Blocks in each extended partition, in pictures of one tile and of several,
 /// whose sides are no multiple of 64. Chroma of 4:2:2 has no blocks for the
-/// upright ones, and no other speed or alpha has any.
+/// upright ones, and no other speed or alpha has any. No shape is left out for
+/// what others cost, and bits count as they do in the search for looks, so that
+/// all of them occur.
 #[test]
 fn dav1d_decodes_extended_partitions() {
+    fn every<T: Sample>(size: (usize, usize), tiles: usize, quality: u8, format: Format) {
+        let case = case(size, tiles, 1, quality, format);
+        let packet = encode::<T>(size, tiles, 1, quality, format, |s| {
+            s.partition.bounded_blocks = false;
+            s.partition.prune_by_costs = false;
+            s.key_frame_lambda = false;
+            s.prediction.angle_transforms = false;
+        });
+        decodes_as_reconstructed(&packet, size, tiles, format, &case);
+    }
     let deep = |bit_depth, chroma_sampling| Format {
         bit_depth,
         chroma_sampling,
@@ -591,9 +898,17 @@ fn dav1d_decodes_extended_partitions() {
         ChromaSampling::Cs400,
     ] {
         let format = deep(8, chroma_sampling);
-        let eight = count(&|size, tiles| check::<u8>(size, tiles, 1, 80, format));
+        let eight = count(&|size, tiles| {
+            for quality in [50, 80] {
+                every::<u8>(size, tiles, quality, format);
+            }
+        });
         let format = deep(10, chroma_sampling);
-        let ten = count(&|size, tiles| check::<u16>(size, tiles, 1, 60, format));
+        let ten = count(&|size, tiles| {
+            for quality in [40, 60] {
+                every::<u16>(size, tiles, quality, format);
+            }
+        });
         let chosen: Vec<_> = (0..6).map(|i| eight[i] + ten[i] > 0).collect();
         let upright = chroma_sampling != ChromaSampling::Cs422;
         assert_eq!(

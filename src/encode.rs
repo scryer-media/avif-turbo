@@ -95,6 +95,8 @@ pub struct EncodeOptions<'a> {
     icc: Option<&'a [u8]>,
     exif: Option<&'a [u8]>,
     xmp: Option<&'a [u8]>,
+    /// Set by [`for_error`] alone, which is not in the published crate.
+    for_error: bool,
 }
 
 impl<'a> EncodeOptions<'a> {
@@ -112,6 +114,7 @@ impl<'a> EncodeOptions<'a> {
             icc: None,
             exif: None,
             xmp: None,
+            for_error: false,
         }
     }
 
@@ -155,6 +158,14 @@ impl<'a> EncodeOptions<'a> {
         self
     }
 
+    /// What the pixels of an RGBA8 picture are coded as.
+    fn rgba8(&self) -> Format {
+        Format {
+            for_error: self.for_error,
+            ..Format::RGBA8
+        }
+    }
+
     fn check(&self) -> Result<(), EncodeError> {
         if !(1..=10).contains(&self.speed) {
             return Err(EncodeError::Speed(self.speed));
@@ -164,6 +175,15 @@ impl<'a> EncodeOptions<'a> {
         }
         Ok(())
     }
+}
+
+/// `options` with the colour coded for the least squared error, and not for how
+/// it looks. Only speed 1 heeds it. For the tools of the repository, which
+/// measure the encoder against others that are tuned so.
+#[cfg(repository)]
+pub const fn for_error(mut options: EncodeOptions<'_>) -> EncodeOptions<'_> {
+    options.for_error = true;
+    options
 }
 
 /// Encodes RGBA8 pixels (row by row, no padding, colour not multiplied by
@@ -717,7 +737,7 @@ fn encode_source(
     let source = match source {
         Cow::Owned(rgba) if is_opaque(&rgba) => match interleave(rgba, w, h) {
             Ok(planes) => {
-                let (format, serial) = (Format::RGBA8, workers.is_serial());
+                let (format, serial) = (options.rgba8(), workers.is_serial());
                 let encoder = encoder(w, h, speed, quality, tiles, format, serial)?;
                 let prepared = prepare_interleaved(encoder, planes)?;
                 let color = workers.run(|| finish_av1(prepared))?;

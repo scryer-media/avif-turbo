@@ -9,7 +9,7 @@ use super::{
     EncodeOptions, bands,
     clean::{Background, Cleaner, Pixels, Samples},
     color::color_row,
-    still::{Format, encoder, finish_av1, prepare_av1},
+    still::{encoder, finish_av1, prepare_av1},
     workers::Workers,
 };
 use crate::error::EncodeError;
@@ -99,7 +99,7 @@ pub(super) fn gather<S: Source>(
     let &EncodeOptions { speed, quality, .. } = options;
     let serial = workers.is_serial();
     let encoder = |format| encoder::<u8>(width, height, speed, quality, tiles, format, serial);
-    let color_encoder = encoder(Format::RGBA8)?;
+    let color_encoder = encoder(options.rgba8())?;
     let mut planes = Planes {
         width,
         height,
@@ -108,7 +108,7 @@ pub(super) fn gather<S: Source>(
     };
     for rows in bands(0..height) {
         planes.push(rows.start, source.rows(rows)?, || {
-            encoder(Format::RGBA8.alpha())
+            encoder(options.rgba8().alpha())
         })?;
     }
     let (color, translucent) = planes.finish();

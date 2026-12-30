@@ -125,6 +125,12 @@ mod testing;
 #[doc(hidden)]
 pub use av1::{dec, enc};
 
+/// How the tools have a picture coded for the least squared error. This is not
+/// there in the published crate either.
+#[cfg(repository)]
+#[doc(hidden)]
+pub use encode::for_error;
+
 /// Whether this target can start threads. Where it cannot, any number that is
 /// asked for is one.
 const HAS_THREADS: bool = cfg!(any(not(target_family = "wasm"), target_feature = "atomics"));
