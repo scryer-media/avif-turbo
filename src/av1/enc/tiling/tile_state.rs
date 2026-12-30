@@ -13,6 +13,7 @@ use crate::av1::enc::context::*;
 use crate::av1::enc::encoder::*;
 use crate::av1::enc::frame::*;
 use crate::av1::enc::kept::KeptBlocks;
+use crate::av1::enc::partition::PartitionType;
 use crate::av1::enc::predict::PredictionMode;
 use crate::av1::enc::quantize::*;
 use crate::av1::enc::util::*;
@@ -58,6 +59,9 @@ pub struct TileStateMut<'a, T: Pixel> {
   pub coded_block_info: MiTileState,
   pub(crate) quick: Option<Box<crate::av1::enc::quick::QuickState<T>>>,
   pub(crate) kept: KeptBlocks<T>,
+  /// The extended partition whose parts are being searched or coded, or
+  /// `PARTITION_NONE`.
+  pub partition: PartitionType,
 }
 
 /// Contains information for a coded block that is
@@ -162,6 +166,7 @@ impl<'a, T: Pixel> TileStateMut<'a, T> {
       coded_block_info: MiTileState::new(0, 0),
       quick: None,
       kept: KeptBlocks::default(),
+      partition: PartitionType::PARTITION_NONE,
     }
   }
 

@@ -20,6 +20,9 @@ pub(super) fn for_size(
     let pixels = width * height;
     settings.screening =
         screening(speed, pixels, format).or_else(|| slow::screening(speed, pixels, format));
+    settings.cdef_search = slow::cdef_search(speed, format);
+    settings.transform.tx_type_per_block = slow::tx_type_per_block(speed, format);
+    settings.partition.extended = slow::extended_partitions(speed, format);
     settings.rate_weight = slow::rate_weight(speed, format);
     settings.transform.level_choice = slow::level_choice(speed, format);
     settings.prediction.filter_intra = slow::filter_intra(speed, format);
@@ -95,6 +98,9 @@ mod tests {
                 let (settings, _) = speed_settings(speed, quality_to_quantizer(85.));
                 let settings = for_size(settings, speed, 250, 375, role);
                 let on = speed <= 1 && matches!(role.role, StillRole::ColorPicture);
+                assert_eq!(settings.cdef_search, on, "speed {speed}");
+                assert_eq!(settings.partition.extended, on, "speed {speed}");
+                assert_eq!(settings.transform.tx_type_per_block, on, "speed {speed}");
                 assert_eq!(settings.ac_bias > 0., on, "speed {speed}");
                 assert_eq!(settings.transform.noise_norm > 0, on, "speed {speed}");
                 assert_eq!(settings.deblock_sharpness > 0, on, "speed {speed}");

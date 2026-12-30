@@ -43,7 +43,7 @@ use crate::av1::enc::svt::noise_norm::{raise_one_level, Steps};
 use crate::av1::enc::svt::sharp_levels::keeps_nearest;
 use crate::av1::enc::tiling::*;
 use crate::av1::enc::transform::{
-  forward_transform, inverse_transform_add, TxSize, TxType,
+  forward_transform, inverse_transform_add, TxSize, TxType, TxTypes,
 };
 use crate::av1::enc::util::{
   slice_assume_init_mut, Aligned, CastFromPrimitive, Pixel,
@@ -249,8 +249,18 @@ fn edge_of<'a, T: Pixel>(
   let rec = ts.rec.planes[at.plane].as_const();
   let po = at.bo.plane_offset(rec.plane_cfg);
   let depth = fi.sequence.bit_depth;
-  edges
-    .get(at.plane, &rec, at.bo, at.bsize, po, at.tx_size, depth, mode, param)
+  edges.get(
+    at.plane,
+    &rec,
+    at.bo,
+    at.bsize,
+    po,
+    at.tx_size,
+    depth,
+    mode,
+    param,
+    ts.partition.goes_by_columns(),
+  )
 }
 
 fn predict<T: Pixel>(
@@ -904,7 +914,7 @@ fn decide_with<T: Pixel>(
       luma = Some((rd, rate, distortion));
       best.pred_mode_luma = c.mode;
       best.angle_delta.y = c.delta;
-      best.tx_type = tx_type;
+      best.tx_types = TxTypes::uniform(tx_type);
     }
     if i == tries.len()
       && !more
@@ -971,7 +981,7 @@ fn decide_with<T: Pixel>(
       &at,
       mode,
       &residual.data,
-      best.tx_type,
+      best.tx_types.first(),
       qidx,
       scale,
       true,
@@ -998,7 +1008,7 @@ fn decide_with<T: Pixel>(
     let param = IntraParam::AngleDelta(best.angle_delta.y);
     predict_unit(fi, ts, &mut edges, &at, best.pred_mode_luma, param, &[]);
   }
-  reconstruct_unit(fi, ts, &at, best.tx_type, qidx, &slot.units[0]);
+  reconstruct_unit(fi, ts, &at, best.tx_types.first(), qidx, &slot.units[0]);
   keep_samples(ts, &at, &mut slot.units[0]);
 
   if in_parts {
@@ -1342,7 +1352,7 @@ fn weigh_parts<T: Pixel>(
   let filter = edge_filter(ts, &at, mode);
   let mut types = ArrayVec::<TxType, 3>::new();
   let natural = uv_intra_mode_to_tx_type_context(mode);
-  for tx_type in [TxType::DCT_DCT, natural, best.tx_type] {
+  for tx_type in [TxType::DCT_DCT, natural, best.tx_types.first()] {
     if !types.contains(&tx_type) {
       types.push(tx_type);
     }
@@ -1366,6 +1376,7 @@ fn weigh_parts<T: Pixel>(
       depth,
       Some(mode),
       param,
+      ts.partition.goes_by_columns(),
     );
     predict(fi, ts, &at, mode, param, &[], filter, &edge);
     take_residual(ts, &at, &mut residual.data);
@@ -1502,7 +1513,7 @@ pub(crate) fn code<T: Pixel, W: Writer>(
       (bsize.largest_chroma_tx_size(xdec, ydec), mode.pred_mode_chroma)
     };
     let tx_type = if plane == 0 {
-      mode.tx_type
+      mode.tx_types.first()
     } else if tx_size.width() >= 32 || tx_size.height() >= 32 {
       TxType::DCT_DCT
     } else {

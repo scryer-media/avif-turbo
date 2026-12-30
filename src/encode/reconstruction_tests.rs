@@ -1,6 +1,8 @@
 //! What dav1d decodes a still to, against what the encoder says it does.
 
-use crate::av1::enc::{FILTERED_BLOCKS, prelude::*};
+use crate::av1::enc::{
+    EXTENDED_PARTITIONS, FILTERED_BLOCKS, MIXED_TRANSFORMS, NAMED_CDEF_STRENGTHS, prelude::*,
+};
 use dav1d_oracle::Options;
 
 use super::{
@@ -207,7 +209,7 @@ fn dav1d_decodes_filtered_blocks() {
 #[test]
 fn dav1d_decodes_each_setting_for_looks() {
     type Set = fn(&mut SpeedSettings);
-    let settings: [(&str, Set); 7] = [
+    let settings: [(&str, Set); 10] = [
         ("ac_bias", |s| s.ac_bias = 1.),
         ("noise_norm", |s| s.transform.noise_norm = 1),
         ("deblock_sharpness", |s| s.deblock_sharpness = 7),
@@ -218,6 +220,11 @@ fn dav1d_decodes_each_setting_for_looks() {
             s.transform.sharp_levels = true;
         }),
         ("still_lambda", |s| s.still_lambda = true),
+        ("cdef_search", |s| s.cdef_search = true),
+        ("extended_partitions", |s| s.partition.extended = true),
+        ("tx_type_per_block", |s| {
+            s.transform.tx_type_per_block = true
+        }),
     ];
     fn none(s: &mut SpeedSettings) {
         s.ac_bias = 0.;
@@ -227,6 +234,9 @@ fn dav1d_decodes_each_setting_for_looks() {
         s.variance_boost = 0;
         s.transform.sharp_levels = false;
         s.still_lambda = false;
+        s.cdef_search = false;
+        s.partition.extended = false;
+        s.transform.tx_type_per_block = false;
     }
     fn each<T: Sample>(settings: &[(&str, Set)], tiles: usize, format: Format) {
         let size = if tiles > 1 { (150, 70) } else { (90, 70) };
@@ -293,4 +303,102 @@ fn dav1d_decodes_superblock_quantizers() {
         each::<u16>(1, quality, pq(of(10, ChromaSampling::Cs420)));
     }
     each::<u16>(1, 85, of(12, ChromaSampling::Cs422));
+}
+
+/// Blocks of 64x64 that name their own strengths of CDEF, in pictures of one
+/// tile and of several, whose sides are no multiple of 64. The file is the same
+/// whether or not the reconstruction is asked for, and on several threads.
+#[test]
+fn dav1d_decodes_searched_cdef() {
+    let deep = |bit_depth, chroma_sampling| Format {
+        bit_depth,
+        chroma_sampling,
+        ..Format::RGBA8
+    };
+    let named = NAMED_CDEF_STRENGTHS.get();
+    for (size, tiles) in [((198, 134), 1), ((240, 180), 4)] {
+        check::<u8>(size, tiles, 1, 70, Format::RGBA8);
+        check::<u8>(size, tiles, 1, 70, deep(8, ChromaSampling::Cs420));
+        check::<u16>(size, tiles, 1, 60, deep(10, ChromaSampling::Cs422));
+        check::<u16>(size, tiles, 1, 60, deep(10, ChromaSampling::Cs444));
+        check::<u8>(size, tiles, 1, 70, deep(8, ChromaSampling::Cs400));
+    }
+    assert!(
+        NAMED_CDEF_STRENGTHS.get() > named,
+        "no block named its strengths"
+    );
+}
+
+/// Blocks in each extended partition, in pictures of one tile and of several,
+/// whose sides are no multiple of 64. Chroma of 4:2:2 has no blocks for the
+/// upright ones, and no other speed or alpha has any.
+#[test]
+fn dav1d_decodes_extended_partitions() {
+    let deep = |bit_depth, chroma_sampling| Format {
+        bit_depth,
+        chroma_sampling,
+        ..Format::RGBA8
+    };
+    let count = |encode: &dyn Fn((usize, usize), usize)| {
+        let before = EXTENDED_PARTITIONS.get();
+        encode((150, 134), 1);
+        encode((240, 180), 4);
+        let after = EXTENDED_PARTITIONS.get();
+        std::array::from_fn::<_, 6, _>(|i| after[i] - before[i])
+    };
+    for chroma_sampling in [
+        ChromaSampling::Cs420,
+        ChromaSampling::Cs422,
+        ChromaSampling::Cs444,
+        ChromaSampling::Cs400,
+    ] {
+        let format = deep(8, chroma_sampling);
+        let eight = count(&|size, tiles| check::<u8>(size, tiles, 1, 80, format));
+        let format = deep(10, chroma_sampling);
+        let ten = count(&|size, tiles| check::<u16>(size, tiles, 1, 60, format));
+        let chosen: Vec<_> = (0..6).map(|i| eight[i] + ten[i] > 0).collect();
+        let upright = chroma_sampling != ChromaSampling::Cs422;
+        assert_eq!(
+            chosen,
+            [true, true, upright, upright, true, upright],
+            "{chroma_sampling:?}: {eight:?}, {ten:?}"
+        );
+    }
+    let faster = count(&|size, tiles| check::<u8>(size, tiles, 2, 70, Format::RGBA8));
+    let alpha = Format::RGBA8.alpha();
+    let alpha = count(&|size, tiles| check::<u8>(size, tiles, 1, 70, alpha));
+    assert_eq!([faster, alpha], [[0; 6]; 2]);
+}
+
+/// Blocks whose transform blocks have types of their own, in pictures of one
+/// tile and of several. No other speed or alpha has any.
+#[test]
+fn dav1d_decodes_transform_types_that_differ() {
+    let count = |encode: &dyn Fn()| {
+        let before = MIXED_TRANSFORMS.get();
+        encode();
+        MIXED_TRANSFORMS.get() - before
+    };
+    for chroma_sampling in [ChromaSampling::Cs420, ChromaSampling::Cs444] {
+        for bit_depth in [8, 10] {
+            let format = Format {
+                bit_depth,
+                chroma_sampling,
+                ..Format::RGBA8
+            };
+            for (size, tiles) in [((90, 70), 1), ((198, 134), 2)] {
+                let mixed = count(&|| match bit_depth {
+                    8 => check::<u8>(size, tiles, 1, 85, format),
+                    _ => check::<u16>(size, tiles, 1, 85, format),
+                });
+                assert!(mixed > 0, "{size:?} {chroma_sampling:?} {bit_depth}");
+            }
+        }
+    }
+    let alpha = Format::RGBA8.alpha();
+    let none = count(&|| {
+        check::<u8>((90, 70), 1, 2, 85, Format::RGBA8);
+        check::<u8>((90, 70), 1, 1, 85, alpha);
+    });
+    assert_eq!(none, 0);
 }

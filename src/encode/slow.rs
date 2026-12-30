@@ -124,3 +124,19 @@ pub(super) fn variance_boost(speed: u8, format: Format) -> u8 {
 pub(super) fn sharp_levels(speed: u8, format: Format) -> bool {
     for_looks(speed, format)
 }
+
+/// Whether each transform block of a block has a transform type of its own.
+pub(super) fn tx_type_per_block(speed: u8, format: Format) -> bool {
+    for_looks(speed, format)
+}
+
+/// Whether blocks are divided in every shape there is.
+pub(super) fn extended_partitions(speed: u8, format: Format) -> bool {
+    for_looks(speed, format)
+}
+
+/// Whether the strengths of CDEF are chosen by the error each leaves. The
+/// colour is then held as a whole, and not a row of tiles at a time.
+pub(super) fn cdef_search(speed: u8, format: Format) -> bool {
+    for_looks(speed, format)
+}

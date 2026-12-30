@@ -23,6 +23,7 @@ cfg_if::cfg_if! {
 use crate::av1::enc::context::{CDFContext, CDFContextLog, CDFOffset};
 use bitstream_io::{BigEndian, BitWrite, BitWriter};
 use std::io;
+use std::slice::SliceIndex;
 
 pub const OD_BITRES: u8 = 3;
 
@@ -562,7 +563,19 @@ impl WriterBase<WriterRecorder> {
 
   /// Replay without consuming the tokens.
   pub(crate) fn replay_to<S: StorageBackend>(&self, dest: &mut S) {
-    dest.store_recorded(&self.s.storage);
+    self.replay_part(.., dest);
+  }
+
+  /// Replay only the tokens of `range`.
+  pub(crate) fn replay_part<S: StorageBackend>(
+    &self, range: impl SliceIndex<[Token], Output = [Token]>, dest: &mut S,
+  ) {
+    dest.store_recorded(&self.s.storage[range]);
+  }
+
+  /// How many tokens there are.
+  pub(crate) fn tokens(&self) -> usize {
+    self.s.storage.len()
   }
 }
 

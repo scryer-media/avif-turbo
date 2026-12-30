@@ -24,6 +24,13 @@ pub struct SpeedSettings {
   /// Enables CDEF.
   pub cdef: bool,
 
+  /// Chooses the strengths of CDEF for the frame and for each 64x64 by the
+  /// error they leave, in place of one pair that follows from the quantizer.
+  /// It needs `cdef`, and gives way to `direct`. No preset turns it on.
+  ///
+  /// Enabled is slower, and holds the whole picture and its reconstruction.
+  pub cdef_search: bool,
+
   /// Search level for segmentation.
   ///
   /// Full search is at least twice as slow.
@@ -116,6 +123,7 @@ impl Default for SpeedSettings {
     SpeedSettings {
       fast_deblock: false,
       cdef: true,
+      cdef_search: false,
       segmentation: SegmentationLevel::Complex,
       rate_weight: 1.,
       segment_slack: 1.,
@@ -126,6 +134,7 @@ impl Default for SpeedSettings {
       still_lambda: false,
       partition: PartitionSpeedSettings {
         non_square_partition_max_threshold: BlockSize::BLOCK_64X64,
+        extended: false,
         partition_range: PartitionRange::new(
           BlockSize::BLOCK_4X4,
           BlockSize::BLOCK_64X64,
@@ -140,6 +149,7 @@ impl Default for SpeedSettings {
         coeff_rate_tables: false,
         prune_tx_search: false,
         rdo_tx_decision: true,
+        tx_type_per_block: false,
         level_choice: 0.,
         noise_norm: 0,
         sharp_levels: false,
@@ -240,6 +250,13 @@ pub struct TransformSpeedSettings {
   /// Enabled is slower.
   pub rdo_tx_decision: bool,
 
+  /// Chooses a transform type for each transform block of a block, and not one
+  /// for all of them, where `rdo_tx_decision` searches types and distortion is
+  /// measured in pixels. No preset turns it on.
+  ///
+  /// Enabled is slower.
+  pub tx_type_per_block: bool,
+
   /// How much a bit counts against the error when the full search chooses each
   /// level between two, as a factor of lambda. Every trial and what is coded
   /// have their levels chosen so. At zero levels are only rounded. Needs
@@ -265,6 +282,14 @@ pub struct PartitionSpeedSettings {
   /// Allow non-square partition type outside of frame borders
   /// on any blocks at or below this size.
   pub non_square_partition_max_threshold: BlockSize,
+
+  /// Tries every shape that blocks from 16x16 up may be divided in: halves
+  /// whatever the threshold above says, halves of which one is divided again,
+  /// and four strips. `screening` and `direct` do without. No preset turns it
+  /// on.
+  ///
+  /// Enabled is slower.
+  pub extended: bool,
 
   /// Range of partition sizes that can be used. Larger ranges are slower.
   ///

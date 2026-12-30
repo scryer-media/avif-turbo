@@ -112,14 +112,33 @@ static has_tr_tables: &[&[u8]] = &[
   has_tr_64x16,   // 64x16
 ];
 
-pub fn get_has_tr_table(bsize: BlockSize) -> &'static [u8] {
-  has_tr_tables[bsize as usize]
+// The tables of the squares in PARTITION_VERT_A and PARTITION_VERT_B, whose
+// order is the usual one but for the last split, which goes top-left,
+// bottom-left, top-right, bottom-right. The upright rectangles in them count
+// as a pair of squares, and use the tables above.
+//
+// From rav1e by way of scryer-rav1e at 33ea7c41.
+#[rustfmt::skip]
+static has_tr_vert_8x8: &[u8] = &[
+  255, 255, 0, 0, 119, 119, 0, 0, 127, 127, 0, 0, 119, 119, 0, 0,
+  255, 127, 0, 0, 119, 119, 0, 0, 127, 127, 0, 0, 119, 119, 0, 0,
+];
+static has_tr_vert_16x16: &[u8] = &[255, 0, 119, 0, 127, 0, 119, 0];
+static has_tr_vert_32x32: &[u8] = &[15, 7];
+
+pub fn get_has_tr_table(bsize: BlockSize, by_columns: bool) -> &'static [u8] {
+  match bsize {
+    BLOCK_8X8 if by_columns => has_tr_vert_8x8,
+    BLOCK_16X16 if by_columns => has_tr_vert_16x16,
+    BLOCK_32X32 if by_columns => has_tr_vert_32x32,
+    _ => has_tr_tables[bsize as usize],
+  }
 }
 
 pub fn has_top_right(
   bsize: BlockSize, partition_bo: TileBlockOffset, top_available: bool,
   right_available: bool, tx_size: TxSize, row_off: usize, col_off: usize,
-  ss_x: usize, _ss_y: usize,
+  ss_x: usize, _ss_y: usize, by_columns: bool,
 ) -> bool {
   if !top_available || !right_available {
     return false;
@@ -179,7 +198,7 @@ pub fn has_top_right(
       (blk_row_in_sb << (MAX_MIB_SIZE_LOG2 - bw_in_mi_log2)) + blk_col_in_sb;
     let idx1 = this_blk_index / 8;
     let idx2 = this_blk_index % 8;
-    let has_tr_table: &[u8] = get_has_tr_table(/*partition,*/ bsize);
+    let has_tr_table: &[u8] = get_has_tr_table(bsize, by_columns);
 
     ((has_tr_table[idx1] >> idx2) & 1) != 0
   }
@@ -263,14 +282,33 @@ static has_bl_tables: &[&[u8]] = &[
   has_bl_64x16,   // 64x16
 ];
 
-pub fn get_has_bl_table(bsize: BlockSize) -> &'static [u8] {
-  has_bl_tables[bsize as usize]
+// The tables of the squares in PARTITION_VERT_A and PARTITION_VERT_B, whose
+// order is the usual one but for the last split, which goes top-left,
+// bottom-left, top-right, bottom-right. The upright rectangles in them count
+// as a pair of squares, and use the tables above.
+//
+// From rav1e by way of scryer-rav1e at 33ea7c41.
+#[rustfmt::skip]
+static has_bl_vert_8x8: &[u8] = &[
+  254, 255, 16, 17, 254, 255, 0, 1, 254, 255, 16, 17, 254, 255, 0, 0,
+  254, 255, 16, 17, 254, 255, 0, 1, 254, 255, 16, 17, 254, 255, 0, 0,
+];
+static has_bl_vert_16x16: &[u8] = &[254, 16, 254, 0, 254, 16, 254, 0];
+static has_bl_vert_32x32: &[u8] = &[14, 14];
+
+pub fn get_has_bl_table(bsize: BlockSize, by_columns: bool) -> &'static [u8] {
+  match bsize {
+    BLOCK_8X8 if by_columns => has_bl_vert_8x8,
+    BLOCK_16X16 if by_columns => has_bl_vert_16x16,
+    BLOCK_32X32 if by_columns => has_bl_vert_32x32,
+    _ => has_bl_tables[bsize as usize],
+  }
 }
 
 pub fn has_bottom_left(
   bsize: BlockSize, partition_bo: TileBlockOffset, bottom_available: bool,
   left_available: bool, tx_size: TxSize, row_off: usize, col_off: usize,
-  _ss_x: usize, ss_y: usize,
+  _ss_x: usize, ss_y: usize, by_columns: bool,
 ) -> bool {
   if !bottom_available || !left_available {
     return false;
@@ -339,7 +377,7 @@ pub fn has_bottom_left(
       (blk_row_in_sb << (MAX_MIB_SIZE_LOG2 - bw_in_mi_log2)) + blk_col_in_sb;
     let idx1 = this_blk_index / 8;
     let idx2 = this_blk_index % 8;
-    let has_bl_table: &[u8] = get_has_bl_table(/*partition,*/ bsize);
+    let has_bl_table: &[u8] = get_has_bl_table(bsize, by_columns);
 
     ((has_bl_table[idx1] >> idx2) & 1) != 0
   }

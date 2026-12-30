@@ -38,6 +38,52 @@ pub const CDEF_HAVE_ALL: u8 =
 
 pub(crate) const CDEF_SEC_STRENGTHS: u8 = 4;
 
+/// How strongly a block of 64x64 is filtered. Four times the primary strength
+/// and the secondary one make each strength.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CdefStrengths {
+  pub y: u8,
+  pub uv: u8,
+}
+
+/// The CDEF strengths of a frame.
+#[derive(Clone, Debug)]
+pub(crate) struct CdefTable {
+  pub damping: u8,
+  /// The bits that name one of the strengths, up to 3.
+  pub bits: u8,
+  /// The strengths a block may have, of which `1 << bits` are used.
+  pub strengths: [CdefStrengths; 8],
+  /// Which of them each block of 64x64 has, in raster order. Without bits it
+  /// may be empty.
+  pub indices: Vec<u8>,
+  /// The blocks of 64x64 in a row of the frame.
+  pub cols: usize,
+}
+
+impl CdefTable {
+  /// The strengths that follow from the quantizer, for all of the frame.
+  pub fn of_quantizer<T: Pixel>(fi: &FrameInvariants<T>) -> Self {
+    let one = CdefStrengths { y: fi.cdef_y_strength, uv: fi.cdef_uv_strength };
+    CdefTable {
+      damping: fi.cdef_damping,
+      bits: 0,
+      strengths: [one; 8],
+      indices: Vec::new(),
+      cols: fi.sb_width,
+    }
+  }
+
+  /// Which strengths the block of 64x64 at `sbo` has.
+  pub fn index(&self, sbo: SuperBlockOffset) -> u8 {
+    if self.bits == 0 {
+      0
+    } else {
+      self.indices[sbo.y * self.cols + sbo.x]
+    }
+  }
+}
+
 pub struct CdefDirections {
   dir: [[u8; 8]; 8],
   var: [[i32; 8]; 8],
@@ -362,41 +408,38 @@ pub fn cdef_analyze_superblock<T: Pixel>(
 //   Tiles not allowing [supervised] out-of-rect access for padding
 //   pixels.  This will be corrected at some point in the future.
 
+//   origin: where the luma of the superblock is in the input Frame.
+
 //   tile_sbo: specifies an offset into the output Tile, not an
-//   absolute offset in the visible frame.  The Tile's own offset is
-//   added to this in order to address into the input Frame.
+//   absolute offset in the visible frame.
 
 //   tb: the TileBlocks associated with the filtered region; the
 //   provided blocks co-locate with the output region.  The TileBlocks
 //   provide by-[super]qblock CDEF parameters.
 
-//   output: TileMut destination for filtered pixels.  The output's
-//   rect specifies the region of the input to be processed (x and y
-//   are relative to the input Frame's origin).  Note that an
+//   planes: how many of the planes are filtered, luma first.
+
+//   output: TileMut destination for filtered pixels.  Note that an
 //   additional area of 2 pixels of padding is used for CDEF.  When
-//   these pixels are unavailable (beyond the visible frame or at a
-//   tile boundary), the filtering process ignores input pixels that
-//   don't exist.
+//   these pixels are unavailable (beyond the visible frame), the
+//   filtering process ignores input pixels that don't exist.
 
 /// # Panics
 ///
 /// - If called with invalid parameters
-pub fn cdef_filter_superblock<T: Pixel>(
-  fi: &FrameInvariants<T>, input: &Frame<T>, output: &mut TileMut<'_, T>,
-  blocks: &TileBlocks<'_>, tile_sbo: TileSuperBlockOffset,
-  cdef_dirs: &CdefDirections,
+pub(crate) fn cdef_filter_superblock<T: Pixel>(
+  fi: &FrameInvariants<T>, input: &Frame<T>, origin: PlaneOffset,
+  output: &mut TileMut<'_, T>, blocks: &TileBlocks<'_>,
+  tile_sbo: TileSuperBlockOffset, cdef_dirs: &CdefDirections, damping: u8,
+  strengths: CdefStrengths, planes: usize,
 ) {
-  let rect = *output.planes[0].rect();
   let bit_depth = fi.sequence.bit_depth;
   let coeff_shift = fi.sequence.bit_depth as i32 - 8;
-  let cdef_damping = fi.cdef_damping as i32;
-  let cdef_pri_y_strength = (fi.cdef_y_strength / CDEF_SEC_STRENGTHS) as i32;
-  let mut cdef_sec_y_strength =
-    (fi.cdef_y_strength % CDEF_SEC_STRENGTHS) as i32;
-  let cdef_pri_uv_strength = (fi.cdef_uv_strength / CDEF_SEC_STRENGTHS) as i32;
-  let planes = if fi.sequence.chroma_sampling == Cs400 { 1 } else { 3 };
-  let mut cdef_sec_uv_strength =
-    (fi.cdef_uv_strength % CDEF_SEC_STRENGTHS) as i32;
+  let cdef_damping = damping as i32;
+  let cdef_pri_y_strength = (strengths.y / CDEF_SEC_STRENGTHS) as i32;
+  let mut cdef_sec_y_strength = (strengths.y % CDEF_SEC_STRENGTHS) as i32;
+  let cdef_pri_uv_strength = (strengths.uv / CDEF_SEC_STRENGTHS) as i32;
+  let mut cdef_sec_uv_strength = (strengths.uv % CDEF_SEC_STRENGTHS) as i32;
   if cdef_sec_y_strength == 3 {
     cdef_sec_y_strength += 1;
   }
@@ -404,8 +447,7 @@ pub fn cdef_filter_superblock<T: Pixel>(
     cdef_sec_uv_strength += 1;
   }
 
-  let input_xoffset = rect.x + tile_sbo.plane_offset(&input.planes[0].cfg).x;
-  let input_yoffset = rect.y + tile_sbo.plane_offset(&input.planes[0].cfg).y;
+  let PlaneOffset { x: input_xoffset, y: input_yoffset } = origin;
   let input_xavail = input.planes[0].cfg.width as isize - input_xoffset;
   let input_yavail = input.planes[0].cfg.height as isize - input_yoffset;
 
@@ -419,10 +461,8 @@ pub fn cdef_filter_superblock<T: Pixel>(
    * is all-or-nothing. */
 
   // Slightly harder than in dav1d; we're not always doing full-frame.
-  let have_top_p =
-    if tile_sbo.0.y as isize + rect.y > 0 { CDEF_HAVE_TOP } else { 0 };
-  let have_left_p =
-    if tile_sbo.0.x as isize + rect.x > 0 { CDEF_HAVE_LEFT } else { 0 };
+  let have_top_p = if input_yoffset > 0 { CDEF_HAVE_TOP } else { 0 };
+  let have_left_p = if input_xoffset > 0 { CDEF_HAVE_LEFT } else { 0 };
   let mut edges = have_top_p | CDEF_HAVE_BOTTOM;
 
   // Each direction block is 8x8 in y, potentially smaller if subsampled in chroma
@@ -495,9 +535,12 @@ pub fn cdef_filter_superblock<T: Pixel>(
               }
             };
 
-            // SAFETY: `cdef_filter_block` may call Assembly code.
-            // The asserts here verify that we are not calling it
-            // with invalid parameters.
+            // SAFETY: `cdef_filter_block` reads the block at `in_slice`
+            // and two samples beside it on each side `edges` names. The
+            // asserts here hold all of them to the visible part of the
+            // input plane, whose stride is passed along. It writes a block
+            // of the same size to `out_block`, a region of that size which
+            // `subregion_mut` has checked against the output.
             unsafe {
               assert!(
                 input.planes[p].cfg.width as isize
@@ -573,10 +616,14 @@ pub fn cdef_filter_superblock<T: Pixel>(
 //   tile boundary), the filtering process ignores input pixels that
 //   don't exist.
 
-pub fn cdef_filter_tile<T: Pixel>(
+//   table: the strengths of the frame.
+
+pub(crate) fn cdef_filter_tile<T: Pixel>(
   fi: &FrameInvariants<T>, input: &Frame<T>, tb: &TileBlocks,
-  output: &mut TileMut<'_, T>,
+  table: &CdefTable, output: &mut TileMut<'_, T>,
 ) {
+  let rect = *output.planes[0].rect();
+  let planes = if fi.sequence.chroma_sampling == Cs400 { 1 } else { 3 };
   // Each filter block is 64x64, except right and/or bottom for non-multiple-of-64 sizes.
 
   // No need to guard against having fewer actual coded blocks than
@@ -594,7 +641,24 @@ pub fn cdef_filter_tile<T: Pixel>(
       let tile_sbo = TileSuperBlockOffset(SuperBlockOffset { x: fbx, y: fby });
       let cdef_dirs = cdef_analyze_superblock(fi, input, tb, tile_sbo);
 
-      cdef_filter_superblock(fi, input, output, tb, tile_sbo, &cdef_dirs);
+      let PlaneOffset { x, y } = tile_sbo.plane_offset(&input.planes[0].cfg);
+      let origin = PlaneOffset { x: rect.x + x, y: rect.y + y };
+      let sbo = SuperBlockOffset {
+        x: origin.x as usize >> SB_SIZE_LOG2,
+        y: origin.y as usize >> SB_SIZE_LOG2,
+      };
+      cdef_filter_superblock(
+        fi,
+        input,
+        origin,
+        output,
+        tb,
+        tile_sbo,
+        &cdef_dirs,
+        table.damping,
+        table.strengths[usize::from(table.index(sbo))],
+        planes,
+      );
     }
   }
 }

@@ -37,9 +37,11 @@ use crate::av1::enc::predict::{
   IntraParam, PredictionMode, RAV1E_INTRA_MODES,
 };
 use crate::av1::enc::rdo_tables::*;
-use crate::av1::enc::svt::ac_bias;
+use crate::av1::enc::svt::{ac_bias, transform_types};
 use crate::av1::enc::tiling::*;
-use crate::av1::enc::transform::{TxSet, TxSize, TxType, RAV1E_TX_TYPES};
+use crate::av1::enc::transform::{
+  TxSet, TxSize, TxType, TxTypes, RAV1E_TX_TYPES,
+};
 use crate::av1::enc::tx_prune::{low_contrast, SatdPrune};
 use crate::av1::enc::util::{init_slice_repeat_mut, Aligned, Pixel};
 use crate::av1::enc::write_tx_blocks;
@@ -94,6 +96,9 @@ pub struct PartitionGroupParameters {
   pub rd_cost: f64,
   pub part_type: PartitionType,
   pub part_modes: ArrayVec<PartitionParameters, 4>,
+  /// How many blocks in this one are divided in each extended shape.
+  #[cfg(test)]
+  pub extended: [usize; 6],
 }
 
 #[derive(Clone, Debug)]
@@ -110,7 +115,7 @@ pub struct PartitionParameters {
   pub skip: bool,
   pub has_coeff: bool,
   pub tx_size: TxSize,
-  pub tx_type: TxType,
+  pub tx_types: TxTypes,
   pub sidx: u8,
 }
 
@@ -129,7 +134,7 @@ impl Default for PartitionParameters {
       skip: false,
       has_coeff: true,
       tx_size: TxSize::TX_4X4,
-      tx_type: TxType::DCT_DCT,
+      tx_types: TxTypes::uniform(TxType::DCT_DCT),
       sidx: 0,
     }
   }
@@ -709,7 +714,7 @@ pub fn compute_rd_cost<T: Pixel>(
 
 /// The rate, in `tell_frac` units, from which a block of this distortion
 /// costs more than `bound`.
-fn rate_limit<T: Pixel>(
+pub(crate) fn rate_limit<T: Pixel>(
   fi: &FrameInvariants<T>, bound: f64, distortion: ScaledDistortion,
 ) -> u32 {
   let bits = (bound - distortion.0 as f64) / fi.lambda;
@@ -755,7 +760,7 @@ pub fn rdo_tx_size_type<T: Pixel>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
   cw: &mut ContextWriter, bsize: BlockSize, tile_bo: TileBlockOffset,
   luma_mode: PredictionMode, skip: bool,
-) -> (TxSize, TxType) {
+) -> (TxSize, TxTypes) {
   let decision = decide_transform(
     fi,
     ts,
@@ -768,13 +773,13 @@ pub fn rdo_tx_size_type<T: Pixel>(
     None,
   )
   .expect("some transform costs less than the maximum");
-  (decision.tx_size, decision.tx_type)
+  (decision.tx_size, decision.tx_types)
 }
 
 #[derive(Copy, Clone)]
 struct TxDecision {
   tx_size: TxSize,
-  tx_type: TxType,
+  tx_types: TxTypes,
   /// Of the luma of the block without an angle delta, if a search ran.
   cost: Option<PlaneCost>,
 }
@@ -791,7 +796,7 @@ fn decide_transform<T: Pixel>(
 ) -> Option<TxDecision> {
   let mut tx_size = max_txsize_rect_lookup[bsize as usize];
 
-  let mut best_tx_type = TxType::DCT_DCT;
+  let mut best_tx_types = TxTypes::uniform(TxType::DCT_DCT);
   let mut best_tx_size = tx_size;
   let mut best_cost = None;
 
@@ -821,24 +826,40 @@ fn decide_transform<T: Pixel>(
     // Luma plane transform type decision
     searched = true;
     let earlier_rd = best_rd;
-    let (tx_type, rd_cost, cost) = rdo_tx_type_decision(
-      fi,
-      ts,
-      cw,
-      &mut cw_checkpoint,
-      luma_mode,
-      bsize,
-      tile_bo,
-      tx_size,
-      tx_set,
-      tx_types,
-      best_rd,
-      keep.as_mut().map(|(trials, key)| (&mut **trials, *key)),
-    );
+    let keep_trial = keep.as_mut().map(|(trials, key)| (&mut **trials, *key));
+    let for_each_tx_block = do_rdo_tx_type
+      && tx_size.block_size() != bsize
+      && fi.config.speed_settings.transform.tx_type_per_block
+      && !fi.use_tx_domain_distortion;
+    let (tx_types, rd_cost, cost) = if for_each_tx_block {
+      let checkpoint = cw_checkpoint.get_or_insert_with(|| {
+        cw.checkpoint(&tile_bo, fi.sequence.chroma_sampling)
+      });
+      decide_types_of_tx_blocks(
+        fi, ts, cw, checkpoint, luma_mode, bsize, tile_bo, tx_size, best_rd,
+        keep_trial,
+      )
+    } else {
+      let (tx_type, rd_cost, cost) = rdo_tx_type_decision(
+        fi,
+        ts,
+        cw,
+        &mut cw_checkpoint,
+        luma_mode,
+        bsize,
+        tile_bo,
+        tx_size,
+        tx_set,
+        tx_types,
+        best_rd,
+        keep_trial,
+      );
+      (TxTypes::uniform(tx_type), rd_cost, cost)
+    };
 
     if rd_cost < best_rd {
       best_tx_size = tx_size;
-      best_tx_type = tx_type;
+      best_tx_types = tx_types;
       best_cost = Some(cost);
       best_rd = rd_cost;
     }
@@ -846,7 +867,8 @@ fn decide_transform<T: Pixel>(
     debug_assert!(tx_size.width_log2() <= bsize.width_log2());
     debug_assert!(tx_size.height_log2() <= bsize.height_log2());
     debug_assert!(
-      tx_size.sqr() <= TxSize::TX_32X32 || tx_type == TxType::DCT_DCT
+      tx_size.sqr() <= TxSize::TX_32X32
+        || tx_types == TxTypes::uniform(TxType::DCT_DCT)
     );
 
     // libaom: choose_tx_size_type_from_rd
@@ -873,7 +895,7 @@ fn decide_transform<T: Pixel>(
   }
   Some(TxDecision {
     tx_size: best_tx_size,
-    tx_type: best_tx_type,
+    tx_types: best_tx_types,
     cost: best_cost,
   })
 }
@@ -911,7 +933,7 @@ struct BlockTrial {
   skip: bool,
   cfl: CFLParams,
   tx_size: TxSize,
-  tx_type: TxType,
+  tx_types: TxTypes,
   sidx: u8,
 }
 
@@ -927,7 +949,7 @@ fn weigh_block<T: Pixel>(
   need_recon_pixel: bool, best_rd: f64, memo: &mut BlockMemo<T>,
 ) -> Option<(f64, bool)> {
   let &BlockTrial { luma_mode, chroma_mode, angle_delta, .. } = trial;
-  let &BlockTrial { skip, cfl, tx_size, tx_type, sidx, .. } = trial;
+  let &BlockTrial { skip, cfl, tx_size, tx_types, sidx, .. } = trial;
   let PlaneConfig { xdec, ydec, .. } = ts.input.planes[1].cfg;
   let is_chroma_block =
     has_chroma(tile_bo, bsize, xdec, ydec, fi.sequence.chroma_sampling);
@@ -962,7 +984,13 @@ fn weigh_block<T: Pixel>(
 
   let wr = &mut WriterCounter::new();
   let tell = wr.tell_frac();
-  if with_partition && bsize >= BlockSize::BLOCK_8X8 && bsize.is_sqr() {
+  // A square in an extended partition is not divided further, and says
+  // nothing of it.
+  if with_partition
+    && bsize >= BlockSize::BLOCK_8X8
+    && bsize.is_sqr()
+    && !ts.partition.is_extended()
+  {
     cw.write_partition(wr, tile_bo, PartitionType::PARTITION_NONE, bsize);
   }
   encode_block_pre_cdef(&fi.sequence, ts, cw, wr, bsize, tile_bo, skip);
@@ -995,7 +1023,7 @@ fn weigh_block<T: Pixel>(
       tile_bo,
       bsize,
       tx_size,
-      tx_type,
+      tx_types,
       skip,
       cfl,
       rdo_type,
@@ -1047,7 +1075,7 @@ fn weigh_block<T: Pixel>(
       tile_bo,
       bsize,
       tx_size,
-      tx_type,
+      tx_types,
       skip,
       rdo_type,
       need_recon_pixel,
@@ -1171,7 +1199,7 @@ fn luma_chroma_mode_rdo<T: Pixel>(
       .transforms
       .iter()
       .find(|d| palette.size[0] == 0 && d.0 == plain_key);
-    let TxDecision { tx_size, tx_type, .. } = if let Some(d) = known {
+    let TxDecision { tx_size, tx_types, .. } = if let Some(d) = known {
       d.1
     } else {
       let Some(decision) = decide_transform(
@@ -1213,7 +1241,7 @@ fn luma_chroma_mode_rdo<T: Pixel>(
           skip,
           cfl: CFLParams::default(),
           tx_size,
-          tx_type,
+          tx_types,
           sidx,
         },
         true,
@@ -1233,7 +1261,7 @@ fn luma_chroma_mode_rdo<T: Pixel>(
           best.skip = skip;
           best.has_coeff = has_coeff;
           best.tx_size = tx_size;
-          best.tx_type = tx_type;
+          best.tx_types = tx_types;
           best.sidx = sidx;
           let trials = &mut *memo.trials;
           let luma_key = (luma_mode, angle_delta.y, filter_intra, sidx);
@@ -1361,7 +1389,7 @@ pub fn rdo_mode_decision<T: Pixel>(
         tile_bo,
         bsize,
         best.tx_size,
-        best.tx_type,
+        best.tx_types,
         false,
         RDOType::again(fi),
         true,
@@ -1393,7 +1421,7 @@ pub fn rdo_mode_decision<T: Pixel>(
             skip: best.skip,
             cfl,
             tx_size: best.tx_size,
-            tx_type: best.tx_type,
+            tx_types: best.tx_types,
             sidx: best.sidx,
           },
           false,
@@ -1442,7 +1470,7 @@ pub fn rdo_mode_decision<T: Pixel>(
   assert!(best.rd_cost >= 0_f64);
 
   if rdo_type == RDOType::PixelDistRealRate && best.palette.size == [0; 2] {
-    let of = (tile_bo, bsize, best.tx_size, best.tx_type);
+    let of = (tile_bo, bsize, best.tx_size, best.tx_types);
     ts.kept.keep(of, &memo.trials);
   }
   ts.kept.hand_back(memo.trials);
@@ -1460,7 +1488,7 @@ pub fn rdo_mode_decision<T: Pixel>(
     skip: best.skip,
     has_coeff: best.has_coeff,
     tx_size: best.tx_size,
-    tx_type: best.tx_type,
+    tx_types: best.tx_types,
     sidx: best.sidx,
   }
 }
@@ -1558,7 +1586,7 @@ fn search_palette_chroma<T: Pixel>(
         skip: best.skip,
         cfl: CFLParams::default(),
         tx_size: best.tx_size,
-        tx_type: best.tx_type,
+        tx_types: best.tx_types,
         sidx: best.sidx,
       },
       false,
@@ -1632,6 +1660,7 @@ fn intra_frame_rdo_mode_decision<T: Pixel>(
           fi.sequence.bit_depth,
           None,
           IntraParam::None,
+          ts.partition.goes_by_columns(),
         )
       };
 
@@ -1706,7 +1735,7 @@ fn intra_frame_rdo_mode_decision<T: Pixel>(
 
   if best.rd_cost < budget
     && fi.config.speed_settings.prediction.fine_directional_intra
-    && bsize >= BlockSize::BLOCK_8X8
+    && bsize.area() >= BlockSize::BLOCK_8X8.area()
   {
     // Find the best angle delta for the current best prediction mode
     let luma_deltas = best.pred_mode_luma.angle_delta_count();
@@ -1821,6 +1850,7 @@ pub fn rdo_cfl_alpha<T: Pixel>(
         fi.sequence.bit_depth,
         Some(PredictionMode::UV_CFL_PRED),
         IntraParam::None,
+        ts.partition.goes_by_columns(),
       );
       PredictionMode::UV_CFL_PRED.predict_intra(
         tile_rect,
@@ -1975,7 +2005,7 @@ fn rdo_tx_type_decision<T: Pixel>(
       tile_bo,
       bsize,
       tx_size,
-      tx_type,
+      TxTypes::uniform(tx_type),
       false,
       rdo_type,
       need_recon_pixel,
@@ -2033,6 +2063,32 @@ fn rdo_tx_type_decision<T: Pixel>(
   assert!(best_rd >= 0_f64);
 
   (best_type, best_rd, best_cost)
+}
+
+/// As `rdo_tx_type_decision`, with a type for each transform block of a block
+/// that has several.
+fn decide_types_of_tx_blocks<T: Pixel>(
+  fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
+  cw: &mut ContextWriter, checkpoint: &ContextWriterCheckpoint,
+  mode: PredictionMode, bsize: BlockSize, tile_bo: TileBlockOffset,
+  tx_size: TxSize, bound: f64,
+  mut keep: Option<(&mut BlockTrials<T>, PlaneKey)>,
+) -> (TxTypes, f64, PlaneCost) {
+  let record = keep.as_mut().map(|(trials, _)| trials.luma.trial.begin());
+  let found = transform_types::search(
+    fi, ts, cw, mode, bsize, tile_bo, tx_size, bound, record,
+  );
+  cw.rollback(checkpoint);
+  let Some((tx_types, rate, has_coeff)) = found else {
+    let none = TxTypes::uniform(TxType::DCT_DCT);
+    return (none, f64::MAX, PlaneCost::default());
+  };
+  let distortion = compute_luma_distortion(fi, ts, bsize, tile_bo);
+  let rd = compute_rd_cost(fi, rate, distortion);
+  if let Some((trials, key)) = keep.filter(|_| rd < bound) {
+    trials.luma.accept(key, &ts.rec, 0..1, tile_bo, bsize);
+  }
+  (tx_types, rd, PlaneCost { rate, distortion, has_coeff })
 }
 
 pub fn get_sub_partitions(

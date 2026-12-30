@@ -116,7 +116,9 @@ mod header;
 mod kept;
 
 #[cfg(test)]
-pub(crate) use encoder::FILTERED_BLOCKS;
+pub(crate) use encoder::{
+  EXTENDED_PARTITIONS, FILTERED_BLOCKS, MIXED_TRANSFORMS, NAMED_CDEF_STRENGTHS,
+};
 
 /// Commonly used types and traits.
 pub mod prelude {

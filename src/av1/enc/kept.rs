@@ -17,7 +17,7 @@ use crate::av1::enc::context::{BlockOffset, TileBlockOffset};
 use crate::av1::enc::partition::{BlockEdges, BlockSize};
 use crate::av1::enc::predict::{FilterIntraMode, PredictionMode};
 use crate::av1::enc::tiling::{Area, TileMut};
-use crate::av1::enc::transform::{TxSize, TxType};
+use crate::av1::enc::transform::{TxSize, TxTypes};
 use crate::av1::enc::util::Pixel;
 use std::mem;
 use std::ops::Range;
@@ -301,7 +301,7 @@ impl<T: Pixel> Default for BlockTrials<T> {
 pub(crate) struct KeptBlock<T: Pixel> {
   /// Where the block is, and how its luma is transformed. `None` if nothing
   /// is kept.
-  of: Option<(TileBlockOffset, BlockSize, TxSize, TxType)>,
+  of: Option<(TileBlockOffset, BlockSize, TxSize, TxTypes)>,
   luma: CodedPlanes<T>,
   chroma: CodedPlanes<T>,
 }
@@ -320,7 +320,7 @@ impl<T: Pixel> KeptBlock<T> {
   /// Starts over with a block that is coded in this way. Its luma and its
   /// chroma are to be recorded.
   pub fn begin(
-    &mut self, of: (TileBlockOffset, BlockSize, TxSize, TxType),
+    &mut self, of: (TileBlockOffset, BlockSize, TxSize, TxTypes),
   ) -> [&mut CodedPlanes<T>; 2] {
     self.of = Some(of);
     [self.luma.begin(), self.chroma.begin()]
@@ -328,7 +328,7 @@ impl<T: Pixel> KeptBlock<T> {
 
   /// The luma and the chroma of a block coded in this way, if they are here.
   pub fn planes(
-    &self, of: (TileBlockOffset, BlockSize, TxSize, TxType), luma: PlaneKey,
+    &self, of: (TileBlockOffset, BlockSize, TxSize, TxTypes), luma: PlaneKey,
     chroma: PlaneKey,
   ) -> [Option<&CodedPlanes<T>>; 2] {
     if self.of != Some(of) {
@@ -373,6 +373,15 @@ impl<T: Pixel> KeptBlocks<T> {
   pub fn forget(&mut self) {
     for block in self.blocks.iter_mut().flatten().chain(&mut self.spare) {
       block.of = None;
+    }
+  }
+
+  /// Forgets the parts of a block of `bsize` that were searched in one way to
+  /// divide it. In another, blocks of the same place and size may have other
+  /// blocks around them.
+  pub fn forget_parts(&mut self, bsize: BlockSize) {
+    for block in self.blocks.iter_mut().flatten() {
+      block.of = block.of.filter(|of| of.1.area() >= bsize.area());
     }
   }
 
@@ -426,7 +435,7 @@ impl<T: Pixel> KeptBlocks<T> {
 
   /// Keeps the best trials of a block.
   pub fn keep(
-    &mut self, of: (TileBlockOffset, BlockSize, TxSize, TxType),
+    &mut self, of: (TileBlockOffset, BlockSize, TxSize, TxTypes),
     trials: &BlockTrials<T>,
   ) {
     let block = self.place(of.0, of.1).get_or_insert_default();

@@ -1267,10 +1267,12 @@ fn filter_h_edge<T: Pixel>(
   }
 }
 
+/// `by_width` is `sizes_horizontal_edges_by_width`.
 fn sse_h_edge<T: Pixel>(
   blocks: &TileBlocks, bo: TileBlockOffset, rec_plane: &PlaneRegion<T>,
   src_plane: &PlaneRegion<T>, tally: &mut Tally, pli: usize, bd: usize,
-  xdec: usize, ydec: usize, sharpness: u8, cpu: CpuFeatureLevel,
+  xdec: usize, ydec: usize, by_width: bool, sharpness: u8,
+  cpu: CpuFeatureLevel,
 ) {
   let block = &blocks[bo];
   let txsize = if pli == 0 {
@@ -1281,7 +1283,8 @@ fn sse_h_edge<T: Pixel>(
   let tx_edge = (bo.0.y >> ydec) & (txsize.height_mi() - 1) == 0;
   if tx_edge {
     let prev_block = deblock_up(blocks, bo, rec_plane);
-    let filter_size = deblock_size(block, prev_block, rec_plane, pli, true);
+    let filter_size =
+      deblock_size(block, prev_block, rec_plane, pli, by_width);
     let po = bo.plane_offset(rec_plane.plane_cfg); // rec and src have identical subsampling
     let rec_region = rec_plane.subregion(Area::Rect {
       x: po.x,
@@ -1489,7 +1492,8 @@ pub fn deblock_plane<T: Pixel>(
 fn sse_plane<T: Pixel>(
   rec: &PlaneRegion<T>, src: &PlaneRegion<T>, v_sse: &mut Tally,
   h_sse: &mut Tally, pli: usize, blocks: &TileBlocks, crop_w: usize,
-  crop_h: usize, bd: usize, sharpness: u8, cpu: CpuFeatureLevel,
+  crop_h: usize, bd: usize, by_width: bool, sharpness: u8,
+  cpu: CpuFeatureLevel,
 ) {
   let xdec = rec.plane_cfg.xdec;
   let ydec = rec.plane_cfg.ydec;
@@ -1540,6 +1544,7 @@ fn sse_plane<T: Pixel>(
       bd,
       xdec,
       ydec,
+      by_width,
       sharpness,
       cpu,
     );
@@ -1567,6 +1572,7 @@ fn sse_plane<T: Pixel>(
         bd,
         xdec,
         ydec,
+        by_width,
         sharpness,
         cpu,
       );
@@ -1625,6 +1631,15 @@ impl DeblockTallies {
   }
 }
 
+/// Whether the tallies take the filters of horizontal edges to be as long as
+/// the width of the transforms allows, where the filters go by the height.
+///
+/// A strip is too low for a filter as long as it is wide, so the extended
+/// partitions need the height.
+fn sizes_horizontal_edges_by_width<T: Pixel>(fi: &FrameInvariants<T>) -> bool {
+  !fi.config.speed_settings.partition.extended
+}
+
 /// Tallies the edges inside a tile, or inside a frame given as one tile.
 pub(crate) fn tally_edges<T: Pixel>(
   fi: &FrameInvariants<T>, rec: &Tile<T>, input: &Tile<T>, blocks: &TileBlocks,
@@ -1651,6 +1666,7 @@ pub(crate) fn tally_edges<T: Pixel>(
       fi.width,
       fi.height,
       fi.sequence.bit_depth,
+      sizes_horizontal_edges_by_width(fi),
       fi.deblock_sharpness(),
       fi.cpu_feature_level,
     );
