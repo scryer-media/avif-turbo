@@ -141,17 +141,17 @@ file size are summed over the set, and peak memory is the largest.
 
 | Pictures | avif-turbo | libaom | CPU s, avif-turbo | CPU s, libaom | Peak MB, avif-turbo | Peak MB, libaom | kB, avif-turbo | kB, libaom |
 | --- | --- | --- | --: | --: | --: | --: | --: | --: |
-| posters, 250 wide | speed 4, quality 85 | cpu-used 4 | 0.204 | 1.455 | 5.5 | 15.3 | 113.3 | 107.1 |
-| thumbnails, 70 wide | speed 4, quality 85 | cpu-used 4 | 0.025 | 0.172 | 4.8 | 9.4 | 15.67 | 15.38 |
-| backgrounds, 1280 wide | speed 7, quality 80 | cpu-used 6 | 0.456 | 1.454 | 8.6 | 46.8 | 539.5 | 510.4 |
-| backdrops, 3840x2160 | speed 7, quality 80 | cpu-used 6 | 3.186 | 8.314 | 41.5 | 242.3 | 3702 | 3634 |
-| posters, 2000x3000 | speed 4, quality 85 | cpu-used 4 | 4.855 | 38.82 | 30.5 | 313.5 | 3250 | 3099 |
-| posters, 2000x3000 | speed 6, quality 85 | cpu-used 6 | 2.453 | 5.014 | 29.7 | 180.3 | 3304 | 3305 |
-| backdrops, 3840x2160 | speed 10, quality 80 | cpu-used 9 | 0.959 | 1.219 | 41.8 | 241.0 | 3964 | 4085 |
+| posters, 250 wide | speed 4, quality 85 | cpu-used 4 | 0.175 | 1.191 | 5.6 | 15.2 | 110.5 | 101.3 |
+| thumbnails, 70 wide | speed 4, quality 85 | cpu-used 4 | 0.020 | 0.136 | 4.9 | 9.3 | 15.01 | 14.31 |
+| backgrounds, 1280 wide | speed 7, quality 80 | cpu-used 6 | 0.387 | 1.191 | 8.5 | 46.5 | 529.1 | 494.1 |
+| backdrops, 3840x2160 | speed 7, quality 80 | cpu-used 6 | 2.923 | 7.306 | 41.8 | 243.5 | 3660 | 3634 |
+| posters, 2000x3000 | speed 4, quality 85 | cpu-used 4 | 4.227 | 32.61 | 29.8 | 314.1 | 3181 | 3081 |
+| posters, 2000x3000 | speed 6, quality 85 | cpu-used 6 | 1.931 | 3.802 | 29.5 | 179.5 | 3297 | 3339 |
+| backdrops, 3840x2160 | speed 10, quality 80 | cpu-used 9 | 0.759 | 0.893 | 40.5 | 240.1 | 3916 | 3985 |
 
 `avif-turbo` takes less CPU time and memory in every row. At speeds 4 and 7
-libaom's files are 2% to 5% smaller; at speed 6 the two are the same size, and
-at speed 10 those of `avif-turbo` are 3% smaller.
+libaom's files are 1% to 8% smaller; at speeds 6 and 10 those of `avif-turbo`
+are 1% to 2% smaller.
 
 Decoding to RGBA8, one thread, against
 [dav1d](https://code.videolan.org/videolan/dav1d), the C library with its
