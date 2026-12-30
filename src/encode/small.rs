@@ -27,6 +27,7 @@ pub(super) fn for_size(
     let pruned = slow::pruned_search(speed, format);
     settings.prediction.prune_modes_by_gradient = pruned;
     settings.prediction.prune_modes_by_model = pruned;
+    settings.prediction.wide_mode_search = slow::wide_mode_search(speed, format);
     settings.transform.reduced_intra_types = pruned;
     settings.transform.fewer_square_sizes = pruned;
     settings.transform.bound_tx_blocks = pruned;
@@ -172,6 +173,19 @@ mod tests {
                 assert_eq!(min, expected, "speed {speed}, {width}x{height}");
                 let (min, preset) = least(speed, width, height, Format::RGBA8.alpha());
                 assert_eq!(min, preset, "speed {speed}, {width}x{height}, alpha");
+            }
+        }
+    }
+
+    #[test]
+    fn only_speed_1_searches_every_mode() {
+        for speed in 0..=10 {
+            for role in [Format::RGBA8, Format::RGBA8.alpha()] {
+                let (preset, _) = speed_settings(speed, quality_to_quantizer(85.));
+                let sized = for_size(preset, speed, 250, 375, role);
+                let on = speed <= 1 && matches!(role.role, StillRole::ColorPicture);
+                assert!(!preset.prediction.wide_mode_search, "speed {speed}");
+                assert_eq!(sized.prediction.wide_mode_search, on, "speed {speed}");
             }
         }
     }

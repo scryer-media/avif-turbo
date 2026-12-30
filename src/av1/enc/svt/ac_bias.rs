@@ -316,9 +316,10 @@ mod test {
     let (src, rec) =
       (PlaneRegion::new(&src, ALL), PlaneRegion::new(&rec, ALL));
     let known = SourceEnergies::default();
-    let distortion = |src: &PlaneRegion<'_, u8>, rec: &PlaneRegion<'_, u8>, s| {
-      distortion(src, rec, 16, 16, 8, s, &known)
-    };
+    let distortion =
+      |src: &PlaneRegion<'_, u8>, rec: &PlaneRegion<'_, u8>, s| {
+        distortion(src, rec, 16, 16, 8, s, &known)
+      };
     assert_eq!(distortion(&src, &src, 1.), 0);
     assert_eq!(distortion(&src, &rec, 0.), 0);
     // 1145 * 0.3 = 343.5, or just above it as the factor is rounded.

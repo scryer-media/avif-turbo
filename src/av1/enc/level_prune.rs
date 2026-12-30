@@ -82,9 +82,8 @@ mod test {
     for pair in residual.chunks_exact_mut(2) {
       pair.copy_from_slice(&[-50, 0]);
     }
-    let plain = |residual: &[i16], step| {
-      has_plain_levels(residual, 8, (8, 8), step, 8)
-    };
+    let plain =
+      |residual: &[i16], step| has_plain_levels(residual, 8, (8, 8), step, 8);
     assert!(!plain(&residual, 80));
     // The step is one of whole samples.
     assert!(!plain(&residual, 87));
@@ -98,13 +97,7 @@ mod test {
     for (bit_depth, scale) in [(10, 4), (12, 16)] {
       let at = |level: i16| {
         let residual = [level * scale; 16];
-        has_plain_levels(
-          &residual,
-          4,
-          (4, 4),
-          80 * scale as u16,
-          bit_depth,
-        )
+        has_plain_levels(&residual, 4, (4, 4), 80 * scale as u16, bit_depth)
       };
       assert!(!at(35) && !at(-35), "{bit_depth} bits");
       assert!(at(36) && at(-36), "{bit_depth} bits");

@@ -198,6 +198,12 @@ changes that lower its memory use on still pictures), under `src/av1/enc/`, and
   and takes over the rate that the choice of levels works out. The texture of
   the source is worked out once for a block. None of this changes the bytes
   written.
+- The full search can weigh every luma mode at every angle, by what luma
+  costs, and then every chroma mode at every angle with the luma it chose
+  (`PredictionSpeedSettings::wide_mode_search`). rav1e weighs up to seven luma
+  modes, chroma only with the mode of luma or DC prediction, and the angles of
+  the best pair. The order and what is left out are ported from libaom at
+  `ff56526e`. Speed 1 uses it for colour.
 - The encoder has loop restoration again, off unless
   `SpeedSettings::loop_restoration` asks for it. The filters and the syntax
   are those of rav1e at `d37e52a0`, in portable Rust only. The search is new:
@@ -213,25 +219,25 @@ changes that lower its memory use on still pictures), under `src/av1/enc/`, and
 
 Writing:
 
-- Speed 1 does much more for a colour picture. It weighs every level by
-  what it costs and what it saves, in every mode it tries, and predicts luma
-  by AV1's recursive filters too. It counts the texture a block loses or
-  gains, raises a level where a block comes out too smooth, sharpens the
-  deblocking filter at fine quantizers, and sets the chroma quantizers for
+- Speed 1 does much more for a colour picture. It weighs every level by what
+  it costs and what it saves, in every mode it tries, and predicts luma by
+  AV1's recursive filters too. It searches every angle of every luma mode, and
+  a chroma mode that need not be that of luma. It counts the texture a block
+  loses or gains, raises a level where a block comes out too smooth, sharpens
+  the deblocking filter at fine quantizers, and sets the chroma quantizers for
   still pictures. It divides blocks in all ten shapes of AV1, gives each
-  transform block its own transform type, chooses the strengths of CDEF by
-  the error they leave, and gives the superblocks whose luma varies little a
-  finer quantizer. After CDEF it restores the picture with Wiener and
-  self-guided filters, chosen for each part of it. Its files change and it
-  takes much longer: on six 6 to 8
-  megapixel pictures they are 7.2% smaller at equal SSIMULACRA 2 and 3.3%
+  transform block its own transform type, chooses the strengths of CDEF by the
+  error they leave, and gives the superblocks whose luma varies little a finer
+  quantizer. After CDEF it restores the picture with Wiener and self-guided
+  filters, chosen for each part of it. Its files change and it takes much
+  longer: on six 6 to 8 megapixel pictures they are 7.4% smaller at equal SSIMULACRA 2 and 3.6%
   smaller at equal PSNR, for about three times the processor time. Against
-  libaom 3.15.3 at `cpu-used` 0 they are 0.7% smaller at equal SSIMULACRA 2
-  than with its `iq` tune and 11.5% smaller than with its `psnr` tune, and
-  5.8% larger than that tune at equal PSNR. The picture is held whole while
-  it is encoded, which at these sizes is 43 to 128 MB where it was 22 to 47.
-  Speeds 1 and 2 are no longer the same; files
-  at speeds 2 to 10, and alpha at every speed, are as before.
+  libaom 3.15.3 at `cpu-used` 0 they are 1.0% smaller at equal SSIMULACRA 2
+  than with its `iq` tune and 11.8% smaller than with its `psnr` tune, and
+  5.6% larger than that tune at equal PSNR. The picture is held whole while
+  it is encoded, which at these sizes is 43 to 129 MB where it was 22 to 47.
+  Speeds 1 and 2 are no longer the same; files at
+  speeds 2 to 10, and alpha at every speed, are as before.
 
 Testing:
 

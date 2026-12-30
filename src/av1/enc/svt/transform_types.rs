@@ -87,8 +87,7 @@ pub(crate) fn search<T: Pixel>(
   let without_dct = !searched.contains(TxType::DCT_DCT);
   let mut budget = settings.bound_tx_blocks.then(|| Budget::new(bound));
   // The type that is tried, and the best of the transform block.
-  let (mut trial, mut kept) =
-    (CodedPlanes::default(), CodedPlanes::default());
+  let (mut trial, mut kept) = (CodedPlanes::default(), CodedPlanes::default());
   let key = (mode, 0, cw.bc.filter_intra, 0);
 
   for index in 0..across * down {

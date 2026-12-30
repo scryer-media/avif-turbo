@@ -1,9 +1,9 @@
 //! What dav1d decodes a still to, against what the encoder says it does.
 
 use crate::av1::enc::{
-    EXTENDED_PARTITIONS, FILTERED_BLOCKS, FORCED_RESTORATION, MIXED_TRANSFORMS, MODES_RULED_OUT,
-    NAMED_CDEF_STRENGTHS, PLAIN_LEVELS, PREDICTIONS_RULED_OUT, RESTORED_UNITS, RestorationType,
-    TRANSFORMS_RULED_OUT, prelude::*,
+    CHROMA_OF_ITS_OWN, EXTENDED_PARTITIONS, FILTERED_BLOCKS, FORCED_RESTORATION, MIXED_TRANSFORMS,
+    MODES_RULED_OUT, NAMED_CDEF_STRENGTHS, PLAIN_LEVELS, PREDICTIONS_RULED_OUT, RESTORED_UNITS,
+    RestorationType, TRANSFORMS_RULED_OUT, WIDE_CHOICES, prelude::*,
 };
 use dav1d_oracle::Options;
 
@@ -243,7 +243,7 @@ fn dav1d_decodes_each_setting_for_looks() {
         s.transform.tx_type_per_block = false;
     }
     fn each<T: Sample>(settings: &[(&str, Set)], tiles: usize, format: Format) {
-        let size = if tiles > 1 { (150, 70) } else { (90, 70) };
+        let size = if tiles > 1 { (150, 70) } else { (150, 134) };
         for quality in [60, 85] {
             let plain = encode::<T>(size, tiles, 1, quality, format, none);
             for (name, set) in settings {
@@ -300,7 +300,7 @@ fn dav1d_decodes_pruned_searches() {
         std::array::from_fn(|i| after[i] > before[i])
     }
     fn each<T: Sample>(settings: &[Set; 6], tiles: usize, format: Format) {
-        let size = if tiles > 1 { (150, 70) } else { (90, 70) };
+        let size = if tiles > 1 { (150, 70) } else { (150, 134) };
         for quality in [60, 85] {
             let case = case(size, tiles, 1, quality, format);
             let with = |on: [bool; 6]| {
@@ -338,6 +338,67 @@ fn dav1d_decodes_pruned_searches() {
         check::<u8>((90, 70), 1, 1, 85, Format::RGBA8.alpha());
     });
     assert_eq!(none, [false; 6]);
+}
+
+/// Every mode at every angle, of luma and then of chroma, with the modes that
+/// predict badly left out and without. Chroma has modes that neither luma nor
+/// DC prediction has, and luma has angles of modes that are not the best
+/// without one. Without the setting, at speed 2 and in alpha none is searched.
+#[test]
+fn dav1d_decodes_every_mode() {
+    fn choices(encode: impl FnOnce()) -> [usize; 3] {
+        let all = || {
+            let [chroma, turned] = WIDE_CHOICES.get();
+            [chroma, turned, CHROMA_OF_ITS_OWN.get()]
+        };
+        let before = all();
+        encode();
+        let after = all();
+        std::array::from_fn(|i| after[i] - before[i])
+    }
+    fn each<T: Sample>(bit_depth: usize, chroma_sampling: ChromaSampling) {
+        let format = Format {
+            bit_depth,
+            chroma_sampling,
+            ..Format::RGBA8
+        };
+        for (wide, pruned) in [(true, true), (true, false), (false, true)] {
+            // One tile, as each thread counts for itself.
+            let size = (90, 70);
+            let case = case(size, 1, 1, 70, format);
+            let case = format!("wide {wide}, pruned {pruned}, {case}");
+            let [chroma, turned, coded] = choices(|| {
+                let packet = encode::<T>(size, 1, 1, 70, format, |s| {
+                    s.prediction.wide_mode_search = wide;
+                    s.prediction.prune_modes_by_gradient = pruned;
+                    s.prediction.prune_modes_by_model = pruned;
+                });
+                decodes_as_reconstructed(&packet, size, 1, format, &case);
+            });
+            let has_chroma = chroma_sampling != ChromaSampling::Cs400;
+            assert_eq!(turned > 0, wide, "{case}");
+            assert_eq!(chroma > 0, wide && has_chroma, "{case}");
+            if wide {
+                assert_eq!(coded > 0, has_chroma, "{case}");
+            }
+        }
+        let packet = encode::<T>((150, 70), 2, 1, 70, format, |_| ());
+        decodes_as_reconstructed(&packet, (150, 70), 2, format, "two tiles");
+    }
+    for chroma_sampling in [
+        ChromaSampling::Cs420,
+        ChromaSampling::Cs422,
+        ChromaSampling::Cs444,
+        ChromaSampling::Cs400,
+    ] {
+        each::<u8>(8, chroma_sampling);
+        each::<u16>(10, chroma_sampling);
+    }
+    let none = choices(|| {
+        check::<u8>((90, 70), 1, 2, 70, Format::RGBA8);
+        check::<u8>((90, 70), 1, 1, 70, Format::RGBA8.alpha());
+    });
+    assert_eq!(none, [0; 3]);
 }
 
 /// Superblocks with quantizers of their own, over several tiles, at each depth

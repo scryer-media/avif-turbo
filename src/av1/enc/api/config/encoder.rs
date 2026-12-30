@@ -321,6 +321,10 @@ impl fmt::Display for EncoderConfig {
         "prune_modes_by_model",
         self.speed_settings.prediction.prune_modes_by_model.to_string(),
       ),
+      (
+        "wide_mode_search",
+        self.speed_settings.prediction.wide_mode_search.to_string(),
+      ),
       ("direct", format!("{:?}", self.speed_settings.direct)),
     ];
     write!(

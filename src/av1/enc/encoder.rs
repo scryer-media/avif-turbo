@@ -2013,6 +2013,15 @@ pub fn encode_block_with_modes<T: Pixel, W: Writer>(
   if tx_types.differ() {
     MIXED_TRANSFORMS.set(MIXED_TRANSFORMS.get() + 1);
   }
+  #[cfg(test)]
+  {
+    use crate::av1::enc::mode_search::{is_of_its_own, CHROMA_OF_ITS_OWN};
+    let PartitionParameters { pred_mode_chroma, pred_mode_luma, .. } =
+      *mode_decision;
+    if is_of_its_own(pred_mode_chroma, pred_mode_luma) {
+      CHROMA_OF_ITS_OWN.set(CHROMA_OF_ITS_OWN.get() + 1);
+    }
+  }
 
   cdef_coded = encode_block_pre_cdef(
     &fi.sequence,

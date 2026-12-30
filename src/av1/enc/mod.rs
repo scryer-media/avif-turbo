@@ -103,6 +103,7 @@ mod level_prune;
 mod levels;
 mod lrf;
 mod lrf_search;
+mod mode_search;
 mod model_prune;
 mod palette;
 mod rate;
@@ -135,6 +136,8 @@ pub(crate) use encoder::{
 pub(crate) use hog_prune::MODES_RULED_OUT;
 #[cfg(test)]
 pub(crate) use level_prune::PLAIN_LEVELS;
+#[cfg(test)]
+pub(crate) use mode_search::{CHROMA_OF_ITS_OWN, WIDE_CHOICES};
 #[cfg(test)]
 pub(crate) use model_prune::PREDICTIONS_RULED_OUT;
 #[cfg(test)]

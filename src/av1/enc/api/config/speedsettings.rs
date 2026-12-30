@@ -173,6 +173,7 @@ impl Default for SpeedSettings {
         filter_intra: false,
         prune_modes_by_gradient: false,
         prune_modes_by_model: false,
+        wide_mode_search: false,
       },
       screening: None,
       direct: None,
@@ -371,6 +372,15 @@ pub struct PredictionSpeedSettings {
   ///
   /// Enabled is faster.
   pub prune_modes_by_model: bool,
+
+  /// Weighs every mode of luma at every angle in the full search, by what luma
+  /// costs, and then every mode of chroma at every angle with the luma that is
+  /// best. `prediction_modes` does not limit it, and without
+  /// `fine_directional_intra` it has no angles but those of the modes. No
+  /// preset turns it on.
+  ///
+  /// Enabled is slower.
+  pub wide_mode_search: bool,
 }
 
 /// What the screened search tries.

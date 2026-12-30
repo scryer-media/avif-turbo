@@ -30,6 +30,7 @@ use crate::av1::enc::encoder::{
 use crate::av1::enc::frame::*;
 use crate::av1::enc::hog_prune::UnlikelyModes;
 use crate::av1::enc::kept::{BlockTrials, PlaneKey};
+use crate::av1::enc::mode_search::{self, LUMA_MODES};
 use crate::av1::enc::model_prune::ModelPrune;
 use crate::av1::enc::palette::{self, PaletteInfo};
 use crate::av1::enc::partition::PartitionType::*;
@@ -947,7 +948,7 @@ struct BlockMemo<T: Pixel> {
   /// Luma costs by mode, angle delta, filter and segment, and with them the
   /// transform. Only filled when the cost of a plane does not depend on what
   /// is coded before it.
-  luma: ArrayVec<(PlaneKey, PlaneCost), 32>,
+  luma: ArrayVec<(PlaneKey, PlaneCost), { LUMA_MODES + 5 }>,
   /// The same for chroma.
   chroma: ArrayVec<(PlaneKey, PlaneCost), 32>,
   /// The levels and the reconstruction of what may win. Not used where the
@@ -971,6 +972,8 @@ struct BlockTrial {
   tx_size: TxSize,
   tx_types: TxTypes,
   sidx: u8,
+  /// Leaves chroma out of the cost, and what names its mode.
+  luma_only: bool,
 }
 
 /// The cost of a block, and whether it has coefficients, or `None` as soon as
@@ -1000,6 +1003,7 @@ fn weigh_block<T: Pixel>(
   let chroma_key = (chroma_mode, angle_delta.uv, None, sidx);
 
   let known_chroma = if !is_chroma_block
+    || trial.luma_only
     || fi.sequence.chroma_sampling == ChromaSampling::Cs400
   {
     Some(PlaneCost::default())
@@ -1019,7 +1023,7 @@ fn weigh_block<T: Pixel>(
   }
 
   let wr = &mut WriterCounter::new();
-  let tell = wr.tell_frac();
+  let mut tell = wr.tell_frac();
   // A square in an extended partition is not divided further, and says
   // nothing of it.
   if with_partition
@@ -1030,6 +1034,15 @@ fn weigh_block<T: Pixel>(
     cw.write_partition(wr, tile_bo, PartitionType::PARTITION_NONE, bsize);
   }
   encode_block_pre_cdef(&fi.sequence, ts, cw, wr, bsize, tile_bo, skip);
+  let chroma_mode_bits = (trial.luma_only && is_chroma_block).then(|| {
+    let luma = luma_mode as usize;
+    let cdf: &[u16] = if bsize.cfl_allowed() {
+      &cw.fc.uv_mode_cfl_cdf[luma]
+    } else {
+      &cw.fc.uv_mode_cdf[luma]
+    };
+    wr.symbol_bits(chroma_mode as u32, cdf)
+  });
   write_block_modes(
     fi,
     ts,
@@ -1044,6 +1057,9 @@ fn weigh_block<T: Pixel>(
     cfl,
     tx_size,
   );
+  if let Some(bits) = chroma_mode_bits {
+    tell += bits.min(wr.tell_frac() - tell);
+  }
 
   if fi.use_tx_domain_distortion && !need_recon_pixel {
     let limit = rate_limit(fi, best_rd, ScaledDistortion::zero());
@@ -1207,6 +1223,8 @@ fn weigh_block<T: Pixel>(
   Some((rd, luma.has_coeff | chroma.has_coeff))
 }
 
+/// Weighs a luma mode with each of the chroma modes. Without any, it weighs
+/// luma alone.
 #[inline]
 fn luma_chroma_mode_rdo<T: Pixel>(
   luma_mode: PredictionMode, palette: &PaletteInfo,
@@ -1223,6 +1241,13 @@ fn luma_chroma_mode_rdo<T: Pixel>(
   // Intra modes are never tried as skip blocks.
   let skip = false;
   let keep = rdo_type == RDOType::PixelDistRealRate && palette.size == [0; 2];
+  let luma_only = mode_set_chroma.is_empty();
+  let mode_set_chroma = if luma_only {
+    // Any that has no angle and allows no palette.
+    &[PredictionMode::SMOOTH_PRED]
+  } else {
+    mode_set_chroma
+  };
 
   cw.bc.set_palette(tile_bo, bsize, palette);
   cw.bc.filter_intra = filter_intra;
@@ -1231,6 +1256,10 @@ fn luma_chroma_mode_rdo<T: Pixel>(
     cw.bc.blocks.set_segmentation_idx(tile_bo, bsize, sidx);
 
     let plain_key = (luma_mode, 0, filter_intra, sidx);
+    // The transform is searched without the angle delta. That the mode costs
+    // too much without one says nothing of the mode with it.
+    let transform_bound =
+      if luma_only && angle_delta.y != 0 { f64::MAX } else { best.rd_cost };
     let known = memo
       .transforms
       .iter()
@@ -1246,7 +1275,7 @@ fn luma_chroma_mode_rdo<T: Pixel>(
         tile_bo,
         luma_mode,
         skip,
-        best.rd_cost,
+        transform_bound,
         keep.then(|| (&mut *memo.trials, plain_key)),
       ) else {
         continue;
@@ -1262,7 +1291,7 @@ fn luma_chroma_mode_rdo<T: Pixel>(
     };
     for &chroma_mode in mode_set_chroma.iter() {
       // TODO(yushin): luma and chroma would have different decision based on chroma format
-      let need_recon_pixel = tx_size.block_size() != bsize;
+      let need_recon_pixel = tx_size.block_size() != bsize || luma_only;
 
       let cost = weigh_block(
         fi,
@@ -1279,6 +1308,7 @@ fn luma_chroma_mode_rdo<T: Pixel>(
           tx_size,
           tx_types,
           sidx,
+          luma_only,
         },
         true,
         rdo_type,
@@ -1396,6 +1426,7 @@ pub fn rdo_mode_decision<T: Pixel>(
   cw.bc.set_palette(tile_bo, bsize, &best.palette);
   cw.bc.filter_intra = best.filter_intra;
   let whole = quick && best.palette.size == [0; 2];
+  let wide = !quick && fi.config.speed_settings.prediction.wide_mode_search;
   if is_chroma_block && bsize.cfl_allowed() && !whole {
     cw.bc.blocks.set_segmentation_idx(tile_bo, bsize, best.sidx);
 
@@ -1459,8 +1490,11 @@ pub fn rdo_mode_decision<T: Pixel>(
             tx_size: best.tx_size,
             tx_types: best.tx_types,
             sidx: best.sidx,
+            luma_only: false,
           },
-          false,
+          // The wide search holds it against modes with the same luma, whose
+          // costs all have the partition in them.
+          wide,
           rdo_type,
           true,
           best.rd_cost,
@@ -1624,6 +1658,7 @@ fn search_palette_chroma<T: Pixel>(
         tx_size: best.tx_size,
         tx_types: best.tx_types,
         sidx: best.sidx,
+        luma_only: false,
       },
       false,
       rdo_type,
@@ -1690,6 +1725,21 @@ fn intra_frame_rdo_mode_decision<T: Pixel>(
   cw_checkpoint: &ContextWriterCheckpoint, rdo_type: RDOType,
   is_chroma_block: bool, budget: f64, memo: &mut BlockMemo<T>,
 ) -> PartitionParameters {
+  if fi.config.speed_settings.prediction.wide_mode_search {
+    return wide_mode_decision(
+      fi,
+      ts,
+      cw,
+      bsize,
+      tile_bo,
+      cw_checkpoint,
+      rdo_type,
+      is_chroma_block,
+      budget,
+      memo,
+    );
+  }
+
   let mut best =
     PartitionParameters { rd_cost: budget, ..PartitionParameters::default() };
   let mut modes = ArrayVec::<_, INTRA_MODES>::new();
@@ -1904,6 +1954,217 @@ fn intra_frame_rdo_mode_decision<T: Pixel>(
   }
 
   best
+}
+
+/// Weighs every luma mode at every angle by what luma costs, then every chroma
+/// mode at every angle with the luma that is best. Chroma from luma is left to
+/// the caller.
+// libaom: av1_rd_pick_intra_mode_sb, av1_rd_pick_intra_sby_mode
+fn wide_mode_decision<T: Pixel>(
+  fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
+  cw: &mut ContextWriter, bsize: BlockSize, tile_bo: TileBlockOffset,
+  cw_checkpoint: &ContextWriterCheckpoint, rdo_type: RDOType,
+  is_chroma_block: bool, budget: f64, memo: &mut BlockMemo<T>,
+) -> PartitionParameters {
+  let mut best =
+    PartitionParameters { rd_cost: budget, ..PartitionParameters::default() };
+  let settings = &fi.config.speed_settings.prediction;
+  let filters =
+    fi.sequence.enable_filter_intra && FilterIntraMode::allowed(bsize);
+  // As `write_block_modes` has it.
+  let angles = settings.fine_directional_intra
+    && bsize.area() >= BlockSize::BLOCK_8X8.area();
+
+  let mut modes: ArrayVec<_, LUMA_MODES> =
+    mode_search::luma_modes(angles).collect();
+  if settings.prune_modes_by_gradient {
+    let source = ts.input_tile.planes[0]
+      .subregion(Area::BlockStartingAt { bo: tile_bo.0 });
+    let (w, h) = visible_size(fi, ts, bsize, tile_bo);
+    let unlikely = UnlikelyModes::of(&source, w, h);
+    modes.retain(|(mode, _)| !unlikely.contains(*mode));
+  }
+
+  let mut model = settings.prune_modes_by_model.then(ModelPrune::new);
+  if let Some(model) = &mut model {
+    modes.retain(|&mut (mode, delta)| {
+      let param = if mode.is_directional() {
+        IntraParam::AngleDelta(delta)
+      } else {
+        IntraParam::None
+      };
+      let satd = block_satd(fi, ts, bsize, tile_bo, mode, param, memo);
+      !model.rules_out_mode(satd)
+    });
+  }
+
+  let mut filter_satds = [0; FilterIntraMode::ALL.len()];
+  if model.is_some() && filters {
+    for (filter, satd) in
+      FilterIntraMode::ALL.into_iter().zip(&mut filter_satds)
+    {
+      let (mode, param) =
+        (PredictionMode::DC_PRED, IntraParam::Filter(filter));
+      *satd = block_satd(fi, ts, bsize, tile_bo, mode, param, memo);
+    }
+  }
+
+  let mut weigh_luma = |mode, y, filter, best: &mut PartitionParameters| {
+    luma_chroma_mode_rdo(
+      mode,
+      &PaletteInfo::default(),
+      filter,
+      fi,
+      bsize,
+      tile_bo,
+      ts,
+      cw,
+      rdo_type,
+      cw_checkpoint,
+      best,
+      &[],
+      AngleDelta { y, uv: 0 },
+      memo,
+    )
+  };
+  #[cfg(test)]
+  let mut unturned = None;
+  for (mode, delta) in modes {
+    weigh_luma(mode, delta, None, &mut best);
+    #[cfg(test)]
+    if delta == 0 {
+      unturned = Some(best.pred_mode_luma);
+    }
+  }
+  if best.rd_cost >= budget {
+    return best;
+  }
+  if filters {
+    for (filter, satd) in FilterIntraMode::ALL.into_iter().zip(filter_satds) {
+      if model.as_mut().is_some_and(|model| model.rules_out_filter(satd)) {
+        continue;
+      }
+      weigh_luma(PredictionMode::DC_PRED, 0, Some(filter), &mut best);
+    }
+  }
+
+  #[cfg(test)]
+  let mut choices = mode_search::WIDE_CHOICES.get();
+  #[cfg(test)]
+  if best.angle_delta.y != 0 && unturned != Some(best.pred_mode_luma) {
+    choices[1] += 1;
+  }
+  if is_chroma_block {
+    search_chroma_modes(
+      fi,
+      ts,
+      cw,
+      bsize,
+      tile_bo,
+      cw_checkpoint,
+      rdo_type,
+      angles,
+      budget,
+      &mut best,
+      memo,
+    );
+    #[cfg(test)]
+    if best.rd_cost < budget
+      && mode_search::is_of_its_own(best.pred_mode_chroma, best.pred_mode_luma)
+    {
+      choices[0] += 1;
+    }
+  } else {
+    best.pred_mode_chroma = best.pred_mode_luma;
+  }
+  #[cfg(test)]
+  mode_search::WIDE_CHOICES.set(choices);
+  best
+}
+
+/// Chooses the chroma mode that goes best with the luma of `best`, whose cost
+/// is that of luma alone and becomes that of the block. It stays at `budget`
+/// if no mode costs less.
+// libaom: av1_rd_pick_intra_sbuv_mode
+fn search_chroma_modes<T: Pixel>(
+  fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
+  cw: &mut ContextWriter, bsize: BlockSize, tile_bo: TileBlockOffset,
+  cw_checkpoint: &ContextWriterCheckpoint, rdo_type: RDOType, angles: bool,
+  budget: f64, best: &mut PartitionParameters, memo: &mut BlockMemo<T>,
+) {
+  let luma_cost = std::mem::replace(&mut best.rd_cost, budget);
+  let keep = rdo_type == RDOType::PixelDistRealRate;
+  cw.bc.set_palette(tile_bo, bsize, &best.palette);
+  cw.bc.filter_intra = best.filter_intra;
+  cw.bc.blocks.set_segmentation_idx(tile_bo, bsize, best.sidx);
+  mode_search::search_chroma(angles, luma_cost, budget, |mode, uv, bound| {
+    let angle_delta = AngleDelta { y: best.angle_delta.y, uv };
+    let cost = weigh_block(
+      fi,
+      ts,
+      cw,
+      bsize,
+      tile_bo,
+      &BlockTrial {
+        luma_mode: best.pred_mode_luma,
+        chroma_mode: mode,
+        angle_delta,
+        skip: best.skip,
+        cfl: CFLParams::default(),
+        tx_size: best.tx_size,
+        tx_types: best.tx_types,
+        sidx: best.sidx,
+        luma_only: false,
+      },
+      true,
+      rdo_type,
+      true,
+      bound,
+      memo,
+    );
+    cw.rollback(cw_checkpoint);
+    let (rd, has_coeff) = cost?;
+    if rd < best.rd_cost {
+      best.rd_cost = rd;
+      best.pred_mode_chroma = mode;
+      best.angle_delta = angle_delta;
+      best.has_coeff = has_coeff;
+      let key = keep.then_some((mode, uv, None, best.sidx));
+      memo.trials.chroma.choose(key);
+    }
+    Some(rd)
+  });
+}
+
+/// `predicted_satd` of a block as if it were one transform block.
+fn block_satd<T: Pixel>(
+  fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>, bsize: BlockSize,
+  tile_bo: TileBlockOffset, mode: PredictionMode, param: IntraParam,
+  memo: &mut BlockMemo<T>,
+) -> u32 {
+  let tx_size = bsize.tx_size();
+  let ief_params = IntraEdgeFilterParameters::new(
+    0,
+    ts.above_block_info(tile_bo, 0, 0),
+    ts.left_block_info(tile_bo, 0, 0),
+  );
+  let edges = {
+    let rec = &ts.rec.planes[0].as_const();
+    let po = tile_bo.plane_offset(rec.plane_cfg);
+    memo.trials.edges.get(
+      0,
+      rec,
+      tile_bo,
+      bsize,
+      po,
+      tx_size,
+      fi.sequence.bit_depth,
+      Some(mode),
+      param,
+      ts.partition.goes_by_columns(),
+    )
+  };
+  predicted_satd(fi, ts, tile_bo, tx_size, mode, param, ief_params, &edges)
 }
 
 /// # Panics

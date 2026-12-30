@@ -141,6 +141,14 @@ pub(super) fn whole_8x8(width: usize, height: usize) -> bool {
     width.min(height) >= 2160
 }
 
+/// Whether the full search weighs luma at every angle of every mode, and then
+/// chroma at every angle of every mode, whatever that of luma is. Speed 2
+/// weighs the likeliest modes of luma, and chroma only with the same mode or
+/// with none.
+pub(super) fn wide_mode_search(speed: u8, format: Format) -> bool {
+    speed <= 1 && matches!(format.role, StillRole::ColorPicture)
+}
+
 /// Whether blocks are divided in every shape there is.
 pub(super) fn extended_partitions(speed: u8, format: Format) -> bool {
     for_looks(speed, format)
