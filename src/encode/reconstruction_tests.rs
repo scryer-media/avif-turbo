@@ -1,7 +1,8 @@
 //! What dav1d decodes a still to, against what the encoder says it does.
 
 use crate::av1::enc::{
-    EXTENDED_PARTITIONS, FILTERED_BLOCKS, MIXED_TRANSFORMS, NAMED_CDEF_STRENGTHS, prelude::*,
+    EXTENDED_PARTITIONS, FILTERED_BLOCKS, MIXED_TRANSFORMS, MODES_RULED_OUT, NAMED_CDEF_STRENGTHS,
+    PREDICTIONS_RULED_OUT, TRANSFORMS_RULED_OUT, prelude::*,
 };
 use dav1d_oracle::Options;
 
@@ -260,6 +261,78 @@ fn dav1d_decodes_each_setting_for_looks() {
         ..Format::RGBA8
     };
     each::<u16>(&settings, 2, deep);
+}
+
+/// Each way the full search leaves something out, on its own and with the
+/// others: it does, and dav1d still decodes what is written to the
+/// reconstruction. No other speed or alpha has any.
+#[test]
+fn dav1d_decodes_pruned_searches() {
+    type Set = fn(&mut SpeedSettings, bool);
+    let settings: [Set; 5] = [
+        |s, on| s.prediction.prune_modes_by_gradient = on,
+        |s, on| s.prediction.prune_modes_by_model = on,
+        |s, on| s.transform.reduced_intra_types = on,
+        |s, on| s.transform.fewer_square_sizes = on,
+        |s, on| s.transform.bound_tx_blocks = on,
+    ];
+    /// What each left out so far. Modes and filters have a setting together.
+    fn left_out() -> [usize; 5] {
+        let [modes, filters] = PREDICTIONS_RULED_OUT.get();
+        let [types, sizes, blocks] = TRANSFORMS_RULED_OUT.get();
+        [
+            MODES_RULED_OUT.get(),
+            modes.min(filters),
+            types,
+            sizes,
+            blocks,
+        ]
+    }
+    fn during(encode: impl FnOnce()) -> [bool; 5] {
+        let before = left_out();
+        encode();
+        let after = left_out();
+        std::array::from_fn(|i| after[i] > before[i])
+    }
+    fn each<T: Sample>(settings: &[Set; 5], tiles: usize, format: Format) {
+        let size = if tiles > 1 { (150, 70) } else { (90, 70) };
+        for quality in [60, 85] {
+            let case = case(size, tiles, 1, quality, format);
+            let with = |on: [bool; 5]| {
+                let case = format!("{on:?}, {case}");
+                let found = during(|| {
+                    let packet = encode::<T>(size, tiles, 1, quality, format, |s| {
+                        for (set, on) in settings.iter().zip(on) {
+                            set(s, on);
+                        }
+                    });
+                    decodes_as_reconstructed(&packet, size, tiles, format, &case);
+                });
+                // Several tiles are searched on threads that count for themselves.
+                if tiles == 1 {
+                    assert_eq!(found, on, "{case}");
+                }
+            };
+            with([false; 5]);
+            with([true; 5]);
+            for alone in 0..5 {
+                with(std::array::from_fn(|i| i == alone));
+            }
+        }
+    }
+    each::<u8>(&settings, 1, Format::RGBA8);
+    let deep = Format {
+        bit_depth: 10,
+        chroma_sampling: ChromaSampling::Cs420,
+        ..Format::RGBA8
+    };
+    each::<u16>(&settings, 1, deep);
+    each::<u16>(&settings, 2, deep);
+    let none = during(|| {
+        check::<u8>((90, 70), 1, 2, 85, Format::RGBA8);
+        check::<u8>((90, 70), 1, 1, 85, Format::RGBA8.alpha());
+    });
+    assert_eq!(none, [false; 5]);
 }
 
 /// Superblocks with quantizers of their own, over several tiles, at each depth

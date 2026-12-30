@@ -125,6 +125,14 @@ pub(super) fn tx_type_per_block(speed: u8, format: Format) -> bool {
     for_looks(speed, format)
 }
 
+/// Whether the full search leaves out what libaom leaves out at its slowest
+/// setting for stills: modes by the gradients of the source and by how well
+/// they predict, and transform types, sizes and blocks. Speed 2 weighs less
+/// to begin with.
+pub(super) fn pruned_search(speed: u8, format: Format) -> bool {
+    speed <= 1 && matches!(format.role, StillRole::ColorPicture)
+}
+
 /// Whether blocks are divided in every shape there is.
 pub(super) fn extended_partitions(speed: u8, format: Format) -> bool {
     for_looks(speed, format)

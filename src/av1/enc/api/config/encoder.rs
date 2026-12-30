@@ -275,6 +275,18 @@ impl fmt::Display for EncoderConfig {
         "extended_partitions",
         self.speed_settings.partition.extended.to_string(),
       ),
+      (
+        "reduced_intra_types",
+        self.speed_settings.transform.reduced_intra_types.to_string(),
+      ),
+      (
+        "fewer_square_sizes",
+        self.speed_settings.transform.fewer_square_sizes.to_string(),
+      ),
+      (
+        "bound_tx_blocks",
+        self.speed_settings.transform.bound_tx_blocks.to_string(),
+      ),
       ("level_choice", self.speed_settings.transform.level_choice.to_string()),
       ("noise_norm", self.speed_settings.transform.noise_norm.to_string()),
       ("sharp_levels", self.speed_settings.transform.sharp_levels.to_string()),
@@ -295,6 +307,14 @@ impl fmt::Display for EncoderConfig {
       (
         "filter_intra",
         self.speed_settings.prediction.filter_intra.to_string(),
+      ),
+      (
+        "prune_modes_by_gradient",
+        self.speed_settings.prediction.prune_modes_by_gradient.to_string(),
+      ),
+      (
+        "prune_modes_by_model",
+        self.speed_settings.prediction.prune_modes_by_model.to_string(),
       ),
       ("direct", format!("{:?}", self.speed_settings.direct)),
     ];

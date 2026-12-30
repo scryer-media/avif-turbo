@@ -98,7 +98,9 @@ mod deblock;
 mod delta_q;
 mod encoder;
 mod entropymode;
+mod hog_prune;
 mod levels;
+mod model_prune;
 mod palette;
 mod rate;
 mod recon_intra;
@@ -109,6 +111,7 @@ mod svt;
 pub mod tiling;
 mod token_cdfs;
 mod tx_prune;
+mod tx_type_prune;
 
 mod api;
 mod frame;
@@ -119,6 +122,12 @@ mod kept;
 pub(crate) use encoder::{
   EXTENDED_PARTITIONS, FILTERED_BLOCKS, MIXED_TRANSFORMS, NAMED_CDEF_STRENGTHS,
 };
+#[cfg(test)]
+pub(crate) use hog_prune::MODES_RULED_OUT;
+#[cfg(test)]
+pub(crate) use model_prune::PREDICTIONS_RULED_OUT;
+#[cfg(test)]
+pub(crate) use tx_type_prune::TRANSFORMS_RULED_OUT;
 
 /// Commonly used types and traits.
 pub mod prelude {

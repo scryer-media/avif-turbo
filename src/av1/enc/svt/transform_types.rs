@@ -21,6 +21,8 @@
 // - The sums of coefficients are compared by `SatdPrune`, with its threshold,
 //   and a type is not left out for the rate of its name alone.
 // - A block is given up by its rate; the caller weighs its error.
+// - The types may be those of `SearchedTypes`, and a block may be given up by
+//   its `Budget`.
 
 //! Chooses a transform type for each transform block of a block.
 
@@ -39,6 +41,7 @@ use crate::av1::enc::rdo::{
 use crate::av1::enc::tiling::TileStateMut;
 use crate::av1::enc::transform::{TxSize, TxType, TxTypes};
 use crate::av1::enc::tx_prune::SatdPrune;
+use crate::av1::enc::tx_type_prune::{Budget, SearchedTypes};
 use crate::av1::enc::util::Pixel;
 
 /// The types there are for intra blocks, in the order they are tried.
@@ -55,7 +58,8 @@ const ORDER: [TxType; 7] = [
 /// The types of the transform blocks of `tx_size` in a block, what they cost
 /// to write, and whether any has coefficients. The block is then in the
 /// reconstruction, and `record` has its levels. `None` once the rate alone
-/// costs `bound`. The caller rolls `cw` back.
+/// costs `bound`, or the block does where `bound_tx_blocks` is on. The caller
+/// rolls `cw` back.
 pub(crate) fn search<T: Pixel>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
   cw: &mut ContextWriter, mode: PredictionMode, bsize: BlockSize,
@@ -72,6 +76,14 @@ pub(crate) fn search<T: Pixel>(
   let start = wr.tell_frac();
   let end = rate_limit(fi, bound, ScaledDistortion::zero());
   let end = end.saturating_add(start);
+  let settings = &fi.config.speed_settings.transform;
+  let searched = if settings.reduced_intra_types {
+    SearchedTypes::reduced(tx_set, mode, cw.bc.filter_intra)
+  } else {
+    SearchedTypes::ALL
+  };
+  let without_dct = !searched.contains(TxType::DCT_DCT);
+  let mut budget = settings.bound_tx_blocks.then(|| Budget::new(bound));
 
   for index in 0..across * down {
     let at = (index % across, index / across);
@@ -112,7 +124,9 @@ pub(crate) fn search<T: Pixel>(
     let mut prune = prune.then(SatdPrune::new);
     let mut best = (f64::MAX, TxType::DCT_DCT);
     for tx_type in ORDER {
-      if av1_tx_used[tx_set as usize][tx_type as usize] == 0 {
+      if av1_tx_used[tx_set as usize][tx_type as usize] == 0
+        || !searched.contains(tx_type)
+      {
         continue;
       }
       let trial = &mut WriterCounter::new();
@@ -126,8 +140,11 @@ pub(crate) fn search<T: Pixel>(
       let has_coeff = code(ts, cw, trial, tx_type, &mut limit);
       cw.rollback(&before);
       prune = limit.prune.take();
-      // Without coefficients no type is written, and it is DCT_DCT.
-      if limit.exceeded || (!has_coeff && tx_type != TxType::DCT_DCT) {
+      // Without coefficients no type is written, and it is DCT_DCT. Where
+      // that is not searched, the first such type stands for it.
+      let stands_for_dct =
+        tx_type == TxType::DCT_DCT || (without_dct && best.0 == f64::MAX);
+      if limit.exceeded || (!has_coeff && !stands_for_dct) {
         continue;
       }
       let distortion =
@@ -136,6 +153,12 @@ pub(crate) fn search<T: Pixel>(
       if rd < best.0 {
         best = (rd, tx_type);
       }
+      if budget.as_ref().is_some_and(|budget| budget.is_hopeless(best.0)) {
+        return None;
+      }
+    }
+    if budget.as_mut().is_some_and(|budget| budget.spend(best.0)) {
+      return None;
     }
 
     let mut limit = TrialLimit::rate(end);

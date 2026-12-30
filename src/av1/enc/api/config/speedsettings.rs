@@ -150,6 +150,9 @@ impl Default for SpeedSettings {
         prune_tx_search: false,
         rdo_tx_decision: true,
         tx_type_per_block: false,
+        reduced_intra_types: false,
+        fewer_square_sizes: false,
+        bound_tx_blocks: false,
         level_choice: 0.,
         noise_norm: 0,
         sharp_levels: false,
@@ -158,6 +161,8 @@ impl Default for SpeedSettings {
         prediction_modes: PredictionModesSetting::ComplexAll,
         fine_directional_intra: true,
         filter_intra: false,
+        prune_modes_by_gradient: false,
+        prune_modes_by_model: false,
       },
       screening: None,
       direct: None,
@@ -257,6 +262,27 @@ pub struct TransformSpeedSettings {
   /// Enabled is slower.
   pub tx_type_per_block: bool,
 
+  /// Searches five of the seven transform types that the smaller transforms
+  /// of intra blocks have, those that go with the prediction. No preset turns
+  /// it on.
+  ///
+  /// Enabled is faster.
+  pub reduced_intra_types: bool,
+
+  /// Searches two transform sizes, not three, for a square block. No preset
+  /// turns it on.
+  ///
+  /// Enabled is faster.
+  pub fewer_square_sizes: bool,
+
+  /// Gives up a transform size as soon as its transform blocks cost more
+  /// together than the best way to code the block so far, and a transform
+  /// block whose types are all far too costly. Needs `tx_type_per_block` and
+  /// `prune_tx_search`. No preset turns it on.
+  ///
+  /// Enabled is faster.
+  pub bound_tx_blocks: bool,
+
   /// How much a bit counts against the error when the full search chooses each
   /// level between two, as a factor of lambda. Every trial and what is coded
   /// have their levels chosen so. At zero levels are only rounded. Needs
@@ -314,6 +340,19 @@ pub struct PredictionSpeedSettings {
   ///
   /// Enabled is slower.
   pub filter_intra: bool,
+
+  /// Leaves directional modes of luma out of the full search that the
+  /// gradients of the source speak against. No preset turns it on.
+  ///
+  /// Enabled is faster.
+  pub prune_modes_by_gradient: bool,
+
+  /// Leaves modes and filters of luma out of the full search whose prediction
+  /// is far worse than that of others, before they are transformed. No preset
+  /// turns it on.
+  ///
+  /// Enabled is faster.
+  pub prune_modes_by_model: bool,
 }
 
 /// What the screened search tries.

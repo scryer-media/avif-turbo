@@ -180,6 +180,17 @@ changes that lower its memory use on still pictures), under `src/av1/enc/`, and
   coefficients is written with the transform size the search weighed it at.
   rav1e chooses a size again, and a long block predicted whole can be far
   from what was weighed.
+- The encoder's full search can leave out what libaom leaves out at its
+  slowest setting for still pictures. Directional modes go by a model of the
+  gradients of the source (`PredictionSpeedSettings::prune_modes_by_gradient`),
+  modes and filters that predict far worse than others go before they are
+  transformed (`prune_modes_by_model`), the smaller transforms are searched
+  with the types that go with the prediction
+  (`TransformSpeedSettings::reduced_intra_types`), square blocks with two
+  transform sizes (`fewer_square_sizes`), and a transform size is given up
+  once its blocks cost too much (`bound_tx_blocks`). The rules, the model and
+  the tables are ported from libaom at `ff56526e`. Speed 1 uses them for
+  colour.
 
 ## 0.1.2 (unreleased)
 

@@ -23,6 +23,12 @@ pub(super) fn for_size(
     settings.cdef_search = slow::cdef_search(speed, format);
     settings.transform.tx_type_per_block = slow::tx_type_per_block(speed, format);
     settings.partition.extended = slow::extended_partitions(speed, format);
+    let pruned = slow::pruned_search(speed, format);
+    settings.prediction.prune_modes_by_gradient = pruned;
+    settings.prediction.prune_modes_by_model = pruned;
+    settings.transform.reduced_intra_types = pruned;
+    settings.transform.fewer_square_sizes = pruned;
+    settings.transform.bound_tx_blocks = pruned;
     settings.rate_weight = slow::rate_weight(speed, format);
     settings.transform.level_choice = slow::level_choice(speed, format);
     settings.prediction.filter_intra = slow::filter_intra(speed, format);
@@ -107,6 +113,28 @@ mod tests {
                 assert_eq!(settings.variance_boost > 0, on, "speed {speed}");
                 assert!(!settings.transform.sharp_levels, "speed {speed}");
                 assert!(!settings.still_lambda, "speed {speed}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_speed_1_prunes_the_full_search() {
+        for speed in 0..=10 {
+            for role in [Format::RGBA8, Format::RGBA8.alpha()] {
+                let (preset, _) = speed_settings(speed, quality_to_quantizer(85.));
+                let sized = for_size(preset, speed, 250, 375, role);
+                let on = speed <= 1 && matches!(role.role, StillRole::ColorPicture);
+                for (settings, on) in [(preset, false), (sized, on)] {
+                    let (prediction, transform) = (settings.prediction, settings.transform);
+                    let found = [
+                        prediction.prune_modes_by_gradient,
+                        prediction.prune_modes_by_model,
+                        transform.reduced_intra_types,
+                        transform.fewer_square_sizes,
+                        transform.bound_tx_blocks,
+                    ];
+                    assert_eq!(found, [on; 5], "speed {speed}");
+                }
             }
         }
     }

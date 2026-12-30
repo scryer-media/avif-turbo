@@ -28,7 +28,9 @@ use crate::av1::enc::encoder::{
   IMPORTANCE_BLOCK_SIZE,
 };
 use crate::av1::enc::frame::*;
+use crate::av1::enc::hog_prune::UnlikelyModes;
 use crate::av1::enc::kept::{BlockTrials, PlaneKey};
+use crate::av1::enc::model_prune::ModelPrune;
 use crate::av1::enc::palette::{self, PaletteInfo};
 use crate::av1::enc::partition::PartitionType::*;
 use crate::av1::enc::partition::*;
@@ -43,6 +45,7 @@ use crate::av1::enc::transform::{
   TxSet, TxSize, TxType, TxTypes, RAV1E_TX_TYPES,
 };
 use crate::av1::enc::tx_prune::{low_contrast, SatdPrune};
+use crate::av1::enc::tx_type_prune::{transform_depth, SearchedTypes};
 use crate::av1::enc::util::{init_slice_repeat_mut, Aligned, Pixel};
 use crate::av1::enc::write_tx_blocks;
 use crate::av1::enc::Tune;
@@ -802,7 +805,13 @@ fn decide_transform<T: Pixel>(
 
   let do_rdo_tx_size =
     fi.tx_mode_select && fi.config.speed_settings.transform.rdo_tx_decision;
-  let rdo_tx_depth = if do_rdo_tx_size { 2 } else { 0 };
+  let rdo_tx_depth = if !do_rdo_tx_size {
+    0
+  } else if fi.config.speed_settings.transform.fewer_square_sizes {
+    transform_depth(bsize.is_sqr())
+  } else {
+    2
+  };
   let mut cw_checkpoint: Option<ContextWriterCheckpoint> = None;
 
   let prune = fi.config.speed_settings.transform.prune_tx_search;
@@ -1633,6 +1642,45 @@ fn search_palette_chroma<T: Pixel>(
   });
 }
 
+/// Predicts the luma of a block into the reconstruction, whole, and returns
+/// the sum of its transformed differences from the source.
+fn predicted_satd<T: Pixel>(
+  fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
+  tile_bo: TileBlockOffset, tx_size: TxSize, luma_mode: PredictionMode,
+  intra_param: IntraParam, ief_params: IntraEdgeFilterParameters,
+  edges: &IntraEdge<'_, T>,
+) -> u32 {
+  let tile_rect = ts.tile_rect();
+  let rec = &mut ts.rec.planes[0];
+  let mut rec_region =
+    rec.subregion_mut(Area::BlockStartingAt { bo: tile_bo.0 });
+  // FIXME: If tx partition is used, luma_mode.predict_intra() should be called for each tx block
+  luma_mode.predict_intra(
+    tile_rect,
+    &mut rec_region,
+    tx_size,
+    fi.sequence.bit_depth,
+    &[0i16; 2],
+    intra_param,
+    luma_mode.is_directional().then_some(ief_params),
+    edges,
+    fi.cpu_feature_level,
+  );
+
+  let plane_org =
+    ts.input_tile.planes[0].subregion(Area::BlockStartingAt { bo: tile_bo.0 });
+  let plane_ref = rec_region.as_const();
+
+  get_satd(
+    &plane_org,
+    &plane_ref,
+    tx_size.width(),
+    tx_size.height(),
+    fi.sequence.bit_depth,
+    fi.cpu_feature_level,
+  )
+}
+
 fn intra_frame_rdo_mode_decision<T: Pixel>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
   cw: &mut ContextWriter, bsize: BlockSize, tile_bo: TileBlockOffset,
@@ -1653,6 +1701,11 @@ fn intra_frame_rdo_mode_decision<T: Pixel>(
   };
 
   let intra_mode_set = RAV1E_INTRA_MODES;
+  let settings = &fi.config.speed_settings.prediction;
+  let filters =
+    fi.sequence.enable_filter_intra && FilterIntraMode::allowed(bsize);
+  let mut model = settings.prune_modes_by_model.then(ModelPrune::new);
+  let mut filter_satds = [0; FilterIntraMode::ALL.len()];
 
   // Find mode with lowest rate cost
   {
@@ -1666,7 +1719,7 @@ fn intra_frame_rdo_mode_decision<T: Pixel>(
 
   // If tx partition (i.e. fi.tx_mode_select) is enabled, the below intra prediction screening
   // may be improved by emulating prediction for each tx block.
-  {
+  let satds = {
     let satds = {
       // FIXME: If tx partition is used, this whole sads block should be fixed
       let tx_size = bsize.tx_size();
@@ -1694,46 +1747,63 @@ fn intra_frame_rdo_mode_decision<T: Pixel>(
         IntraEdgeFilterParameters::new(0, above_block_info, left_block_info);
 
       let mut satds_all = [0; INTRA_MODES];
-      for &luma_mode in modes.iter().skip(num_modes_rdo / 2) {
-        let tile_rect = ts.tile_rect();
-        let rec = &mut ts.rec.planes[0];
-        let mut rec_region =
-          rec.subregion_mut(Area::BlockStartingAt { bo: tile_bo.0 });
-        // FIXME: If tx partition is used, luma_mode.predict_intra() should be called for each tx block
-        luma_mode.predict_intra(
-          tile_rect,
-          &mut rec_region,
+      // The likeliest modes are weighed whatever this says, unless it may
+      // leave them out.
+      let ranked = if model.is_some() { 0 } else { num_modes_rdo / 2 };
+      for &luma_mode in modes.iter().skip(ranked) {
+        satds_all[luma_mode as usize] = predicted_satd(
+          fi,
+          ts,
+          tile_bo,
           tx_size,
-          fi.sequence.bit_depth,
-          &[0i16; 2],
+          luma_mode,
           IntraParam::None,
-          luma_mode.is_directional().then_some(ief_params),
+          ief_params,
           &edge_buf,
-          fi.cpu_feature_level,
         );
-
-        let plane_org = ts.input_tile.planes[0]
-          .subregion(Area::BlockStartingAt { bo: tile_bo.0 });
-        let plane_ref = rec_region.as_const();
-
-        satds_all[luma_mode as usize] = get_satd(
-          &plane_org,
-          &plane_ref,
-          tx_size.width(),
-          tx_size.height(),
-          fi.sequence.bit_depth,
-          fi.cpu_feature_level,
-        );
+      }
+      if model.is_some() && filters {
+        for (filter, satd) in
+          FilterIntraMode::ALL.into_iter().zip(&mut filter_satds)
+        {
+          *satd = predicted_satd(
+            fi,
+            ts,
+            tile_bo,
+            tx_size,
+            PredictionMode::DC_PRED,
+            IntraParam::Filter(filter),
+            ief_params,
+            &edge_buf,
+          );
+        }
       }
       satds_all
     };
 
     modes[num_modes_rdo / 2..].sort_by_key(|&a| satds[a as usize]);
-  }
+    satds
+  };
 
   debug_assert!(num_modes_rdo >= 1);
+  modes.truncate(num_modes_rdo);
 
-  modes.iter().take(num_modes_rdo).for_each(|&luma_mode| {
+  if settings.prune_modes_by_gradient {
+    let source = ts.input_tile.planes[0]
+      .subregion(Area::BlockStartingAt { bo: tile_bo.0 });
+    let (w, h) = visible_size(fi, ts, bsize, tile_bo);
+    let unlikely = UnlikelyModes::of(&source, w, h);
+    modes.retain(|mode| !unlikely.contains(*mode));
+    // DC_PRED has no direction to speak against.
+    if modes.is_empty() {
+      modes.push(PredictionMode::DC_PRED);
+    }
+  }
+  if let Some(model) = &mut model {
+    modes.retain(|mode| !model.rules_out_mode(satds[*mode as usize]));
+  }
+
+  modes.iter().for_each(|&luma_mode| {
     let mut mode_set_chroma = ArrayVec::<_, 2>::new();
     mode_set_chroma.push(luma_mode);
     if is_chroma_block && luma_mode != PredictionMode::DC_PRED {
@@ -1803,11 +1873,14 @@ fn intra_frame_rdo_mode_decision<T: Pixel>(
 
   // libaom: av1_rd_pick_intra_sby_mode weighs every filter once it has the
   // best of the other modes and its angle. Here the chroma of that best goes
-  // with each.
-  if fi.sequence.enable_filter_intra && FilterIntraMode::allowed(bsize) {
+  // with each. It weighs none where no mode was worth it.
+  if filters && (model.is_none() || best.rd_cost < budget) {
     let mode_set_chroma = [best.pred_mode_chroma];
     let angle_delta = AngleDelta { y: 0, uv: best.angle_delta.uv };
-    for filter in FilterIntraMode::ALL {
+    for (filter, satd) in FilterIntraMode::ALL.into_iter().zip(filter_satds) {
+      if model.as_mut().is_some_and(|model| model.rules_out_filter(satd)) {
+        continue;
+      }
       luma_chroma_mode_rdo(
         PredictionMode::DC_PRED,
         &PaletteInfo::default(),
@@ -1995,12 +2068,21 @@ fn rdo_tx_type_decision<T: Pixel>(
   let mut prune =
     fi.config.speed_settings.transform.prune_tx_search.then(SatdPrune::new);
 
+  let reduced = fi.config.speed_settings.transform.reduced_intra_types;
+  let searched = if reduced && tx_types.len() > 1 {
+    SearchedTypes::reduced(tx_set, mode, cw.bc.filter_intra)
+  } else {
+    SearchedTypes::ALL
+  };
+
   let mut first = FirstResidual::new();
 
   let mut first_iteration = true;
   for &tx_type in tx_types {
     // Skip unsupported transform types
-    if av1_tx_used[tx_set as usize][tx_type as usize] == 0 {
+    if av1_tx_used[tx_set as usize][tx_type as usize] == 0
+      || !searched.contains(tx_type)
+    {
       continue;
     }
 
