@@ -194,10 +194,10 @@ Writing:
   transform block its own transform type, chooses the strengths of CDEF by
   the error they leave, and gives the superblocks whose luma varies little a
   finer quantizer. Its files change and it takes much longer: on six 6 to 8
-  megapixel pictures they are 7.9% smaller at equal SSIMULACRA 2 and 2.2%
-  smaller at equal PSNR, for about twelve times the processor time. Against
-  libaom 3.15.3 at `cpu-used` 0 they are 1.0% smaller at equal SSIMULACRA 2
-  than with its `iq` tune and 12.1% smaller than with its `psnr` tune. The
+  megapixel pictures they are 7.1% smaller at equal SSIMULACRA 2 and 1.6%
+  smaller at equal PSNR, for about five times the processor time. Against
+  libaom 3.15.3 at `cpu-used` 0 they are 0.5% smaller at equal SSIMULACRA 2
+  than with its `iq` tune and 11.4% smaller than with its `psnr` tune. The
   picture is held whole while it is encoded, which at these sizes is 55 to
   100 MB where it was 22 to 47. Speeds 1 and 2 are no longer the same; files
   at speeds 2 to 10, and alpha at every speed, are as before.

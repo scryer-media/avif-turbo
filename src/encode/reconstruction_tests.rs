@@ -343,6 +343,7 @@ fn dav1d_decodes_extended_partitions() {
         let before = EXTENDED_PARTITIONS.get();
         encode((150, 134), 1);
         encode((240, 180), 4);
+        encode((320, 256), 1);
         let after = EXTENDED_PARTITIONS.get();
         std::array::from_fn::<_, 6, _>(|i| after[i] - before[i])
     };

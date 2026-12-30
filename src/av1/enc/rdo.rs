@@ -831,16 +831,10 @@ fn decide_transform<T: Pixel>(
       && tx_size.block_size() != bsize
       && fi.config.speed_settings.transform.tx_type_per_block
       && !fi.use_tx_domain_distortion;
-    let (tx_types, rd_cost, cost) = if for_each_tx_block {
-      let checkpoint = cw_checkpoint.get_or_insert_with(|| {
-        cw.checkpoint(&tile_bo, fi.sequence.chroma_sampling)
-      });
-      decide_types_of_tx_blocks(
-        fi, ts, cw, checkpoint, luma_mode, bsize, tile_bo, tx_size, best_rd,
-        keep_trial,
-      )
-    } else {
-      let (tx_type, rd_cost, cost) = rdo_tx_type_decision(
+    // A size that is no better with the first type is left there, as it is
+    // where a block has one type.
+    let first = if for_each_tx_block {
+      let first = rdo_tx_type_decision(
         fi,
         ts,
         cw,
@@ -850,12 +844,42 @@ fn decide_transform<T: Pixel>(
         tile_bo,
         tx_size,
         tx_set,
-        tx_types,
+        &[TxType::DCT_DCT],
         best_rd,
-        keep_trial,
+        None,
       );
-      (TxTypes::uniform(tx_type), rd_cost, cost)
+      Some(first).filter(|first| first.1 > best_rd)
+    } else {
+      None
     };
+    let (tx_types, rd_cost, cost) =
+      if let Some((tx_type, rd_cost, cost)) = first {
+        (TxTypes::uniform(tx_type), rd_cost, cost)
+      } else if for_each_tx_block {
+        let checkpoint = cw_checkpoint.get_or_insert_with(|| {
+          cw.checkpoint(&tile_bo, fi.sequence.chroma_sampling)
+        });
+        decide_types_of_tx_blocks(
+          fi, ts, cw, checkpoint, luma_mode, bsize, tile_bo, tx_size, best_rd,
+          keep_trial,
+        )
+      } else {
+        let (tx_type, rd_cost, cost) = rdo_tx_type_decision(
+          fi,
+          ts,
+          cw,
+          &mut cw_checkpoint,
+          luma_mode,
+          bsize,
+          tile_bo,
+          tx_size,
+          tx_set,
+          tx_types,
+          best_rd,
+          keep_trial,
+        );
+        (TxTypes::uniform(tx_type), rd_cost, cost)
+      };
 
     if rd_cost < best_rd {
       best_tx_size = tx_size;

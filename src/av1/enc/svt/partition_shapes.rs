@@ -8,7 +8,7 @@
 //   Copyright(c) 2019 Intel Corporation
 //   Copyright (c) 2016, Alliance for Open Media. All rights reserved
 // - `Source/Lib/Codec/enc_mode_config.c`: `sq_weight` and `hv_weight` of
-//   search level 1 of `set_nsq_search_ctrls`. The file has no copyright line.
+//   search level 7 of `set_nsq_search_ctrls`. The file has no copyright line.
 // - `Source/Lib/Codec/definitions.h`: `CONSERVATIVE_OFFSET_0` and
 //   `AGGRESSIVE_OFFSET_1`.
 //   Copyright(c) 2019 Intel Corporation
@@ -26,9 +26,9 @@
 use crate::av1::enc::partition::PartitionType::{self, *};
 
 /// How much two halves may cost, in percent of the whole block.
-const SQUARE_WEIGHT: u32 = 105;
+const SQUARE_WEIGHT: u32 = 95;
 /// How much two halves may cost, in percent of those of the other direction.
-const OTHER_HALVES_WEIGHT: u32 = 115;
+const OTHER_HALVES_WEIGHT: u32 = 100;
 /// What four strips may cost more.
 const CONSERVATIVE_OFFSET: u32 = 5;
 /// What is taken off when the half to be divided again has no coefficients.
@@ -107,20 +107,20 @@ mod test {
         skips(shape, 1000., &h, &v)
       };
       for (i, shape) in ab.into_iter().enumerate() {
-        assert!(!skips(shape, halves(1050.), none));
-        assert!(skips(shape, halves(1051.), none));
+        assert!(!skips(shape, halves(950.), none));
+        assert!(skips(shape, halves(951.), none));
         // Without coefficients in the half that it divides.
-        let mut empty = halves(951.);
+        let mut empty = halves(851.);
         empty.empty[i] = true;
         assert!(skips(shape, empty, none));
         empty.empty = [i == 1, i == 0];
         assert!(!skips(shape, empty, none));
       }
-      assert!(!skips(four, halves(1100.), none));
-      assert!(skips(four, halves(1101.), none));
-      // The other halves are much cheaper.
-      assert!(!skips(four, halves(920.), halves(800.)));
-      assert!(skips(four, halves(921.), halves(800.)));
+      assert!(!skips(four, halves(1000.), none));
+      assert!(skips(four, halves(1001.), none));
+      // The other halves are cheaper.
+      assert!(!skips(four, halves(800.), halves(800.)));
+      assert!(skips(four, halves(801.), halves(800.)));
       // One of them alone says nothing, and neither does no search at all.
       let one = Halves { searched: 1, ..halves(300.) };
       assert!(!skips(four, halves(921.), one));
