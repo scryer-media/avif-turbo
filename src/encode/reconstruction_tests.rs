@@ -1,8 +1,9 @@
 //! What dav1d decodes a still to, against what the encoder says it does.
 
 use crate::av1::enc::{
-    EXTENDED_PARTITIONS, FILTERED_BLOCKS, MIXED_TRANSFORMS, MODES_RULED_OUT, NAMED_CDEF_STRENGTHS,
-    PREDICTIONS_RULED_OUT, TRANSFORMS_RULED_OUT, prelude::*,
+    EXTENDED_PARTITIONS, FILTERED_BLOCKS, FORCED_RESTORATION, MIXED_TRANSFORMS, MODES_RULED_OUT,
+    NAMED_CDEF_STRENGTHS, PREDICTIONS_RULED_OUT, RESTORED_UNITS, RestorationType,
+    TRANSFORMS_RULED_OUT, prelude::*,
 };
 use dav1d_oracle::Options;
 
@@ -210,7 +211,7 @@ fn dav1d_decodes_filtered_blocks() {
 #[test]
 fn dav1d_decodes_each_setting_for_looks() {
     type Set = fn(&mut SpeedSettings);
-    let settings: [(&str, Set); 10] = [
+    let settings: [(&str, Set); 11] = [
         ("ac_bias", |s| s.ac_bias = 1.),
         ("noise_norm", |s| s.transform.noise_norm = 1),
         ("deblock_sharpness", |s| s.deblock_sharpness = 7),
@@ -222,6 +223,7 @@ fn dav1d_decodes_each_setting_for_looks() {
         }),
         ("still_lambda", |s| s.still_lambda = true),
         ("cdef_search", |s| s.cdef_search = true),
+        ("loop_restoration", |s| s.loop_restoration = true),
         ("extended_partitions", |s| s.partition.extended = true),
         ("tx_type_per_block", |s| {
             s.transform.tx_type_per_block = true
@@ -236,6 +238,7 @@ fn dav1d_decodes_each_setting_for_looks() {
         s.transform.sharp_levels = false;
         s.still_lambda = false;
         s.cdef_search = false;
+        s.loop_restoration = false;
         s.partition.extended = false;
         s.transform.tx_type_per_block = false;
     }
@@ -400,6 +403,104 @@ fn dav1d_decodes_searched_cdef() {
         NAMED_CDEF_STRENGTHS.get() > named,
         "no block named its strengths"
     );
+}
+
+/// How many restoration units `encode` gives a Wiener filter and how many a
+/// self-guided one.
+fn restored_units(encode: impl FnOnce()) -> [usize; 2] {
+    let before = RESTORED_UNITS.get();
+    encode();
+    let after = RESTORED_UNITS.get();
+    [after[0] - before[0], after[1] - before[1]]
+}
+
+/// Filters of each kind from all over their range, in units of each size, in
+/// pictures of one tile and of several whose sides are no multiple of a unit.
+#[test]
+fn dav1d_decodes_every_restoration() {
+    fn each<T: Sample>(kind: RestorationType, units: [usize; 2], format: Format) {
+        for (size, tiles) in [((331, 205), 1), ((331, 205), 4), ((198, 121), 2)] {
+            let case = case(size, tiles, 1, 60, format);
+            let case = format!("{kind:?} in units of {units:?}, {case}");
+            let restored = restored_units(|| {
+                FORCED_RESTORATION.set(Some((kind, units)));
+                let packet = encode::<T>(size, tiles, 1, 60, format, |s| {
+                    // What the blocks are does not matter here.
+                    s.partition.partition_range.min = BlockSize::BLOCK_32X32;
+                    s.partition.extended = false;
+                    s.cdef_search = false;
+                });
+                FORCED_RESTORATION.set(None);
+                decodes_as_reconstructed(&packet, size, tiles, format, &case);
+            });
+            assert!(units[0] == 256 || restored != [0; 2], "{case}");
+        }
+    }
+    let of = |bit_depth, chroma_sampling| Format {
+        bit_depth,
+        chroma_sampling,
+        ..Format::RGBA8
+    };
+    for kind in [
+        RestorationType::Wiener,
+        RestorationType::SelfGuided,
+        RestorationType::Switchable,
+    ] {
+        for units in [[64, 64], [128, 64], [128, 128], [256, 128], [256, 256]] {
+            let halved = units[1] < units[0];
+            each::<u8>(kind, units, of(8, ChromaSampling::Cs420));
+            each::<u16>(kind, units, of(10, ChromaSampling::Cs420));
+            if !halved {
+                each::<u16>(kind, units, of(10, ChromaSampling::Cs422));
+                each::<u8>(kind, units, of(8, ChromaSampling::Cs444));
+                each::<u16>(kind, units, of(12, ChromaSampling::Cs444));
+                each::<u16>(kind, units, of(10, ChromaSampling::Cs400));
+            }
+        }
+    }
+}
+
+/// Pictures restored as the encoder chooses. The file is the same whether or
+/// not the reconstruction is asked for. No other speed or alpha has any.
+#[test]
+fn dav1d_decodes_restored_pictures() {
+    let deep = Format {
+        bit_depth: 10,
+        chroma_sampling: ChromaSampling::Cs420,
+        ..Format::RGBA8
+    };
+    let one = restored_units(|| check::<u8>((198, 134), 1, 1, 60, Format::RGBA8));
+    let several = restored_units(|| check::<u16>((240, 180), 4, 1, 60, deep));
+    assert!(one != [0; 2] && several != [0; 2], "{one:?}, {several:?}");
+    let none = restored_units(|| {
+        check::<u8>((198, 134), 1, 2, 60, Format::RGBA8);
+        check::<u8>((198, 134), 1, 1, 60, Format::RGBA8.alpha());
+    });
+    assert_eq!(none, [0; 2]);
+}
+
+/// Restoration without CDEF, or with the strengths of CDEF that follow from the
+/// quantizer.
+#[test]
+fn dav1d_decodes_restoration_without_a_cdef_search() {
+    let format = Format {
+        chroma_sampling: ChromaSampling::Cs420,
+        ..Format::RGBA8
+    };
+    for (size, tiles) in [((150, 134), 1), ((270, 140), 6)] {
+        for cdef in [false, true] {
+            let before = RESTORED_UNITS.get();
+            let packet = encode::<u8>(size, tiles, 1, 60, format, |s| {
+                s.cdef = cdef;
+                s.cdef_search = false;
+                // Fewer block sizes take less time.
+                s.partition.partition_range.min = BlockSize::BLOCK_8X8;
+            });
+            let case = format!("cdef {cdef}, {}", case(size, tiles, 1, 60, format));
+            assert!(RESTORED_UNITS.get() != before, "{case}: nothing restored");
+            decodes_as_reconstructed(&packet, size, tiles, format, &case);
+        }
+    }
 }
 
 /// Blocks in each extended partition, in pictures of one tile and of several,

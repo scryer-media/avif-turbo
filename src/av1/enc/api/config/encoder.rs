@@ -296,6 +296,7 @@ impl fmt::Display for EncoderConfig {
       ("variance_boost", self.speed_settings.variance_boost.to_string()),
       ("still_lambda", self.speed_settings.still_lambda.to_string()),
       ("cdef_search", self.speed_settings.cdef_search.to_string()),
+      ("loop_restoration", self.speed_settings.loop_restoration.to_string()),
       (
         "prediction_modes",
         self.speed_settings.prediction.prediction_modes.to_string(),

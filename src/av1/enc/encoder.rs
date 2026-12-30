@@ -30,6 +30,8 @@ use crate::av1::enc::ec::*;
 use crate::av1::enc::frame::*;
 use crate::av1::enc::header::*;
 use crate::av1::enc::kept::{CodedPlanes, KeptBlock, KeptBlocks, KeptLevels};
+use crate::av1::enc::lrf::{FrameRestoration, RestorationCoder};
+use crate::av1::enc::lrf_search;
 use crate::av1::enc::palette::{self, allow_palette, BlockDims, PaletteInfo};
 use crate::av1::enc::partition::*;
 use crate::av1::enc::predict::{
@@ -83,6 +85,8 @@ pub struct Sequence {
   pub content_light: Option<ContentLight>,
   /// To turn on/off CDEF
   pub enable_cdef: bool,
+  /// Whether the frame may be restored after CDEF
+  pub enable_restoration: bool,
   /// Whether luma may be predicted by a filter
   pub enable_filter_intra: bool,
   pub level_idx: u8,
@@ -108,7 +112,7 @@ impl Sequence {
       u8::from(config.chroma_sampling == ChromaSampling::Cs444)
     };
 
-    // CDEF is not useful for very small frame sizes.
+    // The filters after deblocking are not useful for very small frame sizes.
     let large_enough = config.width >= 32 && config.height >= 32;
 
     let frame_rate = config.frame_rate();
@@ -165,6 +169,9 @@ impl Sequence {
       mastering_display: config.mastering_display,
       content_light: config.content_light,
       enable_cdef: config.speed_settings.cdef && large_enough,
+      enable_restoration: config.speed_settings.loop_restoration
+        && config.speed_settings.direct.is_none()
+        && large_enough,
       enable_filter_intra: config.speed_settings.prediction.filter_intra,
       level_idx: config.level_idx.unwrap_or(31),
       film_grain_params_present: config
@@ -187,6 +194,8 @@ pub struct FrameState<T: Pixel> {
   pub deblock: DeblockState,
   /// The strengths of CDEF, once they are searched.
   pub(crate) searched_cdef: Option<CdefTable>,
+  /// The restoration after CDEF, once it is chosen.
+  pub(crate) restoration: Option<FrameRestoration>,
   pub segmentation: SegmentationState,
 }
 
@@ -213,6 +222,7 @@ impl<T: Pixel> FrameState<T> {
       max_tile_size_bytes: 0,
       deblock: Default::default(),
       searched_cdef: None,
+      restoration: None,
       segmentation: Default::default(),
     }
   }
@@ -549,9 +559,15 @@ impl<T: Pixel> FrameInvariants<T> {
       && settings.direct.is_none()
   }
 
+  /// Whether what tiles write depends on filters that are chosen for the whole
+  /// frame, so that they are recorded and written after.
+  pub fn records_tiles(&self) -> bool {
+    self.searches_cdef() || self.sequence.enable_restoration
+  }
+
   /// Whether the reconstruction and the blocks of the whole frame are kept.
   pub fn keeps_frame(&self) -> bool {
-    self.config.reconstruction || self.searches_cdef()
+    self.config.reconstruction || self.records_tiles()
   }
 
   #[inline(always)]
@@ -1896,6 +1912,10 @@ thread_local! {
   /// their strengths of CDEF.
   pub(crate) static NAMED_CDEF_STRENGTHS: std::cell::Cell<usize> =
     const { std::cell::Cell::new(0) };
+  /// How many restoration units have a Wiener filter and how many a
+  /// self-guided one, of the frames this thread chose them for.
+  pub(crate) static RESTORED_UNITS: std::cell::Cell<[usize; 2]> =
+    const { std::cell::Cell::new([0; 2]) };
   /// How many blocks this thread coded with transform types that differ, of
   /// the picture and of its search.
   pub(crate) static MIXED_TRANSFORMS: std::cell::Cell<usize> =
@@ -2493,9 +2513,9 @@ struct TileBuffers<T: Pixel> {
   coeff_costs: Option<Box<CoeffCosts>>,
   w_pre_cdef: WriterBase<WriterRecorder>,
   w_post_cdef: WriterBase<WriterRecorder>,
-  /// Where the superblocks of the tile name their strengths of CDEF, when
-  /// those are not known yet.
-  cdef_places: Option<Vec<CdefPlace>>,
+  /// Where the superblocks of the tile name their filters, when those are not
+  /// known yet.
+  places: Option<Vec<FilterPlace>>,
   /// What the bytes of a tile are collected in, with their carries.
   stream: Vec<u16>,
   /// The reconstruction, where the frame has none.
@@ -2514,7 +2534,7 @@ impl<T: Pixel> Default for TileBuffers<T> {
       // behind.
       w_pre_cdef: WriterRecorder::with_capacity(1 << 14),
       w_post_cdef: WriterRecorder::with_capacity(1 << 14),
-      cdef_places: None,
+      places: None,
       stream: Vec::with_capacity(1 << 16),
       rec: None,
     }
@@ -2593,28 +2613,51 @@ fn code_tile<T: Pixel>(
   (tile, edges)
 }
 
-/// Where a superblock names its strengths of CDEF: before the token at `at` of
-/// its tile.
-struct CdefPlace {
-  at: usize,
-  sbo: SuperBlockOffset,
+/// Which filters a superblock names.
+enum NamedFilter {
+  Cdef,
+  /// Those of the restoration units that start in it.
+  Restoration,
 }
 
-/// A tile that is written once the strengths of CDEF are known.
+/// Where a superblock names filters: before the token at `at` of its tile.
+struct FilterPlace {
+  at: usize,
+  sbo: SuperBlockOffset,
+  filter: NamedFilter,
+}
+
+/// A tile that is written once the filters of the frame are known.
 struct RecordedTile {
   tokens: WriterBase<WriterRecorder>,
-  places: Vec<CdefPlace>,
+  places: Vec<FilterPlace>,
 }
 
 impl RecordedTile {
   /// The bytes of the tile.
-  fn write(self, cdef: &CdefTable) -> Vec<u8> {
+  fn write(
+    self, cdef: Option<&CdefTable>, restoration: Option<&FrameRestoration>,
+  ) -> Vec<u8> {
     let Self { tokens, places } = self;
     let mut w = WriterEncoder::with_buffer(Vec::new());
     let mut from = 0;
-    for CdefPlace { at, sbo } in places {
+    let mut coder = RestorationCoder::new();
+    for FilterPlace { at, sbo, filter } in places {
       tokens.replay_part(from..at, &mut w);
-      w.literal(cdef.bits, cdef.index(sbo).into());
+      match filter {
+        // Without a search the frame has one pair of strengths, and no
+        // superblock names it.
+        NamedFilter::Cdef => {
+          if let Some(cdef) = cdef {
+            w.literal(cdef.bits, cdef.index(sbo).into());
+          }
+        }
+        NamedFilter::Restoration => {
+          if let Some(restoration) = restoration {
+            restoration.write_superblock(&mut coder, &mut w, sbo);
+          }
+        }
+      }
       from = at;
     }
     tokens.replay_part(from.., &mut w);
@@ -2630,11 +2673,11 @@ fn record_tile<T: Pixel>(
   let TileContextMut { mut ts, mut tb } = ctx;
   let mut cdf = CDFContext::new(fi.base_q_idx);
   let mut buffers = pool.take();
-  buffers.cdef_places = Some(Vec::new());
+  buffers.places = Some(Vec::new());
   let w = WriterRecorder::with_capacity(0);
   let (tokens, edges) =
     encode_tile(fi, &mut ts, &mut buffers, &mut cdf, &mut tb, w, true, true);
-  let places = buffers.cdef_places.take().unwrap_or_default();
+  let places = buffers.places.take().unwrap_or_default();
   pool.give_back(buffers);
   (RecordedTile { tokens, places }, edges)
 }
@@ -2795,7 +2838,7 @@ fn encode_tiles<T: Pixel>(
   // One tile decides the deblocking of the frame, so it can leave its
   // reconstruction deblocked.
   let one_tile = ti.tile_count() == 1;
-  let searches_cdef = fi.searches_cdef();
+  let records_tiles = fi.records_tiles();
   let keep_rec = fi.keeps_frame();
   // Only the filters of the whole frame read its blocks. Without them a tile
   // has its own, for as long as it is coded.
@@ -2806,7 +2849,7 @@ fn encode_tiles<T: Pixel>(
   };
   let pool = BufferPool::new();
   let mut recorded = Vec::new();
-  let (mut tiles, tile_edges): (Vec<_>, Vec<_>) = if searches_cdef {
+  let (mut tiles, tile_edges): (Vec<_>, Vec<_>) = if records_tiles {
     let tiles = ti.tile_iter_mut(fs, &mut blocks).collect::<Vec<_>>();
     let record = |ctx| record_tile(fi, &pool, ctx);
     let edges;
@@ -2847,9 +2890,9 @@ fn encode_tiles<T: Pixel>(
   fs.deblock.levels = levels;
   fs.deblock.sharpness = fi.deblock_sharpness();
 
-  // Unless the strengths of CDEF are searched, the loop filters only finish the
+  // Unless the filters after it are searched, the loop filters only finish the
   // reconstruction, and the bytes do not depend on it.
-  let filtered = one_tile && !searches_cdef;
+  let filtered = one_tile && !records_tiles;
   if keep_rec && !filtered && (levels[0] != 0 || levels[1] != 0) {
     fs.apply_tile_state_mut(|ts| {
       let rec = &mut ts.rec;
@@ -2865,14 +2908,8 @@ fn encode_tiles<T: Pixel>(
     });
   }
 
-  if searches_cdef {
+  if fi.searches_cdef() {
     let cdef = cdef_search::search(fi, &fs.rec, &fs.input.as_tile(), &blocks);
-    let write = |tile: RecordedTile| tile.write(&cdef);
-    tiles = if fi.config.serial {
-      recorded.into_iter().map(write).collect()
-    } else {
-      recorded.into_par_iter().map(write).collect()
-    };
     #[cfg(test)]
     if cdef.bits > 0 {
       NAMED_CDEF_STRENGTHS.set(NAMED_CDEF_STRENGTHS.get() + 1);
@@ -2880,17 +2917,52 @@ fn encode_tiles<T: Pixel>(
     fs.searched_cdef = Some(cdef);
   }
 
-  if fi.config.reconstruction && fi.sequence.enable_cdef {
-    let table =
-      fs.searched_cdef.clone().unwrap_or_else(|| CdefTable::of_quantizer(fi));
-    // The filter reads the deblocked frame.
-    let deblocked_frame = (*fs.rec).clone();
-    /* TODO: Don't apply if lossless */
-    fs.apply_tile_state_mut(|ts| {
-      let rec = &mut ts.rec;
-      let tb = blocks.as_tile_blocks();
-      cdef_filter_tile(fi, &deblocked_frame, &tb, &table, rec);
-    });
+  let restores = fi.sequence.enable_restoration;
+  if fi.config.reconstruction || restores {
+    // Both CDEF and the restoration read the deblocked frame.
+    let deblocked_frame =
+      (fi.sequence.enable_cdef || restores).then(|| (*fs.rec).clone());
+    if let Some(deblocked_frame) = &deblocked_frame {
+      if fi.sequence.enable_cdef {
+        let table = fs
+          .searched_cdef
+          .clone()
+          .unwrap_or_else(|| CdefTable::of_quantizer(fi));
+        /* TODO: Don't apply if lossless */
+        fs.apply_tile_state_mut(|ts| {
+          let rec = &mut ts.rec;
+          let tb = blocks.as_tile_blocks();
+          cdef_filter_tile(fi, deblocked_frame, &tb, &table, rec);
+        });
+      }
+      if restores {
+        let source = fs.input.as_tile();
+        let restoration =
+          lrf_search::search(fi, deblocked_frame, &fs.rec, &source);
+        #[cfg(test)]
+        {
+          let [wiener, guided] = RESTORED_UNITS.get();
+          let [more_wiener, more_guided] = restoration.filtered_units();
+          RESTORED_UNITS.set([wiener + more_wiener, guided + more_guided]);
+        }
+        if fi.config.reconstruction && restoration.is_used() {
+          let rec = Arc::make_mut(&mut fs.rec);
+          restoration.apply(deblocked_frame, rec, fi.sequence.bit_depth);
+        }
+        fs.restoration = Some(restoration);
+      }
+    }
+  }
+
+  if records_tiles {
+    let (cdef, restoration) =
+      (fs.searched_cdef.as_ref(), fs.restoration.as_ref());
+    let write = |tile: RecordedTile| tile.write(cdef, restoration);
+    tiles = if fi.config.serial {
+      recorded.into_iter().map(write).collect()
+    } else {
+      recorded.into_par_iter().map(write).collect()
+    };
   }
 
   tiles
@@ -2947,7 +3019,7 @@ fn encode_tile<'a, T: Pixel, W: Writer + StorageBackend>(
   ts.coded_block_info.reset(ts.mi_width, ts.mi_height);
   ts.kept = mem::take(&mut buffers.kept);
   ts.kept.forget();
-  let TileBuffers { w_pre_cdef, w_post_cdef, cdef_places, .. } = buffers;
+  let TileBuffers { w_pre_cdef, w_post_cdef, places, .. } = buffers;
   let mut tokens = 0;
   let planes =
     if fi.sequence.chroma_sampling == ChromaSampling::Cs400 { 1 } else { 3 };
@@ -2988,11 +3060,13 @@ fn encode_tile<'a, T: Pixel, W: Writer + StorageBackend>(
           tile_bo,
           f64::MAX,
         );
-        if let Some(places) = cdef_places {
+        if let Some(places) = places {
+          let sbo = ts.to_frame_super_block_offset(tile_sbo).0;
+          let filter = NamedFilter::Restoration;
+          places.push(FilterPlace { at: tokens, sbo, filter });
           if cw.bc.cdef_coded {
             let at = tokens + w_pre_cdef.tokens();
-            let sbo = ts.to_frame_super_block_offset(tile_sbo).0;
-            places.push(CdefPlace { at, sbo });
+            places.push(FilterPlace { at, sbo, filter: NamedFilter::Cdef });
           }
           tokens += w_pre_cdef.tokens() + w_post_cdef.tokens();
         }

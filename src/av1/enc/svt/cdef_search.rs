@@ -68,7 +68,7 @@ const LUMA_STRENGTHS: [u8; LUMA] = {
 };
 
 /// What a bit costs, with a squared error of one costing 2048.
-fn rd_mult(base_q_idx: u8, bit_depth: usize) -> u64 {
+pub(crate) fn rd_mult(base_q_idx: u8, bit_depth: usize) -> u64 {
   let q = f64::from(dc_q(base_q_idx, 0, bit_depth).get());
   // Not fused, so that it is cut off where the original is.
   #[allow(clippy::suboptimal_flops)]

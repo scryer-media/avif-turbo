@@ -100,6 +100,8 @@ mod encoder;
 mod entropymode;
 mod hog_prune;
 mod levels;
+mod lrf;
+mod lrf_search;
 mod model_prune;
 mod palette;
 mod rate;
@@ -119,8 +121,14 @@ mod header;
 mod kept;
 
 #[cfg(test)]
+pub(crate) use lrf::RestorationType;
+#[cfg(test)]
+pub(crate) use lrf_search::FORCED_RESTORATION;
+
+#[cfg(test)]
 pub(crate) use encoder::{
-  EXTENDED_PARTITIONS, FILTERED_BLOCKS, MIXED_TRANSFORMS, NAMED_CDEF_STRENGTHS,
+  EXTENDED_PARTITIONS, FILTERED_BLOCKS, MIXED_TRANSFORMS,
+  NAMED_CDEF_STRENGTHS, RESTORED_UNITS,
 };
 #[cfg(test)]
 pub(crate) use hog_prune::MODES_RULED_OUT;

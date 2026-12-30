@@ -191,6 +191,16 @@ changes that lower its memory use on still pictures), under `src/av1/enc/`, and
   once its blocks cost too much (`bound_tx_blocks`). The rules, the model and
   the tables are ported from libaom at `ff56526e`. Speed 1 uses them for
   colour.
+- The encoder has loop restoration again, off unless
+  `SpeedSettings::loop_restoration` asks for it. The filters and the syntax
+  are those of rav1e at `d37e52a0`, in portable Rust only. The search is new:
+  it is ported from libaom at `ff56526e2` and runs once the whole frame is
+  deblocked and through CDEF, not block by block. Each unit has no filter, a
+  Wiener filter solved from its samples, which rav1e could write but never
+  chose, or a self-guided one, by the error each leaves and the bits it takes.
+  Units of 64, 128 and 256 samples are tried. The error of each step of the
+  solver follows from the statistics of the unit, where libaom filters it
+  again.
 
 ## 0.1.2 (unreleased)
 
@@ -204,13 +214,16 @@ Writing:
   still pictures. It divides blocks in all ten shapes of AV1, gives each
   transform block its own transform type, chooses the strengths of CDEF by
   the error they leave, and gives the superblocks whose luma varies little a
-  finer quantizer. Its files change and it takes much longer: on six 6 to 8
-  megapixel pictures they are 7.1% smaller at equal SSIMULACRA 2 and 1.6%
-  smaller at equal PSNR, for about five times the processor time. Against
-  libaom 3.15.3 at `cpu-used` 0 they are 0.5% smaller at equal SSIMULACRA 2
-  than with its `iq` tune and 11.4% smaller than with its `psnr` tune. The
-  picture is held whole while it is encoded, which at these sizes is 55 to
-  100 MB where it was 22 to 47. Speeds 1 and 2 are no longer the same; files
+  finer quantizer. After CDEF it restores the picture with Wiener and
+  self-guided filters, chosen for each part of it. Its files change and it
+  takes much longer: on six 6 to 8
+  megapixel pictures they are 7.2% smaller at equal SSIMULACRA 2 and 3.3%
+  smaller at equal PSNR, for about three times the processor time. Against
+  libaom 3.15.3 at `cpu-used` 0 they are 0.7% smaller at equal SSIMULACRA 2
+  than with its `iq` tune and 11.5% smaller than with its `psnr` tune, and
+  5.8% larger than that tune at equal PSNR. The picture is held whole while
+  it is encoded, which at these sizes is 43 to 128 MB where it was 22 to 47.
+  Speeds 1 and 2 are no longer the same; files
   at speeds 2 to 10, and alpha at every speed, are as before.
 
 Testing:

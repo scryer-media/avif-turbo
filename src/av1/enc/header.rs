@@ -11,6 +11,9 @@ use crate::av1::enc::api::*;
 use crate::av1::enc::cdef::CdefTable;
 use crate::av1::enc::context::*;
 use crate::av1::enc::ec::*;
+use crate::av1::enc::lrf::{
+  plane_count, FrameRestoration, RestorationType, UNIT_SIZES,
+};
 use crate::av1::enc::quantize::QM_LEVEL_FLAT;
 use crate::av1::enc::tiling::MAX_TILE_WIDTH;
 use crate::av1::enc::util::Fixed;
@@ -119,6 +122,9 @@ pub trait UncompressedHeader {
   ) -> io::Result<()>;
   fn write_frame_cdef<T: Pixel>(
     &mut self, fi: &FrameInvariants<T>, searched: Option<&CdefTable>,
+  ) -> io::Result<()>;
+  fn write_frame_restoration<T: Pixel>(
+    &mut self, fi: &FrameInvariants<T>, chosen: Option<&FrameRestoration>,
   ) -> io::Result<()>;
   fn write_segment_data<T: Pixel>(
     &mut self, fi: &FrameInvariants<T>, segmentation: &SegmentationState,
@@ -239,7 +245,7 @@ impl<W: io::Write> UncompressedHeader for BitWriter<W, BigEndian> {
     // A reduced still picture header leaves out every inter coding tool.
     self.write_bit(false)?; // enable_superres
     self.write_bit(seq.enable_cdef)?;
-    self.write_bit(false)?; // no loop restoration
+    self.write_bit(seq.enable_restoration)?;
 
     Ok(())
   }
@@ -432,6 +438,7 @@ impl<W: io::Write> UncompressedHeader for BitWriter<W, BigEndian> {
 
     // cdef
     self.write_frame_cdef(fi, fs.searched_cdef.as_ref())?;
+    self.write_frame_restoration(fi, fs.restoration.as_ref())?;
 
     self.write_bit(fi.tx_mode_select)?; // tx mode
 
@@ -607,6 +614,42 @@ impl<W: io::Write> UncompressedHeader for BitWriter<W, BigEndian> {
         if fi.sequence.chroma_sampling != ChromaSampling::Cs400 {
           self.write::<6, u8>(strengths.uv)?; // cdef uv strength
         }
+      }
+    }
+    Ok(())
+  }
+
+  // <https://aomediacodec.github.io/av1-spec/#loop-restoration-params-syntax>
+  fn write_frame_restoration<T: Pixel>(
+    &mut self, fi: &FrameInvariants<T>, chosen: Option<&FrameRestoration>,
+  ) -> io::Result<()> {
+    if !fi.sequence.enable_restoration {
+      assert!(chosen.is_none());
+      return Ok(());
+    }
+    let planes = &chosen.expect("restoration is not chosen yet").planes;
+    assert_eq!(planes.len(), plane_count(fi));
+    for plane in planes {
+      self.write::<2, u8>(plane.kind as u8)?;
+    }
+    if planes.iter().all(|plane| plane.kind == RestorationType::None) {
+      return Ok(());
+    }
+    // Superblocks of 64x64 allow units of that size.
+    let luma = planes[0].grid.size;
+    assert!(UNIT_SIZES.contains(&luma));
+    self.write_bit(luma > 64)?;
+    if luma > 64 {
+      self.write_bit(luma > 128)?;
+    }
+    let chroma = &planes[1..];
+    if chroma.iter().any(|plane| plane.kind != RestorationType::None) {
+      let size = chroma[0].grid.size;
+      if fi.sequence.chroma_sampling == ChromaSampling::Cs420 {
+        assert!(size == luma || size == luma / 2);
+        self.write_bit(size < luma)?;
+      } else {
+        assert_eq!(size, luma);
       }
     }
     Ok(())

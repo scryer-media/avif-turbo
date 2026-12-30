@@ -21,6 +21,7 @@ pub(super) fn for_size(
     settings.screening =
         screening(speed, pixels, format).or_else(|| slow::screening(speed, pixels, format));
     settings.cdef_search = slow::cdef_search(speed, format);
+    settings.loop_restoration = slow::loop_restoration(speed, format);
     settings.transform.tx_type_per_block = slow::tx_type_per_block(speed, format);
     settings.partition.extended = slow::extended_partitions(speed, format);
     let pruned = slow::pruned_search(speed, format);
@@ -104,6 +105,7 @@ mod tests {
                 let settings = for_size(settings, speed, 250, 375, role);
                 let on = speed <= 1 && matches!(role.role, StillRole::ColorPicture);
                 assert_eq!(settings.cdef_search, on, "speed {speed}");
+                assert_eq!(settings.loop_restoration, on, "speed {speed}");
                 assert_eq!(settings.partition.extended, on, "speed {speed}");
                 assert_eq!(settings.transform.tx_type_per_block, on, "speed {speed}");
                 assert_eq!(settings.ac_bias > 0., on, "speed {speed}");

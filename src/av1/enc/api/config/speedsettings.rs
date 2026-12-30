@@ -31,6 +31,14 @@ pub struct SpeedSettings {
   /// Enabled is slower, and holds the whole picture and its reconstruction.
   pub cdef_search: bool,
 
+  /// Restores the frame after CDEF with Wiener and self-guided filters, which
+  /// are chosen for each part of it by the error they leave and the bits they
+  /// take. Pictures with a side under 32 have none, and it gives way to
+  /// `direct`. No preset turns it on.
+  ///
+  /// Enabled is slower, and holds the whole picture and two reconstructions.
+  pub loop_restoration: bool,
+
   /// Search level for segmentation.
   ///
   /// Full search is at least twice as slow.
@@ -124,6 +132,7 @@ impl Default for SpeedSettings {
       fast_deblock: false,
       cdef: true,
       cdef_search: false,
+      loop_restoration: false,
       segmentation: SegmentationLevel::Complex,
       rate_weight: 1.,
       segment_slack: 1.,

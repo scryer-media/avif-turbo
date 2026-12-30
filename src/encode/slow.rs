@@ -143,3 +143,9 @@ pub(super) fn extended_partitions(speed: u8, format: Format) -> bool {
 pub(super) fn cdef_search(speed: u8, format: Format) -> bool {
     for_looks(speed, format)
 }
+
+/// Whether the picture is restored after CDEF, with filters that are chosen by
+/// the error each leaves. It is held as a whole for that too.
+pub(super) fn loop_restoration(speed: u8, format: Format) -> bool {
+    for_looks(speed, format)
+}
