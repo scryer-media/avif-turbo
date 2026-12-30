@@ -13,6 +13,9 @@
 //! written for this crate stays out of them, and theirs stays in them.
 
 pub(crate) mod ac_bias;
+pub(crate) mod cdef_search;
 pub(crate) mod chroma_offsets;
 pub(crate) mod loop_sharpness;
 pub(crate) mod noise_norm;
+pub(crate) mod partition_shapes;
+pub(crate) mod transform_types;

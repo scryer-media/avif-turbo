@@ -267,11 +267,20 @@ impl fmt::Display for EncoderConfig {
         "rdo_tx_decision",
         self.speed_settings.transform.rdo_tx_decision.to_string(),
       ),
+      (
+        "tx_type_per_block",
+        self.speed_settings.transform.tx_type_per_block.to_string(),
+      ),
+      (
+        "extended_partitions",
+        self.speed_settings.partition.extended.to_string(),
+      ),
       ("level_choice", self.speed_settings.transform.level_choice.to_string()),
       ("noise_norm", self.speed_settings.transform.noise_norm.to_string()),
       ("ac_bias", self.speed_settings.ac_bias.to_string()),
       ("deblock_sharpness", self.speed_settings.deblock_sharpness.to_string()),
       ("chroma_offsets", self.speed_settings.chroma_offsets.to_string()),
+      ("cdef_search", self.speed_settings.cdef_search.to_string()),
       (
         "prediction_modes",
         self.speed_settings.prediction.prediction_modes.to_string(),

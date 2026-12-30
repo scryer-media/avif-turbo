@@ -67,8 +67,8 @@
 //! - A caller that has all of the picture in a buffer gains nothing from the
 //!   functions that ask for rows. It gives the buffer to [`encode_rgba8`], which
 //!   converts an opaque picture inside it.
-//! - For a picture with one row of tiles, the functions that read twice read
-//!   once and take the memory of those that do.
+//! - For a picture with one row of tiles, and at speed 1, the functions that
+//!   read twice read once and take the memory of those that do.
 //!
 //! # Threads
 //!

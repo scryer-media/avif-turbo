@@ -42,6 +42,39 @@ pub static RAV1E_TX_TYPES: &[TxType] = &[
   //TxType::H_FLIPADST,
 ];
 
+/// The most luma transform blocks a block is split into: two halvings.
+pub const MAX_TX_BLOCKS: usize = 16;
+
+/// The transform type of every luma transform block of a block, in coding
+/// order.
+// scryer-rav1e at a52a5280: src/tx_search.rs
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct TxTypes([TxType; MAX_TX_BLOCKS]);
+
+impl TxTypes {
+  /// One type for all of them.
+  pub const fn uniform(tx_type: TxType) -> Self {
+    TxTypes([tx_type; MAX_TX_BLOCKS])
+  }
+
+  pub const fn first(&self) -> TxType {
+    self.0[0]
+  }
+
+  pub fn get(&self, index: usize) -> TxType {
+    self.0[index]
+  }
+
+  pub fn set(&mut self, index: usize, tx_type: TxType) {
+    self.0[index] = tx_type;
+  }
+
+  #[cfg(test)]
+  pub fn differ(&self) -> bool {
+    self.0.iter().any(|&tx_type| tx_type != self.0[0])
+  }
+}
+
 pub mod consts {
   pub static SQRT2_BITS: usize = 12;
   pub static SQRT2: i32 = 5793; // 2^12 * sqrt(2)
