@@ -41,6 +41,7 @@ use crate::av1::enc::rate::{QuantizerParameters, QSCALE};
 use crate::av1::enc::rdo::*;
 use crate::av1::enc::scan_order::av1_scan_orders;
 use crate::av1::enc::segmentation::*;
+use crate::av1::enc::svt::loop_sharpness;
 use crate::av1::enc::tiling::*;
 use crate::av1::enc::transform::*;
 use crate::av1::enc::tx_prune::SatdPrune;
@@ -446,6 +447,12 @@ impl<T: Pixel> FrameInvariants<T> {
     self.dist_scale = qps.dist_scale.map(DistortionScale::from);
 
     self.pick_strength_from_q(qps);
+  }
+
+  /// The sharpness of the deblocking filter.
+  pub(crate) fn deblock_sharpness(&self) -> u8 {
+    let most = self.config.speed_settings.deblock_sharpness;
+    loop_sharpness::sharpness(self.base_q_idx, most)
   }
 
   #[inline(always)]
@@ -2328,6 +2335,7 @@ impl<T: Pixel> TileCoder<T> {
     let mut fs = Self::state(&fi, segmentation, Picture::empty());
     fs.deblock.levels =
       quantizer_deblock_levels(&fi).unwrap_or_else(|| tallies.levels(planes));
+    fs.deblock.sharpness = fi.deblock_sharpness();
     bytes.finish(&fi, &mut fs)
   }
 }
@@ -2439,6 +2447,7 @@ fn encode_tiles<T: Pixel>(
     tally_tiles(fi, tile_edges, &fs.input.as_tile()).levels(planes)
   });
   fs.deblock.levels = levels;
+  fs.deblock.sharpness = fi.deblock_sharpness();
 
   // The loop filters only finish the reconstruction. The bytes do not depend
   // on it.
@@ -2600,6 +2609,7 @@ fn encode_tile<'a, T: Pixel, W: Writer + StorageBackend>(
     // copy ts.deblock because we need to set some of our own values here
     let mut deblock_copy = *ts.deblock;
     deblock_copy.levels = deblock_levels;
+    deblock_copy.sharpness = fi.deblock_sharpness();
 
     // The planes stay on this thread: one that waits for others would start
     // another tile beside this one.

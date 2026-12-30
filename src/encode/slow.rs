@@ -2,7 +2,8 @@
 //!
 //! Speed 3 screens as speed 4 does and then tries more. Speed 2 weighs every
 //! candidate in full, and speed 1 does that with levels chosen by what they
-//! cost and with filtered prediction.
+//! cost, with filtered prediction and with the settings SVT-AV1-HDR has for
+//! how a still picture looks.
 
 use crate::av1::enc::prelude::{ChromaSampling, ScreeningSettings};
 
@@ -86,4 +87,30 @@ pub(super) fn level_choice(speed: u8, format: Format) -> f32 {
 /// allows it says of every block of DC prediction whether it is.
 pub(super) fn filter_intra(speed: u8, format: Format) -> bool {
     speed <= 1 && matches!(format.role, StillRole::ColorPicture)
+}
+
+/// Whether the speed takes the time to code a picture for how it looks.
+fn for_looks(speed: u8, format: Format) -> bool {
+    speed <= 1 && matches!(format.role, StillRole::ColorPicture)
+}
+
+/// How much texture that is lost or added counts against a block. The samples
+/// of alpha have none to keep.
+pub(super) fn ac_bias(speed: u8, format: Format) -> f32 {
+    if for_looks(speed, format) { 1. } else { 0. }
+}
+
+/// How readily one level of a luma block is raised to keep its texture.
+pub(super) fn noise_norm(speed: u8, format: Format) -> u8 {
+    if for_looks(speed, format) { 1 } else { 0 }
+}
+
+/// How sharp the deblocking filter may be told to leave edges.
+pub(super) fn deblock_sharpness(speed: u8, format: Format) -> u8 {
+    if for_looks(speed, format) { 7 } else { 0 }
+}
+
+/// Whether the quantizers of chroma are those SVT-AV1-HDR has for stills.
+pub(super) fn chroma_offsets(speed: u8, format: Format) -> bool {
+    for_looks(speed, format)
 }

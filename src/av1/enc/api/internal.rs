@@ -16,6 +16,7 @@ use crate::av1::enc::color::ChromaSampling;
 use crate::av1::enc::encoder::*;
 use crate::av1::enc::frame::*;
 use crate::av1::enc::rate::QuantizerParameters;
+use crate::av1::enc::svt::chroma_offsets::chroma_indices;
 use crate::av1::enc::util::Pixel;
 use std::sync::Arc;
 
@@ -27,13 +28,21 @@ pub(crate) fn choose_quantizers<T: Pixel>(fi: &mut FrameInvariants<T>) {
   if let Some(fit) = config.fit_quantizer {
     quantizer = fit(quantizer, fi.coded_frame_data.texture.shares());
   }
-  let qps = QuantizerParameters::new(
+  let mut qps = QuantizerParameters::new(
     quantizer,
     config.bit_depth,
     config.chroma_sampling,
     log_isqrt_mean_scale,
     config.shared_dc_quantizer,
   );
+  if config.speed_settings.chroma_offsets
+    && config.chroma_sampling != ChromaSampling::Cs400
+  {
+    let base = qps.ac_qi[0];
+    let color = config.color_description;
+    let planes = chroma_indices(base, config.chroma_sampling, color);
+    qps.set_chroma(planes, config.bit_depth);
+  }
   fi.set_quantizers(&qps);
 }
 

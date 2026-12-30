@@ -39,6 +39,7 @@ use crate::av1::enc::rdo::{
   distortion_scale, spatiotemporal_scale, DistortionScale, PartitionParameters,
 };
 use crate::av1::enc::segmentation::pick_segment;
+use crate::av1::enc::svt::noise_norm::{raise_one_level, Steps};
 use crate::av1::enc::tiling::*;
 use crate::av1::enc::transform::{
   forward_transform, inverse_transform_add, TxSize, TxType,
@@ -287,8 +288,9 @@ fn satd<T: Pixel>(
 static FLAT_MATRIX: [u8; MAX_AREA] = [32; MAX_AREA];
 
 /// Quantizes a transform block of the full search, and chooses each level
-/// between two as `TransformSpeedSettings::level_choice` says. `block_bo` is
-/// where the block is in the frame. Gives the end of the transform block.
+/// between two as `TransformSpeedSettings::level_choice` says. Then raises one
+/// of luma where `TransformSpeedSettings::noise_norm` asks for it. `block_bo`
+/// is where the block is in the frame. Gives the end of the transform block.
 pub(crate) fn choose_levels<T: Pixel>(
   fi: &FrameInvariants<T>, qc: &QuantizationContext, cw: &ContextWriter,
   at: &Place, block_bo: PlaneBlockOffset, coeffs: &[T::Coeff],
@@ -302,12 +304,31 @@ pub(crate) fn choose_levels<T: Pixel>(
     distortion_scale(fi, BlockSize::BLOCK_8X8)
   };
   let scale = root(of_block) * root(fi.dist_scale[at.plane]);
-  let matrix = matrix.unwrap_or(&FLAT_MATRIX);
-  let choice = fi.config.speed_settings.transform.level_choice;
+  let settings = &fi.config.speed_settings.transform;
   let (eob, _) = weigh_levels(
-    fi, qc, cw, at, coeffs, qcoeffs, tx_type, qidx, scale, matrix, choice,
+    fi,
+    qc,
+    cw,
+    at,
+    coeffs,
+    qcoeffs,
+    tx_type,
+    qidx,
+    scale,
+    matrix.unwrap_or(&FLAT_MATRIX),
+    settings.level_choice,
   );
-  eob
+  if at.plane != 0 || tx_type == TxType::IDTX {
+    return eob;
+  }
+  let depth = fi.sequence.bit_depth;
+  let steps = Steps {
+    dc: crate::av1::enc::quantize::dc_q(qidx, fi.dc_delta_q[0], depth).get(),
+    ac: crate::av1::enc::quantize::ac_q(qidx, fi.ac_delta_q[0], depth).get(),
+    matrix,
+  };
+  let strength = settings.noise_norm;
+  raise_one_level(coeffs, qcoeffs, eob, at.tx_size, tx_type, &steps, strength)
 }
 
 /// Quantizes with a matrix, and chooses each level between two. A bit counts

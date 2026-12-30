@@ -23,6 +23,10 @@ pub(super) fn for_size(
     settings.rate_weight = slow::rate_weight(speed, format);
     settings.transform.level_choice = slow::level_choice(speed, format);
     settings.prediction.filter_intra = slow::filter_intra(speed, format);
+    settings.ac_bias = slow::ac_bias(speed, format);
+    settings.transform.noise_norm = slow::noise_norm(speed, format);
+    settings.deblock_sharpness = slow::deblock_sharpness(speed, format);
+    settings.chroma_offsets = slow::chroma_offsets(speed, format);
     settings.segment_slack = segment_slack(speed, format);
     super::direct::for_size(&mut settings, speed, pixels, format);
     settings
@@ -45,7 +49,7 @@ mod tests {
 
     use super::{
         super::tuning::{quality_to_quantizer, speed_settings},
-        Format, for_size,
+        Format, StillRole, for_size,
     };
 
     fn settings(speed: u8, width: usize, height: usize) -> super::SpeedSettings {
@@ -79,6 +83,21 @@ mod tests {
             assert_eq!(slower.halve_16x16.is_some(), width > 250);
             assert!(faster.halve_8x8.is_none() && faster.halve_16x16.is_none());
             assert!(faster.split_transforms.is_none());
+        }
+    }
+
+    #[test]
+    fn only_speed_1_decides_by_how_a_picture_looks() {
+        for speed in 0..=10 {
+            for role in [Format::RGBA8, Format::RGBA8.alpha()] {
+                let (settings, _) = speed_settings(speed, quality_to_quantizer(85.));
+                let settings = for_size(settings, speed, 250, 375, role);
+                let on = speed <= 1 && matches!(role.role, StillRole::ColorPicture);
+                assert_eq!(settings.ac_bias > 0., on, "speed {speed}");
+                assert_eq!(settings.transform.noise_norm > 0, on, "speed {speed}");
+                assert_eq!(settings.deblock_sharpness > 0, on, "speed {speed}");
+                assert_eq!(settings.chroma_offsets, on, "speed {speed}");
+            }
         }
     }
 

@@ -38,6 +38,23 @@ pub struct SpeedSettings {
   /// to code it in that segment. At one they never do.
   pub segment_slack: f32,
 
+  /// How much a block counts as worse for having more or less texture than the
+  /// source, beside its squared error. Zero does not count it, and no preset
+  /// does. One is what SVT-AV1-HDR uses. Direct and searched blocks both have
+  /// it; the screened search does not.
+  ///
+  /// Enabled is slower.
+  pub ac_bias: f32,
+
+  /// The most sharpness the deblocking filter is given, up to 7. A fine
+  /// quantizer has all of it, and a coarse one none. At zero, as in every
+  /// preset, it is never sharpened.
+  pub deblock_sharpness: u8,
+
+  /// Sets the quantizers of chroma by the offsets SVT-AV1-HDR has for still
+  /// pictures, in place of this encoder's own. No preset does.
+  pub chroma_offsets: bool,
+
   // NOTE: put enums and basic type fields above
   /// Speed settings related to partition decision
   pub partition: PartitionSpeedSettings,
@@ -91,6 +108,9 @@ impl Default for SpeedSettings {
       segmentation: SegmentationLevel::Complex,
       rate_weight: 1.,
       segment_slack: 1.,
+      ac_bias: 0.,
+      deblock_sharpness: 0,
+      chroma_offsets: false,
       partition: PartitionSpeedSettings {
         non_square_partition_max_threshold: BlockSize::BLOCK_64X64,
         partition_range: PartitionRange::new(
@@ -108,6 +128,7 @@ impl Default for SpeedSettings {
         prune_tx_search: false,
         rdo_tx_decision: true,
         level_choice: 0.,
+        noise_norm: 0,
       },
       prediction: PredictionSpeedSettings {
         prediction_modes: PredictionModesSetting::ComplexAll,
@@ -210,6 +231,12 @@ pub struct TransformSpeedSettings {
   /// have their levels chosen so. At zero levels are only rounded. Needs
   /// `coeff_rate_tables`. The screened search has a factor of its own.
   pub level_choice: f32,
+
+  /// Raises one level of a luma transform block that comes out smoother than
+  /// the source, when it gains enough by it. From 1 to 4, the higher the
+  /// less it has to gain; zero never does, and nor does any preset. Only
+  /// where `level_choice` chooses the levels.
+  pub noise_norm: u8,
 }
 
 #[derive(Clone, Copy, Debug)]

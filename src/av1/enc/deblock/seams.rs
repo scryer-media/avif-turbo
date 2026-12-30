@@ -252,13 +252,14 @@ impl<T: Pixel> Seam<T> {
           copy(&mut source_taps, &before.source[pli], &after.source[pli]);
           source_taps.region(area(width, height))
         };
-        edge_sse(
+        tally_edge(
           &taps.region(area(width, height)),
           &source,
           &mut tallies.0[pli][usize::from(!vertical)],
           size,
           vertical,
           fi.sequence.bit_depth,
+          fi.deblock_sharpness(),
           fi.cpu_feature_level,
         );
       }

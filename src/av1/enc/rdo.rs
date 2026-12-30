@@ -37,6 +37,7 @@ use crate::av1::enc::predict::{
   IntraParam, PredictionMode, RAV1E_INTRA_MODES,
 };
 use crate::av1::enc::rdo_tables::*;
+use crate::av1::enc::svt::ac_bias;
 use crate::av1::enc::tiling::*;
 use crate::av1::enc::transform::{TxSet, TxSize, TxType, RAV1E_TX_TYPES};
 use crate::av1::enc::tx_prune::{low_contrast, SatdPrune};
@@ -275,6 +276,21 @@ fn visible_size<T: Pixel>(
   )
 }
 
+/// What the texture that a block loses or gains adds to its distortion, where
+/// `SpeedSettings::ac_bias` counts it.
+fn texture_distortion<T: Pixel>(
+  fi: &FrameInvariants<T>, src: &PlaneRegion<'_, T>, rec: &PlaneRegion<'_, T>,
+  w: usize, h: usize,
+) -> Distortion {
+  let strength = fi.config.speed_settings.ac_bias;
+  if strength == 0. {
+    return Distortion::zero();
+  }
+  let depth = fi.sequence.bit_depth;
+  RawDistortion::new(ac_bias::distortion(src, rec, w, h, depth, strength))
+    * distortion_scale(fi, BlockSize::BLOCK_8X8)
+}
+
 /// The pixel-domain distortion of the luma of a block.
 pub(crate) fn compute_luma_distortion<T: Pixel>(
   fi: &FrameInvariants<T>, ts: &TileStateMut<'_, T>, bsize: BlockSize,
@@ -289,7 +305,7 @@ pub(crate) fn compute_luma_distortion<T: Pixel>(
     return ScaledDistortion::zero();
   }
 
-  let distortion = match fi.config.tune {
+  let mut distortion = match fi.config.tune {
     Tune::Psychovisual => cdef_dist_wxh(
       &input_region,
       &rec_region,
@@ -309,6 +325,8 @@ pub(crate) fn compute_luma_distortion<T: Pixel>(
       fi.cpu_feature_level,
     ),
   };
+  distortion +=
+    texture_distortion(fi, &input_region, &rec_region, visible_w, visible_h);
   distortion * fi.dist_scale[0]
 }
 
@@ -336,15 +354,20 @@ pub(crate) fn compute_chroma_distortion<T: Pixel>(
     (4 + visible_h + ydec) >> ydec
   };
 
-  sse_wxh(
-    &ts.input_tile.planes[p].subregion(area),
-    &ts.rec.planes[p].subregion(area),
+  let input_region = ts.input_tile.planes[p].subregion(area);
+  let rec_region = ts.rec.planes[p].subregion(area);
+  let mut distortion = sse_wxh(
+    &input_region,
+    &rec_region,
     chroma_w,
     chroma_h,
     |_, bsize| distortion_scale(fi, bsize),
     fi.sequence.bit_depth,
     fi.cpu_feature_level,
-  ) * fi.dist_scale[p]
+  );
+  distortion +=
+    texture_distortion(fi, &input_region, &rec_region, chroma_w, chroma_h);
+  distortion * fi.dist_scale[p]
 }
 
 // Compute the transform-domain distortion for an encode

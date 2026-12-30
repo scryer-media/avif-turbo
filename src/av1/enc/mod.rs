@@ -103,6 +103,7 @@ mod rate;
 mod recon_intra;
 mod scan_order;
 mod segmentation;
+mod svt;
 #[doc(hidden)]
 pub mod tiling;
 mod token_cdfs;

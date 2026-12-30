@@ -155,6 +155,12 @@ changes that lower its memory use on still pictures), under `src/av1/enc/`, and
 - The encoder's full search can choose each level by what it costs and what
   it saves. `TransformSpeedSettings::level_choice` is the weight of a bit;
   zero, the default, only rounds the levels.
+- The texture term of the distortion, noise normalisation, the deblocking
+  sharpness and the chroma quantizer offsets of speed 1 are derived from
+  SVT-AV1-HDR at `22f52ae62`, the first two and the form of the last by way
+  of scryer-rav1e at `45c14b07`. They are in `src/av1/enc/svt/`, under
+  BSD-3-Clause-Clear. The deblocking filter and its level search take a
+  sharpness.
 
 ## 0.1.2 (unreleased)
 
@@ -162,8 +168,13 @@ Writing:
 
 - Speed 1 weighs every level of a colour picture by what it costs and what it
   saves, in every mode it tries, and predicts luma by AV1's recursive filters
-  too. Its files change and it takes longer. Speeds 1 and 2 are no longer the
-  same; files at speeds 2 to 10, and alpha at every speed, are as before.
+  too. It also counts the texture a block loses or gains, raises a level
+  where a block comes out too smooth, sharpens the deblocking filter at fine
+  quantizers, and sets the chroma quantizers for still pictures. Its files
+  change and it takes longer: on six 6 to 8 megapixel pictures they are 2.4%
+  smaller at equal SSIMULACRA 2 and 2.1% smaller at equal PSNR, for a little
+  over twice the processor time. Speeds 1 and 2 are no longer the same; files
+  at speeds 2 to 10, and alpha at every speed, are as before.
 
 Testing:
 
