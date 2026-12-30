@@ -10,7 +10,7 @@ use std::{env, process::ExitCode};
 
 const TASKS: &str = "\
 cargo xtask ci          run what CI runs; see `cargo xtask ci --help`
-cargo xtask release     cut a release; see `cargo xtask release --help`
+cargo xtask release     check a release; see `cargo xtask release --help`
 cargo xtask pre-commit  what .githooks/pre-commit runs";
 
 fn main() -> ExitCode {
