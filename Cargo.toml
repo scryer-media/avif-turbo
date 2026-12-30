@@ -2,7 +2,7 @@
 name = "avif-turbo"
 version = "0.1.2"
 edition = "2024"
-license = "BSD-2-Clause AND BSD-3-Clause"
+license = "BSD-2-Clause AND BSD-3-Clause AND BSD-3-Clause-Clear"
 rust-version = "1.94"
 
 description = "AVIF still pictures in Rust, encode and decode; a fork of rav1e and rav1d cut down to what a still picture needs"
@@ -19,6 +19,7 @@ include = [
     "/build.rs",
     "/LICENSE",
     "/LICENSE-BSD-3-Clause",
+    "/LICENSE-BSD-3-Clause-Clear",
     "/PATENTS",
     "/README.md",
     "/CHANGELOG.md",

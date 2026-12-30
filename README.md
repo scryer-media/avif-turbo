@@ -185,7 +185,7 @@ taken from.
 
 ## Licence
 
-`BSD-2-Clause AND BSD-3-Clause`.
+`BSD-2-Clause AND BSD-3-Clause AND BSD-3-Clause-Clear`.
 
 - Nearly all of the code is under the [BSD 2-Clause licence](LICENSE), as
   rav1e, rav1d and dav1d are.
@@ -193,9 +193,13 @@ taken from.
   transparent pixels come from ravif by Kornel, under the
   [BSD 3-Clause licence](LICENSE-BSD-3-Clause). Each file that holds such code
   says so in its header.
+- Encoder decisions tuned for how a picture looks come from
+  [SVT-AV1-HDR](https://github.com/juliobbv-p/svt-av1-hdr), under the
+  [BSD 3-Clause Clear licence](LICENSE-BSD-3-Clause-Clear). Each file that
+  holds such code says so in its header.
 
-To use the crate you comply with both: keep the copyright notices, and do not
-use the authors' names to endorse a product. None of it is copyleft. The
+To use the crate you comply with all three: keep the copyright notices, and do
+not use the authors' names to endorse a product. None of it is copyleft. The
 Alliance for Open Media's patent licence for AV1 is in [PATENTS](PATENTS).
 
 [CONTRIBUTORS.md](CONTRIBUTORS.md) names the people whose work this is.

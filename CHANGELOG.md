@@ -140,9 +140,11 @@ changes that lower its memory use on still pictures), under `src/av1/enc/`, and
   `Encoder::with_exif` it stands in for, hands any payload it is given to its
   container writer, an empty one too. The container writer here is not
   ravif's.
-- The licence is `BSD-2-Clause AND BSD-3-Clause`. The still-picture encoder
-  settings come from the ravif crate, whose `LICENSE-BSD-3-Clause` ships
-  beside the BSD 2-Clause text.
+- The licence is `BSD-2-Clause AND BSD-3-Clause AND BSD-3-Clause-Clear`. The
+  still-picture encoder settings come from the ravif crate, whose
+  `LICENSE-BSD-3-Clause` ships beside the BSD 2-Clause text, and encoder
+  decisions tuned for how a picture looks come from SVT-AV1-HDR at
+  `22f52ae62`, whose `LICENSE-BSD-3-Clause-Clear` ships there too.
 - The minimum Rust version of the `avif-turbo` crate is 1.94 and its edition is
   2024.
 - The encoder can write filter intra prediction, which rav1e does not have:
