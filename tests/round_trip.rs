@@ -1,7 +1,7 @@
 //! The public calls against each other, and the exact bytes the encoder
 //! writes for a few fixed pictures.
 
-use avif_turbo::{AlphaOutput, EncodeOptions, decode, encode_rgba8};
+use avif_turbo::{AlphaOutput, EncodeOptions, Tune, decode, encode_rgba8};
 
 /// Gradients with seeded noise, and the alpha `alpha` gives.
 fn card(width: u32, height: u32, alpha: impl Fn(u32, u32) -> u8) -> Vec<u8> {
@@ -104,64 +104,80 @@ fn the_encoded_bytes_are_these() {
             1,
             EncodeOptions::new(10, 60),
             false,
-            284,
-            "b62164b4c3d9ef241db81ad2e26fa31e1d865ffb5a6d7e6b588b058e95d639ee",
+            283,
+            "8fa84a8613f6b8b1bede5c1ed12ad85e1fcfbadce69de41f438ddd192214e820",
         ),
         (
             120,
             90,
             EncodeOptions::new(1, 85),
             false,
-            743,
-            "aadc7b04ef36ff48f6d79fa6fe9b2c5f0eed62cf69c9b718a0a9b1e88f91a06b",
+            599,
+            "178128b25e479abf517f07ae25a33ec29d6111f422b16008c2de85b27af2da0b",
+        ),
+        (
+            120,
+            90,
+            EncodeOptions::new(2, 85),
+            false,
+            715,
+            "40cdf87cbb54c793485cd6b195310f53ead954e38f6a85f9f4a36864b078b7f7",
+        ),
+        (
+            200,
+            300,
+            EncodeOptions::new(4, 85).with_tune(Tune::Psnr),
+            false,
+            6076,
+            "7526ea6818d4933a2026d934b12806049ccbf2cd86517b8f5ac8fb46bbaec505",
         ),
         (
             200,
             300,
             EncodeOptions::new(4, 85),
             false,
-            2704,
-            "2ac08707f74621bf1cd2893d094a2cc7ef506e9d0d572314de3985b8a828e8a8",
+            2202,
+            "fb69c89d401163bccccb90d908057090d23fea8b88cb2f3e82b1d92eb43788c4",
         ),
         (
             200,
             300,
             EncodeOptions::new(6, 85),
             true,
-            6187,
-            "832c40769b725fe985f36bd0267f912650e3cb7bbbf1965b2d2d54f94bce4bf3",
+            6122,
+            "7c2affb057f4f49b62c8172077b6c0d60c4ac15badc09a2e46164b09fe7e679b",
         ),
         (
             200,
             300,
             EncodeOptions::new(7, 80),
             false,
-            1169,
-            "3de1685fa4fdbc8ce6d04f86cadac85836fe3017c7e1cf3fca1972992fddae6b",
+            1109,
+            "d4753c7f950a7ee9f58eaf2cfd6e9e83bc348ecd97ebe44b0c142fdd0dfd44da",
         ),
         (
             520,
             780,
             EncodeOptions::new(8, 80),
             false,
-            6983,
-            "0bfaffc7385cb19fef44257f6cebbe01de7ee45238faddd5d3d63f9c8b982057",
+            6600,
+            "71eb77905b90c8ab8a6ac84405f4b5637ee522dbfbaef399782ec33640ca9603",
         ),
         (
             200,
             300,
             EncodeOptions::new(9, 40),
             true,
-            5513,
-            "1f460037d88300c1dcf5d700dc322a82bf7d6c2a35ca8de3d0126afa86ea6e22",
+            5547,
+            "f980c079769caa642637f47aa6f578423d9dc168d80e436536b3e046456de939",
         ),
         (
             520,
             780,
             EncodeOptions::new(10, 60).with_exif(tiff),
             true,
-            42209,
-            "eead97e9fdab3cf21c4d99b100c98e95e3d92bb90c98954139197e092df5aa49",
+            42164,
+            "2f4fe95e10f2a2d6e68b5f0647d7319881bfc1c82f5f6e4b18fdc247480af10d",
         ),
     ];
     let mut wrong = Vec::new();

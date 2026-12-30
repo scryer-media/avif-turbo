@@ -21,10 +21,8 @@
 //! chosen.
 
 use crate::av1::enc::tiling::PlaneRegion;
+use crate::av1::enc::transform::MAX_TX_BLOCKS;
 use crate::av1::enc::util::{CastFromPrimitive, Coefficient, Pixel};
-
-/// The most transform blocks the search splits a block into: two halvings.
-const MAX_TX_BLOCKS: usize = 16;
 
 /// How much larger, in percent, the sum of a type's coefficients may be than
 /// the smallest before the type is given up.

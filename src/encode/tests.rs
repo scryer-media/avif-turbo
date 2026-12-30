@@ -518,10 +518,12 @@ fn description_tiff(text: &[u8]) -> Vec<u8> {
 /// Quality 85 is used at speed 4 and quality 60 at speed 10. Their
 /// quantization matrices spend less on such noise: at speed 10 and quality
 /// 60 a card takes half the bytes it takes without them. At equal size it
-/// scores better with them by SSIMULACRA 2 and Butteraugli.
+/// scores better with them by SSIMULACRA 2 and Butteraugli. At speed 4 the
+/// quantizers of chroma and of flat superblocks are for how a card looks too,
+/// and a small card with soft alpha comes to 29.9 dB at quality 85.
 fn least_psnr(quality: u8, few_opaque_pixels: bool) -> f64 {
     match (quality, few_opaque_pixels) {
-        (85, _) => 30.0,
+        (85, _) => 29.5,
         (75, _) => 28.0,
         (60, false) => 26.0,
         (60, true) => 23.0,
@@ -593,33 +595,36 @@ fn sequence_headers_describe_the_picture() {
 
 /// Each speed's filter choices show in the sequence header: above quality
 /// 55, CDEF runs at every speed, and at 55 or below it does not, nor with a
-/// side under 32 pixels. Loop restoration never runs.
+/// side under 32 pixels. Loop restoration runs at speed 1 only.
 #[test]
 fn speed_and_quality_choose_the_loop_filters() {
     let (w, h) = (64, 48);
     let rgba = test_card(w, h, 2);
     let cases = [
-        // (speed, quality, CDEF)
-        (1, 85, true),
-        (4, 85, true),
-        (9, 85, true),
-        (10, 85, true),
-        (4, 40, false),
-        (10, 40, false),
+        // (speed, quality, CDEF, restoration)
+        (1, 85, true, true),
+        (2, 85, true, false),
+        (4, 85, true, false),
+        (9, 85, true, false),
+        (10, 85, true, false),
+        (4, 40, false, false),
+        (10, 40, false, false),
     ];
-    for (speed, quality, cdef) in cases {
+    for (speed, quality, cdef, restoration) in cases {
         let file = pool(1).install(|| encode(&rgba, w, h, speed, quality, None).unwrap());
         let seq = sequence(&item_bytes(&file, COLOR_ID));
         assert_eq!(
             (seq.cdef, seq.restoration),
-            (cdef, false),
+            (cdef, restoration),
             "speed {speed} quality {quality}"
         );
     }
     let small = test_card(31, 48, 2);
-    let file = pool(1).install(|| encode(&small, 31, 48, 3, 85, None).unwrap());
-    let seq = sequence(&item_bytes(&file, COLOR_ID));
-    assert_eq!((seq.cdef, seq.restoration), (false, false));
+    for speed in [1, 3] {
+        let file = pool(1).install(|| encode(&small, 31, 48, speed, 85, None).unwrap());
+        let seq = sequence(&item_bytes(&file, COLOR_ID));
+        assert_eq!((seq.cdef, seq.restoration), (false, false));
+    }
 }
 
 /// A higher quality gives a lower base quantizer, a larger file and a
@@ -751,8 +756,9 @@ fn settings_fields(s: &SpeedSettings) -> Vec<(&'static str, String)> {
     ]
 }
 
+/// Before the settings that depend on the picture.
 #[test]
-fn speed_1_is_speed_2() {
+fn speed_1_starts_as_speed_2() {
     for quality in [40_u8, 70, 85] {
         let settings = |speed| {
             let (settings, min_tile) =

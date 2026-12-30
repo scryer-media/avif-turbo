@@ -31,7 +31,7 @@ use crate::av1::enc::predict::{
 use crate::av1::enc::rdo::*;
 use crate::av1::enc::segmentation::pick_segment;
 use crate::av1::enc::tiling::*;
-use crate::av1::enc::transform::{TxSize, TxType};
+use crate::av1::enc::transform::{TxSize, TxType, TxTypes};
 use crate::av1::enc::util::*;
 use arrayvec::ArrayVec;
 use std::mem::MaybeUninit;
@@ -232,6 +232,7 @@ fn lay_out<T: Pixel>(
       fi.sequence.bit_depth,
       BOTH_SIDES,
       IntraParam::None,
+      false,
     );
     let ief = IntraEdgeFilterParameters::new(0, None, None);
     let mut trials = Trials::new(fi, ts, 0, bo, tx_size);
@@ -558,7 +559,7 @@ fn code_block_as<T: Pixel, W: Writer>(
     bo,
     skip,
     max_txsize_rect_lookup[bsize as usize],
-    TxType::DCT_DCT,
+    TxTypes::uniform(TxType::DCT_DCT),
     kept,
     record,
     edges,
@@ -583,6 +584,7 @@ fn pick_luma<T: Pixel>(
     fi.sequence.bit_depth,
     None,
     IntraParam::None,
+    false,
   );
   let ief = IntraEdgeFilterParameters::new(
     0,
@@ -673,6 +675,7 @@ fn pick_chroma<T: Pixel>(
       bit_depth,
       None,
       IntraParam::None,
+      false,
     );
     let ief = IntraEdgeFilterParameters::new(
       p,

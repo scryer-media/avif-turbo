@@ -18,11 +18,15 @@ use crate::av1::enc::palette::{
   palette_cache, wavefront, BlockDims, PaletteInfo, PALETTE_MAX_SIZE,
   PALETTE_MIN_SIZE,
 };
-use crate::av1::enc::predict::PredictionMode;
+use crate::av1::enc::predict::{FilterIntraMode, PredictionMode};
 
 pub const MAX_PLANES: usize = 3;
 
 pub const MAX_ANGLE_DELTA: usize = 3;
+
+/// The least change of a quantizer index whose size is not one symbol.
+pub const DELTA_Q_SMALL: u32 = 3;
+
 pub const DIRECTIONAL_MODES: usize = 8;
 pub const KF_MODE_CONTEXTS: usize = 5;
 
@@ -185,6 +189,8 @@ pub struct BlockContextCheckpoint {
   x: usize,
   chroma_sampling: ChromaSampling,
   cdef_coded: bool,
+  delta_q_due: bool,
+  current_qidx: u8,
   above_partition_context: [u8; MIB_SIZE >> 1],
   // left context is also at 8x8 granularity
   left_partition_context: [u8; MIB_SIZE >> 1],
@@ -196,6 +202,11 @@ pub struct BlockContextCheckpoint {
 
 pub struct BlockContext<'a> {
   pub cdef_coded: bool,
+  /// Whether the next block is the first of its superblock, and says which
+  /// quantizer the superblock has.
+  pub delta_q_due: bool,
+  /// The quantizer index last coded in the tile.
+  pub current_qidx: u8,
   pub above_partition_context: [u8; PARTITION_CONTEXT_MAX_WIDTH],
   pub left_partition_context: [u8; MIB_SIZE >> 1],
   pub above_tx_context: [u8; COEFF_CONTEXT_MAX_WIDTH],
@@ -203,6 +214,9 @@ pub struct BlockContext<'a> {
   pub above_coeff_context: [[u8; COEFF_CONTEXT_MAX_WIDTH]; MAX_PLANES],
   pub left_coeff_context: [[u8; MIB_SIZE]; MAX_PLANES],
   pub blocks: &'a mut TileBlocksMut<'a>,
+  /// What filters the luma of the block that is being measured or coded. No
+  /// other block reads it.
+  pub filter_intra: Option<FilterIntraMode>,
   /// The palettes of the blocks in the current superblock and the one to its
   /// left, by position. Empty unless the search for palettes is on.
   palettes: Vec<PaletteInfo>,
@@ -219,6 +233,8 @@ impl<'a> BlockContext<'a> {
   pub fn new(blocks: &'a mut TileBlocksMut<'a>) -> Self {
     BlockContext {
       cdef_coded: false,
+      delta_q_due: false,
+      current_qidx: 0,
       above_partition_context: [0; PARTITION_CONTEXT_MAX_WIDTH],
       left_partition_context: [0; MIB_SIZE >> 1],
       above_tx_context: [0; COEFF_CONTEXT_MAX_WIDTH],
@@ -230,6 +246,7 @@ impl<'a> BlockContext<'a> {
       ],
       left_coeff_context: [[0; MIB_SIZE]; MAX_PLANES],
       blocks,
+      filter_intra: None,
       palettes: Vec::new(),
     }
   }
@@ -271,6 +288,8 @@ impl<'a> BlockContext<'a> {
       x,
       chroma_sampling,
       cdef_coded: self.cdef_coded,
+      delta_q_due: self.delta_q_due,
+      current_qidx: self.current_qidx,
       above_partition_context: [0; MIB_SIZE >> 1],
       left_partition_context: self.left_partition_context,
       above_tx_context: [0; MIB_SIZE],
@@ -302,6 +321,8 @@ impl<'a> BlockContext<'a> {
   pub fn rollback(&mut self, checkpoint: &BlockContextCheckpoint) {
     let x = checkpoint.x & (COEFF_CONTEXT_MAX_WIDTH - MIB_SIZE);
     self.cdef_coded = checkpoint.cdef_coded;
+    self.delta_q_due = checkpoint.delta_q_due;
+    self.current_qidx = checkpoint.current_qidx;
     self.above_partition_context[(x >> 1)..][..(MIB_SIZE >> 1)]
       .copy_from_slice(&checkpoint.above_partition_context);
     self.left_partition_context = checkpoint.left_partition_context;
@@ -640,6 +661,19 @@ impl ContextWriter<'_> {
       (bo.0.y % MIB_SIZE != 0).then(|| self.bc.palette(bo.with_offset(0, -1)));
     let left = (bo.0.x > 0).then(|| self.bc.palette(bo.with_offset(-1, 0)));
     palette_cache(above.as_ref(), left.as_ref(), plane)
+  }
+
+  /// Writes whether the luma of a block of DC prediction is filtered, and how.
+  pub fn write_filter_intra<W: Writer>(
+    &mut self, w: &mut W, bsize: BlockSize,
+  ) {
+    let filter = self.bc.filter_intra;
+    let cdf = &self.fc.filter_intra_cdfs[bsize as usize];
+    symbol_with_update!(self, w, filter.is_some() as u32, cdf);
+    if let Some(filter) = filter {
+      let cdf = &self.fc.filter_intra_mode_cdf;
+      symbol_with_update!(self, w, filter as u32, cdf);
+    }
   }
 
   /// Writes whether luma and chroma use a palette, and its colours.

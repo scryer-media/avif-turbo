@@ -8,6 +8,7 @@
 // PATENTS file, you can obtain it at www.aomedia.org/license/patent.
 
 use super::*;
+use crate::av1::enc::predict::FilterIntraMode;
 use std::marker::PhantomData;
 
 pub const CDF_LEN_MAX: usize = 16;
@@ -29,6 +30,7 @@ pub struct CDFContext {
   pub dc_sign_cdf: [[[u16; 2]; DC_SIGN_CONTEXTS]; PLANE_TYPES],
   pub eob_extra_cdf:
     [[[[u16; 2]; EOB_COEF_CONTEXTS]; PLANE_TYPES]; TxSize::TX_SIZES],
+  pub filter_intra_cdfs: [[u16; 2]; BlockSize::BLOCK_SIZES_ALL],
   pub palette_uv_mode_cdfs: [[u16; 2]; PALETTE_UV_MODE_CONTEXTS],
   pub palette_y_mode_cdfs:
     [[[u16; 2]; PALETTE_Y_MODE_CONTEXTS]; PALETTE_BSIZE_CTXS],
@@ -48,10 +50,12 @@ pub struct CDFContext {
     [[[[u16; 4]; SIG_COEF_CONTEXTS]; PLANE_TYPES]; TxSize::TX_SIZES],
   pub coeff_br_cdf:
     [[[[u16; BR_CDF_SIZE]; LEVEL_CONTEXTS]; PLANE_TYPES]; TxSize::TX_SIZES],
+  pub delta_q_cdf: [u16; DELTA_Q_SMALL as usize + 1],
   pub partition_w8_cdf: [[u16; 4]; PARTITION_TYPES],
   pub palette_color_4_cdf:
     [[[u16; 4]; PALETTE_COLOR_INDEX_CONTEXTS]; PLANE_TYPES],
 
+  pub filter_intra_mode_cdf: [u16; FilterIntraMode::ALL.len()],
   pub eob_flag_cdf16: [[[u16; 5]; 2]; PLANE_TYPES],
   pub intra_tx_2_cdf: [[[u16; 5]; INTRA_MODES]; TX_SIZE_SQR_CONTEXTS],
   pub palette_color_5_cdf:
@@ -113,6 +117,7 @@ impl CDFContext {
       _ => 3,
     };
     CDFContext {
+      delta_q_cdf: default_delta_q_cdf,
       partition_w8_cdf: default_partition_w8_cdf,
       partition_cdf: default_partition_cdf,
       kf_y_cdf: default_kf_y_mode_cdf,
@@ -126,6 +131,8 @@ impl CDFContext {
       tx_size_cdf: default_tx_size_cdf,
       skip_cdfs: default_skip_cdfs,
       angle_delta_cdf: default_angle_delta_cdf,
+      filter_intra_cdfs: default_filter_intra_cdfs,
+      filter_intra_mode_cdf: default_filter_intra_mode_cdf,
       palette_y_mode_cdfs: default_palette_y_mode_cdfs,
       palette_uv_mode_cdfs: default_palette_uv_mode_cdfs,
       palette_size_cdf: default_palette_size_cdf,
@@ -186,6 +193,7 @@ impl CDFContext {
       };
     }
 
+    reset_1d!(self.delta_q_cdf);
     reset_2d!(self.partition_w8_cdf);
     reset_2d!(self.partition_cdf);
 
@@ -204,6 +212,8 @@ impl CDFContext {
 
     reset_2d!(self.skip_cdfs);
     reset_2d!(self.angle_delta_cdf);
+    reset_2d!(self.filter_intra_cdfs);
+    reset_1d!(self.filter_intra_mode_cdf);
     reset_3d!(self.palette_y_mode_cdfs);
     reset_2d!(self.palette_uv_mode_cdfs);
     reset_3d!(self.palette_size_cdf);

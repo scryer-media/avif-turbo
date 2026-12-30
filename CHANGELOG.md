@@ -78,9 +78,9 @@ changes that lower its memory use on still pictures), under `src/av1/enc/`, and
   mode by the SATD of its residual and the cost of its syntax, transforms
   only the few that rank first and keeps the coefficients of its choice. The
   direct search decides blocks and modes from the source. The top-down
-  partition search, the whole-frame CDEF strength search and loop restoration
-  are removed from the encoder, with their settings; the decoder keeps both
-  filters.
+  partition search, rav1e's whole-frame CDEF strength search and loop
+  restoration are removed from the encoder, with their settings; the decoder
+  keeps both filters.
 - The encoder can weight its quantizer with the AV1 quantization matrices,
   quantize the DC of chroma as finely as that of luma, and fit the quantizer
   to the texture of the picture (`EncoderConfig::fit_quantizer`, `Texture`).
@@ -140,13 +140,158 @@ changes that lower its memory use on still pictures), under `src/av1/enc/`, and
   `Encoder::with_exif` it stands in for, hands any payload it is given to its
   container writer, an empty one too. The container writer here is not
   ravif's.
-- The licence is `BSD-2-Clause AND BSD-3-Clause`. The still-picture encoder
-  settings come from the ravif crate, whose `LICENSE-BSD-3-Clause` ships
-  beside the BSD 2-Clause text.
+- The licence is `BSD-2-Clause AND BSD-3-Clause AND BSD-3-Clause-Clear`. The
+  still-picture encoder settings come from the ravif crate, whose
+  `LICENSE-BSD-3-Clause` ships beside the BSD 2-Clause text, and encoder
+  decisions tuned for how a picture looks come from SVT-AV1-HDR at
+  `22f52ae62`, whose `LICENSE-BSD-3-Clause-Clear` ships there too.
 - The minimum Rust version of the `avif-turbo` crate is 1.94 and its edition is
   2024.
+- The encoder can write filter intra prediction, which rav1e does not have:
+  the five recursive filters of luma, in blocks of up to 32x32. The tables,
+  the syntax and the order of the search are from scryer-rav1e at `45c14b07`,
+  a later commit of rav1e's line. `PredictionSpeedSettings::filter_intra`
+  turns it on; no preset of rav1e's does.
+- The encoder's full search can choose each level by what it costs and what
+  it saves. `TransformSpeedSettings::level_choice` is the weight of a bit;
+  zero, the default, only rounds the levels.
+- The texture term of the distortion, noise normalisation, the deblocking
+  sharpness and the chroma quantizer offsets are derived from
+  SVT-AV1-HDR at `22f52ae62`, the first two and the form of the last by way
+  of scryer-rav1e at `45c14b07`. They are in `src/av1/enc/svt/`, under
+  BSD-3-Clause-Clear. The deblocking filter and its level search take a
+  sharpness.
+- The encoder can give each superblock a quantizer of its own, which rav1e
+  does not write. `SpeedSettings::variance_boost` makes it finer where luma
+  varies little, as SVT-AV1-HDR at `22f52ae62` does for still pictures; here
+  the boost starts from a coarser quantizer, so the mean stays where the
+  quality put it, and a block is still weighed by its activity.
+  `TransformSpeedSettings::sharp_levels` and `SpeedSettings::still_lambda`
+  are derived from it too, and no speed uses them.
+- The encoder can choose the strengths of CDEF by the error each leaves
+  (`SpeedSettings::cdef_search`), divide blocks of 16x16 to 64x64 in the six
+  shapes of AV1 that rav1e leaves out (`PartitionSpeedSettings::extended`),
+  and give each transform block of a block its own transform type
+  (`TransformSpeedSettings::tx_type_per_block`). The searches are derived
+  from SVT-AV1-HDR at `22f52ae62`, and the contexts of the partition shapes
+  are from scryer-rav1e at `45c14b07`. A picture whose CDEF is searched is
+  held whole while it is encoded, not a row of tiles at a time.
+- Where the extended partitions are on, a block the search leaves without
+  coefficients is written with the transform size the search weighed it at.
+  rav1e chooses a size again, and a long block predicted whole can be far
+  from what was weighed.
+- The encoder's full search can leave out what libaom leaves out at its
+  slowest setting for still pictures. Directional modes go by a model of the
+  gradients of the source (`PredictionSpeedSettings::prune_modes_by_gradient`),
+  modes and filters that predict far worse than others go before they are
+  transformed (`prune_modes_by_model`), the smaller transforms are searched
+  with the types that go with the prediction
+  (`TransformSpeedSettings::reduced_intra_types`), square blocks with two
+  transform sizes (`fewer_square_sizes`), a transform size is given up once
+  its blocks cost too much (`bound_tx_blocks`), and the levels of a transform
+  block whose prediction is far off are only rounded (`plain_levels_far_off`).
+  The rules, the model and the tables are ported from libaom at `ff56526e`.
+  Speeds 1 and 2 use them for colour, and like libaom have no blocks below 8x8 in a
+  picture whose sides are both 2160 samples or more.
+- The search for a transform type for each transform block predicts it once,
+  keeps the levels and samples of the best type instead of coding it again,
+  and takes over the rate that the choice of levels works out. The texture of
+  the source is worked out once for a block. None of this changes the bytes
+  written.
+- The full search can weigh every luma mode at every angle, by what luma
+  costs, and then every chroma mode at every angle with the luma it chose
+  (`PredictionSpeedSettings::wide_mode_search`). rav1e weighs up to seven luma
+  modes, chroma only with the mode of luma or DC prediction, and the angles of
+  the best pair. The order and what is left out are ported from libaom at
+  `ff56526e`. Speeds 1 and 2 use it for colour. Each angle
+  of luma can have the transform that goes with its own prediction
+  (`PredictionSpeedSettings::angle_transforms`), which they use too.
+- The encoder can count a bit against the squared error as libaom does in a key
+  frame that it tunes for that error (`SpeedSettings::key_frame_lambda`),
+  between modes and between levels. This is ported from libaom at `ff56526e`.
+  Speeds 1 and 2 use it for colour, with a coarser quantizer for each quality number
+  to make up for the larger files it gives at the same quantizer. Where a
+  picture is coded for how it looks, a bit counts one and a half times that
+  between modes, which is fitted here, and as in libaom between levels.
+- The full search can weigh how much of its luma a chroma plane is predicted
+  from by what coding it costs (`PredictionSpeedSettings::cfl_by_cost`), where
+  rav1e takes what leaves the least error in the prediction. This is ported
+  from libaom at `ff56526e`. Speeds 1 and 2 use it for colour.
+- The encoder can give the DC and the AC of every plane one quantizer index
+  (`EncoderConfig::one_quantizer_index`). `Tune::Psnr` has every speed use
+  this and code colour for the least squared error, without what is done for
+  looks: the texture term, the quantizer matrices, the quantizers that differ
+  between planes and between superblocks, and the fit of the quantizer to the
+  picture.
+- The encoder has loop restoration again, off unless
+  `SpeedSettings::loop_restoration` asks for it. The filters and the syntax
+  are those of rav1e at `d37e52a0`, in portable Rust only. The search is new:
+  it is ported from libaom at `ff56526e2` and runs once the whole frame is
+  deblocked and through CDEF, not block by block. Each unit has no filter, a
+  Wiener filter solved from its samples, which rav1e could write but never
+  chose, or a self-guided one, by the error each leaves and the bits it takes.
+  Units of 64, 128 and 256 samples are tried. The error of each step of the
+  solver follows from the statistics of the unit, where libaom filters it
+  again.
+- The encoder's full search can rank choices before it weighs them, by rules
+  written for this crate. Chroma modes are ranked by what their prediction
+  leaves of the source and by their bits, and only the best few are coded
+  (`PredictionSpeedSettings::rank_chroma_modes`). The unit size of loop
+  restoration is chosen from the statistics of the units, and only units of
+  that size are filtered (`SpeedSettings::restoration_by_stats`). Speeds 1 and
+  2 rank chroma so for colour, and speed 1 restores.
+- The encoder's full search can stop earlier when it divides a block. Each part
+  is searched with what is left of the best partition so far, and given up once
+  it costs more (`PartitionSpeedSettings::bounded_blocks`). The quarters are
+  weighed before the other shapes, which are left out where the costs so far
+  speak against them (`PartitionSpeedSettings::prune_by_costs`), by the rules
+  and the two models of libaom at `ff56526e`. Speeds 1 and 2 use both for
+  colour.
 
 ## 0.1.2 (unreleased)
+
+Writing:
+
+- Speed 1 does much more for a colour picture. It weighs every level by what
+  it costs and what it saves, in every mode it tries, and predicts luma by
+  AV1's recursive filters too. It searches every angle of every luma mode, and
+  a chroma mode that need not be that of luma. It counts the texture a block
+  loses or gains, raises a level where a block comes out too smooth, sharpens
+  the deblocking filter at fine quantizers, and sets the chroma quantizers for
+  still pictures. It divides blocks in all ten shapes of AV1, gives each
+  transform block its own transform type, chooses the strengths of CDEF by the
+  error they leave, and gives the superblocks whose luma varies little a finer
+  quantizer. After CDEF it restores the picture with Wiener and self-guided
+  filters, chosen for each part of it. Its files change and it takes longer:
+  on 48 pictures of 0.4 to 8.3 megapixels they are 7.7% smaller at equal
+  SSIMULACRA 2, for 2.3 times the processor time. Against libaom 3.15.3 at
+  `cpu-used` 0 with its `iq` tune they are the same size at equal
+  SSIMULACRA 2 and 6.2% smaller at equal PSNR, in 24% less processor time
+  and with 84 MB at the peak on average where libaom takes 245. The picture
+  is held whole while it is encoded.
+- Speed 2 is a faster speed 1 and no longer the old search. For a colour
+  picture it leaves out what libaom leaves out, weighs a bit as libaom does,
+  searches every angle of every luma and chroma mode, gives each transform
+  block its own transform type and counts the texture a block loses, as
+  speed 1 does. It does not choose levels by cost, predict by filters,
+  divide blocks in the six further shapes, search CDEF or restore. On the
+  same pictures its files are 4.6% smaller at equal SSIMULACRA 2 in a third
+  less processor time, with the same memory, and 3.3% larger than those of
+  speed 1 in 29% of its time.
+- Every speed sets the chroma quantizers of a colour picture for stills, and
+  speeds 1 to 5 give the superblocks whose luma varies little a finer
+  quantizer. Neither takes time. Files are 2.3% smaller at equal
+  SSIMULACRA 2 at speed 4 and 1% smaller at speeds 6 and 9. The quantizer of
+  a quality number is moved at speeds 1 to 5 so that the number stands for
+  the score it stood for; files at a quality number are up to 7% smaller
+  on average at speeds 2 to 10.
+- `EncodeOptions::with_tune` chooses what a colour picture is coded for.
+  `Tune::Perception`, the default, is how it looks. `Tune::Psnr` is the least
+  squared error, at any speed: against the default the files are 3% to 8%
+  smaller at equal PSNR and 10% to 14% larger at equal SSIMULACRA 2. At speed
+  1, against libaom at `cpu-used` 0 with its `psnr` tune, they are 0.5%
+  smaller at equal PSNR in 42% less processor time. Alpha is coded the same
+  for either.
 
 Testing:
 

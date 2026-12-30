@@ -8,8 +8,12 @@
 // PATENTS file, you can obtain it at www.aomedia.org/license/patent.
 
 use crate::av1::enc::api::*;
+use crate::av1::enc::cdef::CdefTable;
 use crate::av1::enc::context::*;
 use crate::av1::enc::ec::*;
+use crate::av1::enc::lrf::{
+  plane_count, FrameRestoration, RestorationType, UNIT_SIZES,
+};
 use crate::av1::enc::quantize::QM_LEVEL_FLAT;
 use crate::av1::enc::tiling::MAX_TILE_WIDTH;
 use crate::av1::enc::util::Fixed;
@@ -24,6 +28,7 @@ use crate::av1::enc::Sequence;
 use arrayvec::ArrayVec;
 use bitstream_io::{BigEndian, BitWrite, BitWriter};
 
+use std::borrow::Cow;
 use std::io;
 
 #[allow(non_camel_case_types)]
@@ -116,7 +121,10 @@ pub trait UncompressedHeader {
     &mut self, fi: &FrameInvariants<T>, deblock: &DeblockState,
   ) -> io::Result<()>;
   fn write_frame_cdef<T: Pixel>(
-    &mut self, fi: &FrameInvariants<T>,
+    &mut self, fi: &FrameInvariants<T>, searched: Option<&CdefTable>,
+  ) -> io::Result<()>;
+  fn write_frame_restoration<T: Pixel>(
+    &mut self, fi: &FrameInvariants<T>, chosen: Option<&FrameRestoration>,
   ) -> io::Result<()>;
   fn write_segment_data<T: Pixel>(
     &mut self, fi: &FrameInvariants<T>, segmentation: &SegmentationState,
@@ -231,13 +239,13 @@ impl<W: io::Write> UncompressedHeader for BitWriter<W, BigEndian> {
     let seq = &fi.sequence;
 
     self.write_bit(false)?; // use_128x128_superblock
-    self.write_bit(false)?; // enable_filter_intra
+    self.write_bit(seq.enable_filter_intra)?;
     self.write_bit(true)?; // enable_intra_edge_filter
 
     // A reduced still picture header leaves out every inter coding tool.
     self.write_bit(false)?; // enable_superres
     self.write_bit(seq.enable_cdef)?;
-    self.write_bit(false)?; // no loop restoration
+    self.write_bit(seq.enable_restoration)?;
 
     Ok(())
   }
@@ -419,13 +427,18 @@ impl<W: io::Write> UncompressedHeader for BitWriter<W, BigEndian> {
     self.write_segment_data(fi, &fs.segmentation)?;
 
     // delta_q
-    self.write_bit(false)?; // delta_q_present_flag: no delta q
+    self.write_bit(fi.delta_q.is_some())?; // delta_q_present
+    if let Some(delta_q) = &fi.delta_q {
+      self.write::<2, u8>(delta_q.res_log2)?; // delta_q_res
+      self.write_bit(false)?; // delta_lf_present
+    }
 
     // loop_filter_params in the spec
     self.write_deblock_filter(fi, &fs.deblock)?;
 
     // cdef
-    self.write_frame_cdef(fi)?;
+    self.write_frame_cdef(fi, fs.searched_cdef.as_ref())?;
+    self.write_frame_restoration(fi, fs.restoration.as_ref())?;
 
     self.write_bit(fi.tx_mode_select)?; // tx mode
 
@@ -581,19 +594,62 @@ impl<W: io::Write> UncompressedHeader for BitWriter<W, BigEndian> {
   }
 
   fn write_frame_cdef<T: Pixel>(
-    &mut self, fi: &FrameInvariants<T>,
+    &mut self, fi: &FrameInvariants<T>, searched: Option<&CdefTable>,
   ) -> io::Result<()> {
     if fi.sequence.enable_cdef {
-      assert!(fi.cdef_damping >= 3);
-      assert!(fi.cdef_damping <= 6);
-      self.write::<2, u8>(fi.cdef_damping - 3)?;
-      // One strength for the frame, so that no superblock names its own.
-      self.write::<2, u8>(0)?; // cdef bits
-      assert!(fi.cdef_y_strength < 64);
-      assert!(fi.cdef_uv_strength < 64);
-      self.write::<6, u8>(fi.cdef_y_strength)?; // cdef y strength
-      if fi.sequence.chroma_sampling != ChromaSampling::Cs400 {
-        self.write::<6, u8>(fi.cdef_uv_strength)?; // cdef uv strength
+      // Unless they were searched there is one pair for the frame, and no
+      // superblock names its own.
+      let table = searched.map_or_else(
+        || Cow::Owned(CdefTable::of_quantizer(fi)),
+        Cow::Borrowed,
+      );
+      assert!(table.damping >= 3);
+      assert!(table.damping <= 6);
+      self.write::<2, u8>(table.damping - 3)?;
+      self.write::<2, u8>(table.bits)?; // cdef bits
+      for strengths in &table.strengths[..1 << table.bits] {
+        assert!(strengths.y < 64);
+        assert!(strengths.uv < 64);
+        self.write::<6, u8>(strengths.y)?; // cdef y strength
+        if fi.sequence.chroma_sampling != ChromaSampling::Cs400 {
+          self.write::<6, u8>(strengths.uv)?; // cdef uv strength
+        }
+      }
+    }
+    Ok(())
+  }
+
+  // <https://aomediacodec.github.io/av1-spec/#loop-restoration-params-syntax>
+  fn write_frame_restoration<T: Pixel>(
+    &mut self, fi: &FrameInvariants<T>, chosen: Option<&FrameRestoration>,
+  ) -> io::Result<()> {
+    if !fi.sequence.enable_restoration {
+      assert!(chosen.is_none());
+      return Ok(());
+    }
+    let planes = &chosen.expect("restoration is not chosen yet").planes;
+    assert_eq!(planes.len(), plane_count(fi));
+    for plane in planes {
+      self.write::<2, u8>(plane.kind as u8)?;
+    }
+    if planes.iter().all(|plane| plane.kind == RestorationType::None) {
+      return Ok(());
+    }
+    // Superblocks of 64x64 allow units of that size.
+    let luma = planes[0].grid.size;
+    assert!(UNIT_SIZES.contains(&luma));
+    self.write_bit(luma > 64)?;
+    if luma > 64 {
+      self.write_bit(luma > 128)?;
+    }
+    let chroma = &planes[1..];
+    if chroma.iter().any(|plane| plane.kind != RestorationType::None) {
+      let size = chroma[0].grid.size;
+      if fi.sequence.chroma_sampling == ChromaSampling::Cs420 {
+        assert!(size == luma || size == luma / 2);
+        self.write_bit(size < luma)?;
+      } else {
+        assert_eq!(size, luma);
       }
     }
     Ok(())

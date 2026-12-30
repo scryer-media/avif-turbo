@@ -95,13 +95,36 @@ pub struct EncodeOptions<'a> {
     icc: Option<&'a [u8]>,
     exif: Option<&'a [u8]>,
     xmp: Option<&'a [u8]>,
+    tune: Tune,
+}
+
+/// What the encoder spends the bytes of a colour picture on.
+///
+/// ```
+/// use avif_turbo::{EncodeOptions, Tune};
+///
+/// let options = EncodeOptions::new(1, 85).with_tune(Tune::Psnr);
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Tune {
+    /// How the picture looks: texture and flat areas are kept at the cost of
+    /// exact sample values. Files are smaller at the same SSIMULACRA 2 score.
+    #[default]
+    Perception,
+    /// The least squared error against the source. Files are smaller at the
+    /// same PSNR, and larger at the same SSIMULACRA 2 score.
+    Psnr,
 }
 
 impl<'a> EncodeOptions<'a> {
     /// `speed` runs from 1, the slowest and smallest, to 10; `quality` from
     /// 1 to 100, the best. Values outside those ranges are refused by the
     /// encode, with [`EncodeError::Speed`] and [`EncodeError::Quality`].
-    /// Speeds 1 and 2 are the same.
+    /// Speeds 1 and 2 weigh every mode in full, and count the texture a block
+    /// of a colour picture loses. For a colour picture speed 1 also weighs
+    /// every level, predicts luma by filters and divides blocks in every
+    /// shape.
     pub const fn new(speed: u8, quality: u8) -> Self {
         Self {
             speed,
@@ -110,6 +133,7 @@ impl<'a> EncodeOptions<'a> {
             icc: None,
             exif: None,
             xmp: None,
+            tune: Tune::Perception,
         }
     }
 
@@ -151,6 +175,26 @@ impl<'a> EncodeOptions<'a> {
     pub fn with_xmp(mut self, xmp: &'a [u8]) -> Self {
         self.xmp = Some(xmp).filter(|xmp| !xmp.is_empty());
         self
+    }
+
+    /// Chooses what the colour is coded for, at any speed;
+    /// [`Tune::Perception`] is the default. Alpha is coded the same for either.
+    pub const fn with_tune(mut self, tune: Tune) -> Self {
+        self.tune = tune;
+        self
+    }
+
+    /// Whether the colour is coded for squared error.
+    const fn for_error(&self) -> bool {
+        matches!(self.tune, Tune::Psnr)
+    }
+
+    /// What the pixels of an RGBA8 picture are coded as.
+    fn rgba8(&self) -> Format {
+        Format {
+            for_error: self.for_error(),
+            ..Format::RGBA8
+        }
     }
 
     fn check(&self) -> Result<(), EncodeError> {
@@ -267,8 +311,8 @@ pub fn encode_rgba8_rows<E: From<EncodeError>>(
 /// `fill` is asked for all rows from the top down, a few at a time, and
 /// then for all of them again: twice when the picture is opaque, else three
 /// times. It has to give the same pixels each time; when it does not, the file
-/// is that of no one picture. For a picture with one row of tiles, all planes
-/// are held and the rows asked for once.
+/// is that of no one picture. For a picture with one row of tiles, and at
+/// speed 1, all planes are held and the rows asked for once.
 ///
 /// How much is held grows with [`EncodeOptions::with_threads`]: the rows of
 /// tiles the threads can work on, and one more when there are several threads.
@@ -437,8 +481,9 @@ pub fn encode_planes_rows<E: From<EncodeError>>(
 /// It has to give the same samples both times; when it does not, the file is
 /// that of no one picture.
 ///
-/// For a picture with one row of tiles, and for some sizes of 4:2:2 with alpha,
-/// all planes are held and the rows asked for once, with every plane.
+/// For a picture with one row of tiles, at speed 1, and for some sizes of 4:2:2
+/// with alpha, all planes are held and the rows asked for once, with every
+/// plane.
 ///
 /// What is held grows with the threads as for [`encode_rgba8_reread`].
 ///
@@ -714,7 +759,7 @@ fn encode_source(
     let source = match source {
         Cow::Owned(rgba) if is_opaque(&rgba) => match interleave(rgba, w, h) {
             Ok(planes) => {
-                let (format, serial) = (Format::RGBA8, workers.is_serial());
+                let (format, serial) = (options.rgba8(), workers.is_serial());
                 let encoder = encoder(w, h, speed, quality, tiles, format, serial)?;
                 let prepared = prepare_interleaved(encoder, planes)?;
                 let color = workers.run(|| finish_av1(prepared))?;

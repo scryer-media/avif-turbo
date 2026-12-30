@@ -446,10 +446,8 @@ impl ContextWriter<'_> {
     }
   }
 
-  /// Price a transform block from the superblock's tables in place of
-  /// writing it. Adds the rate to `w` and updates the neighbour contexts as
-  /// `write_coeffs_lv_map` would, without coding symbols or adapting CDFs.
-  /// Returns `None`, with nothing done, before the first refresh.
+  /// `count_priced_levels` for levels whose rate is not known.
+  #[cfg(test)]
   pub(crate) fn count_coeffs_lv_map<T: Coefficient, W: Writer>(
     &mut self, w: &mut W, plane: usize, bo: TileBlockOffset, qcoeffs: &[T],
     eob: u16, pred_mode: PredictionMode, tx_size: TxSize, tx_type: TxType,
@@ -477,7 +475,11 @@ impl ContextWriter<'_> {
     )
   }
 
-  /// `count_coeffs_lv_map` for levels whose rate may be `known`.
+  /// Price a transform block from the superblock's tables in place of
+  /// writing it. Adds the rate to `w` and updates the neighbour contexts as
+  /// `write_coeffs_lv_map` would, without coding symbols or adapting CDFs.
+  /// The rate of the levels may be `known`. Returns `None`, with nothing done,
+  /// before the first refresh.
   pub(crate) fn count_priced_levels<T: Coefficient, W: Writer>(
     &mut self, w: &mut W, plane: usize, bo: TileBlockOffset, qcoeffs: &[T],
     eob: u16, known: Option<LevelRate>, pred_mode: PredictionMode,

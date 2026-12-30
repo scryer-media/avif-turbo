@@ -245,6 +245,24 @@ impl ContextWriter<'_> {
     ((r as u8).min(last_active_segid), cdf_index)
   }
 
+  /// Codes by how many steps of the frame's resolution the quantizer index of
+  /// a superblock differs from the last one.
+  ///
+  /// The form follows scryer-rav1e at 38d894e4, `src/context/block_unit.rs`.
+  pub fn write_delta_qindex<W: Writer>(&mut self, w: &mut W, delta: i32) {
+    let size = delta.unsigned_abs();
+    let small = size.min(DELTA_Q_SMALL);
+    symbol_with_update!(self, w, small, &self.fc.delta_q_cdf);
+    if size >= DELTA_Q_SMALL {
+      let bits = (size - 1).ilog2();
+      w.literal(3, bits - 1);
+      w.literal(bits as u8, size - (1 << bits) - 1);
+    }
+    if size > 0 {
+      w.bool(delta < 0, 16384);
+    }
+  }
+
   pub fn write_cfl_alphas<W: Writer>(&mut self, w: &mut W, cfl: CFLParams) {
     symbol_with_update!(self, w, cfl.joint_sign(), &self.fc.cfl_sign_cdf);
     for uv in 0..2 {
@@ -481,12 +499,59 @@ impl BlockContext<'_> {
       *left = partition_context_lookup[subsize as usize][1];
     }
   }
+
+  /// The same for a block of `bsize` that is divided into the parts of an
+  /// extended shape: what comes below and to the right sees the parts that
+  /// lie along each side.
+  ///
+  /// From scryer-rav1e at 33ea7c41.
+  pub fn update_extended_partition_context(
+    &mut self, bo: TileBlockOffset, bsize: BlockSize, shape: PartitionType,
+  ) {
+    for (part, size) in shape.parts(bo, bsize) {
+      let [above, left] = partition_context_lookup[size as usize];
+      let (x, y) = (part.0.x, part.y_in_sb());
+      // The contexts are for 8 samples, which strips may be thinner than.
+      self.above_partition_context[x / 2..(x + size.width_mi()).div_ceil(2)]
+        .fill(above);
+      self.left_partition_context[y / 2..(y + size.height_mi()).div_ceil(2)]
+        .fill(left);
+    }
+  }
 }
 
 #[cfg(test)]
 mod test {
   use super::CFLSign;
   use super::CFLSign::*;
+
+  /// From scryer-rav1e at 33ea7c41.
+  #[test]
+  fn extended_partitions_leave_the_contexts_of_their_sides() {
+    use super::PartitionType::*;
+    use super::*;
+
+    let mut frame = FrameBlocks::new(16, 16);
+    let mut tile = frame.as_tile_blocks_mut();
+    let mut bc = BlockContext::new(&mut tile);
+    let bo = TileBlockOffset(BlockOffset { x: 8, y: 8 });
+    for (shape, above, left) in [
+      (PARTITION_HORZ_A, 24, 28),
+      (PARTITION_HORZ_B, 28, 28),
+      (PARTITION_VERT_A, 28, 24),
+      (PARTITION_VERT_B, 28, 28),
+      (PARTITION_HORZ_4, 24, 30),
+      (PARTITION_VERT_4, 30, 24),
+    ] {
+      bc.above_partition_context.fill(7);
+      bc.left_partition_context.fill(7);
+      bc.update_extended_partition_context(bo, BLOCK_32X32, shape);
+      assert_eq!(bc.above_partition_context[4..8], [above; 4], "{shape:?}");
+      assert_eq!(bc.left_partition_context[4..8], [left; 4], "{shape:?}");
+      assert_eq!(bc.above_partition_context[3], 7);
+      assert_eq!(bc.left_partition_context[3], 7);
+    }
+  }
 
   static cfl_alpha_signs: [[CFLSign; 2]; 8] = [
     [CFL_SIGN_ZERO, CFL_SIGN_NEG],

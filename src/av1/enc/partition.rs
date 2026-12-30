@@ -18,6 +18,7 @@ use crate::av1::enc::recon_intra::*;
 use crate::av1::enc::tiling::*;
 use crate::av1::enc::transform::TxSize;
 use crate::av1::enc::util::*;
+use arrayvec::ArrayVec;
 use thiserror::Error;
 
 use std::mem::MaybeUninit;
@@ -38,6 +39,79 @@ pub enum PartitionType {
   PARTITION_HORZ_4, // 4:1 horizontal partition
   PARTITION_VERT_4, // 4:1 vertical partition
   PARTITION_INVALID,
+}
+
+impl PartitionType {
+  /// Whether this divides a block into halves of which one is divided again,
+  /// or into four strips.
+  pub const fn is_extended(self) -> bool {
+    use PartitionType::*;
+    matches!(
+      self,
+      PARTITION_HORZ_A
+        | PARTITION_HORZ_B
+        | PARTITION_VERT_A
+        | PARTITION_VERT_B
+        | PARTITION_HORZ_4
+        | PARTITION_VERT_4
+    )
+  }
+
+  /// Whether the squares in this are coded column by column, not row by row.
+  /// That decides which samples there are to predict them from.
+  pub const fn goes_by_columns(self) -> bool {
+    use PartitionType::*;
+    matches!(self, PARTITION_VERT_A | PARTITION_VERT_B)
+  }
+
+  /// The blocks that this extended shape divides the square block at `bo`
+  /// into, in coding order, as `decode_partition` in the AV1 specification
+  /// has them. Those of four strips may start outside the picture.
+  ///
+  /// # Panics
+  ///
+  /// - If this is no extended shape, or the block cannot be divided so.
+  pub fn parts(
+    self, bo: TileBlockOffset, bsize: BlockSize,
+  ) -> ArrayVec<(TileBlockOffset, BlockSize), 4> {
+    use PartitionType::*;
+    let long = bsize.subsize(self).unwrap();
+    let square = bsize.subsize(PARTITION_SPLIT).unwrap();
+    let half = bsize.width_mi() / 2;
+    let halves = |parts: [(usize, usize, BlockSize); 3]| {
+      parts.into_iter().collect::<ArrayVec<_, 4>>()
+    };
+    let parts = match self {
+      PARTITION_HORZ_A => {
+        halves([(0, 0, square), (half, 0, square), (0, half, long)])
+      }
+      PARTITION_HORZ_B => {
+        halves([(0, 0, long), (0, half, square), (half, half, square)])
+      }
+      PARTITION_VERT_A => {
+        halves([(0, 0, square), (0, half, square), (half, 0, long)])
+      }
+      PARTITION_VERT_B => {
+        halves([(0, 0, long), (half, 0, square), (half, half, square)])
+      }
+      PARTITION_HORZ_4 => (0..4).map(|i| (0, i * half / 2, long)).collect(),
+      PARTITION_VERT_4 => (0..4).map(|i| (i * half / 2, 0, long)).collect(),
+      _ => panic!("{self:?} is no extended shape"),
+    };
+    let at =
+      |x, y| TileBlockOffset(BlockOffset { x: bo.0.x + x, y: bo.0.y + y });
+    parts.into_iter().map(|(x, y, size)| (at(x, y), size)).collect()
+  }
+
+  /// Whether chroma of this subsampling has a block size for every part.
+  pub fn allows_chroma(
+    self, bsize: BlockSize, xdec: usize, ydec: usize,
+  ) -> bool {
+    self
+      .parts(TileBlockOffset::default(), bsize)
+      .iter()
+      .all(|(_, size)| size.subsampled_size(xdec, ydec).is_ok())
+  }
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -560,7 +634,7 @@ impl<T: Pixel> BlockEdges<T> {
     &mut self, p: usize, dst: &PlaneRegion<'_, T>,
     partition_bo: TileBlockOffset, partition_size: BlockSize, po: PlaneOffset,
     tx_size: TxSize, bit_depth: usize, mode: Option<PredictionMode>,
-    intra_param: IntraParam,
+    intra_param: IntraParam, by_columns: bool,
   ) -> IntraEdge<'_, T> {
     let plane = &mut self.0[p];
     let (w, h) = (tx_size.width(), tx_size.height());
@@ -577,6 +651,7 @@ impl<T: Pixel> BlockEdges<T> {
         bit_depth,
         None,
         IntraParam::None,
+        by_columns,
       );
       assert!(left.len() == w + h && above.len() == w + h);
       let corner = top_left[0];
@@ -653,6 +728,8 @@ fn copy_edge<T: Pixel>(out: &mut [MaybeUninit<T>], from: &[T]) {
   }
 }
 
+/// `by_columns` is `PartitionType::goes_by_columns` of the partition that the
+/// block is a part of.
 pub fn get_intra_edges<'a, T: Pixel>(
   edge_buf: &'a mut IntraEdgeBuffer<T>,
   dst: &PlaneRegion<'_, T>,
@@ -665,6 +742,7 @@ pub fn get_intra_edges<'a, T: Pixel>(
   bit_depth: usize,
   opt_mode: Option<PredictionMode>,
   intra_param: IntraParam,
+  by_columns: bool,
 ) -> IntraEdge<'a, T> {
   let mut init_left: usize = 0;
   let mut init_above: usize = 0;
@@ -688,7 +766,10 @@ pub fn get_intra_edges<'a, T: Pixel>(
     let mut needs_bottomleft = true;
     let mut needs_topleft_filter = false;
 
-    if let Some(mut mode) = opt_mode {
+    if matches!(intra_param, IntraParam::Filter(_)) {
+      needs_topright = false;
+      needs_bottomleft = false;
+    } else if let Some(mut mode) = opt_mode {
       mode = match mode {
         PredictionMode::PAETH_PRED => match (x, y) {
           (0, 0) => PredictionMode::DC_PRED,
@@ -807,6 +888,7 @@ pub fn get_intra_edges<'a, T: Pixel>(
           bx4,
           plane_cfg.xdec,
           plane_cfg.ydec,
+          by_columns,
         ) {
         tx_size.width().min(rect_w - x - tx_size.width())
       } else {
@@ -848,6 +930,7 @@ pub fn get_intra_edges<'a, T: Pixel>(
           bx4,
           plane_cfg.xdec,
           plane_cfg.ydec,
+          by_columns,
         ) {
         tx_size.height().min(rect_h - y - tx_size.height())
       } else {
@@ -901,7 +984,9 @@ pub fn get_intra_edges<'a, T: Pixel>(
 
 #[cfg(test)]
 mod tests {
+  use crate::av1::enc::context::{BlockOffset, TileBlockOffset};
   use crate::av1::enc::partition::BlockSize::*;
+  use crate::av1::enc::partition::PartitionType::{self, *};
   use crate::av1::enc::partition::{BlockSize, InvalidBlockSize};
 
   #[test]
@@ -942,6 +1027,54 @@ mod tests {
         let b = from_wh_opt_naive(w, h);
 
         assert_eq!(a, b);
+      }
+    }
+  }
+
+  const EXTENDED: [PartitionType; 6] = [
+    PARTITION_HORZ_A,
+    PARTITION_HORZ_B,
+    PARTITION_VERT_A,
+    PARTITION_VERT_B,
+    PARTITION_HORZ_4,
+    PARTITION_VERT_4,
+  ];
+
+  #[test]
+  fn parts_cover_the_block_once() {
+    let bo = TileBlockOffset(BlockOffset { x: 16, y: 32 });
+    for bsize in [BLOCK_16X16, BLOCK_32X32, BLOCK_64X64] {
+      for shape in EXTENDED {
+        let mut covered = [[0; 16]; 16];
+        for (part, size) in shape.parts(bo, bsize) {
+          for row in &mut covered[part.0.y - 32..][..size.height_mi()] {
+            for times in &mut row[part.0.x - 16..][..size.width_mi()] {
+              *times += 1;
+            }
+          }
+        }
+        let side = bsize.width_mi();
+        for (y, row) in covered.iter().enumerate() {
+          for (x, &times) in row.iter().enumerate() {
+            let inside = x < side && y < side;
+            assert_eq!(times, i32::from(inside), "{shape:?} {bsize}");
+          }
+        }
+      }
+    }
+  }
+
+  #[test]
+  fn chroma_of_422_has_no_upright_parts() {
+    for bsize in [BLOCK_16X16, BLOCK_32X32, BLOCK_64X64] {
+      for shape in EXTENDED {
+        let lying = matches!(
+          shape,
+          PARTITION_HORZ_A | PARTITION_HORZ_B | PARTITION_HORZ_4
+        );
+        assert_eq!(shape.allows_chroma(bsize, 1, 0), lying, "{shape:?}");
+        assert!(shape.allows_chroma(bsize, 0, 0));
+        assert!(shape.allows_chroma(bsize, 1, 1));
       }
     }
   }

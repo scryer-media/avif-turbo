@@ -24,21 +24,33 @@ use crate::av1::enc::api::*;
 use crate::av1::enc::cdef::*;
 use crate::av1::enc::context::*;
 use crate::av1::enc::deblock::*;
+use crate::av1::enc::delta_q::{DeltaQ, SuperblockQuantizer};
 use crate::av1::enc::direct::encode_superblock;
 use crate::av1::enc::ec::*;
 use crate::av1::enc::frame::*;
 use crate::av1::enc::header::*;
 use crate::av1::enc::kept::{CodedPlanes, KeptBlock, KeptBlocks, KeptLevels};
+use crate::av1::enc::key_frame_lambda;
+use crate::av1::enc::level_prune::has_plain_levels;
+use crate::av1::enc::lrf::{FrameRestoration, RestorationCoder};
+use crate::av1::enc::lrf_search;
 use crate::av1::enc::palette::{self, allow_palette, BlockDims, PaletteInfo};
 use crate::av1::enc::partition::*;
+use crate::av1::enc::partition_prune::{self, PartCosts};
 use crate::av1::enc::predict::{
-  luma_ac, AngleDelta, IntraEdgeFilterParameters, IntraParam, PredictionMode,
+  luma_ac, AngleDelta, FilterIntraMode, IntraEdgeFilterParameters, IntraParam,
+  PredictionMode,
 };
 use crate::av1::enc::quantize::*;
+use crate::av1::enc::quick::{choose_levels, Place};
 use crate::av1::enc::rate::{QuantizerParameters, QSCALE};
 use crate::av1::enc::rdo::*;
 use crate::av1::enc::scan_order::av1_scan_orders;
 use crate::av1::enc::segmentation::*;
+use crate::av1::enc::svt::variance_boost::{self, BlockMeans};
+use crate::av1::enc::svt::{
+  cdef_search, lambda_weight, loop_sharpness, partition_shapes,
+};
 use crate::av1::enc::tiling::*;
 use crate::av1::enc::transform::*;
 use crate::av1::enc::tx_prune::SatdPrune;
@@ -76,6 +88,10 @@ pub struct Sequence {
   pub content_light: Option<ContentLight>,
   /// To turn on/off CDEF
   pub enable_cdef: bool,
+  /// Whether the frame may be restored after CDEF
+  pub enable_restoration: bool,
+  /// Whether luma may be predicted by a filter
+  pub enable_filter_intra: bool,
   pub level_idx: u8,
   pub film_grain_params_present: bool,
   pub tiling: TilingInfo,
@@ -99,7 +115,7 @@ impl Sequence {
       u8::from(config.chroma_sampling == ChromaSampling::Cs444)
     };
 
-    // CDEF is not useful for very small frame sizes.
+    // The filters after deblocking are not useful for very small frame sizes.
     let large_enough = config.width >= 32 && config.height >= 32;
 
     let frame_rate = config.frame_rate();
@@ -156,6 +172,10 @@ impl Sequence {
       mastering_display: config.mastering_display,
       content_light: config.content_light,
       enable_cdef: config.speed_settings.cdef && large_enough,
+      enable_restoration: config.speed_settings.loop_restoration
+        && config.speed_settings.direct.is_none()
+        && large_enough,
+      enable_filter_intra: config.speed_settings.prediction.filter_intra,
       level_idx: config.level_idx.unwrap_or(31),
       film_grain_params_present: config
         .film_grain_params
@@ -175,6 +195,10 @@ pub struct FrameState<T: Pixel> {
   pub rec: Arc<Frame<T>>,
   pub max_tile_size_bytes: u32,
   pub deblock: DeblockState,
+  /// The strengths of CDEF, once they are searched.
+  pub(crate) searched_cdef: Option<CdefTable>,
+  /// The restoration after CDEF, once it is chosen.
+  pub(crate) restoration: Option<FrameRestoration>,
   pub segmentation: SegmentationState,
 }
 
@@ -188,7 +212,7 @@ impl<T: Pixel> FrameState<T> {
   pub fn with_picture(fi: &FrameInvariants<T>, input: Picture<T>) -> Self {
     let PlaneConfig { width, height, .. } = input.planes[0].cfg;
     let (rec_width, rec_height) =
-      if fi.config.reconstruction { (width, height) } else { (0, 0) };
+      if fi.keeps_frame() { (width, height) } else { (0, 0) };
 
     Self {
       sb_size_log2: fi.sb_size_log2(),
@@ -200,6 +224,8 @@ impl<T: Pixel> FrameState<T> {
       )),
       max_tile_size_bytes: 0,
       deblock: Default::default(),
+      searched_cdef: None,
+      restoration: None,
       segmentation: Default::default(),
     }
   }
@@ -289,6 +315,8 @@ pub struct FrameInvariants<T: Pixel> {
   pub use_tx_domain_rate: bool,
   pub tx_mode_select: bool,
   pub enable_segmentation: bool,
+  /// The quantizers of the superblocks, where they have their own.
+  pub(crate) delta_q: Option<DeltaQ>,
   /// Target CPU feature level.
   pub cpu_feature_level: crate::av1::enc::cpu_features::CpuFeatureLevel,
   pub coded_frame_data: CodedFrameData,
@@ -309,6 +337,9 @@ pub struct CodedFrameData {
   pub activity_scales: Box<[ActivityScale]>,
   /// What the blocks are made of, where the quantizer depends on it.
   pub texture: TextureSum,
+  /// The 8x8 blocks of luma, where `SpeedSettings::variance_boost` reads
+  /// them.
+  pub(crate) block_means: Box<[BlockMeans]>,
 }
 
 impl CodedFrameData {
@@ -325,6 +356,7 @@ impl CodedFrameData {
       activity_scales: vec![ActivityScale::default(); w_in_imp_b * h_in_imp_b]
         .into_boxed_slice(),
       texture: TextureSum::default(),
+      block_means: Box::default(),
     }
   }
 
@@ -371,6 +403,15 @@ impl<T: Pixel> FrameInvariants<T> {
     let w_in_b = 2 * config.width.align_power_of_two_and_shift(3); // MiCols, ((width+7)/8)<<3 >> MI_SIZE_LOG2
     let h_in_b = 2 * config.height.align_power_of_two_and_shift(3); // MiRows, ((height+7)/8)<<3 >> MI_SIZE_LOG2
 
+    let mut coded_frame_data = CodedFrameData::new(w_in_b, h_in_b);
+    // Segments are quantizers of single blocks too, by another measure.
+    let boosted = config.speed_settings.variance_boost > 0;
+    if boosted {
+      let blocks = coded_frame_data.activity_scales.len();
+      coded_frame_data.block_means =
+        vec![BlockMeans::default(); blocks].into_boxed_slice();
+    }
+
     Self {
       width,
       height,
@@ -396,11 +437,12 @@ impl<T: Pixel> FrameInvariants<T> {
       use_tx_domain_rate,
       tx_mode_select,
       cpu_feature_level: Default::default(),
-      enable_segmentation: config.speed_settings.segmentation
-        != SegmentationLevel::Disabled,
+      enable_segmentation: !boosted
+        && config.speed_settings.segmentation != SegmentationLevel::Disabled,
+      delta_q: None,
       sequence,
       config,
-      coded_frame_data: CodedFrameData::new(w_in_b, h_in_b),
+      coded_frame_data,
       pixel: PhantomData,
     }
   }
@@ -428,6 +470,32 @@ impl<T: Pixel> FrameInvariants<T> {
       self.dc_delta_q[pi] = (qps.dc_qi[pi] as i32 - base_q_idx) as i8;
       self.ac_delta_q[pi] = (qps.ac_qi[pi] as i32 - base_q_idx) as i8;
     }
+    self.set_matrix_levels();
+    let settings = &self.config.speed_settings;
+    let depth = self.sequence.bit_depth;
+    self.lambda = if settings.key_frame_lambda {
+      let looks = self.config.tune == Tune::Psychovisual;
+      key_frame_lambda::lambda(self.base_q_idx, depth)
+        * if looks { key_frame_lambda::FOR_LOOKS } else { 1. }
+    } else {
+      qps.lambda
+        * f64::from(settings.rate_weight)
+        * ((1 << (2 * (depth - 8))) as f64)
+    };
+    self.dist_scale = qps.dist_scale.map(DistortionScale::from);
+
+    self.pick_strength_from_q(qps);
+  }
+
+  /// Has rate count more where `SpeedSettings::still_lambda` asks for it, by
+  /// the final index of the frame.
+  pub(crate) fn weigh_lambda(&mut self) {
+    if self.config.speed_settings.still_lambda {
+      self.lambda *= lambda_weight::lambda_weight(self.base_q_idx);
+    }
+  }
+
+  fn set_matrix_levels(&mut self) {
     self.qm_levels = quant_matrix_levels(
       self.base_q_idx,
       self.ac_delta_q,
@@ -435,12 +503,82 @@ impl<T: Pixel> FrameInvariants<T> {
       self.config.speed_settings.direct.map_or(0, |d| d.flatter_chroma),
       self.config.quant_matrices,
     );
-    self.lambda = qps.lambda
-      * f64::from(self.config.speed_settings.rate_weight)
-      * ((1 << (2 * (self.sequence.bit_depth - 8))) as f64);
-    self.dist_scale = qps.dist_scale.map(DistortionScale::from);
+  }
 
+  /// Gives the superblocks the quantizers `SpeedSettings::variance_boost` asks
+  /// for, once `set_quantizers` has set those of the frame from `qps`. The
+  /// index of the frame moves to the middle of theirs, and what depends on it
+  /// follows. The planes keep their distance from it. The boost only makes
+  /// quantizers finer, so it starts from a coarser index, one that leaves
+  /// the mean of the superblocks at what the frame was given.
+  pub(crate) fn boost_superblocks(&mut self, qps: &mut QuantizerParameters) {
+    let strength = self.config.speed_settings.variance_boost;
+    let data = &mut self.coded_frame_data;
+    let blocks = mem::take(&mut data.block_means);
+    let size = (data.w_in_imp_b, data.h_in_imp_b);
+    let depth = self.sequence.bit_depth;
+    let pq = self.config.color_description.is_some_and(|color| {
+      color.transfer_characteristics == TransferCharacteristics::SMPTE2084
+    });
+    let before = self.base_q_idx;
+    let boost =
+      |from| variance_boost::boost(&blocks, size, from, depth, strength, pq);
+    let (mut from, mut boosted) = (before, boost(before));
+    for _ in 0..2 {
+      let sum: usize = boosted.indices.iter().map(|&i| usize::from(i)).sum();
+      let count = boosted.indices.len().max(1);
+      let mean = ((sum + count / 2) / count) as i32;
+      let moved = i32::from(from) + i32::from(before) - mean;
+      let moved = moved.clamp(1, 255) as u8;
+      if moved == from {
+        break;
+      }
+      (from, boosted) = (moved, boost(moved));
+    }
+    let multiplier =
+      |index| variance_boost::rate_multiplier(index, depth) as f64;
+    self.base_q_idx = boosted.base;
+    let log_step = |index| blog64(ac_q(index, 0, depth).get().into());
+    qps.log_target_q += log_step(boosted.base) - log_step(before);
+    self.set_matrix_levels();
+    self.lambda *= boosted.lambda * multiplier(from) / multiplier(before);
     self.pick_strength_from_q(qps);
+    let superblocks = boosted.indices.iter().map(|&qidx| {
+      let weight = variance_boost::weight(qidx, boosted.base, depth);
+      SuperblockQuantizer { qidx, weight }
+    });
+    self.delta_q = DeltaQ::new(
+      boosted.base,
+      boosted.res_log2,
+      self.sb_width,
+      superblocks.collect(),
+    );
+  }
+
+  /// The sharpness of the deblocking filter.
+  pub(crate) fn deblock_sharpness(&self) -> u8 {
+    let most = self.config.speed_settings.deblock_sharpness;
+    loop_sharpness::sharpness(self.base_q_idx, most)
+  }
+
+  /// Whether the strengths of CDEF are chosen by the error they leave. That
+  /// needs all of the frame deblocked, whose tiles are written after.
+  pub fn searches_cdef(&self) -> bool {
+    let settings = &self.config.speed_settings;
+    self.sequence.enable_cdef
+      && settings.cdef_search
+      && settings.direct.is_none()
+  }
+
+  /// Whether what tiles write depends on filters that are chosen for the whole
+  /// frame, so that they are recorded and written after.
+  pub fn records_tiles(&self) -> bool {
+    self.searches_cdef() || self.sequence.enable_restoration
+  }
+
+  /// Whether the reconstruction and the blocks of the whole frame are kept.
+  pub fn keeps_frame(&self) -> bool {
+    self.config.reconstruction || self.records_tiles()
   }
 
   #[inline(always)]
@@ -581,6 +719,9 @@ pub(crate) fn get_qidx<T: Pixel>(
   fi: &FrameInvariants<T>, ts: &TileStateMut<'_, T>, cw: &ContextWriter,
   tile_bo: TileBlockOffset,
 ) -> u8 {
+  if let Some(delta_q) = &fi.delta_q {
+    return delta_q.at(ts.to_frame_block_offset(tile_bo)).qidx;
+  }
   let sidx = cw.bc.blocks[tile_bo].segmentation_idx as usize;
   let delta = ts.segmentation.qidx_delta[sidx];
   clamp(fi.base_q_idx as i16 + delta, 0, 255) as u8
@@ -596,7 +737,7 @@ pub struct TrialLimit<'a, T: Pixel> {
   pub exceeded: bool,
   /// Compares transform types, when the search is to be pruned.
   pub(crate) prune: Option<SatdPrune>,
-  /// Shared by the trials of the transform types of one size.
+  /// Shared by the trials of the transform types of one transform block.
   pub(crate) first: Option<&'a mut FirstResidual>,
   /// Takes the levels of the transform blocks.
   pub(crate) record: Option<&'a mut CodedPlanes<T>>,
@@ -607,19 +748,32 @@ pub struct TrialLimit<'a, T: Pixel> {
   pub(crate) edges: Option<&'a mut BlockEdges<T>>,
   /// Weighs the first chroma plane before the second is coded.
   pub(crate) chroma: Option<ChromaBound>,
+  /// Only rounds levels that are to be chosen by their rate. The trial then
+  /// ranks a way to code the block, and is not what is coded.
+  pub(crate) plain: bool,
+  /// Levels were rounded for `plain`. `record` is gone then.
+  pub(crate) deferred: bool,
 }
 
-/// The residual of the first transform block of a block. Its prediction reads
-/// nothing of the block itself, so it is the same for every transform type.
+/// The residual of a luma transform block. Its prediction reads nothing of the
+/// transform block itself, so it is the same for every transform type as long
+/// as what is around it stays.
 pub struct FirstResidual {
   samples: Aligned<[MaybeUninit<i16>; 32 * 32]>,
   /// How many of the samples are written: none, or all of the block's.
   len: usize,
+  /// Which transform block it is of its block, across and down.
+  at: (usize, usize),
 }
 
 impl FirstResidual {
   pub const fn new() -> Self {
-    FirstResidual { samples: Aligned::uninit_array(), len: 0 }
+    Self::of((0, 0))
+  }
+
+  /// For the transform block `at` so many across and down.
+  pub const fn of(at: (usize, usize)) -> Self {
+    FirstResidual { samples: Aligned::uninit_array(), len: 0, at }
   }
 
   fn get(&self) -> Option<&[i16]> {
@@ -658,6 +812,8 @@ impl<T: Pixel> TrialLimit<'_, T> {
       known: None,
       edges: None,
       chroma: None,
+      plain: false,
+      deferred: false,
     }
   }
 
@@ -668,12 +824,13 @@ impl<T: Pixel> TrialLimit<'_, T> {
   }
 }
 
-/// Writes the levels of a transform block, or counts what they cost.
+/// Writes the levels of a transform block, or counts what they cost. `known`
+/// is the rate of the levels, if their choice worked it out.
 fn write_levels<T: Pixel, W: Writer>(
   fi: &FrameInvariants<T>, cfg: &PlaneConfig, frame_bo: PlaneBlockOffset,
   cw: &mut ContextWriter, w: &mut W, p: usize, tx_bo: TileBlockOffset,
-  qcoeffs: &[T::Coeff], eob: u16, mode: PredictionMode, tx_size: TxSize,
-  tx_type: TxType, bsize: BlockSize,
+  qcoeffs: &[T::Coeff], eob: u16, known: Option<LevelRate>,
+  mode: PredictionMode, tx_size: TxSize, tx_type: TxType, bsize: BlockSize,
 ) -> bool {
   let PlaneConfig { xdec, ydec, .. } = *cfg;
   let plane_bsize = bsize.subsampled_size(xdec, ydec).unwrap();
@@ -686,17 +843,22 @@ fn write_levels<T: Pixel, W: Writer>(
     (((fi.h_in_b - frame_bo.0.y) << MI_SIZE_LOG2) >> ydec)
       .min(tx_size.height());
 
+  // The rate was worked out with the contexts of a whole transform block.
+  let whole = (frame_clipped_txw, frame_clipped_txh)
+    == (tx_size.width(), tx_size.height());
+
   // libaom: av1_cost_coeffs_txb. A block that is only being weighed can be
   // priced from the superblock's tables; the coded syntax is the same.
   let counted = if fi.config.speed_settings.transform.coeff_rate_tables
     && w.counts_only()
   {
-    cw.count_coeffs_lv_map(
+    cw.count_priced_levels(
       w,
       p,
       tx_bo,
       qcoeffs,
       eob,
+      known.filter(|_| whole),
       mode,
       tx_size,
       tx_type,
@@ -791,6 +953,11 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
     tx_size.sqr() <= TxSize::TX_32X32 || tx_type == TxType::DCT_DCT
   );
 
+  // What the transform type is coded with
+  let direction = match pred_intra_param {
+    IntraParam::Filter(filter) => filter.intra_direction(),
+    _ => mode,
+  };
   let plane_bsize = bsize.subsampled_size(xdec, ydec).unwrap();
 
   debug_assert!(
@@ -811,13 +978,20 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
     );
     let eob = known.next(qcoeffs);
     let has_coeff = write_levels(
-      fi, cfg, frame_bo, cw, w, p, tx_bo, qcoeffs, eob, mode, tx_size,
-      tx_type, bsize,
+      fi, cfg, frame_bo, cw, w, p, tx_bo, qcoeffs, eob, None, direction,
+      tx_size, tx_type, bsize,
     );
+    if limit.check(w) {
+      return (has_coeff, ScaledDistortion::zero());
+    }
+    if let Some(record) = &mut limit.record {
+      record.add_levels(qcoeffs, &scan[..usize::from(eob)]);
+    }
     return (has_coeff, ScaledDistortion::zero());
   }
 
-  let is_first = p == 0 && bx == 0 && by == 0;
+  let is_first =
+    p == 0 && limit.first.as_ref().is_some_and(|first| first.at == (bx, by));
   let known = if is_first {
     limit.first.as_deref().and_then(FirstResidual::get)
   } else {
@@ -875,6 +1049,7 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
         bit_depth,
         Some(mode),
         pred_intra_param,
+        ts.partition.goes_by_columns(),
       ),
       _ => get_intra_edges(
         &mut edge_buf,
@@ -888,6 +1063,7 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
         bit_depth,
         Some(mode),
         pred_intra_param,
+        ts.partition.goes_by_columns(),
       ),
     };
 
@@ -908,6 +1084,7 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
     return (false, ScaledDistortion::zero());
   }
 
+  let block_bo = ts.to_frame_block_offset(tile_partition_bo);
   let rec = &mut ts.rec.planes[p];
   let mut residual = Aligned::<[MaybeUninit<i16>; 64 * 64]>::uninit_array();
   let mut coeffs = Aligned::<[MaybeUninit<T::Coeff>; 64 * 64]>::uninit_array();
@@ -976,7 +1153,33 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
   } else {
     None
   };
+  let settings = &fi.config.speed_settings.transform;
+  let choose = settings.level_choice > 0.
+    && rdo_type.needs_coeff_rate()
+    && !(settings.plain_levels_far_off
+      && has_plain_levels(
+        residual,
+        tx_size.width(),
+        (visible_tx_w, visible_tx_h),
+        ac_q(qidx, fi.ac_delta_q[p], fi.sequence.bit_depth).get(),
+        fi.sequence.bit_depth,
+      ));
+  let deferred = choose && limit.plain;
+  if deferred {
+    limit.deferred = true;
+    record = None;
+  }
+  let choose = choose && !deferred;
+  let mut rate = None;
   let eob = match matrix {
+    _ if choose => {
+      let at = Place { bo: tx_bo, bsize, plane: p, tx_size, xdec, ydec };
+      let eob;
+      (eob, rate) = choose_levels(
+        fi, &ts.qc, cw, &at, block_bo, coeffs, qcoeffs, tx_type, qidx, matrix,
+      );
+      eob
+    }
     Some(matrix) => {
       let cpu = fi.cpu_feature_level;
       ts.qc
@@ -991,8 +1194,8 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
     && (need_recon_pixel || rdo_type.needs_coeff_rate())
   {
     write_levels(
-      fi, cfg, frame_bo, cw, w, p, tx_bo, qcoeffs, eob, mode, tx_size,
-      tx_type, bsize,
+      fi, cfg, frame_bo, cw, w, p, tx_bo, qcoeffs, eob, rate, direction,
+      tx_size, tx_type, bsize,
     )
   } else {
     true
@@ -1089,7 +1292,7 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
         w.add_bits_frac(estimated_rate as u32);
       }
 
-      let bias = distortion_scale(fi, bsize);
+      let bias = block_weight(fi, block_bo);
       RawDistortion::new(raw_tx_dist) * bias * fi.dist_scale[p]
     } else {
       ScaledDistortion::zero()
@@ -1138,7 +1341,7 @@ pub(crate) fn encode_block_post_cdef<T: Pixel, W: Writer>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
   cw: &mut ContextWriter, w: &mut W, decision: &PartitionParameters,
   bsize: BlockSize, tile_bo: TileBlockOffset, skip: bool, tx_size: TxSize,
-  tx_type: TxType, kept: Option<&KeptBlock<T>>,
+  tx_types: TxTypes, kept: Option<&KeptBlock<T>>,
   record: Option<&mut KeptBlock<T>>, mut edges: Option<&mut BlockEdges<T>>,
 ) -> bool {
   let PartitionParameters {
@@ -1146,9 +1349,11 @@ pub(crate) fn encode_block_post_cdef<T: Pixel, W: Writer>(
     pred_mode_chroma: chroma_mode,
     angle_delta,
     pred_cfl_params: cfl,
+    filter_intra,
     sidx,
     ..
   } = *decision;
+  debug_assert_eq!(cw.bc.filter_intra, filter_intra);
   write_block_modes(
     fi,
     ts,
@@ -1164,9 +1369,12 @@ pub(crate) fn encode_block_post_cdef<T: Pixel, W: Writer>(
     tx_size,
   );
 
-  let of = (tile_bo, bsize, tx_size, tx_type);
-  let luma_key = (luma_mode, angle_delta.y, sidx);
-  let chroma_key = (chroma_mode, angle_delta.uv, sidx);
+  #[cfg(debug_assertions)]
+  let before = cw.bc.checkpoint(&tile_bo, fi.sequence.chroma_sampling);
+
+  let of = (tile_bo, bsize, tx_size, tx_types);
+  let luma_key = (luma_mode, angle_delta.y, filter_intra, sidx);
+  let chroma_key = (chroma_mode, angle_delta.uv, None, sidx);
   let [luma, chroma] = match kept {
     Some(kept) if !skip => kept.planes(of, luma_key, chroma_key),
     _ => [None; 2],
@@ -1191,7 +1399,7 @@ pub(crate) fn encode_block_post_cdef<T: Pixel, W: Writer>(
     tile_bo,
     bsize,
     tx_size,
-    tx_type,
+    tx_types,
     skip,
     RDOType::PixelDistRealRate,
     true,
@@ -1230,19 +1438,25 @@ pub(crate) fn encode_block_post_cdef<T: Pixel, W: Writer>(
   }
   #[cfg(debug_assertions)]
   assert_kept_is_coded(
-    fi, ts, cw, decision, bsize, tile_bo, tx_size, tx_type, luma, chroma,
+    fi, ts, cw, &before, decision, bsize, tile_bo, tx_size, tx_types, luma,
+    chroma,
   );
   luma_has_coeff | chroma_has_coeff
 }
 
 /// Codes a block again without writing it, to check what its search kept.
+/// `before` has the contexts from before its coefficients.
 #[cfg(debug_assertions)]
 fn assert_kept_is_coded<T: Pixel>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
-  cw: &mut ContextWriter, decision: &PartitionParameters, bsize: BlockSize,
-  tile_bo: TileBlockOffset, tx_size: TxSize, tx_type: TxType,
-  luma: Option<&CodedPlanes<T>>, chroma: Option<&CodedPlanes<T>>,
+  cw: &mut ContextWriter, before: &BlockContextCheckpoint,
+  decision: &PartitionParameters, bsize: BlockSize, tile_bo: TileBlockOffset,
+  tx_size: TxSize, tx_types: TxTypes, luma: Option<&CodedPlanes<T>>,
+  chroma: Option<&CodedPlanes<T>>,
 ) {
+  let after = cw.bc.checkpoint(&tile_bo, fi.sequence.chroma_sampling);
+  cw.bc.rollback(before);
+  let rdo_type = RDOType::again(fi);
   let w = &mut WriterCounter::new();
   let mut again = CodedPlanes::default();
   if let Some(luma) = luma {
@@ -1258,13 +1472,18 @@ fn assert_kept_is_coded<T: Pixel>(
       tile_bo,
       bsize,
       tx_size,
-      tx_type,
+      tx_types,
       false,
-      RDOType::ReconOnly,
+      rdo_type,
       true,
       &mut limit,
     );
-    let key = (decision.pred_mode_luma, decision.angle_delta.y, decision.sidx);
+    let key = (
+      decision.pred_mode_luma,
+      decision.angle_delta.y,
+      decision.filter_intra,
+      decision.sidx,
+    );
     again.finish(key, &ts.rec, 0..1, tile_bo, bsize);
     assert!(*luma == again, "the luma kept is not what is coded");
   }
@@ -1283,15 +1502,20 @@ fn assert_kept_is_coded<T: Pixel>(
       tx_size,
       false,
       decision.pred_cfl_params,
-      RDOType::ReconOnly,
+      rdo_type,
       true,
       &mut limit,
     );
-    let key =
-      (decision.pred_mode_chroma, decision.angle_delta.uv, decision.sidx);
+    let key = (
+      decision.pred_mode_chroma,
+      decision.angle_delta.uv,
+      None,
+      decision.sidx,
+    );
     again.finish(key, &ts.rec, 1..3, tile_bo, bsize);
     assert!(*chroma == again, "the chroma kept is not what is coded");
   }
+  cw.bc.rollback(&after);
 }
 
 /// Writes what a block says of itself between its CDEF index and its
@@ -1306,6 +1530,17 @@ pub fn write_block_modes<T: Pixel, W: Writer>(
   chroma_mode: PredictionMode, angle_delta: AngleDelta, bsize: BlockSize,
   tile_bo: TileBlockOffset, skip: bool, cfl: CFLParams, tx_size: TxSize,
 ) {
+  if mem::take(&mut cw.bc.delta_q_due) {
+    // A superblock that is one block without coefficients has no use for one.
+    let whole = bsize == BlockSize::BLOCK_64X64;
+    if let Some(delta_q) = fi.delta_q.as_ref().filter(|_| !(whole && skip)) {
+      let qidx = delta_q.at(ts.to_frame_block_offset(tile_bo)).qidx;
+      let change = i32::from(qidx) - i32::from(cw.bc.current_qidx);
+      cw.write_delta_qindex(w, change >> delta_q.res_log2);
+      cw.bc.current_qidx = qidx;
+    }
+  }
+
   let PlaneConfig { xdec, ydec, .. } = ts.input.planes[1].cfg;
   if skip {
     cw.bc.reset_skip_context(
@@ -1322,7 +1557,9 @@ pub fn write_block_modes<T: Pixel, W: Writer>(
 
   cw.write_intra_mode_kf(w, tile_bo, luma_mode);
 
-  if luma_mode.is_directional() && bsize >= BlockSize::BLOCK_8X8 {
+  // By area, as the specification orders its sizes: 4x16 and 16x4 have it.
+  let has_angle_delta = bsize.area() >= BlockSize::BLOCK_8X8.area();
+  if luma_mode.is_directional() && has_angle_delta {
     cw.write_angle_delta(w, angle_delta.y, luma_mode);
   }
   if has_chroma(tile_bo, bsize, xdec, ydec, fi.sequence.chroma_sampling) {
@@ -1331,12 +1568,13 @@ pub fn write_block_modes<T: Pixel, W: Writer>(
       assert!(bsize.cfl_allowed());
       cw.write_cfl_alphas(w, cfl);
     }
-    if chroma_mode.is_directional() && bsize >= BlockSize::BLOCK_8X8 {
+    if chroma_mode.is_directional() && has_angle_delta {
       cw.write_angle_delta(w, angle_delta.uv, chroma_mode);
     }
   }
 
-  if allow_palette(bsize) {
+  let has_palette = allow_palette(bsize);
+  if has_palette {
     cw.write_palette_mode_info(
       w,
       bsize,
@@ -1346,6 +1584,15 @@ pub fn write_block_modes<T: Pixel, W: Writer>(
       has_chroma(tile_bo, bsize, xdec, ydec, fi.sequence.chroma_sampling),
       fi.sequence.bit_depth,
     );
+  }
+  if fi.sequence.enable_filter_intra
+    && luma_mode == PredictionMode::DC_PRED
+    && FilterIntraMode::allowed(bsize)
+    && cw.bc.palette(tile_bo).size[0] == 0
+  {
+    cw.write_filter_intra(w, bsize);
+  }
+  if has_palette {
     write_palette_tokens(fi, ts, cw, w, bsize, tile_bo);
   }
 
@@ -1442,7 +1689,7 @@ pub fn write_tx_blocks<T: Pixel, W: Writer>(
   cw: &mut ContextWriter, w: &mut W, luma_mode: PredictionMode,
   chroma_mode: PredictionMode, angle_delta: AngleDelta,
   tile_bo: TileBlockOffset, bsize: BlockSize, tx_size: TxSize,
-  tx_type: TxType, skip: bool, cfl: CFLParams, rdo_type: RDOType,
+  tx_types: TxTypes, skip: bool, cfl: CFLParams, rdo_type: RDOType,
   need_recon_pixel: bool, limit: &mut TrialLimit<T>,
 ) -> (bool, ScaledDistortion) {
   let (luma_has_coeff, mut tx_dist) = write_luma_tx_blocks(
@@ -1455,7 +1702,7 @@ pub fn write_tx_blocks<T: Pixel, W: Writer>(
     tile_bo,
     bsize,
     tx_size,
-    tx_type,
+    tx_types,
     skip,
     rdo_type,
     need_recon_pixel,
@@ -1491,57 +1738,30 @@ pub fn write_luma_tx_blocks<T: Pixel, W: Writer>(
   fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
   cw: &mut ContextWriter, w: &mut W, luma_mode: PredictionMode,
   angle_delta: i8, tile_bo: TileBlockOffset, bsize: BlockSize,
-  tx_size: TxSize, tx_type: TxType, skip: bool, rdo_type: RDOType,
+  tx_size: TxSize, tx_types: TxTypes, skip: bool, rdo_type: RDOType,
   need_recon_pixel: bool, limit: &mut TrialLimit<T>,
 ) -> (bool, ScaledDistortion) {
   let bw = bsize.width_mi() / tx_size.width_mi();
   let bh = bsize.height_mi() / tx_size.height_mi();
-  let qidx = get_qidx(fi, ts, cw, tile_bo);
-  let PaletteInfo { size: palette_size, .. } = cw.bc.palette(tile_bo);
-
-  // TODO: Lossless is not yet supported.
-  if !skip {
-    assert_ne!(qidx, 0);
-  }
 
   let mut partition_has_coeff: bool = false;
   let mut tx_dist = ScaledDistortion::zero();
 
-  ts.qc.update(qidx, tx_size, fi.sequence.bit_depth, fi.dc_delta_q[0], 0);
-
   for by in 0..bh {
     for bx in 0..bw {
-      let tx_bo = TileBlockOffset(BlockOffset {
-        x: tile_bo.0.x + bx * tx_size.width_mi(),
-        y: tile_bo.0.y + by * tx_size.height_mi(),
-      });
-      if tx_bo.0.x >= ts.mi_width || tx_bo.0.y >= ts.mi_height {
-        continue;
-      }
-      let po = tx_bo.plane_offset(&ts.input.planes[0].cfg);
-      let (has_coeff, dist) = encode_tx_block(
+      let (has_coeff, dist) = write_luma_tx_block(
         fi,
         ts,
         cw,
         w,
-        0,
-        tile_bo,
-        bx,
-        by,
-        tx_bo,
         luma_mode,
-        tx_size,
-        tx_type,
+        angle_delta,
+        tile_bo,
         bsize,
-        po,
+        tx_size,
+        tx_types.get(by * bw + bx),
+        (bx, by),
         skip,
-        qidx,
-        &[],
-        if palette_size[0] > 0 {
-          IntraParam::Palette
-        } else {
-          IntraParam::AngleDelta(angle_delta)
-        },
         rdo_type,
         need_recon_pixel,
         limit,
@@ -1555,6 +1775,69 @@ pub fn write_luma_tx_blocks<T: Pixel, W: Writer>(
   }
 
   (partition_has_coeff, tx_dist)
+}
+
+/// Codes the luma transform block `(bx, by)` of a block, counted in transform
+/// blocks. Does nothing for one outside the tile.
+///
+/// # Panics
+///
+/// - If attempting to encode a lossless block (not yet supported)
+pub(crate) fn write_luma_tx_block<T: Pixel, W: Writer>(
+  fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
+  cw: &mut ContextWriter, w: &mut W, luma_mode: PredictionMode,
+  angle_delta: i8, tile_bo: TileBlockOffset, bsize: BlockSize,
+  tx_size: TxSize, tx_type: TxType, (bx, by): (usize, usize), skip: bool,
+  rdo_type: RDOType, need_recon_pixel: bool, limit: &mut TrialLimit<T>,
+) -> (bool, ScaledDistortion) {
+  let qidx = get_qidx(fi, ts, cw, tile_bo);
+  let PaletteInfo { size: palette_size, .. } = cw.bc.palette(tile_bo);
+
+  // TODO: Lossless is not yet supported.
+  if !skip {
+    assert_ne!(qidx, 0);
+  }
+
+  let tx_bo = TileBlockOffset(BlockOffset {
+    x: tile_bo.0.x + bx * tx_size.width_mi(),
+    y: tile_bo.0.y + by * tx_size.height_mi(),
+  });
+  if tx_bo.0.x >= ts.mi_width || tx_bo.0.y >= ts.mi_height {
+    return (false, ScaledDistortion::zero());
+  }
+  if (bx, by) == (0, 0) {
+    ts.qc.update(qidx, tx_size, fi.sequence.bit_depth, fi.dc_delta_q[0], 0);
+  }
+  let po = tx_bo.plane_offset(&ts.input.planes[0].cfg);
+  encode_tx_block(
+    fi,
+    ts,
+    cw,
+    w,
+    0,
+    tile_bo,
+    bx,
+    by,
+    tx_bo,
+    luma_mode,
+    tx_size,
+    tx_type,
+    bsize,
+    po,
+    skip,
+    qidx,
+    &[],
+    if palette_size[0] > 0 {
+      IntraParam::Palette
+    } else if let Some(filter) = cw.bc.filter_intra {
+      IntraParam::Filter(filter)
+    } else {
+      IntraParam::AngleDelta(angle_delta)
+    },
+    rdo_type,
+    need_recon_pixel,
+    limit,
+  )
 }
 
 /// Does nothing for a block without chroma of its own. `tx_size` is that of
@@ -1590,16 +1873,11 @@ pub fn write_chroma_tx_blocks<T: Pixel, W: Writer>(
 
   let uv_tx_size = bsize.largest_chroma_tx_size(xdec, ydec);
 
-  let mut bw_uv = (bw * tx_size.width_mi()) >> xdec;
-  let mut bh_uv = (bh * tx_size.height_mi()) >> ydec;
-
-  if bw_uv == 0 || bh_uv == 0 {
-    bw_uv = 1;
-    bh_uv = 1;
-  }
-
-  bw_uv /= uv_tx_size.width_mi();
-  bh_uv /= uv_tx_size.height_mi();
+  // Chroma is never less than 4 samples wide or high.
+  let bw_uv =
+    ((bw * tx_size.width_mi()) >> xdec).max(1) / uv_tx_size.width_mi();
+  let bh_uv =
+    ((bh * tx_size.height_mi()) >> ydec).max(1) / uv_tx_size.height_mi();
 
   let ac_data = if chroma_mode.is_cfl() && limit.known.is_none() {
     luma_ac(&mut ac.data, ts, tile_bo, bsize, tx_size, fi)
@@ -1682,6 +1960,33 @@ pub fn write_chroma_tx_blocks<T: Pixel, W: Writer>(
   (partition_has_coeff, tx_dist)
 }
 
+#[cfg(test)]
+thread_local! {
+  /// How often this thread coded a block whose luma is filtered.
+  pub(crate) static FILTERED_BLOCKS: std::cell::Cell<usize> =
+    const { std::cell::Cell::new(0) };
+  /// How often this thread searched a frame whose blocks of 64x64 then name
+  /// their strengths of CDEF.
+  pub(crate) static NAMED_CDEF_STRENGTHS: std::cell::Cell<usize> =
+    const { std::cell::Cell::new(0) };
+  /// How many restoration units have a Wiener filter and how many a
+  /// self-guided one, of the frames this thread chose them for.
+  pub(crate) static RESTORED_UNITS: std::cell::Cell<[usize; 2]> =
+    const { std::cell::Cell::new([0; 2]) };
+  /// How many blocks this thread coded with transform types that differ, of
+  /// the picture and of its search.
+  pub(crate) static MIXED_TRANSFORMS: std::cell::Cell<usize> =
+    const { std::cell::Cell::new(0) };
+  /// How many blocks this thread coded in each extended partition, from
+  /// `PARTITION_HORZ_A` on. Those of a search that lost are not counted.
+  pub(crate) static EXTENDED_PARTITIONS: std::cell::Cell<[usize; 6]> =
+    const { std::cell::Cell::new([0; 6]) };
+  /// How many blocks the full search of this thread gave up, as they cost
+  /// more than they may.
+  pub(crate) static BLOCKS_GIVEN_UP: std::cell::Cell<usize> =
+    const { std::cell::Cell::new(0) };
+}
+
 /// Codes a block as its search decided. Nothing around the block has changed
 /// since, or it was coded again as it was.
 pub fn encode_block_with_modes<T: Pixel, W: Writer>(
@@ -1709,14 +2014,41 @@ pub fn encode_block_with_modes<T: Pixel, W: Writer>(
   // rdo_tx_size_type().
   cw.bc.blocks.set_segmentation_idx(tile_bo, bsize, mode_decision.sidx);
   cw.bc.set_palette(tile_bo, bsize, &mode_decision.palette);
+  cw.bc.filter_intra = mode_decision.filter_intra;
+  #[cfg(test)]
+  if mode_decision.filter_intra.is_some() {
+    FILTERED_BLOCKS.set(FILTERED_BLOCKS.get() + 1);
+  }
 
-  let (tx_size, tx_type) = if !mode_decision.skip && !mode_decision.has_coeff {
+  let (tx_size, tx_types) = if !mode_decision.skip && !mode_decision.has_coeff
+  {
     skip = true;
-    let mode_luma = mode_decision.pred_mode_luma;
-    rdo_tx_size_type(fi, ts, cw, bsize, tile_bo, mode_luma, skip)
+    if fi.config.speed_settings.partition.extended {
+      // A block is predicted one transform block at a time, so without
+      // coefficients it is still what the search weighed only at the size
+      // the search chose. A long part of an extended partition predicted
+      // whole can be far from it.
+      (mode_decision.tx_size, mode_decision.tx_types)
+    } else {
+      let mode_luma = mode_decision.pred_mode_luma;
+      rdo_tx_size_type(fi, ts, cw, bsize, tile_bo, mode_luma, skip)
+    }
   } else {
-    (mode_decision.tx_size, mode_decision.tx_type)
+    (mode_decision.tx_size, mode_decision.tx_types)
   };
+  #[cfg(test)]
+  if tx_types.differ() {
+    MIXED_TRANSFORMS.set(MIXED_TRANSFORMS.get() + 1);
+  }
+  #[cfg(test)]
+  {
+    use crate::av1::enc::mode_search::{is_of_its_own, CHROMA_OF_ITS_OWN};
+    let PartitionParameters { pred_mode_chroma, pred_mode_luma, .. } =
+      *mode_decision;
+    if is_of_its_own(pred_mode_chroma, pred_mode_luma) {
+      CHROMA_OF_ITS_OWN.set(CHROMA_OF_ITS_OWN.get() + 1);
+    }
+  }
 
   cdef_coded = encode_block_pre_cdef(
     &fi.sequence,
@@ -1738,12 +2070,118 @@ pub fn encode_block_with_modes<T: Pixel, W: Writer>(
     tile_bo,
     skip,
     tx_size,
-    tx_type,
+    tx_types,
     kept.as_deref(),
     None,
     None,
   );
   ts.kept.put(tile_bo, bsize, kept);
+}
+
+/// Tells the contexts how a square block is divided.
+fn update_partition_context(
+  cw: &mut ContextWriter, bsize: BlockSize, tile_bo: TileBlockOffset,
+  partition: PartitionType,
+) {
+  if partition.is_extended() {
+    cw.bc.update_extended_partition_context(tile_bo, bsize, partition);
+  } else if bsize >= BlockSize::BLOCK_8X8
+    && (bsize == BlockSize::BLOCK_8X8
+      || partition != PartitionType::PARTITION_SPLIT)
+  {
+    let subsize = bsize.subsize(partition).unwrap();
+    cw.bc.update_partition_context(tile_bo, subsize, bsize);
+  }
+}
+
+/// Codes square blocks again as their search left them.
+fn encode_again<T: Pixel, W: Writer>(
+  fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
+  cw: &mut ContextWriter, w_pre_cdef: &mut W, w_post_cdef: &mut W,
+  blocks: &[CodedBlock],
+) {
+  for &CodedBlock { bo, bsize, partition, ref modes } in blocks {
+    if bsize >= BlockSize::BLOCK_8X8 {
+      let w: &mut W = if cw.bc.cdef_coded { w_post_cdef } else { w_pre_cdef };
+      cw.write_partition(w, bo, partition, bsize);
+    }
+    if partition.is_extended() {
+      ts.partition = partition;
+    }
+    for mode in modes {
+      encode_block_with_modes(
+        fi,
+        ts,
+        cw,
+        w_pre_cdef,
+        w_post_cdef,
+        mode.bsize,
+        mode.bo,
+        mode,
+      );
+    }
+    ts.partition = PartitionType::PARTITION_NONE;
+    update_partition_context(cw, bsize, bo, partition);
+  }
+}
+
+/// The cost of the block at `tile_bo` in the extended partition `shape`, and
+/// how each part is coded. The cost is infinite once it reaches `limit`, and
+/// the parts that are left are then missing. `first` is what is known of the
+/// first part. With `bounded`, a part is given up once it alone does.
+fn search_extended_partition<T: Pixel, W: Writer>(
+  fi: &FrameInvariants<T>, ts: &mut TileStateMut<'_, T>,
+  cw: &mut ContextWriter, w_pre_cdef: &mut W, w_post_cdef: &mut W,
+  shape: PartitionType, bsize: BlockSize, tile_bo: TileBlockOffset,
+  limit: f64, bounded: bool, mut first: Option<PartitionParameters>,
+) -> (f64, ArrayVec<PartitionParameters, 4>) {
+  let w: &mut W = if cw.bc.cdef_coded { w_post_cdef } else { w_pre_cdef };
+  let tell = w.tell_frac();
+  cw.write_partition(w, tile_bo, shape, bsize);
+  let mut cost =
+    compute_rd_cost(fi, w.tell_frac() - tell, ScaledDistortion::zero());
+
+  let mut modes = ArrayVec::new();
+  let mut parts = shape.parts(tile_bo, bsize);
+  parts.retain(|(bo, _)| bo.0.x < ts.mi_width && bo.0.y < ts.mi_height);
+  ts.partition = shape;
+  for (i, &(bo, size)) in parts.iter().enumerate() {
+    let left = if bounded { limit - cost } else { f64::MAX };
+    if left <= 0. {
+      cost = f64::INFINITY;
+      break;
+    }
+    let mode = first
+      .take()
+      .unwrap_or_else(|| rdo_mode_decision(fi, ts, cw, size, bo, left));
+    if bounded && mode.rd_cost >= left {
+      #[cfg(test)]
+      BLOCKS_GIVEN_UP.set(BLOCKS_GIVEN_UP.get() + 1);
+      cost = f64::INFINITY;
+      break;
+    }
+    cost += mode.rd_cost;
+    modes.push(mode);
+    if cost >= limit {
+      cost = f64::INFINITY;
+      break;
+    }
+    // The next part is predicted from this one.
+    if i + 1 < parts.len() {
+      encode_block_with_modes(
+        fi,
+        ts,
+        cw,
+        w_pre_cdef,
+        w_post_cdef,
+        size,
+        bo,
+        &modes[i],
+      );
+    }
+  }
+  ts.partition = PartitionType::PARTITION_NONE;
+  (cost, modes)
 }
 
 /// Codes the block at `tile_bo` in the cheapest way found.
@@ -1761,9 +2199,23 @@ fn encode_partition_bottomup<T: Pixel, W: Writer>(
     rd_cost,
     part_type: PartitionType::PARTITION_INVALID,
     part_modes: ArrayVec::new(),
+    whole: 0.,
+    coded: Vec::new(),
+    #[cfg(test)]
+    extended: [0; 6],
   };
 
   if tile_bo.0.x >= ts.mi_width || tile_bo.0.y >= ts.mi_height {
+    return rdo_output;
+  }
+
+  let quick = crate::av1::enc::quick::applies(fi, bsize);
+  // libaom: use_best_rd_for_pruning
+  let bounded = fi.config.speed_settings.partition.bounded_blocks
+    && fi.config.speed_settings.prediction.wide_mode_search
+    && !quick;
+  if bounded && budget <= 0. {
+    rdo_output.rd_cost = f64::INFINITY;
     return rdo_output;
   }
 
@@ -1794,7 +2246,6 @@ fn encode_partition_bottomup<T: Pixel, W: Writer>(
     fi.partition_range.min
   };
   let can_split = (bsize > min && is_square) || must_split;
-  let quick = crate::av1::enc::quick::applies(fi, bsize);
   let shape = if quick && !must_split && can_split {
     if is_straddle_x || is_straddle_y {
       crate::av1::enc::quick::Shape::Split
@@ -1817,6 +2268,28 @@ fn encode_partition_bottomup<T: Pixel, W: Writer>(
   let w_pre_checkpoint = w_pre_cdef.checkpoint();
   let w_post_checkpoint = w_post_cdef.checkpoint();
 
+  let extended = fi.config.speed_settings.partition.extended
+    && can_split
+    && !must_split
+    && !quick
+    && bsize >= BlockSize::BLOCK_16X16;
+  // The quarters then come first, and are coded again if they stay the best.
+  let by_costs = fi.config.speed_settings.partition.prune_by_costs
+    && can_split
+    && !must_split
+    && !quick;
+  let mut half_costs = [[0.; 2]; 2];
+  let mut quarter_costs = [0.; 4];
+  // How the quarters are coded, and whether that is what was coded last.
+  let mut quarters = Vec::new();
+  let mut quarters_stand = false;
+  // What the extended partitions go by: the cost of the whole block and of its
+  // halves, and the first part of each partition.
+  let mut square_cost = f64::MAX;
+  let mut halves = [partition_shapes::Halves::default(); 2];
+  let mut first_parts: [Option<PartitionParameters>;
+    PartitionType::PARTITION_HORZ_A as usize + 1] = Default::default();
+
   // Code the whole block
   if !must_split {
     let cost = if bsize >= BlockSize::BLOCK_8X8 && is_square && !quick {
@@ -1828,9 +2301,25 @@ fn encode_partition_bottomup<T: Pixel, W: Writer>(
       0.0
     };
 
-    let most = if quick { budget } else { f64::MAX };
-    let mode_decision = rdo_mode_decision(fi, ts, cw, bsize, tile_bo, most);
-    if quick && mode_decision.rd_cost >= budget {
+    let most = if quick {
+      budget
+    } else if bounded {
+      budget - cost
+    } else {
+      f64::MAX
+    };
+    let mode_decision = if bounded && most <= 0. {
+      None
+    } else {
+      let mode = rdo_mode_decision(fi, ts, cw, bsize, tile_bo, most);
+      let given_up = (quick || bounded) && mode.rd_cost >= most;
+      #[cfg(test)]
+      if given_up && bounded {
+        BLOCKS_GIVEN_UP.set(BLOCKS_GIVEN_UP.get() + 1);
+      }
+      (!given_up).then_some(mode)
+    };
+    if mode_decision.is_none() && (quick || !can_split) {
       // What contains the block is cheaper whole. Nothing is coded, which
       // no rounding of the sum of the costs may hide.
       rdo_output.rd_cost = f64::INFINITY;
@@ -1856,13 +2345,18 @@ fn encode_partition_bottomup<T: Pixel, W: Writer>(
       });
     }
 
-    rd_cost = mode_decision.rd_cost + cost;
+    if let Some(mode_decision) = &mode_decision {
+      rd_cost = mode_decision.rd_cost + cost;
+      // The search of a square block adds the cost of the partition as well.
+      square_cost = mode_decision.rd_cost - cost;
+      rdo_output.whole = square_cost;
 
-    best_partition = PartitionType::PARTITION_NONE;
-    best_rd = rd_cost;
-    rdo_output.part_modes.push(mode_decision.clone());
+      best_partition = PartitionType::PARTITION_NONE;
+      best_rd = rd_cost;
+      rdo_output.part_modes.push(mode_decision.clone());
+    }
 
-    if !can_split {
+    if let Some(mode_decision) = mode_decision.filter(|_| !can_split) {
       if best_rd >= budget {
         rdo_output.rd_cost = f64::INFINITY;
         return rdo_output;
@@ -1891,7 +2385,7 @@ fn encode_partition_bottomup<T: Pixel, W: Writer>(
   if can_split {
     debug_assert!(is_square);
 
-    let mut partition_types = ArrayVec::<PartitionType, 3>::new();
+    let mut partition_types = ArrayVec::<PartitionType, 9>::new();
     if !crate::av1::enc::quick::applies(fi, BlockSize::BLOCK_16X16)
       && (bsize
         <= fi
@@ -1899,6 +2393,7 @@ fn encode_partition_bottomup<T: Pixel, W: Writer>(
           .speed_settings
           .partition
           .non_square_partition_max_threshold
+        || extended
         || is_straddle_x
         || is_straddle_y)
     {
@@ -1913,9 +2408,38 @@ fn encode_partition_bottomup<T: Pixel, W: Writer>(
       partition_types.push(PartitionType::PARTITION_HORZ);
       partition_types.push(PartitionType::PARTITION_VERT);
     }
-    if in_quarters {
+    if by_costs && in_quarters {
+      partition_types.insert(0, PartitionType::PARTITION_SPLIT);
+    }
+    if extended {
+      use PartitionType::*;
+      let PlaneConfig { xdec, ydec, .. } = ts.input.planes[1].cfg;
+      let shapes = [
+        PARTITION_HORZ_A,
+        PARTITION_HORZ_B,
+        PARTITION_VERT_A,
+        PARTITION_VERT_B,
+        PARTITION_HORZ_4,
+        PARTITION_VERT_4,
+      ];
+      partition_types.extend(shapes.into_iter().filter(|shape| {
+        fi.sequence.chroma_sampling == ChromaSampling::Cs400
+          || shape.allows_chroma(bsize, xdec, ydec)
+      }));
+    }
+    // The split comes last: where it wins, the block is coded already.
+    if in_quarters && !by_costs {
       partition_types.push(PartitionType::PARTITION_SPLIT);
     }
+
+    let both = [PartitionType::PARTITION_HORZ, PartitionType::PARTITION_VERT]
+      .iter()
+      .all(|half| partition_types.contains(half));
+    let source = Area::BlockStartingAt { bo: tile_bo.0 };
+    // Which halves are worth dividing again, and which strips a search.
+    let mut worth_dividing = None;
+    let mut worth_strips = None;
+    let mut whole_is_enough = false;
 
     for partition in partition_types {
       // (!has_rows || !has_cols) --> must_split
@@ -1933,9 +2457,90 @@ fn encode_partition_bottomup<T: Pixel, W: Writer>(
         has_rows || has_cols || (partition == PartitionType::PARTITION_SPLIT)
       );
 
+      if whole_is_enough {
+        break;
+      }
+      let [horizontal, vertical] = &halves;
+      if partition.is_extended()
+        && partition_shapes::skips(
+          partition,
+          square_cost,
+          horizontal,
+          vertical,
+        )
+      {
+        continue;
+      }
+      if by_costs && partition.is_extended() {
+        let costs = PartCosts {
+          partition: if best_partition == PartitionType::PARTITION_INVALID {
+            PartitionType::PARTITION_NONE
+          } else {
+            best_partition
+          },
+          best: best_rd.min(budget),
+          halves: half_costs,
+          quarters: quarter_costs,
+        };
+        let source = ts.input_tile.planes[0].subregion(source);
+        let depth = fi.sequence.bit_depth;
+        let worth = if partition < PartitionType::PARTITION_HORZ_4 {
+          let first = PartitionType::PARTITION_HORZ_A as usize;
+          worth_dividing.get_or_insert_with(|| {
+            partition_prune::halves_to_divide(
+              &costs, bsize, &source, depth, both,
+            )
+          })[partition as usize - first]
+        } else {
+          let first = PartitionType::PARTITION_HORZ_4 as usize;
+          worth_strips.get_or_insert_with(|| {
+            let least = fi.partition_range.min;
+            let shorter = fi.width.min(fi.height);
+            partition_prune::strips_to_search(
+              &costs, bsize, &source, depth, both, least, shorter,
+            )
+          })[partition as usize - first]
+        };
+        if !worth {
+          continue;
+        }
+      }
+
       cw.rollback(&cw_checkpoint);
       w_pre_cdef.rollback(&w_pre_checkpoint);
       w_post_cdef.rollback(&w_post_checkpoint);
+      quarters_stand = false;
+
+      if partition.is_extended() {
+        let first = partition_shapes::same_first_part(partition)
+          .and_then(|same| first_parts[same as usize].clone());
+        let (cost, modes) = search_extended_partition(
+          fi,
+          ts,
+          cw,
+          w_pre_cdef,
+          w_post_cdef,
+          partition,
+          bsize,
+          tile_bo,
+          best_rd.min(budget),
+          bounded,
+          first,
+        );
+        if partition == PartitionType::PARTITION_HORZ_A {
+          first_parts[partition as usize] = modes.first().cloned();
+        }
+        if cost < best_rd {
+          best_rd = cost;
+          best_partition = partition;
+          rdo_output.part_modes = modes;
+          #[cfg(test)]
+          {
+            rdo_output.extended = [0; 6];
+          }
+        }
+        continue;
+      }
 
       let subsize = bsize.subsize(partition).unwrap();
       let hbsw = subsize.width_mi(); // Half the block size width in blocks
@@ -1962,19 +2567,24 @@ fn encode_partition_bottomup<T: Pixel, W: Writer>(
         }),
       ];
       let partitions = get_sub_partitions(&four_partitions, partition);
+      #[cfg(test)]
+      let mut divided = [0; 6];
 
       early_exit = false;
       // If either of horz or vert partition types is being tested,
       // two partitioned rectangles, defined in 'partitions', of the current block
       // is passed to encode_partition_bottomup()
-      for offset in partitions {
+      for (i, offset) in partitions.into_iter().enumerate() {
         if offset.0.x >= ts.mi_width || offset.0.y >= ts.mi_height {
           continue;
         }
         // A child that takes the partition past the best is one too many.
-        let left =
-          if must_split { f64::MAX } else { best_rd.min(budget) - rd_cost };
-        let child_rdo_output = encode_partition_bottomup(
+        let left = if must_split && !bounded {
+          f64::MAX
+        } else {
+          best_rd.min(budget) - rd_cost
+        };
+        let mut child_rdo_output = encode_partition_bottomup(
           fi,
           ts,
           cw,
@@ -1986,12 +2596,45 @@ fn encode_partition_bottomup<T: Pixel, W: Writer>(
         );
         let cost = child_rdo_output.rd_cost;
         assert!(cost >= 0.0);
+        #[cfg(test)]
+        for (sum, n) in divided.iter_mut().zip(child_rdo_output.extended) {
+          *sum += n;
+        }
+
+        if extended && partition != PartitionType::PARTITION_SPLIT {
+          let along = usize::from(partition != PartitionType::PARTITION_HORZ);
+          let halves = &mut halves[along];
+          if bounded && cost == f64::INFINITY {
+            // It costs this at least.
+            halves.cost += left.max(0.);
+          } else {
+            let mode = &child_rdo_output.part_modes[0];
+            halves.cost += mode.rd_cost;
+            halves.empty[halves.searched] = mode.skip || !mode.has_coeff;
+            half_costs[along][halves.searched] = mode.rd_cost;
+            first_parts[partition as usize]
+              .get_or_insert_with(|| mode.clone());
+          }
+          halves.searched += 1;
+        }
+        if by_costs && partition == PartitionType::PARTITION_SPLIT {
+          quarter_costs[i] = child_rdo_output.whole;
+        }
+        if partition == PartitionType::PARTITION_SPLIT {
+          quarters.append(&mut child_rdo_output.coded);
+        }
 
         if cost != f64::MAX {
           rd_cost += cost;
-          if !must_split && (rd_cost >= best_rd || rd_cost >= budget) {
+          if (!must_split || bounded)
+            && (rd_cost >= best_rd || rd_cost >= budget)
+          {
             assert!(cost != f64::MAX);
             early_exit = true;
+            whole_is_enough = by_costs
+              && partition == PartitionType::PARTITION_SPLIT
+              && best_partition == PartitionType::PARTITION_NONE
+              && partition_prune::whole_is_enough(i);
             break;
           } else if partition != PartitionType::PARTITION_SPLIT {
             child_modes.push(child_rdo_output.part_modes[0].clone());
@@ -2002,18 +2645,26 @@ fn encode_partition_bottomup<T: Pixel, W: Writer>(
       if !early_exit && rd_cost < best_rd {
         best_rd = rd_cost;
         best_partition = partition;
+        #[cfg(test)]
+        {
+          rdo_output.extended = divided;
+        }
         if partition != PartitionType::PARTITION_SPLIT {
           assert!(!child_modes.is_empty());
           rdo_output.part_modes = child_modes;
+        } else {
+          quarters_stand = true;
         }
       }
     }
 
     debug_assert!(
-      early_exit || best_partition != PartitionType::PARTITION_INVALID
+      early_exit
+        || bounded
+        || best_partition != PartitionType::PARTITION_INVALID
     );
 
-    if best_rd >= budget && !must_split {
+    if best_rd >= budget && (!must_split || bounded) {
       rdo_output.rd_cost = f64::INFINITY;
       return rdo_output;
     }
@@ -2027,14 +2678,20 @@ fn encode_partition_bottomup<T: Pixel, W: Writer>(
 
       assert!(best_partition != PartitionType::PARTITION_NONE || !must_split);
       let subsize = bsize.subsize(best_partition).unwrap();
+      if extended {
+        ts.kept.forget_parts(bsize);
+      }
 
       if bsize >= BlockSize::BLOCK_8X8 {
         let w: &mut W =
           if cw.bc.cdef_coded { w_post_cdef } else { w_pre_cdef };
         cw.write_partition(w, tile_bo, best_partition, bsize);
       }
+      if best_partition.is_extended() {
+        ts.partition = best_partition;
+      }
       for mode in rdo_output.part_modes.clone() {
-        assert!(subsize == mode.bsize);
+        assert!(subsize == mode.bsize || best_partition.is_extended());
 
         // FIXME: redundant block re-encode
         encode_block_with_modes(
@@ -2048,25 +2705,57 @@ fn encode_partition_bottomup<T: Pixel, W: Writer>(
           &mode,
         );
       }
+      ts.partition = PartitionType::PARTITION_NONE;
+    } else if !quarters_stand {
+      cw.rollback(&cw_checkpoint);
+      w_pre_cdef.rollback(&w_pre_checkpoint);
+      w_post_cdef.rollback(&w_post_checkpoint);
+      if extended {
+        ts.kept.forget_parts(bsize);
+      }
+      let w: &mut W = if cw.bc.cdef_coded { w_post_cdef } else { w_pre_cdef };
+      cw.write_partition(w, tile_bo, best_partition, bsize);
+      encode_again(fi, ts, cw, w_pre_cdef, w_post_cdef, &quarters);
     }
   } // if can_split {
 
   assert!(best_partition != PartitionType::PARTITION_INVALID);
 
-  if is_square
-    && bsize >= BlockSize::BLOCK_8X8
-    && (bsize == BlockSize::BLOCK_8X8
-      || best_partition != PartitionType::PARTITION_SPLIT)
-  {
-    cw.bc.update_partition_context(
-      tile_bo,
-      bsize.subsize(best_partition).unwrap(),
-      bsize,
-    );
+  #[cfg(test)]
+  if best_partition.is_extended() {
+    let first = PartitionType::PARTITION_HORZ_A as usize;
+    rdo_output.extended[best_partition as usize - first] = 1;
+  }
+  if is_square {
+    update_partition_context(cw, bsize, tile_bo, best_partition);
+    if fi.config.speed_settings.partition.prune_by_costs {
+      let split = best_partition == PartitionType::PARTITION_SPLIT;
+      rdo_output.coded.push(CodedBlock {
+        bo: tile_bo,
+        bsize,
+        partition: best_partition,
+        modes: if split {
+          ArrayVec::new()
+        } else {
+          rdo_output.part_modes.clone()
+        },
+      });
+      if split {
+        rdo_output.coded.append(&mut quarters);
+      }
+    }
   }
 
   rdo_output.rd_cost = best_rd;
   rdo_output.part_type = best_partition;
+  #[cfg(test)]
+  if bsize == BlockSize::BLOCK_64X64 {
+    let mut counts = EXTENDED_PARTITIONS.get();
+    for (sum, n) in counts.iter_mut().zip(rdo_output.extended) {
+      *sum += n;
+    }
+    EXTENDED_PARTITIONS.set(counts);
+  }
 
   if best_partition != PartitionType::PARTITION_NONE {
     rdo_output.part_modes.clear();
@@ -2086,6 +2775,9 @@ struct TileBuffers<T: Pixel> {
   coeff_costs: Option<Box<CoeffCosts>>,
   w_pre_cdef: WriterBase<WriterRecorder>,
   w_post_cdef: WriterBase<WriterRecorder>,
+  /// Where the superblocks of the tile name their filters, when those are not
+  /// known yet.
+  places: Option<Vec<FilterPlace>>,
   /// What the bytes of a tile are collected in, with their carries.
   stream: Vec<u16>,
   /// The reconstruction, where the frame has none.
@@ -2104,6 +2796,7 @@ impl<T: Pixel> Default for TileBuffers<T> {
       // behind.
       w_pre_cdef: WriterRecorder::with_capacity(1 << 14),
       w_post_cdef: WriterRecorder::with_capacity(1 << 14),
+      places: None,
       stream: Vec::with_capacity(1 << 16),
       rec: None,
     }
@@ -2182,6 +2875,75 @@ fn code_tile<T: Pixel>(
   (tile, edges)
 }
 
+/// Which filters a superblock names.
+enum NamedFilter {
+  Cdef,
+  /// Those of the restoration units that start in it.
+  Restoration,
+}
+
+/// Where a superblock names filters: before the token at `at` of its tile.
+struct FilterPlace {
+  at: usize,
+  sbo: SuperBlockOffset,
+  filter: NamedFilter,
+}
+
+/// A tile that is written once the filters of the frame are known.
+struct RecordedTile {
+  tokens: WriterBase<WriterRecorder>,
+  places: Vec<FilterPlace>,
+}
+
+impl RecordedTile {
+  /// The bytes of the tile.
+  fn write(
+    self, cdef: Option<&CdefTable>, restoration: Option<&FrameRestoration>,
+  ) -> Vec<u8> {
+    let Self { tokens, places } = self;
+    let mut w = WriterEncoder::with_buffer(Vec::new());
+    let mut from = 0;
+    let mut coder = RestorationCoder::new();
+    for FilterPlace { at, sbo, filter } in places {
+      tokens.replay_part(from..at, &mut w);
+      match filter {
+        // Without a search the frame has one pair of strengths, and no
+        // superblock names it.
+        NamedFilter::Cdef => {
+          if let Some(cdef) = cdef {
+            w.literal(cdef.bits, cdef.index(sbo).into());
+          }
+        }
+        NamedFilter::Restoration => {
+          if let Some(restoration) = restoration {
+            restoration.write_superblock(&mut coder, &mut w, sbo);
+          }
+        }
+      }
+      from = at;
+    }
+    tokens.replay_part(from.., &mut w);
+    w.done()
+  }
+}
+
+/// Codes one tile as [`code_tile`] does, but only records what it writes. Its
+/// reconstruction is not filtered.
+fn record_tile<T: Pixel>(
+  fi: &FrameInvariants<T>, pool: &BufferPool<T>, ctx: TileContextMut<'_, T>,
+) -> (RecordedTile, Option<TileEdges<T>>) {
+  let TileContextMut { mut ts, mut tb } = ctx;
+  let mut cdf = CDFContext::new(fi.base_q_idx);
+  let mut buffers = pool.take();
+  buffers.places = Some(Vec::new());
+  let w = WriterRecorder::with_capacity(0);
+  let (tokens, edges) =
+    encode_tile(fi, &mut ts, &mut buffers, &mut cdf, &mut tb, w, true, true);
+  let places = buffers.places.take().unwrap_or_default();
+  pool.give_back(buffers);
+  (RecordedTile { tokens, places }, edges)
+}
+
 /// A frame whose tiles are coded one by one, each from a picture that holds
 /// its samples. Nothing of the frame is there but what the tiles left.
 pub(crate) struct TileCoder<T: Pixel> {
@@ -2202,7 +2964,7 @@ impl<T: Pixel> TileCoder<T> {
   /// Whether a tile is coded from its own samples and written at once, so
   /// that this can code the frame.
   pub fn applies(fi: &FrameInvariants<T>) -> bool {
-    !fi.config.reconstruction
+    !fi.keeps_frame()
   }
 
   /// `fi` has its quantizers.
@@ -2264,6 +3026,7 @@ impl<T: Pixel> TileCoder<T> {
     let mut fs = Self::state(&fi, segmentation, Picture::empty());
     fs.deblock.levels =
       quantizer_deblock_levels(&fi).unwrap_or_else(|| tallies.levels(planes));
+    fs.deblock.sharpness = fi.deblock_sharpness();
     bytes.finish(&fi, &mut fs)
   }
 }
@@ -2337,7 +3100,8 @@ fn encode_tiles<T: Pixel>(
   // One tile decides the deblocking of the frame, so it can leave its
   // reconstruction deblocked.
   let one_tile = ti.tile_count() == 1;
-  let keep_rec = fi.config.reconstruction;
+  let records_tiles = fi.records_tiles();
+  let keep_rec = fi.keeps_frame();
   // Only the filters of the whole frame read its blocks. Without them a tile
   // has its own, for as long as it is coded.
   let mut blocks = if keep_rec {
@@ -2346,7 +3110,18 @@ fn encode_tiles<T: Pixel>(
     FrameBlocks::new(0, 0)
   };
   let pool = BufferPool::new();
-  let (tiles, tile_edges): (Vec<_>, Vec<_>) = if keep_rec {
+  let mut recorded = Vec::new();
+  let (mut tiles, tile_edges): (Vec<_>, Vec<_>) = if records_tiles {
+    let tiles = ti.tile_iter_mut(fs, &mut blocks).collect::<Vec<_>>();
+    let record = |ctx| record_tile(fi, &pool, ctx);
+    let edges;
+    (recorded, edges) = if fi.config.serial {
+      tiles.into_iter().map(record).unzip()
+    } else {
+      tiles.into_par_iter().map(record).unzip()
+    };
+    (Vec::new(), edges)
+  } else if keep_rec {
     let tiles = ti.tile_iter_mut(fs, &mut blocks).collect::<Vec<_>>();
     let code = |ctx: TileContextMut<'_, T>| {
       code_tile(fi, &pool, ctx.ts, Some(ctx.tb), true)
@@ -2375,10 +3150,12 @@ fn encode_tiles<T: Pixel>(
     tally_tiles(fi, tile_edges, &fs.input.as_tile()).levels(planes)
   });
   fs.deblock.levels = levels;
+  fs.deblock.sharpness = fi.deblock_sharpness();
 
-  // The loop filters only finish the reconstruction. The bytes do not depend
-  // on it.
-  if keep_rec && !one_tile && (levels[0] != 0 || levels[1] != 0) {
+  // Unless the filters after it are searched, the loop filters only finish the
+  // reconstruction, and the bytes do not depend on it.
+  let filtered = one_tile && !records_tiles;
+  if keep_rec && !filtered && (levels[0] != 0 || levels[1] != 0) {
     fs.apply_tile_state_mut(|ts| {
       let rec = &mut ts.rec;
       deblock_filter_frame(
@@ -2393,15 +3170,61 @@ fn encode_tiles<T: Pixel>(
     });
   }
 
-  if keep_rec && fi.sequence.enable_cdef {
-    // The filter reads the deblocked frame.
-    let deblocked_frame = (*fs.rec).clone();
-    /* TODO: Don't apply if lossless */
-    fs.apply_tile_state_mut(|ts| {
-      let rec = &mut ts.rec;
-      let tb = blocks.as_tile_blocks();
-      cdef_filter_tile(fi, &deblocked_frame, &tb, rec);
-    });
+  if fi.searches_cdef() {
+    let cdef = cdef_search::search(fi, &fs.rec, &fs.input.as_tile(), &blocks);
+    #[cfg(test)]
+    if cdef.bits > 0 {
+      NAMED_CDEF_STRENGTHS.set(NAMED_CDEF_STRENGTHS.get() + 1);
+    }
+    fs.searched_cdef = Some(cdef);
+  }
+
+  let restores = fi.sequence.enable_restoration;
+  if fi.config.reconstruction || restores {
+    // Both CDEF and the restoration read the deblocked frame.
+    let deblocked_frame =
+      (fi.sequence.enable_cdef || restores).then(|| (*fs.rec).clone());
+    if let Some(deblocked_frame) = &deblocked_frame {
+      if fi.sequence.enable_cdef {
+        let table = fs
+          .searched_cdef
+          .clone()
+          .unwrap_or_else(|| CdefTable::of_quantizer(fi));
+        /* TODO: Don't apply if lossless */
+        fs.apply_tile_state_mut(|ts| {
+          let rec = &mut ts.rec;
+          let tb = blocks.as_tile_blocks();
+          cdef_filter_tile(fi, deblocked_frame, &tb, &table, rec);
+        });
+      }
+      if restores {
+        let source = fs.input.as_tile();
+        let restoration =
+          lrf_search::search(fi, deblocked_frame, &fs.rec, &source);
+        #[cfg(test)]
+        {
+          let [wiener, guided] = RESTORED_UNITS.get();
+          let [more_wiener, more_guided] = restoration.filtered_units();
+          RESTORED_UNITS.set([wiener + more_wiener, guided + more_guided]);
+        }
+        if fi.config.reconstruction && restoration.is_used() {
+          let rec = Arc::make_mut(&mut fs.rec);
+          restoration.apply(deblocked_frame, rec, fi.sequence.bit_depth);
+        }
+        fs.restoration = Some(restoration);
+      }
+    }
+  }
+
+  if records_tiles {
+    let (cdef, restoration) =
+      (fs.searched_cdef.as_ref(), fs.restoration.as_ref());
+    let write = |tile: RecordedTile| tile.write(cdef, restoration);
+    tiles = if fi.config.serial {
+      recorded.into_iter().map(write).collect()
+    } else {
+      recorded.into_par_iter().map(write).collect()
+    };
   }
 
   tiles
@@ -2458,11 +3281,13 @@ fn encode_tile<'a, T: Pixel, W: Writer + StorageBackend>(
   ts.coded_block_info.reset(ts.mi_width, ts.mi_height);
   ts.kept = mem::take(&mut buffers.kept);
   ts.kept.forget();
-  let TileBuffers { w_pre_cdef, w_post_cdef, .. } = buffers;
+  let TileBuffers { w_pre_cdef, w_post_cdef, places, .. } = buffers;
+  let mut tokens = 0;
   let planes =
     if fi.sequence.chroma_sampling == ChromaSampling::Cs400 { 1 } else { 3 };
 
   let mut bc = BlockContext::new(blocks);
+  bc.current_qidx = fi.base_q_idx;
   if fi.config.palette {
     bc.enable_palettes();
   }
@@ -2481,6 +3306,7 @@ fn encode_tile<'a, T: Pixel, W: Writer + StorageBackend>(
       let tile_sbo = TileSuperBlockOffset(SuperBlockOffset { x: sbx, y: sby });
       let tile_bo = tile_sbo.block_offset(0, 0);
       cw.bc.cdef_coded = false;
+      cw.bc.delta_q_due = fi.delta_q.is_some();
 
       // Encode SuperBlock
       if let Some(settings) = fi.config.speed_settings.direct {
@@ -2496,6 +3322,16 @@ fn encode_tile<'a, T: Pixel, W: Writer + StorageBackend>(
           tile_bo,
           f64::MAX,
         );
+        if let Some(places) = places {
+          let sbo = ts.to_frame_super_block_offset(tile_sbo).0;
+          let filter = NamedFilter::Restoration;
+          places.push(FilterPlace { at: tokens, sbo, filter });
+          if cw.bc.cdef_coded {
+            let at = tokens + w_pre_cdef.tokens();
+            places.push(FilterPlace { at, sbo, filter: NamedFilter::Cdef });
+          }
+          tokens += w_pre_cdef.tokens() + w_post_cdef.tokens();
+        }
         w_pre_cdef.replay_to(&mut w);
         w_post_cdef.replay_to(&mut w);
         w_pre_cdef.clear();
@@ -2536,6 +3372,7 @@ fn encode_tile<'a, T: Pixel, W: Writer + StorageBackend>(
     // copy ts.deblock because we need to set some of our own values here
     let mut deblock_copy = *ts.deblock;
     deblock_copy.levels = deblock_levels;
+    deblock_copy.sharpness = fi.deblock_sharpness();
 
     // The planes stay on this thread: one that waits for others would start
     // another tile beside this one.

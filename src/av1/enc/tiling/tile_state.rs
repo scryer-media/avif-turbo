@@ -13,8 +13,10 @@ use crate::av1::enc::context::*;
 use crate::av1::enc::encoder::*;
 use crate::av1::enc::frame::*;
 use crate::av1::enc::kept::KeptBlocks;
+use crate::av1::enc::partition::PartitionType;
 use crate::av1::enc::predict::PredictionMode;
 use crate::av1::enc::quantize::*;
+use crate::av1::enc::svt::ac_bias::SourceEnergies;
 use crate::av1::enc::util::*;
 use std::ops::{Index, IndexMut};
 use std::sync::Arc;
@@ -58,6 +60,11 @@ pub struct TileStateMut<'a, T: Pixel> {
   pub coded_block_info: MiTileState,
   pub(crate) quick: Option<Box<crate::av1::enc::quick::QuickState<T>>>,
   pub(crate) kept: KeptBlocks<T>,
+  /// Of each plane of `input`.
+  pub(crate) source_energies: [SourceEnergies; 3],
+  /// The extended partition whose parts are being searched or coded, or
+  /// `PARTITION_NONE`.
+  pub partition: PartitionType,
 }
 
 /// Contains information for a coded block that is
@@ -162,6 +169,8 @@ impl<'a, T: Pixel> TileStateMut<'a, T> {
       coded_block_info: MiTileState::new(0, 0),
       quick: None,
       kept: KeptBlocks::default(),
+      source_energies: Default::default(),
+      partition: PartitionType::PARTITION_NONE,
     }
   }
 

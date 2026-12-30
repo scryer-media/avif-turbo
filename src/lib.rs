@@ -55,7 +55,9 @@
 //! The figures are the most memory the whole process had resident, the
 //! caller's picture and about 4 MB of any process included, for one opaque
 //! photograph of each size at speed 7 and quality 80, with one thread on an
-//! AArch64 Mac. Each further thread adds the tiles it works on.
+//! AArch64 Mac. Each further thread adds the tiles it works on. Speed 1
+//! holds a colour picture whole while it encodes it, whichever function it
+//! comes through.
 //!
 //! - Rows that can be made twice, such as those of a resize from a smaller
 //!   picture or of a file that can be read again, take the least memory. The
@@ -67,8 +69,8 @@
 //! - A caller that has all of the picture in a buffer gains nothing from the
 //!   functions that ask for rows. It gives the buffer to [`encode_rgba8`], which
 //!   converts an opaque picture inside it.
-//! - For a picture with one row of tiles, the functions that read twice read
-//!   once and take the memory of those that do.
+//! - For a picture with one row of tiles, and at speed 1, the functions that
+//!   read twice read once and take the memory of those that do.
 //!
 //! # Threads
 //!
@@ -139,8 +141,8 @@ pub use decode::{
 };
 pub use encode::{
     EncodeOptions, InputPlane, InputPlaneRows, InputRows, MAX_DIMENSION, MAX_PIXELS, PlanarFormat,
-    PlanarImage, RowEncoder, encode_planes, encode_planes_reread, encode_planes_rows, encode_rgba8,
-    encode_rgba8_reread, encode_rgba8_rows,
+    PlanarImage, RowEncoder, Tune, encode_planes, encode_planes_reread, encode_planes_rows,
+    encode_rgba8, encode_rgba8_reread, encode_rgba8_rows,
 };
 pub use error::{Av1Error, DecodeError, EncodeError, FourCc, Limit, Malformed, Unsupported};
 pub use plane::{Channel, Layout, Samples, SamplesMut};

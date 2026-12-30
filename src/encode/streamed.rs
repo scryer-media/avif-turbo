@@ -10,7 +10,7 @@ use super::{
     clean::{Background, Cleaner, Pixels, Samples},
     color::{color_row, luma_row},
     rgba::{Source, alpha_row, color_rows, is_opaque, split_alpha},
-    still::{Format, encoder},
+    still::encoder,
     workers::Workers,
 };
 use crate::error::EncodeError;
@@ -38,7 +38,7 @@ impl<'o> Streamed<'o> {
         workers: &'o Workers,
     ) -> Result<Option<Self>, EncodeError> {
         let &EncodeOptions { speed, quality, .. } = options;
-        let (format, serial) = (Format::RGBA8, workers.is_serial());
+        let (format, serial) = (options.rgba8(), workers.is_serial());
         let color = encoder(width, height, speed, quality, tiles, format, serial)?;
         let color = StreamedEncoder::new(&color).filter(|color| color.tile_rows().len() > 1);
         Ok(color.map(|color| Self {
@@ -70,7 +70,7 @@ impl<'o> Streamed<'o> {
         };
 
         let &EncodeOptions { speed, quality, .. } = self.options;
-        let (format, serial) = (Format::RGBA8.alpha(), self.workers.is_serial());
+        let (format, serial) = (self.options.rgba8().alpha(), self.workers.is_serial());
         let alpha = encoder(width, height, speed, quality, self.tiles, format, serial)?;
         let mut alpha = StreamedEncoder::new(&alpha).ok_or(EncodeError::Encoder)?;
         let mut frames = [&self.color, &alpha].map(|encoder| encoder.new_frame(BAND_ROWS));

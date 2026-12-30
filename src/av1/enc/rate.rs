@@ -9,6 +9,7 @@
 
 use crate::av1::enc::api::color::ChromaSampling;
 use crate::av1::enc::quantize::{ac_q, dc_q, select_ac_qi, select_dc_qi};
+use crate::av1::enc::svt::chroma_offsets::PlaneIndices;
 use crate::av1::enc::util::{bexp64, blog64, q57};
 
 // The scale of AV1 quantizer tables (relative to the pixel domain), i.e., Q3.
@@ -65,6 +66,34 @@ impl QuantizerParameters {
       log_isqrt_mean_scale,
       shared_dc,
     )
+  }
+
+  /// Gives the planes of chroma these quantizers. Their distortion counts by
+  /// the step of their AC, as it does with the quantizers of `new`.
+  pub(crate) fn set_chroma(
+    &mut self, planes: [PlaneIndices; 2], bit_depth: usize,
+  ) {
+    let step = |index| f64::from(ac_q(index, 0, bit_depth).get());
+    for (p, PlaneIndices { dc, ac }) in (1..).zip(planes) {
+      self.dc_qi[p] = dc;
+      self.ac_qi[p] = ac;
+      self.dist_scale[p] = (step(self.ac_qi[0]) / step(ac)).powi(2);
+    }
+  }
+
+  /// Gives every plane there is the index of the AC of luma, and has their
+  /// errors count alike.
+  // libaom at ff56526e: av1_set_quantizer, without a delta for any plane
+  pub(crate) fn share_index(&mut self) {
+    let index = self.ac_qi[0];
+    for p in 0..3 {
+      // A plane that is not there has zero.
+      if self.ac_qi[p] != 0 {
+        self.dc_qi[p] = index;
+        self.ac_qi[p] = index;
+      }
+    }
+    self.dist_scale = [1.; 3];
   }
 
   // Computes the log quantizer of a key frame directly from the base
@@ -140,6 +169,46 @@ impl QuantizerParameters {
       ],
       lambda,
       dist_scale,
+    }
+  }
+}
+
+#[cfg(test)]
+mod test {
+  use super::*;
+
+  #[test]
+  fn chroma_counts_by_its_own_step() {
+    for depth in [8, 10, 12] {
+      let sampling = ChromaSampling::Cs444;
+      let mut qps = QuantizerParameters::new(100, depth, sampling, 0, true);
+      let luma = (qps.dc_qi[0], qps.ac_qi[0], qps.dist_scale[0]);
+      let ac = qps.ac_qi[0];
+      let planes =
+        [PlaneIndices { dc: 90, ac }, PlaneIndices { dc: 80, ac: ac + 20 }];
+      qps.set_chroma(planes, depth);
+      assert_eq!((qps.dc_qi[0], qps.ac_qi[0], qps.dist_scale[0]), luma);
+      assert_eq!(qps.dc_qi[1..], [90, 80]);
+      assert_eq!(qps.ac_qi[1..], [ac, ac + 20]);
+      assert_eq!(qps.dist_scale[1], 1.);
+      assert!(qps.dist_scale[2] < 1.);
+    }
+  }
+
+  #[test]
+  fn planes_can_share_an_index() {
+    for (sampling, chroma) in [
+      (ChromaSampling::Cs420, true),
+      (ChromaSampling::Cs444, true),
+      (ChromaSampling::Cs400, false),
+    ] {
+      let mut qps = QuantizerParameters::new(100, 10, sampling, 0, false);
+      let ac = qps.ac_qi[0];
+      qps.share_index();
+      let other = if chroma { ac } else { 0 };
+      assert_eq!(qps.dc_qi, [ac, other, other]);
+      assert_eq!(qps.ac_qi, [ac, other, other]);
+      assert_eq!(qps.dist_scale, [1.; 3]);
     }
   }
 }

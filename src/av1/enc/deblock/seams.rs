@@ -210,15 +210,14 @@ impl<T: Pixel> Seam<T> {
           BlockOffset { x: along, y: y0 }
         });
         let area = |width, height| Area::Rect { x: 0, y: 0, width, height };
-        // Horizontal edges take the width of the transform here too, as they
-        // do inside a tile. Subsampled chroma goes by the block at the odd row
+        // Horizontal edges are sized here as they are inside a tile. Subsampled chroma goes by the block at the odd row
         // or column, as `deblock_left` and `deblock_up` do.
         let size = deblock_size(
           &after.sizes[block].into(),
           &before.sizes[block | dec].into(),
           &taps.region(area(16, 16)),
           pli,
-          true,
+          vertical || sizes_horizontal_edges_by_width(fi),
         );
         let half = size / 2;
         let (width, height) = if vertical { (size, 4) } else { (4, size) };
@@ -252,13 +251,14 @@ impl<T: Pixel> Seam<T> {
           copy(&mut source_taps, &before.source[pli], &after.source[pli]);
           source_taps.region(area(width, height))
         };
-        edge_sse(
+        tally_edge(
           &taps.region(area(width, height)),
           &source,
           &mut tallies.0[pli][usize::from(!vertical)],
           size,
           vertical,
           fi.sequence.bit_depth,
+          fi.deblock_sharpness(),
           fi.cpu_feature_level,
         );
       }
@@ -279,14 +279,17 @@ mod test {
 
   /// The tallies of the tiles and of their seams add up to those of the
   /// frame as one tile.
-  fn check(chroma_sampling: ChromaSampling, bit_depth: usize) {
+  fn check(chroma_sampling: ChromaSampling, bit_depth: usize, extended: bool) {
     let (width, height) = (203, 334);
+    let mut speed_settings = SpeedSettings::default();
+    speed_settings.partition.extended = extended;
     let config = Arc::new(EncoderConfig {
       width,
       height,
       bit_depth,
       chroma_sampling,
       tiles: 6,
+      speed_settings,
       reconstruction: true,
       ..Default::default()
     });
@@ -314,7 +317,10 @@ mod test {
       (BlockSize::BLOCK_16X16, TX_16X16),
       (BlockSize::BLOCK_32X32, TX_16X16),
       (BlockSize::BLOCK_64X64, TX_64X64),
+      (BlockSize::BLOCK_16X4, TX_16X4),
+      (BlockSize::BLOCK_64X16, TX_64X16),
     ];
+    let sizes = if extended { &sizes[..] } else { &sizes[..5] };
     let mut blocks = FrameBlocks::new(fi.w_in_b, fi.h_in_b);
     for y in 0..fi.h_in_b {
       for x in 0..fi.w_in_b {
@@ -377,10 +383,12 @@ mod test {
   #[test]
   fn tiles_and_seams_add_up_to_the_frame() {
     for bit_depth in [8, 10] {
-      check(ChromaSampling::Cs400, bit_depth);
-      check(ChromaSampling::Cs420, bit_depth);
-      check(ChromaSampling::Cs422, bit_depth);
-      check(ChromaSampling::Cs444, bit_depth);
+      for extended in [false, true] {
+        check(ChromaSampling::Cs400, bit_depth, extended);
+        check(ChromaSampling::Cs420, bit_depth, extended);
+        check(ChromaSampling::Cs422, bit_depth, extended);
+        check(ChromaSampling::Cs444, bit_depth, extended);
+      }
     }
   }
 }

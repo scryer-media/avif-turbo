@@ -107,7 +107,10 @@ impl PlanarFormat {
     pub(super) fn checked(&self, options: &EncodeOptions<'_>) -> Result<Format, EncodeError> {
         check_size(self.width, self.height)?;
         options.check()?;
-        self.color_format()
+        Ok(Format {
+            for_error: options.for_error(),
+            ..self.color_format()?
+        })
     }
 
     /// How the colour is encoded, once its bit depth and description are
@@ -148,6 +151,7 @@ impl PlanarFormat {
                 .find(|code| *code as u16 == matrix)
                 .ok_or(EncodeError::Matrix(matrix))?,
             role: StillRole::ColorPicture,
+            for_error: false,
         };
         if matches!(format.matrix, MatrixCoefficients::Identity) {
             if self.layout != Layout::I444 {

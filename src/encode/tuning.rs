@@ -16,7 +16,7 @@
 //   search are gone from the encoder, and from here with them.
 // - The transform search is pruned, and the rate of coefficients comes from
 //   cost tables.
-// - Loop restoration is gone from the encoder, and from here with it.
+// - Loop restoration is not set here.
 // - Halves of a 16x16 are searched at speeds 1 and 2, which are the same.
 // - Speeds 8 to 10 decide blocks directly, down to 8x8, and run CDEF.
 // - Speeds 3 to 7 screen the modes and blocks up to 32x32 of a picture.
