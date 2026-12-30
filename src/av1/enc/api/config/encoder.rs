@@ -287,6 +287,10 @@ impl fmt::Display for EncoderConfig {
         "bound_tx_blocks",
         self.speed_settings.transform.bound_tx_blocks.to_string(),
       ),
+      (
+        "plain_levels_far_off",
+        self.speed_settings.transform.plain_levels_far_off.to_string(),
+      ),
       ("level_choice", self.speed_settings.transform.level_choice.to_string()),
       ("noise_norm", self.speed_settings.transform.noise_norm.to_string()),
       ("sharp_levels", self.speed_settings.transform.sharp_levels.to_string()),

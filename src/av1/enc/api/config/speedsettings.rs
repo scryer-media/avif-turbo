@@ -162,6 +162,7 @@ impl Default for SpeedSettings {
         reduced_intra_types: false,
         fewer_square_sizes: false,
         bound_tx_blocks: false,
+        plain_levels_far_off: false,
         level_choice: 0.,
         noise_norm: 0,
         sharp_levels: false,
@@ -291,6 +292,14 @@ pub struct TransformSpeedSettings {
   ///
   /// Enabled is faster.
   pub bound_tx_blocks: bool,
+
+  /// Only rounds the levels of a transform block whose prediction is far off
+  /// for its quantizer, in the search and in what is coded. `level_choice`,
+  /// `sharp_levels` and `noise_norm` then do nothing for it. No preset turns
+  /// it on.
+  ///
+  /// Enabled is faster.
+  pub plain_levels_far_off: bool,
 
   /// How much a bit counts against the error when the full search chooses each
   /// level between two, as a factor of lambda. Every trial and what is coded

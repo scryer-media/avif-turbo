@@ -39,7 +39,8 @@ use crate::av1::enc::predict::{
   IntraParam, PredictionMode, RAV1E_INTRA_MODES,
 };
 use crate::av1::enc::rdo_tables::*;
-use crate::av1::enc::svt::{ac_bias, transform_types};
+use crate::av1::enc::svt::ac_bias::{self, SourceEnergies};
+use crate::av1::enc::svt::transform_types;
 use crate::av1::enc::tiling::*;
 use crate::av1::enc::transform::{
   TxSet, TxSize, TxType, TxTypes, RAV1E_TX_TYPES,
@@ -288,15 +289,15 @@ fn visible_size<T: Pixel>(
 /// `SpeedSettings::ac_bias` counts it.
 fn texture_distortion<T: Pixel>(
   fi: &FrameInvariants<T>, src: &PlaneRegion<'_, T>, rec: &PlaneRegion<'_, T>,
-  w: usize, h: usize, weight: DistortionScale,
+  w: usize, h: usize, weight: DistortionScale, known: &SourceEnergies,
 ) -> Distortion {
   let strength = fi.config.speed_settings.ac_bias;
   if strength == 0. {
     return Distortion::zero();
   }
   let depth = fi.sequence.bit_depth;
-  RawDistortion::new(ac_bias::distortion(src, rec, w, h, depth, strength))
-    * weight
+  let gap = ac_bias::distortion(src, rec, w, h, depth, strength, known);
+  RawDistortion::new(gap) * weight
 }
 
 /// The pixel-domain distortion of the luma of a block.
@@ -341,6 +342,7 @@ pub(crate) fn compute_luma_distortion<T: Pixel>(
     visible_w,
     visible_h,
     weight,
+    &ts.source_energies[0],
   );
   distortion * fi.dist_scale[0]
 }
@@ -388,6 +390,7 @@ pub(crate) fn compute_chroma_distortion<T: Pixel>(
     chroma_w,
     chroma_h,
     weight,
+    &ts.source_energies[p],
   );
   distortion * fi.dist_scale[p]
 }

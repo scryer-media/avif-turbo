@@ -30,6 +30,7 @@ use crate::av1::enc::ec::*;
 use crate::av1::enc::frame::*;
 use crate::av1::enc::header::*;
 use crate::av1::enc::kept::{CodedPlanes, KeptBlock, KeptBlocks, KeptLevels};
+use crate::av1::enc::level_prune::has_plain_levels;
 use crate::av1::enc::lrf::{FrameRestoration, RestorationCoder};
 use crate::av1::enc::lrf_search;
 use crate::av1::enc::palette::{self, allow_palette, BlockDims, PaletteInfo};
@@ -726,7 +727,7 @@ pub struct TrialLimit<'a, T: Pixel> {
   pub exceeded: bool,
   /// Compares transform types, when the search is to be pruned.
   pub(crate) prune: Option<SatdPrune>,
-  /// Shared by the trials of the transform types of one size.
+  /// Shared by the trials of the transform types of one transform block.
   pub(crate) first: Option<&'a mut FirstResidual>,
   /// Takes the levels of the transform blocks.
   pub(crate) record: Option<&'a mut CodedPlanes<T>>,
@@ -739,17 +740,25 @@ pub struct TrialLimit<'a, T: Pixel> {
   pub(crate) chroma: Option<ChromaBound>,
 }
 
-/// The residual of the first transform block of a block. Its prediction reads
-/// nothing of the block itself, so it is the same for every transform type.
+/// The residual of a luma transform block. Its prediction reads nothing of the
+/// transform block itself, so it is the same for every transform type as long
+/// as what is around it stays.
 pub struct FirstResidual {
   samples: Aligned<[MaybeUninit<i16>; 32 * 32]>,
   /// How many of the samples are written: none, or all of the block's.
   len: usize,
+  /// Which transform block it is of its block, across and down.
+  at: (usize, usize),
 }
 
 impl FirstResidual {
   pub const fn new() -> Self {
-    FirstResidual { samples: Aligned::uninit_array(), len: 0 }
+    Self::of((0, 0))
+  }
+
+  /// For the transform block `at` so many across and down.
+  pub const fn of(at: (usize, usize)) -> Self {
+    FirstResidual { samples: Aligned::uninit_array(), len: 0, at }
   }
 
   fn get(&self) -> Option<&[i16]> {
@@ -798,12 +807,13 @@ impl<T: Pixel> TrialLimit<'_, T> {
   }
 }
 
-/// Writes the levels of a transform block, or counts what they cost.
+/// Writes the levels of a transform block, or counts what they cost. `known`
+/// is the rate of the levels, if their choice worked it out.
 fn write_levels<T: Pixel, W: Writer>(
   fi: &FrameInvariants<T>, cfg: &PlaneConfig, frame_bo: PlaneBlockOffset,
   cw: &mut ContextWriter, w: &mut W, p: usize, tx_bo: TileBlockOffset,
-  qcoeffs: &[T::Coeff], eob: u16, mode: PredictionMode, tx_size: TxSize,
-  tx_type: TxType, bsize: BlockSize,
+  qcoeffs: &[T::Coeff], eob: u16, known: Option<LevelRate>,
+  mode: PredictionMode, tx_size: TxSize, tx_type: TxType, bsize: BlockSize,
 ) -> bool {
   let PlaneConfig { xdec, ydec, .. } = *cfg;
   let plane_bsize = bsize.subsampled_size(xdec, ydec).unwrap();
@@ -816,17 +826,22 @@ fn write_levels<T: Pixel, W: Writer>(
     (((fi.h_in_b - frame_bo.0.y) << MI_SIZE_LOG2) >> ydec)
       .min(tx_size.height());
 
+  // The rate was worked out with the contexts of a whole transform block.
+  let whole = (frame_clipped_txw, frame_clipped_txh)
+    == (tx_size.width(), tx_size.height());
+
   // libaom: av1_cost_coeffs_txb. A block that is only being weighed can be
   // priced from the superblock's tables; the coded syntax is the same.
   let counted = if fi.config.speed_settings.transform.coeff_rate_tables
     && w.counts_only()
   {
-    cw.count_coeffs_lv_map(
+    cw.count_priced_levels(
       w,
       p,
       tx_bo,
       qcoeffs,
       eob,
+      known.filter(|_| whole),
       mode,
       tx_size,
       tx_type,
@@ -946,13 +961,20 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
     );
     let eob = known.next(qcoeffs);
     let has_coeff = write_levels(
-      fi, cfg, frame_bo, cw, w, p, tx_bo, qcoeffs, eob, direction, tx_size,
-      tx_type, bsize,
+      fi, cfg, frame_bo, cw, w, p, tx_bo, qcoeffs, eob, None, direction,
+      tx_size, tx_type, bsize,
     );
+    if limit.check(w) {
+      return (has_coeff, ScaledDistortion::zero());
+    }
+    if let Some(record) = &mut limit.record {
+      record.add_levels(qcoeffs, &scan[..usize::from(eob)]);
+    }
     return (has_coeff, ScaledDistortion::zero());
   }
 
-  let is_first = p == 0 && bx == 0 && by == 0;
+  let is_first =
+    p == 0 && limit.first.as_ref().is_some_and(|first| first.at == (bx, by));
   let known = if is_first {
     limit.first.as_deref().and_then(FirstResidual::get)
   } else {
@@ -1114,14 +1136,26 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
   } else {
     None
   };
-  let choose = fi.config.speed_settings.transform.level_choice > 0.
-    && rdo_type.needs_coeff_rate();
+  let settings = &fi.config.speed_settings.transform;
+  let choose = settings.level_choice > 0.
+    && rdo_type.needs_coeff_rate()
+    && !(settings.plain_levels_far_off
+      && has_plain_levels(
+        residual,
+        tx_size.width(),
+        (visible_tx_w, visible_tx_h),
+        ac_q(qidx, fi.ac_delta_q[p], fi.sequence.bit_depth).get(),
+        fi.sequence.bit_depth,
+      ));
+  let mut rate = None;
   let eob = match matrix {
     _ if choose => {
       let at = Place { bo: tx_bo, bsize, plane: p, tx_size, xdec, ydec };
-      choose_levels(
+      let eob;
+      (eob, rate) = choose_levels(
         fi, &ts.qc, cw, &at, block_bo, coeffs, qcoeffs, tx_type, qidx, matrix,
-      )
+      );
+      eob
     }
     Some(matrix) => {
       let cpu = fi.cpu_feature_level;
@@ -1137,8 +1171,8 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
     && (need_recon_pixel || rdo_type.needs_coeff_rate())
   {
     write_levels(
-      fi, cfg, frame_bo, cw, w, p, tx_bo, qcoeffs, eob, direction, tx_size,
-      tx_type, bsize,
+      fi, cfg, frame_bo, cw, w, p, tx_bo, qcoeffs, eob, rate, direction,
+      tx_size, tx_type, bsize,
     )
   } else {
     true

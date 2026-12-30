@@ -127,10 +127,18 @@ pub(super) fn tx_type_per_block(speed: u8, format: Format) -> bool {
 
 /// Whether the full search leaves out what libaom leaves out at its slowest
 /// setting for stills: modes by the gradients of the source and by how well
-/// they predict, and transform types, sizes and blocks. Speed 2 weighs less
-/// to begin with.
+/// they predict, transform types, sizes and blocks, and the choice of levels
+/// where the prediction is far off. Speed 2 weighs less to begin with.
 pub(super) fn pruned_search(speed: u8, format: Format) -> bool {
     speed <= 1 && matches!(format.role, StillRole::ColorPicture)
+}
+
+/// Whether the smallest blocks of a colour picture that is searched so are
+/// those of 8x8, as libaom has it from this size on at the same setting.
+// libaom at ff56526e: set_allintra_speed_feature_framesize_dependent,
+// is_4k_or_larger
+pub(super) fn whole_8x8(width: usize, height: usize) -> bool {
+    width.min(height) >= 2160
 }
 
 /// Whether blocks are divided in every shape there is.

@@ -1,6 +1,6 @@
 //! Settings that depend on the size of the picture.
 
-use crate::av1::enc::prelude::SpeedSettings;
+use crate::av1::enc::prelude::{BlockSize, SpeedSettings};
 
 use super::{
     screening::screening,
@@ -30,6 +30,10 @@ pub(super) fn for_size(
     settings.transform.reduced_intra_types = pruned;
     settings.transform.fewer_square_sizes = pruned;
     settings.transform.bound_tx_blocks = pruned;
+    settings.transform.plain_levels_far_off = pruned;
+    if pruned && slow::whole_8x8(width, height) {
+        settings.partition.partition_range.min = BlockSize::BLOCK_8X8;
+    }
     settings.rate_weight = slow::rate_weight(speed, format);
     settings.transform.level_choice = slow::level_choice(speed, format);
     settings.prediction.filter_intra = slow::filter_intra(speed, format);
@@ -56,7 +60,7 @@ fn segment_slack(speed: u8, format: Format) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use crate::av1::enc::prelude::ChromaSampling;
+    use crate::av1::enc::prelude::{BlockSize, ChromaSampling};
 
     use super::{
         super::tuning::{quality_to_quantizer, speed_settings},
@@ -134,9 +138,40 @@ mod tests {
                         transform.reduced_intra_types,
                         transform.fewer_square_sizes,
                         transform.bound_tx_blocks,
+                        transform.plain_levels_far_off,
                     ];
-                    assert_eq!(found, [on; 5], "speed {speed}");
+                    assert_eq!(found, [on; 6], "speed {speed}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn speed_1_leaves_blocks_of_8x8_whole_in_very_large_colour_pictures() {
+        let least = |speed, width, height, format| {
+            let (preset, _) = speed_settings(speed, quality_to_quantizer(85.));
+            let sized = for_size(preset, speed, width, height, format);
+            (
+                sized.partition.partition_range.min,
+                preset.partition.partition_range.min,
+            )
+        };
+        for (width, height, whole) in [
+            (2160, 2160, true),
+            (2160, 3840, true),
+            (2159, 8000, false),
+            (8000, 2159, false),
+        ] {
+            for speed in 0..=10 {
+                let (min, preset) = least(speed, width, height, Format::RGBA8);
+                let expected = if whole && speed <= 1 {
+                    BlockSize::BLOCK_8X8
+                } else {
+                    preset
+                };
+                assert_eq!(min, expected, "speed {speed}, {width}x{height}");
+                let (min, preset) = least(speed, width, height, Format::RGBA8.alpha());
+                assert_eq!(min, preset, "speed {speed}, {width}x{height}, alpha");
             }
         }
     }

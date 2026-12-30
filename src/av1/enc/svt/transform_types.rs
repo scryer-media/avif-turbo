@@ -16,8 +16,9 @@
 //
 // Changes made here:
 // - Written in Rust, for intra blocks, whose sets hold seven types.
-// - Each type is predicted, coded and measured by the encoder's own transform
-//   block coder, and the best one is coded again to be kept.
+// - Each type is coded and measured by the encoder's own transform block coder.
+//   The types share one prediction, and the levels and samples of the best one
+//   are put back to be kept.
 // - The sums of coefficients are compared by `SatdPrune`, with its threshold,
 //   and a type is not left out for the rate of its name alone.
 // - A block is given up by its rate; the caller weighs its error.
@@ -29,7 +30,7 @@
 use crate::av1::enc::context::*;
 use crate::av1::enc::ec::{Writer, WriterBase, WriterCounter};
 use crate::av1::enc::encoder::{
-  write_luma_tx_block, FrameInvariants, TrialLimit,
+  write_luma_tx_block, FirstResidual, FrameInvariants, TrialLimit,
 };
 use crate::av1::enc::kept::CodedPlanes;
 use crate::av1::enc::partition::BlockSize;
@@ -43,6 +44,7 @@ use crate::av1::enc::transform::{TxSize, TxType, TxTypes};
 use crate::av1::enc::tx_prune::SatdPrune;
 use crate::av1::enc::tx_type_prune::{Budget, SearchedTypes};
 use crate::av1::enc::util::Pixel;
+use std::mem;
 
 /// The types there are for intra blocks, in the order they are tried.
 const ORDER: [TxType; 7] = [
@@ -84,6 +86,10 @@ pub(crate) fn search<T: Pixel>(
   };
   let without_dct = !searched.contains(TxType::DCT_DCT);
   let mut budget = settings.bound_tx_blocks.then(|| Budget::new(bound));
+  // The type that is tried, and the best of the transform block.
+  let (mut trial, mut kept) =
+    (CodedPlanes::default(), CodedPlanes::default());
+  let key = (mode, 0, cw.bc.filter_intra, 0);
 
   for index in 0..across * down {
     let at = (index % across, index / across);
@@ -123,21 +129,24 @@ pub(crate) fn search<T: Pixel>(
     let prune = fi.config.speed_settings.transform.prune_tx_search;
     let mut prune = prune.then(SatdPrune::new);
     let mut best = (f64::MAX, TxType::DCT_DCT);
+    let mut residual = FirstResidual::of(at);
     for tx_type in ORDER {
       if av1_tx_used[tx_set as usize][tx_type as usize] == 0
         || !searched.contains(tx_type)
       {
         continue;
       }
-      let trial = &mut WriterCounter::new();
-      let tell = trial.tell_frac();
+      let counter = &mut WriterCounter::new();
+      let tell = counter.tell_frac();
       let rate = rate_limit(fi, best.0, ScaledDistortion::zero());
       let mut limit = TrialLimit::rate(rate.saturating_add(tell));
       limit.prune = prune.take();
+      limit.first = Some(&mut residual);
+      limit.record = Some(trial.begin());
       if let Some(prune) = &mut limit.prune {
         prune.next_type();
       }
-      let has_coeff = code(ts, cw, trial, tx_type, &mut limit);
+      let has_coeff = code(ts, cw, counter, tx_type, &mut limit);
       cw.rollback(&before);
       prune = limit.prune.take();
       // Without coefficients no type is written, and it is DCT_DCT. Where
@@ -149,9 +158,11 @@ pub(crate) fn search<T: Pixel>(
       }
       let distortion =
         compute_luma_distortion(fi, ts, tx_size.block_size(), tx_bo);
-      let rd = compute_rd_cost(fi, trial.tell_frac() - tell, distortion);
+      let rd = compute_rd_cost(fi, counter.tell_frac() - tell, distortion);
       if rd < best.0 {
         best = (rd, tx_type);
+        trial.finish(key, &ts.rec, 0..1, tx_bo, tx_size.block_size());
+        mem::swap(&mut trial, &mut kept);
       }
       if budget.as_ref().is_some_and(|budget| budget.is_hopeless(best.0)) {
         return None;
@@ -162,12 +173,16 @@ pub(crate) fn search<T: Pixel>(
     }
 
     let mut limit = TrialLimit::rate(end);
-    limit.record = record.take();
+    limit.record = record.as_deref_mut();
+    // Nothing around the transform block has changed since its trials.
+    if best.0 < f64::MAX {
+      kept.restore(&mut ts.rec, 0..1, tx_bo, tx_size.block_size());
+      limit.known = Some(kept.levels());
+    }
     block_has_coeff |= code(ts, cw, wr, best.1, &mut limit);
     if limit.exceeded {
       return None;
     }
-    record = limit.record.take();
     types.set(index, best.1);
   }
   Some((types, wr.tell_frac() - start, block_has_coeff))

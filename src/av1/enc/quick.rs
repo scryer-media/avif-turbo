@@ -302,12 +302,13 @@ static FLAT_MATRIX: [u8; MAX_AREA] = [32; MAX_AREA];
 /// between two as `TransformSpeedSettings::level_choice` says, or takes the
 /// nearest where `TransformSpeedSettings::sharp_levels` does. Then raises one
 /// of luma where `TransformSpeedSettings::noise_norm` asks for it. `block_bo`
-/// is where the block is in the frame. Gives the end of the transform block.
+/// is where the block is in the frame. Gives the end of the transform block,
+/// and the rate of the levels where that is known.
 pub(crate) fn choose_levels<T: Pixel>(
   fi: &FrameInvariants<T>, qc: &QuantizationContext, cw: &ContextWriter,
   at: &Place, block_bo: PlaneBlockOffset, coeffs: &[T::Coeff],
   qcoeffs: &mut [T::Coeff], tx_type: TxType, qidx: u8, matrix: Option<&[u8]>,
-) -> u16 {
+) -> (u16, Option<LevelRate>) {
   // The error of luma counts by the activity of the block, and that of chroma
   // does not, as in the distortion the search compares.
   let of_block = if at.plane == 0 {
@@ -320,10 +321,10 @@ pub(crate) fn choose_levels<T: Pixel>(
   let weights = matrix.unwrap_or(&FLAT_MATRIX);
   let sharp =
     settings.sharp_levels && keeps_nearest(at.plane, fi.delta_q.is_some());
-  let eob = if sharp {
+  let (eob, rate) = if sharp {
     let mut magnitudes = [MaybeUninit::uninit(); MAX_AREA];
     let cpu = fi.cpu_feature_level;
-    qc.round_with_matrix(
+    let (eob, _) = qc.round_with_matrix(
       coeffs,
       qcoeffs,
       &mut magnitudes,
@@ -331,17 +332,16 @@ pub(crate) fn choose_levels<T: Pixel>(
       tx_type,
       weights,
       cpu,
-    )
-    .0
+    );
+    (eob, None)
   } else {
     let choice = settings.level_choice;
     weigh_levels(
       fi, qc, cw, at, coeffs, qcoeffs, tx_type, qidx, scale, weights, choice,
     )
-    .0
   };
   if at.plane != 0 || tx_type == TxType::IDTX {
-    return eob;
+    return (eob, rate);
   }
   let depth = fi.sequence.bit_depth;
   let steps = Steps {
@@ -350,7 +350,10 @@ pub(crate) fn choose_levels<T: Pixel>(
     matrix,
   };
   let strength = settings.noise_norm;
-  raise_one_level(coeffs, qcoeffs, eob, at.tx_size, tx_type, &steps, strength)
+  let raised = raise_one_level(
+    coeffs, qcoeffs, eob, at.tx_size, tx_type, &steps, strength,
+  );
+  raised.map_or((eob, rate), |eob| (eob, None))
 }
 
 /// Quantizes with a matrix, and chooses each level between two. A bit counts

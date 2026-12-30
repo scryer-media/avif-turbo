@@ -2,7 +2,7 @@
 
 use crate::av1::enc::{
     EXTENDED_PARTITIONS, FILTERED_BLOCKS, FORCED_RESTORATION, MIXED_TRANSFORMS, MODES_RULED_OUT,
-    NAMED_CDEF_STRENGTHS, PREDICTIONS_RULED_OUT, RESTORED_UNITS, RestorationType,
+    NAMED_CDEF_STRENGTHS, PLAIN_LEVELS, PREDICTIONS_RULED_OUT, RESTORED_UNITS, RestorationType,
     TRANSFORMS_RULED_OUT, prelude::*,
 };
 use dav1d_oracle::Options;
@@ -272,15 +272,16 @@ fn dav1d_decodes_each_setting_for_looks() {
 #[test]
 fn dav1d_decodes_pruned_searches() {
     type Set = fn(&mut SpeedSettings, bool);
-    let settings: [Set; 5] = [
+    let settings: [Set; 6] = [
         |s, on| s.prediction.prune_modes_by_gradient = on,
         |s, on| s.prediction.prune_modes_by_model = on,
         |s, on| s.transform.reduced_intra_types = on,
         |s, on| s.transform.fewer_square_sizes = on,
         |s, on| s.transform.bound_tx_blocks = on,
+        |s, on| s.transform.plain_levels_far_off = on,
     ];
     /// What each left out so far. Modes and filters have a setting together.
-    fn left_out() -> [usize; 5] {
+    fn left_out() -> [usize; 6] {
         let [modes, filters] = PREDICTIONS_RULED_OUT.get();
         let [types, sizes, blocks] = TRANSFORMS_RULED_OUT.get();
         [
@@ -289,19 +290,20 @@ fn dav1d_decodes_pruned_searches() {
             types,
             sizes,
             blocks,
+            PLAIN_LEVELS.get(),
         ]
     }
-    fn during(encode: impl FnOnce()) -> [bool; 5] {
+    fn during(encode: impl FnOnce()) -> [bool; 6] {
         let before = left_out();
         encode();
         let after = left_out();
         std::array::from_fn(|i| after[i] > before[i])
     }
-    fn each<T: Sample>(settings: &[Set; 5], tiles: usize, format: Format) {
+    fn each<T: Sample>(settings: &[Set; 6], tiles: usize, format: Format) {
         let size = if tiles > 1 { (150, 70) } else { (90, 70) };
         for quality in [60, 85] {
             let case = case(size, tiles, 1, quality, format);
-            let with = |on: [bool; 5]| {
+            let with = |on: [bool; 6]| {
                 let case = format!("{on:?}, {case}");
                 let found = during(|| {
                     let packet = encode::<T>(size, tiles, 1, quality, format, |s| {
@@ -316,9 +318,9 @@ fn dav1d_decodes_pruned_searches() {
                     assert_eq!(found, on, "{case}");
                 }
             };
-            with([false; 5]);
-            with([true; 5]);
-            for alone in 0..5 {
+            with([false; 6]);
+            with([true; 6]);
+            for alone in 0..6 {
                 with(std::array::from_fn(|i| i == alone));
             }
         }
@@ -335,7 +337,7 @@ fn dav1d_decodes_pruned_searches() {
         check::<u8>((90, 70), 1, 2, 85, Format::RGBA8);
         check::<u8>((90, 70), 1, 1, 85, Format::RGBA8.alpha());
     });
-    assert_eq!(none, [false; 5]);
+    assert_eq!(none, [false; 6]);
 }
 
 /// Superblocks with quantizers of their own, over several tiles, at each depth

@@ -99,6 +99,7 @@ mod delta_q;
 mod encoder;
 mod entropymode;
 mod hog_prune;
+mod level_prune;
 mod levels;
 mod lrf;
 mod lrf_search;
@@ -132,6 +133,8 @@ pub(crate) use encoder::{
 };
 #[cfg(test)]
 pub(crate) use hog_prune::MODES_RULED_OUT;
+#[cfg(test)]
+pub(crate) use level_prune::PLAIN_LEVELS;
 #[cfg(test)]
 pub(crate) use model_prune::PREDICTIONS_RULED_OUT;
 #[cfg(test)]

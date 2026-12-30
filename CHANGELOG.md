@@ -187,10 +187,17 @@ changes that lower its memory use on still pictures), under `src/av1/enc/`, and
   transformed (`prune_modes_by_model`), the smaller transforms are searched
   with the types that go with the prediction
   (`TransformSpeedSettings::reduced_intra_types`), square blocks with two
-  transform sizes (`fewer_square_sizes`), and a transform size is given up
-  once its blocks cost too much (`bound_tx_blocks`). The rules, the model and
-  the tables are ported from libaom at `ff56526e`. Speed 1 uses them for
-  colour.
+  transform sizes (`fewer_square_sizes`), a transform size is given up once
+  its blocks cost too much (`bound_tx_blocks`), and the levels of a transform
+  block whose prediction is far off are only rounded (`plain_levels_far_off`).
+  The rules, the model and the tables are ported from libaom at `ff56526e`.
+  Speed 1 uses them for colour, and like libaom has no blocks below 8x8 in a
+  picture whose sides are both 2160 samples or more.
+- The search for a transform type for each transform block predicts it once,
+  keeps the levels and samples of the best type instead of coding it again,
+  and takes over the rate that the choice of levels works out. The texture of
+  the source is worked out once for a block. None of this changes the bytes
+  written.
 - The encoder has loop restoration again, off unless
   `SpeedSettings::loop_restoration` asks for it. The filters and the syntax
   are those of rav1e at `d37e52a0`, in portable Rust only. The search is new:

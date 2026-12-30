@@ -16,6 +16,7 @@
 //   levels, and are not updated, as nothing has dequantized them yet.
 // - The search calls it for every trial and not only for the block that is
 //   coded, so that a trial is weighed with the levels it would be coded with.
+// - It says whether it raised a level.
 
 //! Raises one level of a luma block that quantization has left too smooth.
 
@@ -45,13 +46,14 @@ impl Steps<'_> {
 /// Raises the level of one AC coefficient by one where that brings it nearer
 /// to the source: the last such of a block that has some, and in a block of
 /// DC alone the one of low frequency that ends up nearest. `strength` is from
-/// zero, which does nothing, to four. Takes and gives the end of the block.
+/// zero, which does nothing, to four. Takes the end of the block, and gives the
+/// new one if it raised a level.
 pub(crate) fn raise_one_level<T: Coefficient>(
   coeffs: &[T], qcoeffs: &mut [T], eob: u16, tx_size: TxSize, tx_type: TxType,
   steps: &Steps, strength: u8,
-) -> u16 {
+) -> Option<u16> {
   if tx_size == TxSize::TX_4X4 || strength == 0 || eob == 0 {
-    return eob;
+    return None;
   }
   // How much of the step the raise has to gain, in sixteenths.
   let least = match strength {
@@ -110,9 +112,9 @@ pub(crate) fn raise_one_level<T: Coefficient>(
     }
   }
 
-  let Some((at, level)) = best else { return eob };
+  let (at, level) = best?;
   qcoeffs[usize::from(scan[at])] = T::cast_from(level);
-  eob.max(at as u16 + 1)
+  Some(eob.max(at as u16 + 1))
 }
 
 #[cfg(test)]
@@ -145,7 +147,8 @@ mod test {
       TxType::DCT_DCT,
       steps,
       strength,
-    );
+    )
+    .unwrap_or(eob);
     let levels =
       scan.iter().take(block.len()).map(|&at| levels[usize::from(at)]);
     (levels.collect(), eob)

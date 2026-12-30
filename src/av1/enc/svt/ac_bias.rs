@@ -30,11 +30,14 @@
 // - An area may be of any size: what is left of the 8x8 blocks at the edge of
 //   a picture is compared in 4x4 blocks, and less than that is not.
 // - Only the strength of an intra frame is here.
+// - The energies of the source are kept, as its blocks are compared with one
+//   reconstruction after another.
 
 //! A term of the distortion for texture that is lost or added.
 
 use crate::av1::enc::tiling::PlaneRegion;
 use crate::av1::enc::util::{CastFromPrimitive, Pixel};
+use std::cell::{Cell, OnceCell};
 
 /// One pass of the 4x4 Hadamard transform, down the columns of `r`.
 #[inline(always)]
@@ -120,19 +123,76 @@ fn load<T: Pixel, const N: usize>(
   })
 }
 
+/// Which block of a plane an energy is of, or zero for none, and the energy.
+type KnownEnergy = Cell<(u32, i32)>;
+
+/// The energies last worked out for the blocks of one plane of the source,
+/// with a place for each block of an area of 64x64. The plane is not to change
+/// while this is in use.
+#[derive(Debug, Default)]
+pub(crate) struct SourceEnergies(OnceCell<Box<KnownEnergies>>);
+
+#[derive(Debug)]
+struct KnownEnergies {
+  of_8x8: [KnownEnergy; 64],
+  of_4x4: [KnownEnergy; 256],
+}
+
+impl SourceEnergies {
+  fn get(&self) -> &KnownEnergies {
+    self.0.get_or_init(|| {
+      Box::new(KnownEnergies {
+        of_8x8: std::array::from_fn(|_| Cell::default()),
+        of_4x4: std::array::from_fn(|_| Cell::default()),
+      })
+    })
+  }
+}
+
+/// The energy of the `N`x`N` block at `x` and `y` in the plane, from its place
+/// in `known` if it is there. A block that is not at a multiple of its size
+/// has no place.
+#[inline(always)]
+fn recall<const N: usize>(
+  known: &[KnownEnergy], x: usize, y: usize, energy: impl FnOnce() -> i32,
+) -> i32 {
+  if (x | y) % N != 0 {
+    return energy();
+  }
+  let (x, y, side) = (x / N, y / N, 64 / N);
+  // A side of a picture is at most 65536 samples.
+  let block = ((y as u32) << 16 | x as u32) + 1;
+  let place = &known[y % side * side + x % side];
+  let (of, energy_of) = place.get();
+  if of == block {
+    return energy_of;
+  }
+  let energy = energy();
+  place.set((block, energy));
+  energy
+}
+
 /// The sum over the blocks of a `w`x`h` area of how far the energy of the
 /// reconstruction is from that of the source, in the units of a squared error.
+/// `known` has energies of the plane that `src` is of.
 fn energy_gap<T: Pixel>(
   src: &PlaneRegion<'_, T>, rec: &PlaneRegion<'_, T>, w: usize, h: usize,
-  bit_depth: usize,
+  bit_depth: usize, known: &SourceEnergies,
 ) -> u64 {
+  let known = known.get();
+  let left = src.rect().x as usize;
+  let top = src.rect().y as usize;
   let gap_4x4 = |x, y| {
-    let (src, rec) = (load(src, x, y), load(rec, x, y));
-    u64::from(energy_4x4(&src).abs_diff(energy_4x4(&rec)))
+    let of_src = recall::<4>(&known.of_4x4, left + x, top + y, || {
+      energy_4x4(&load(src, x, y))
+    });
+    u64::from(of_src.abs_diff(energy_4x4(&load(rec, x, y))))
   };
   let gap_8x8 = |x, y| {
-    let (src, rec) = (load(src, x, y), load(rec, x, y));
-    u64::from(energy_8x8(&src).abs_diff(energy_8x8(&rec)))
+    let of_src = recall::<8>(&known.of_8x8, left + x, top + y, || {
+      energy_8x8(&load(src, x, y))
+    });
+    u64::from(of_src.abs_diff(energy_8x8(&load(rec, x, y))))
   };
 
   let (w4, h4) = (w & !3, h & !3);
@@ -156,10 +216,10 @@ fn energy_gap<T: Pixel>(
 /// reconstruction adds to the squared error, at a strength of `ac_bias`.
 pub(crate) fn distortion<T: Pixel>(
   src: &PlaneRegion<'_, T>, rec: &PlaneRegion<'_, T>, w: usize, h: usize,
-  bit_depth: usize, ac_bias: f32,
+  bit_depth: usize, ac_bias: f32, known: &SourceEnergies,
 ) -> u64 {
   let of_intra_frame = f64::from(ac_bias) * 0.3;
-  let gap = energy_gap(src, rec, w, h, bit_depth);
+  let gap = energy_gap(src, rec, w, h, bit_depth, known);
   (gap as f64 * of_intra_frame).round_ties_even() as u64
 }
 
@@ -201,6 +261,7 @@ mod test {
       w,
       h,
       bit_depth,
+      &SourceEnergies::default(),
     )
   }
 
@@ -233,7 +294,7 @@ mod test {
       let rect = Rect { x: x as isize, y: y as isize, width: w, height: h };
       let (src, rec) =
         (PlaneRegion::new(&src, rect), PlaneRegion::new(&rec, rect));
-      energy_gap(&src, &rec, w, h, 8)
+      energy_gap(&src, &rec, w, h, 8, &SourceEnergies::default())
     };
     for (w, h) in [(32, 32), (16, 8), (4, 16), (13, 21), (5, 30), (30, 6)] {
       let mut parts = 0;
@@ -254,10 +315,45 @@ mod test {
     let rec: Plane<u8> = plane(reconstruction);
     let (src, rec) =
       (PlaneRegion::new(&src, ALL), PlaneRegion::new(&rec, ALL));
-    assert_eq!(distortion(&src, &src, 16, 16, 8, 1.), 0);
-    assert_eq!(distortion(&src, &rec, 16, 16, 8, 0.), 0);
+    let known = SourceEnergies::default();
+    let distortion = |src: &PlaneRegion<'_, u8>, rec: &PlaneRegion<'_, u8>, s| {
+      distortion(src, rec, 16, 16, 8, s, &known)
+    };
+    assert_eq!(distortion(&src, &src, 1.), 0);
+    assert_eq!(distortion(&src, &rec, 0.), 0);
     // 1145 * 0.3 = 343.5, or just above it as the factor is rounded.
-    assert!([343, 344].contains(&distortion(&src, &rec, 16, 16, 8, 1.)));
-    assert_eq!(distortion(&src, &rec, 16, 16, 8, 2.), 687);
+    assert!([343, 344].contains(&distortion(&src, &rec, 1.)));
+    assert_eq!(distortion(&src, &rec, 2.), 687);
+  }
+
+  /// Blocks that share a place, at any position and in any order, have the
+  /// energies they have on their own.
+  #[test]
+  fn known_energies_are_those_of_the_block() {
+    const WIDE: usize = 200;
+    let filled = |f: fn(usize, usize) -> usize| {
+      let mut plane: Plane<u8> = Plane::new(WIDE, WIDE, 0, 0, 0, 0);
+      let stride = plane.cfg.stride;
+      for (at, sample) in plane.data_origin_mut().iter_mut().enumerate() {
+        *sample = f(at % stride, at / stride) as u8;
+      }
+      plane
+    };
+    let (src, rec) = (filled(source), filled(reconstruction));
+    let known = SourceEnergies::default();
+    for _ in 0..2 {
+      for (x, y) in [(0, 0), (64, 0), (0, 128), (4, 8), (68, 4), (2, 3)] {
+        for (w, h) in [(32, 32), (8, 8), (4, 16), (16, 4)] {
+          let rect = Rect { x, y, width: w, height: h };
+          let (src, rec) =
+            (PlaneRegion::new(&src, rect), PlaneRegion::new(&rec, rect));
+          assert_eq!(
+            energy_gap(&src, &rec, w, h, 8, &known),
+            energy_gap(&src, &rec, w, h, 8, &SourceEnergies::default()),
+            "{w}x{h} at {x}, {y}"
+          );
+        }
+      }
+    }
   }
 }
