@@ -14,5 +14,8 @@
 
 pub(crate) mod ac_bias;
 pub(crate) mod chroma_offsets;
+pub(crate) mod lambda_weight;
 pub(crate) mod loop_sharpness;
 pub(crate) mod noise_norm;
+pub(crate) mod sharp_levels;
+pub(crate) mod variance_boost;

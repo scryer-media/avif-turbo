@@ -17,12 +17,42 @@ use crate::av1::enc::encoder::*;
 use crate::av1::enc::frame::*;
 use crate::av1::enc::rate::QuantizerParameters;
 use crate::av1::enc::svt::chroma_offsets::chroma_indices;
+use crate::av1::enc::svt::variance_boost;
+use crate::av1::enc::tiling::PlaneRegion;
 use crate::av1::enc::util::Pixel;
+use std::ops::Range;
 use std::sync::Arc;
 
-/// Sets the quantizers of a frame whose activity scales are known.
+/// Looks at rows of luma that hold these 8x8 blocks of the frame, for what
+/// its quantizers depend on.
+pub(crate) fn measure_luma<T: Pixel>(
+  fi: &mut FrameInvariants<T>, luma: &PlaneRegion<'_, T>, blocks: Range<usize>,
+) {
+  let bit_depth = fi.sequence.bit_depth;
+  let data = &mut fi.coded_frame_data;
+  if let Some(means) = data.block_means.get_mut(blocks.clone()) {
+    variance_boost::measure(luma, bit_depth, means);
+  }
+  if fi.config.tune == Tune::Psychovisual {
+    fill_activity_scales(
+      luma,
+      bit_depth,
+      &mut data.activity_scales[blocks],
+      fi.config.fit_quantizer.map(|_| &mut data.texture),
+    );
+  }
+}
+
+/// Sets the quantizers of a frame whose luma was measured.
 pub(crate) fn choose_quantizers<T: Pixel>(fi: &mut FrameInvariants<T>) {
-  let log_isqrt_mean_scale = fi.coded_frame_data.compute_distortion_scale();
+  let boosted = fi.config.speed_settings.variance_boost > 0;
+  let log_isqrt_mean_scale = if boosted {
+    // The superblocks are weighed by their quantizers alone.
+    fi.coded_frame_data.activity_scales.fill(Default::default());
+    0
+  } else {
+    fi.coded_frame_data.compute_distortion_scale()
+  };
   let config = &fi.config;
   let mut quantizer = config.quantizer as u8;
   if let Some(fit) = config.fit_quantizer {
@@ -44,6 +74,10 @@ pub(crate) fn choose_quantizers<T: Pixel>(fi: &mut FrameInvariants<T>) {
     qps.set_chroma(planes, config.bit_depth);
   }
   fi.set_quantizers(&qps);
+  if boosted {
+    fi.boost_superblocks(&mut qps);
+  }
+  fi.weigh_lambda();
 }
 
 /// The picture waiting to be encoded, with the parameters sent along with it.
@@ -138,15 +172,8 @@ impl<T: Pixel> ContextInner<T> {
     let mut fi = FrameInvariants::new(self.config.clone(), self.seq.clone());
     let mut fs = FrameState::with_picture(&fi, picture);
 
-    let coded_data = &mut fi.coded_frame_data;
-    if self.config.tune == Tune::Psychovisual {
-      fill_activity_scales(
-        &fs.input.as_tile().planes[0],
-        self.seq.bit_depth,
-        &mut coded_data.activity_scales,
-        self.config.fit_quantizer.map(|_| &mut coded_data.texture),
-      );
-    }
+    let blocks = 0..fi.coded_frame_data.activity_scales.len();
+    measure_luma(&mut fi, &fs.input.as_tile().planes[0], blocks);
     choose_quantizers(&mut fi);
 
     let data = encode_frame(&fi, &mut fs, &t35_metadata);

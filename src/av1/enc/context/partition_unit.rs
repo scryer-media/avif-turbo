@@ -245,6 +245,24 @@ impl ContextWriter<'_> {
     ((r as u8).min(last_active_segid), cdf_index)
   }
 
+  /// Codes by how many steps of the frame's resolution the quantizer index of
+  /// a superblock differs from the last one.
+  ///
+  /// The form follows scryer-rav1e at 38d894e4, `src/context/block_unit.rs`.
+  pub fn write_delta_qindex<W: Writer>(&mut self, w: &mut W, delta: i32) {
+    let size = delta.unsigned_abs();
+    let small = size.min(DELTA_Q_SMALL);
+    symbol_with_update!(self, w, small, &self.fc.delta_q_cdf);
+    if size >= DELTA_Q_SMALL {
+      let bits = (size - 1).ilog2();
+      w.literal(3, bits - 1);
+      w.literal(bits as u8, size - (1 << bits) - 1);
+    }
+    if size > 0 {
+      w.bool(delta < 0, 16384);
+    }
+  }
+
   pub fn write_cfl_alphas<W: Writer>(&mut self, w: &mut W, cfl: CFLParams) {
     symbol_with_update!(self, w, cfl.joint_sign(), &self.fc.cfl_sign_cdf);
     for uv in 0..2 {

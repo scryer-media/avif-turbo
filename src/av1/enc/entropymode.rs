@@ -423,6 +423,9 @@ pub static default_intra_tx_2_cdf: [[[u16; 5]; INTRA_MODES];
   ],
 ]);
 
+pub static default_delta_q_cdf: [u16; DELTA_Q_SMALL as usize + 1] =
+  cdf([28160, 32120, 32677]);
+
 pub static default_cfl_sign_cdf: [u16; CFL_JOINT_SIGNS] =
   cdf([1418, 2123, 13340, 18405, 26972, 28343, 32294]);
 

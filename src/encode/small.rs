@@ -27,6 +27,8 @@ pub(super) fn for_size(
     settings.transform.noise_norm = slow::noise_norm(speed, format);
     settings.deblock_sharpness = slow::deblock_sharpness(speed, format);
     settings.chroma_offsets = slow::chroma_offsets(speed, format);
+    settings.variance_boost = slow::variance_boost(speed, format);
+    settings.transform.sharp_levels = slow::sharp_levels(speed, format);
     settings.segment_slack = segment_slack(speed, format);
     super::direct::for_size(&mut settings, speed, pixels, format);
     settings
@@ -97,6 +99,9 @@ mod tests {
                 assert_eq!(settings.transform.noise_norm > 0, on, "speed {speed}");
                 assert_eq!(settings.deblock_sharpness > 0, on, "speed {speed}");
                 assert_eq!(settings.chroma_offsets, on, "speed {speed}");
+                assert_eq!(settings.variance_boost > 0, on, "speed {speed}");
+                assert_eq!(settings.transform.sharp_levels, on, "speed {speed}");
+                assert!(!settings.still_lambda, "speed {speed}");
             }
         }
     }

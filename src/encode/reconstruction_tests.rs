@@ -207,17 +207,26 @@ fn dav1d_decodes_filtered_blocks() {
 #[test]
 fn dav1d_decodes_each_setting_for_looks() {
     type Set = fn(&mut SpeedSettings);
-    let settings: [(&str, Set); 4] = [
+    let settings: [(&str, Set); 7] = [
         ("ac_bias", |s| s.ac_bias = 1.),
         ("noise_norm", |s| s.transform.noise_norm = 1),
         ("deblock_sharpness", |s| s.deblock_sharpness = 7),
         ("chroma_offsets", |s| s.chroma_offsets = true),
+        ("variance_boost", |s| s.variance_boost = 3),
+        ("sharp_levels", |s| {
+            s.variance_boost = 3;
+            s.transform.sharp_levels = true;
+        }),
+        ("still_lambda", |s| s.still_lambda = true),
     ];
     fn none(s: &mut SpeedSettings) {
         s.ac_bias = 0.;
         s.transform.noise_norm = 0;
         s.deblock_sharpness = 0;
         s.chroma_offsets = false;
+        s.variance_boost = 0;
+        s.transform.sharp_levels = false;
+        s.still_lambda = false;
     }
     fn each<T: Sample>(settings: &[(&str, Set)], tiles: usize, format: Format) {
         let size = if tiles > 1 { (150, 70) } else { (90, 70) };
@@ -241,4 +250,47 @@ fn dav1d_decodes_each_setting_for_looks() {
         ..Format::RGBA8
     };
     each::<u16>(&settings, 2, deep);
+}
+
+/// Superblocks with quantizers of their own, over several tiles, at each depth
+/// and with chroma of each size. The levels of luma being sharp or not makes a
+/// difference only with them.
+#[test]
+fn dav1d_decodes_superblock_quantizers() {
+    fn each<T: Sample>(tiles: usize, quality: u8, format: Format) {
+        // Whole superblocks and parts of some, in tiles of 128 samples.
+        let size = if tiles > 1 { (270, 140) } else { (200, 70) };
+        let of = |boost, sharp| {
+            encode::<T>(size, tiles, 1, quality, format, |s| {
+                s.variance_boost = boost;
+                s.transform.sharp_levels = sharp;
+                // Fewer block sizes take less time.
+                s.partition.partition_range.min = BlockSize::BLOCK_8X8;
+            })
+        };
+        let case = case(size, tiles, 1, quality, format);
+        let (without, sharp, chosen) = (of(0, true), of(3, true), of(3, false));
+        assert!(without.data == of(0, false).data, "{case}: sharp alone");
+        assert!(sharp.data != without.data, "{case}: nothing boosted");
+        assert!(sharp.data != chosen.data, "{case}: nothing sharp");
+        for packet in [sharp, chosen] {
+            decodes_as_reconstructed(&packet, size, tiles, format, &case);
+        }
+    }
+    let of = |bit_depth, chroma_sampling| Format {
+        bit_depth,
+        chroma_sampling,
+        ..Format::RGBA8
+    };
+    let pq = |format| Format {
+        transfer: TransferCharacteristics::SMPTE2084,
+        ..format
+    };
+    for quality in [40, 85] {
+        each::<u8>(1, quality, of(8, ChromaSampling::Cs444));
+        each::<u8>(6, quality, of(8, ChromaSampling::Cs420));
+        each::<u16>(6, quality, of(10, ChromaSampling::Cs444));
+        each::<u16>(1, quality, pq(of(10, ChromaSampling::Cs420)));
+    }
+    each::<u16>(1, 85, of(12, ChromaSampling::Cs422));
 }

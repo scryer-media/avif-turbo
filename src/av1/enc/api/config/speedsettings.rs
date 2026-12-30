@@ -55,6 +55,17 @@ pub struct SpeedSettings {
   /// pictures, in place of this encoder's own. No preset does.
   pub chroma_offsets: bool,
 
+  /// Gives the superblocks whose luma varies little a finer quantizer, as
+  /// SVT-AV1-HDR does for still pictures. From 1 to 4, the higher the finer;
+  /// zero, as in every preset, gives none. It takes the place of segments and
+  /// of the weight of a block by its activity.
+  pub variance_boost: u8,
+
+  /// Has rate count up to 1.56 times as much at middle quantizers, as
+  /// SVT-AV1-HDR does for still pictures. No preset does. It comes on top of
+  /// `rate_weight`.
+  pub still_lambda: bool,
+
   // NOTE: put enums and basic type fields above
   /// Speed settings related to partition decision
   pub partition: PartitionSpeedSettings,
@@ -111,6 +122,8 @@ impl Default for SpeedSettings {
       ac_bias: 0.,
       deblock_sharpness: 0,
       chroma_offsets: false,
+      variance_boost: 0,
+      still_lambda: false,
       partition: PartitionSpeedSettings {
         non_square_partition_max_threshold: BlockSize::BLOCK_64X64,
         partition_range: PartitionRange::new(
@@ -129,6 +142,7 @@ impl Default for SpeedSettings {
         rdo_tx_decision: true,
         level_choice: 0.,
         noise_norm: 0,
+        sharp_levels: false,
       },
       prediction: PredictionSpeedSettings {
         prediction_modes: PredictionModesSetting::ComplexAll,
@@ -237,6 +251,11 @@ pub struct TransformSpeedSettings {
   /// less it has to gain; zero never does, and nor does any preset. Only
   /// where `level_choice` chooses the levels.
   pub noise_norm: u8,
+
+  /// Leaves the levels of luma at the nearest, whatever they cost, in a
+  /// picture whose superblocks have quantizers of their own. No preset does.
+  /// Only where `level_choice` chooses the other levels.
+  pub sharp_levels: bool,
 }
 
 #[derive(Clone, Copy, Debug)]

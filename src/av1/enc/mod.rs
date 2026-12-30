@@ -95,6 +95,7 @@ mod cdef;
 #[doc(hidden)]
 pub mod context;
 mod deblock;
+mod delta_q;
 mod encoder;
 mod entropymode;
 mod levels;

@@ -24,6 +24,7 @@ use crate::av1::enc::api::*;
 use crate::av1::enc::cdef::*;
 use crate::av1::enc::context::*;
 use crate::av1::enc::deblock::*;
+use crate::av1::enc::delta_q::{DeltaQ, SuperblockQuantizer};
 use crate::av1::enc::direct::encode_superblock;
 use crate::av1::enc::ec::*;
 use crate::av1::enc::frame::*;
@@ -41,7 +42,8 @@ use crate::av1::enc::rate::{QuantizerParameters, QSCALE};
 use crate::av1::enc::rdo::*;
 use crate::av1::enc::scan_order::av1_scan_orders;
 use crate::av1::enc::segmentation::*;
-use crate::av1::enc::svt::loop_sharpness;
+use crate::av1::enc::svt::variance_boost::{self, BlockMeans};
+use crate::av1::enc::svt::{lambda_weight, loop_sharpness};
 use crate::av1::enc::tiling::*;
 use crate::av1::enc::transform::*;
 use crate::av1::enc::tx_prune::SatdPrune;
@@ -295,6 +297,8 @@ pub struct FrameInvariants<T: Pixel> {
   pub use_tx_domain_rate: bool,
   pub tx_mode_select: bool,
   pub enable_segmentation: bool,
+  /// The quantizers of the superblocks, where they have their own.
+  pub(crate) delta_q: Option<DeltaQ>,
   /// Target CPU feature level.
   pub cpu_feature_level: crate::av1::enc::cpu_features::CpuFeatureLevel,
   pub coded_frame_data: CodedFrameData,
@@ -315,6 +319,9 @@ pub struct CodedFrameData {
   pub activity_scales: Box<[ActivityScale]>,
   /// What the blocks are made of, where the quantizer depends on it.
   pub texture: TextureSum,
+  /// The 8x8 blocks of luma, where `SpeedSettings::variance_boost` reads
+  /// them.
+  pub(crate) block_means: Box<[BlockMeans]>,
 }
 
 impl CodedFrameData {
@@ -331,6 +338,7 @@ impl CodedFrameData {
       activity_scales: vec![ActivityScale::default(); w_in_imp_b * h_in_imp_b]
         .into_boxed_slice(),
       texture: TextureSum::default(),
+      block_means: Box::default(),
     }
   }
 
@@ -377,6 +385,15 @@ impl<T: Pixel> FrameInvariants<T> {
     let w_in_b = 2 * config.width.align_power_of_two_and_shift(3); // MiCols, ((width+7)/8)<<3 >> MI_SIZE_LOG2
     let h_in_b = 2 * config.height.align_power_of_two_and_shift(3); // MiRows, ((height+7)/8)<<3 >> MI_SIZE_LOG2
 
+    let mut coded_frame_data = CodedFrameData::new(w_in_b, h_in_b);
+    // Segments are quantizers of single blocks too, by another measure.
+    let boosted = config.speed_settings.variance_boost > 0;
+    if boosted {
+      let blocks = coded_frame_data.activity_scales.len();
+      coded_frame_data.block_means =
+        vec![BlockMeans::default(); blocks].into_boxed_slice();
+    }
+
     Self {
       width,
       height,
@@ -402,11 +419,12 @@ impl<T: Pixel> FrameInvariants<T> {
       use_tx_domain_rate,
       tx_mode_select,
       cpu_feature_level: Default::default(),
-      enable_segmentation: config.speed_settings.segmentation
-        != SegmentationLevel::Disabled,
+      enable_segmentation: !boosted
+        && config.speed_settings.segmentation != SegmentationLevel::Disabled,
+      delta_q: None,
       sequence,
       config,
-      coded_frame_data: CodedFrameData::new(w_in_b, h_in_b),
+      coded_frame_data,
       pixel: PhantomData,
     }
   }
@@ -434,6 +452,24 @@ impl<T: Pixel> FrameInvariants<T> {
       self.dc_delta_q[pi] = (qps.dc_qi[pi] as i32 - base_q_idx) as i8;
       self.ac_delta_q[pi] = (qps.ac_qi[pi] as i32 - base_q_idx) as i8;
     }
+    self.set_matrix_levels();
+    self.lambda = qps.lambda
+      * f64::from(self.config.speed_settings.rate_weight)
+      * ((1 << (2 * (self.sequence.bit_depth - 8))) as f64);
+    self.dist_scale = qps.dist_scale.map(DistortionScale::from);
+
+    self.pick_strength_from_q(qps);
+  }
+
+  /// Has rate count more where `SpeedSettings::still_lambda` asks for it, by
+  /// the final index of the frame.
+  pub(crate) fn weigh_lambda(&mut self) {
+    if self.config.speed_settings.still_lambda {
+      self.lambda *= lambda_weight::lambda_weight(self.base_q_idx);
+    }
+  }
+
+  fn set_matrix_levels(&mut self) {
     self.qm_levels = quant_matrix_levels(
       self.base_q_idx,
       self.ac_delta_q,
@@ -441,12 +477,41 @@ impl<T: Pixel> FrameInvariants<T> {
       self.config.speed_settings.direct.map_or(0, |d| d.flatter_chroma),
       self.config.quant_matrices,
     );
-    self.lambda = qps.lambda
-      * f64::from(self.config.speed_settings.rate_weight)
-      * ((1 << (2 * (self.sequence.bit_depth - 8))) as f64);
-    self.dist_scale = qps.dist_scale.map(DistortionScale::from);
+  }
 
+  /// Gives the superblocks the quantizers `SpeedSettings::variance_boost` asks
+  /// for, once `set_quantizers` has set those of the frame from `qps`. The
+  /// index of the frame moves to the middle of theirs, and what depends on it
+  /// follows. The planes keep their distance from it.
+  pub(crate) fn boost_superblocks(&mut self, qps: &mut QuantizerParameters) {
+    let strength = self.config.speed_settings.variance_boost;
+    let data = &mut self.coded_frame_data;
+    let blocks = mem::take(&mut data.block_means);
+    let size = (data.w_in_imp_b, data.h_in_imp_b);
+    let depth = self.sequence.bit_depth;
+    let pq = self.config.color_description.is_some_and(|color| {
+      color.transfer_characteristics == TransferCharacteristics::SMPTE2084
+    });
+    let before = self.base_q_idx;
+    let boosted =
+      variance_boost::boost(&blocks, size, before, depth, strength, pq);
+
+    self.base_q_idx = boosted.base;
+    let log_step = |index| blog64(ac_q(index, 0, depth).get().into());
+    qps.log_target_q += log_step(boosted.base) - log_step(before);
+    self.set_matrix_levels();
+    self.lambda *= boosted.lambda;
     self.pick_strength_from_q(qps);
+    let superblocks = boosted.indices.iter().map(|&qidx| {
+      let weight = variance_boost::weight(qidx, boosted.base, depth);
+      SuperblockQuantizer { qidx, weight }
+    });
+    self.delta_q = DeltaQ::new(
+      boosted.base,
+      boosted.res_log2,
+      self.sb_width,
+      superblocks.collect(),
+    );
   }
 
   /// The sharpness of the deblocking filter.
@@ -593,6 +658,9 @@ pub(crate) fn get_qidx<T: Pixel>(
   fi: &FrameInvariants<T>, ts: &TileStateMut<'_, T>, cw: &ContextWriter,
   tile_bo: TileBlockOffset,
 ) -> u8 {
+  if let Some(delta_q) = &fi.delta_q {
+    return delta_q.at(ts.to_frame_block_offset(tile_bo)).qidx;
+  }
   let sidx = cw.bc.blocks[tile_bo].segmentation_idx as usize;
   let delta = ts.segmentation.qidx_delta[sidx];
   clamp(fi.base_q_idx as i16 + delta, 0, 255) as u8
@@ -1115,7 +1183,7 @@ pub fn encode_tx_block<T: Pixel, W: Writer>(
         w.add_bits_frac(estimated_rate as u32);
       }
 
-      let bias = distortion_scale(fi, bsize);
+      let bias = block_weight(fi, block_bo);
       RawDistortion::new(raw_tx_dist) * bias * fi.dist_scale[p]
     } else {
       ScaledDistortion::zero()
@@ -1353,6 +1421,17 @@ pub fn write_block_modes<T: Pixel, W: Writer>(
   chroma_mode: PredictionMode, angle_delta: AngleDelta, bsize: BlockSize,
   tile_bo: TileBlockOffset, skip: bool, cfl: CFLParams, tx_size: TxSize,
 ) {
+  if mem::take(&mut cw.bc.delta_q_due) {
+    // A superblock that is one block without coefficients has no use for one.
+    let whole = bsize == BlockSize::BLOCK_64X64;
+    if let Some(delta_q) = fi.delta_q.as_ref().filter(|_| !(whole && skip)) {
+      let qidx = delta_q.at(ts.to_frame_block_offset(tile_bo)).qidx;
+      let change = i32::from(qidx) - i32::from(cw.bc.current_qidx);
+      cw.write_delta_qindex(w, change >> delta_q.res_log2);
+      cw.bc.current_qidx = qidx;
+    }
+  }
+
   let PlaneConfig { xdec, ydec, .. } = ts.input.planes[1].cfg;
   if skip {
     cw.bc.reset_skip_context(
@@ -2536,6 +2615,7 @@ fn encode_tile<'a, T: Pixel, W: Writer + StorageBackend>(
     if fi.sequence.chroma_sampling == ChromaSampling::Cs400 { 1 } else { 3 };
 
   let mut bc = BlockContext::new(blocks);
+  bc.current_qidx = fi.base_q_idx;
   if fi.config.palette {
     bc.enable_palettes();
   }
@@ -2554,6 +2634,7 @@ fn encode_tile<'a, T: Pixel, W: Writer + StorageBackend>(
       let tile_sbo = TileSuperBlockOffset(SuperBlockOffset { x: sbx, y: sby });
       let tile_bo = tile_sbo.block_offset(0, 0);
       cw.bc.cdef_coded = false;
+      cw.bc.delta_q_due = fi.delta_q.is_some();
 
       // Encode SuperBlock
       if let Some(settings) = fi.config.speed_settings.direct {

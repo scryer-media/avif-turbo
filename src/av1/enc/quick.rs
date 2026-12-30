@@ -36,10 +36,11 @@ use crate::av1::enc::quantize::{
   QuantizationContext,
 };
 use crate::av1::enc::rdo::{
-  distortion_scale, spatiotemporal_scale, DistortionScale, PartitionParameters,
+  block_weight, spatiotemporal_scale, DistortionScale, PartitionParameters,
 };
 use crate::av1::enc::segmentation::pick_segment;
 use crate::av1::enc::svt::noise_norm::{raise_one_level, Steps};
+use crate::av1::enc::svt::sharp_levels::keeps_nearest;
 use crate::av1::enc::tiling::*;
 use crate::av1::enc::transform::{
   forward_transform, inverse_transform_add, TxSize, TxType,
@@ -288,7 +289,8 @@ fn satd<T: Pixel>(
 static FLAT_MATRIX: [u8; MAX_AREA] = [32; MAX_AREA];
 
 /// Quantizes a transform block of the full search, and chooses each level
-/// between two as `TransformSpeedSettings::level_choice` says. Then raises one
+/// between two as `TransformSpeedSettings::level_choice` says, or takes the
+/// nearest where `TransformSpeedSettings::sharp_levels` does. Then raises one
 /// of luma where `TransformSpeedSettings::noise_norm` asks for it. `block_bo`
 /// is where the block is in the frame. Gives the end of the transform block.
 pub(crate) fn choose_levels<T: Pixel>(
@@ -301,23 +303,33 @@ pub(crate) fn choose_levels<T: Pixel>(
   let of_block = if at.plane == 0 {
     spatiotemporal_scale(fi, block_bo, at.bsize)
   } else {
-    distortion_scale(fi, BlockSize::BLOCK_8X8)
+    block_weight(fi, block_bo)
   };
   let scale = root(of_block) * root(fi.dist_scale[at.plane]);
   let settings = &fi.config.speed_settings.transform;
-  let (eob, _) = weigh_levels(
-    fi,
-    qc,
-    cw,
-    at,
-    coeffs,
-    qcoeffs,
-    tx_type,
-    qidx,
-    scale,
-    matrix.unwrap_or(&FLAT_MATRIX),
-    settings.level_choice,
-  );
+  let weights = matrix.unwrap_or(&FLAT_MATRIX);
+  let sharp =
+    settings.sharp_levels && keeps_nearest(at.plane, fi.delta_q.is_some());
+  let eob = if sharp {
+    let mut magnitudes = [MaybeUninit::uninit(); MAX_AREA];
+    let cpu = fi.cpu_feature_level;
+    qc.round_with_matrix(
+      coeffs,
+      qcoeffs,
+      &mut magnitudes,
+      at.tx_size,
+      tx_type,
+      weights,
+      cpu,
+    )
+    .0
+  } else {
+    let choice = settings.level_choice;
+    weigh_levels(
+      fi, qc, cw, at, coeffs, qcoeffs, tx_type, qidx, scale, weights, choice,
+    )
+    .0
+  };
   if at.plane != 0 || tx_type == TxType::IDTX {
     return eob;
   }
@@ -1087,8 +1099,7 @@ fn decide_with<T: Pixel>(
   let mut cfl_cost = 0.;
   for p in 1..3 {
     let at = place(p);
-    let scale = root(distortion_scale(fi, BlockSize::BLOCK_8X8))
-      * root(fi.dist_scale[p]);
+    let scale = root(block_weight(fi, frame_bo)) * root(fi.dist_scale[p]);
     let edge = edge_of(fi, ts, &mut edges, &at, None, IntraParam::None);
     let filter = edge_filter(ts, &at, PredictionMode::V_PRED);
     for c in &mut chroma {
@@ -1198,8 +1209,7 @@ fn decide_with<T: Pixel>(
         &residual.data,
         tx_type,
         qidx,
-        root(distortion_scale(fi, BlockSize::BLOCK_8X8))
-          * root(fi.dist_scale[p]),
+        root(block_weight(fi, frame_bo)) * root(fi.dist_scale[p]),
         false,
         &mut spare[p - 1],
         None,
@@ -1258,8 +1268,7 @@ fn decide_with<T: Pixel>(
           &residual.data,
           tx_type_of(c.mode),
           qidx,
-          root(distortion_scale(fi, BlockSize::BLOCK_8X8))
-            * root(fi.dist_scale[p]),
+          root(block_weight(fi, frame_bo)) * root(fi.dist_scale[p]),
           true,
           &mut slot.units[p],
           None,

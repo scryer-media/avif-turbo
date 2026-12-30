@@ -8,11 +8,10 @@
 // PATENTS file, you can obtain it at www.aomedia.org/license/patent.
 #![deny(missing_docs)]
 
-use crate::av1::enc::activity::fill_activity_scales;
-use crate::av1::enc::api::internal::choose_quantizers;
+use crate::av1::enc::api::internal::{choose_quantizers, measure_luma};
 use crate::av1::enc::api::Context;
 use crate::av1::enc::color::ChromaSampling;
-use crate::av1::enc::encoder::{FrameInvariants, TileCoder, Tune};
+use crate::av1::enc::encoder::{FrameInvariants, TileCoder};
 use crate::av1::enc::frame::*;
 use crate::av1::enc::util::Pixel;
 
@@ -69,19 +68,10 @@ impl<T: Pixel> StreamedEncoder<T> {
     let height = self.fi.height;
     assert!(rows.start % 8 == 0 && rows.start < rows.end);
     assert!(rows.end == height || (rows.end < height && rows.end % 8 == 0));
-    if self.fi.config.tune != Tune::Psychovisual {
-      return;
-    }
     luma.planes[0].pad(self.fi.width, rows.len());
-    let data = &mut self.fi.coded_frame_data;
-    let width = data.w_in_imp_b;
-    fill_activity_scales(
-      &luma.as_tile().planes[0],
-      self.fi.sequence.bit_depth,
-      &mut data.activity_scales
-        [rows.start / 8 * width..rows.end.div_ceil(8) * width],
-      self.fi.config.fit_quantizer.map(|_| &mut data.texture),
-    );
+    let width = self.fi.coded_frame_data.w_in_imp_b;
+    let blocks = rows.start / 8 * width..rows.end.div_ceil(8) * width;
+    measure_luma(&mut self.fi, &luma.as_tile().planes[0], blocks);
   }
 
   /// Encodes pictures of one size with the same tiles, such as a colour

@@ -280,7 +280,7 @@ fn visible_size<T: Pixel>(
 /// `SpeedSettings::ac_bias` counts it.
 fn texture_distortion<T: Pixel>(
   fi: &FrameInvariants<T>, src: &PlaneRegion<'_, T>, rec: &PlaneRegion<'_, T>,
-  w: usize, h: usize,
+  w: usize, h: usize, weight: DistortionScale,
 ) -> Distortion {
   let strength = fi.config.speed_settings.ac_bias;
   if strength == 0. {
@@ -288,7 +288,7 @@ fn texture_distortion<T: Pixel>(
   }
   let depth = fi.sequence.bit_depth;
   RawDistortion::new(ac_bias::distortion(src, rec, w, h, depth, strength))
-    * distortion_scale(fi, BlockSize::BLOCK_8X8)
+    * weight
 }
 
 /// The pixel-domain distortion of the luma of a block.
@@ -305,6 +305,7 @@ pub(crate) fn compute_luma_distortion<T: Pixel>(
     return ScaledDistortion::zero();
   }
 
+  let weight = block_weight(fi, ts.to_frame_block_offset(tile_bo));
   let mut distortion = match fi.config.tune {
     Tune::Psychovisual => cdef_dist_wxh(
       &input_region,
@@ -312,7 +313,7 @@ pub(crate) fn compute_luma_distortion<T: Pixel>(
       visible_w,
       visible_h,
       fi.sequence.bit_depth,
-      |_, bsize| distortion_scale(fi, bsize),
+      |_, _| weight,
       fi.cpu_feature_level,
     ),
     Tune::Psnr => sse_wxh(
@@ -320,13 +321,19 @@ pub(crate) fn compute_luma_distortion<T: Pixel>(
       &rec_region,
       visible_w,
       visible_h,
-      |_, bsize| distortion_scale(fi, bsize),
+      |_, _| weight,
       fi.sequence.bit_depth,
       fi.cpu_feature_level,
     ),
   };
-  distortion +=
-    texture_distortion(fi, &input_region, &rec_region, visible_w, visible_h);
+  distortion += texture_distortion(
+    fi,
+    &input_region,
+    &rec_region,
+    visible_w,
+    visible_h,
+    weight,
+  );
   distortion * fi.dist_scale[0]
 }
 
@@ -356,17 +363,24 @@ pub(crate) fn compute_chroma_distortion<T: Pixel>(
 
   let input_region = ts.input_tile.planes[p].subregion(area);
   let rec_region = ts.rec.planes[p].subregion(area);
+  let weight = block_weight(fi, ts.to_frame_block_offset(tile_bo));
   let mut distortion = sse_wxh(
     &input_region,
     &rec_region,
     chroma_w,
     chroma_h,
-    |_, bsize| distortion_scale(fi, bsize),
+    |_, _| weight,
     fi.sequence.bit_depth,
     fi.cpu_feature_level,
   );
-  distortion +=
-    texture_distortion(fi, &input_region, &rec_region, chroma_w, chroma_h);
+  distortion += texture_distortion(
+    fi,
+    &input_region,
+    &rec_region,
+    chroma_w,
+    chroma_h,
+    weight,
+  );
   distortion * fi.dist_scale[p]
 }
 
@@ -398,13 +412,14 @@ fn compute_tx_distortion<T: Pixel>(
     return ScaledDistortion::zero();
   }
 
+  let weight = block_weight(fi, ts.to_frame_block_offset(tile_bo));
   let mut distortion = if skip {
     sse_wxh(
       &input_region,
       &rec_region,
       visible_w,
       visible_h,
-      |_, bsize| distortion_scale(fi, bsize),
+      |_, _| weight,
       fi.sequence.bit_depth,
       fi.cpu_feature_level,
     ) * fi.dist_scale[0]
@@ -437,7 +452,7 @@ fn compute_tx_distortion<T: Pixel>(
         &rec_region,
         chroma_w,
         chroma_h,
-        |_, bsize| distortion_scale(fi, bsize),
+        |_, _| weight,
         fi.sequence.bit_depth,
         fi.cpu_feature_level,
       ) * fi.dist_scale[p];
@@ -465,7 +480,21 @@ pub fn distortion_scale<T: Pixel>(
   fi.coded_frame_data.distortion_scale
 }
 
-/// Mean product of the distortion scale and the activity scales over a block.
+/// What the distortion of a block of up to a superblock counts, whatever is in
+/// it: the scale of the frame, and the weight of its superblock where that has
+/// a quantizer of its own.
+pub(crate) fn block_weight<T: Pixel>(
+  fi: &FrameInvariants<T>, frame_bo: PlaneBlockOffset,
+) -> DistortionScale {
+  let scale = distortion_scale(fi, BlockSize::BLOCK_8X8);
+  match &fi.delta_q {
+    Some(delta_q) => scale * delta_q.at(frame_bo).weight,
+    None => scale,
+  }
+}
+
+/// Mean product of the distortion scale and the activity scales over a block,
+/// and the weight of its superblock.
 pub fn spatiotemporal_scale<T: Pixel>(
   fi: &FrameInvariants<T>, frame_bo: PlaneBlockOffset, bsize: BlockSize,
 ) -> DistortionScale {
@@ -499,7 +528,11 @@ pub fn spatiotemporal_scale<T: Pixel>(
     .map(|&a| scale * u64::from(DistortionScale::from(a).0))
     .sum::<u64>();
   }
-  DistortionScale(((sum + (den >> 1)) / den) as u32)
+  let scale = DistortionScale(((sum + (den >> 1)) / den) as u32);
+  match &fi.delta_q {
+    Some(delta_q) => scale * delta_q.at(frame_bo).weight,
+    None => scale,
+  }
 }
 
 /// Fixed point arithmetic version of distortion scale

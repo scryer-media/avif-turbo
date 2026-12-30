@@ -419,7 +419,11 @@ impl<W: io::Write> UncompressedHeader for BitWriter<W, BigEndian> {
     self.write_segment_data(fi, &fs.segmentation)?;
 
     // delta_q
-    self.write_bit(false)?; // delta_q_present_flag: no delta q
+    self.write_bit(fi.delta_q.is_some())?; // delta_q_present
+    if let Some(delta_q) = &fi.delta_q {
+      self.write::<2, u8>(delta_q.res_log2)?; // delta_q_res
+      self.write_bit(false)?; // delta_lf_present
+    }
 
     // loop_filter_params in the spec
     self.write_deblock_filter(fi, &fs.deblock)?;
