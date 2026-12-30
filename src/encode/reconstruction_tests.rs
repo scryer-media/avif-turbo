@@ -11,7 +11,7 @@ use dav1d_oracle::Options;
 use std::ops::Range;
 
 use super::{
-    EncodeOptions, RowEncoder, encode_rgba8, encode_rgba8_reread, encode_rgba8_rows, for_error,
+    EncodeOptions, RowEncoder, encode_rgba8, encode_rgba8_reread, encode_rgba8_rows,
     planar::Sample,
     screening::{base_quantizer, quantizer_fit, weighted_quantizer},
     slow,
@@ -102,7 +102,7 @@ fn encode<T: Sample>(
     let quantizer = quality_to_quantizer(f32::from(quality));
     let colour = !matches!(format.role, StillRole::AlphaPlane);
     let weighted = weighted_quantizer(speed, format);
-    let for_error = slow::for_error(speed, format);
+    let for_error = slow::for_error(format);
     let mut speed_settings = for_size(
         speed_settings(speed, quantizer).0,
         speed,
@@ -348,7 +348,7 @@ fn dav1d_decodes_pruned_searches() {
     each::<u16>(&settings, 1, deep);
     each::<u16>(&settings, 2, deep);
     let none = during(|| {
-        check::<u8>((90, 70), 1, 2, 85, Format::RGBA8);
+        check::<u8>((90, 70), 1, 3, 85, Format::RGBA8);
         check::<u8>((90, 70), 1, 1, 85, Format::RGBA8.alpha());
     });
     assert_eq!(none, [false; 6]);
@@ -464,7 +464,7 @@ fn dav1d_decodes_partitions_searched_in_part() {
     each::<u16>(2, 10, ChromaSampling::Cs420);
     each::<u8>(2, 8, ChromaSampling::Cs444);
     let none = during(|| {
-        check::<u8>((90, 70), 1, 2, 85, Format::RGBA8);
+        check::<u8>((90, 70), 1, 3, 85, Format::RGBA8);
         check::<u8>((90, 70), 1, 1, 85, Format::RGBA8.alpha());
     });
     assert_eq!(none, [0; 4]);
@@ -525,7 +525,7 @@ fn dav1d_decodes_every_mode() {
         each::<u16>(10, chroma_sampling);
     }
     let none = choices(|| {
-        check::<u8>((90, 70), 1, 2, 70, Format::RGBA8);
+        check::<u8>((90, 70), 1, 3, 70, Format::RGBA8);
         check::<u8>((90, 70), 1, 1, 70, Format::RGBA8.alpha());
     });
     assert_eq!(none, [0; 3]);
@@ -600,15 +600,15 @@ fn dav1d_decodes_what_is_weighed_as_in_libaom() {
     assert!(other_angles > 0, "no angle has another transform");
     assert!(moved > 0, "the search kept the factors of every block");
     let none = during(|| {
-        check::<u8>((90, 70), 1, 2, 60, Format::RGBA8);
+        check::<u8>((90, 70), 1, 3, 60, Format::RGBA8);
         check::<u8>((90, 70), 1, 1, 60, Format::RGBA8.alpha());
     });
     assert_eq!(none, [0; 2]);
 }
 
 /// Pictures coded for squared error, with chroma of each size, at 8 and 10
-/// bits, in one tile and in two. Speed 1 writes other bytes for them, and the
-/// other speeds and alpha the same.
+/// bits, in one tile and in two. Every speed writes other bytes for them, and
+/// the same for alpha.
 #[test]
 fn dav1d_decodes_pictures_coded_for_squared_error() {
     fn differ<T: Sample>(
@@ -646,8 +646,8 @@ fn dav1d_decodes_pictures_coded_for_squared_error() {
         }
     }
     for speed in 2..=10 {
-        let same = !differ::<u8>((90, 70), 1, speed, 70, Format::RGBA8);
-        assert!(same, "speed {speed}");
+        let other = differ::<u8>((90, 70), 1, speed, 70, Format::RGBA8);
+        assert!(other, "speed {speed}");
     }
     for speed in 1..=10 {
         let same = !differ::<u8>((90, 70), 1, speed, 70, Format::RGBA8.alpha());
@@ -655,10 +655,11 @@ fn dav1d_decodes_pictures_coded_for_squared_error() {
     }
 }
 
-/// Only the switch of the repository has a picture coded for squared error, and
-/// then in every way in.
+/// A picture is coded for squared error when the options ask for it, and then
+/// in every way in.
 #[test]
-fn only_the_tools_code_for_squared_error() {
+fn the_tune_reaches_every_way_in() {
+    let for_error = |options: EncodeOptions<'static>| options.with_tune(crate::Tune::Psnr);
     let of = |speed| {
         EncodeOptions::new(speed, 70)
             .with_threads(2)
@@ -666,8 +667,8 @@ fn only_the_tools_code_for_squared_error() {
             .with_icc_profile(b"icc")
             .with_xmp(b"xmp")
     };
-    assert!(!of(1).for_error && !of(1).rgba8().for_error);
-    assert!(for_error(of(1)).for_error && for_error(of(1)).rgba8().for_error);
+    assert!(!of(1).for_error() && !of(1).rgba8().for_error);
+    assert!(for_error(of(1)).for_error() && for_error(of(1)).rgba8().for_error);
 
     let (width, height) = (70, 50);
     let pixels: Vec<u8> = (0..width * height)
@@ -681,10 +682,10 @@ fn only_the_tools_code_for_squared_error() {
     let whole = |options: &EncodeOptions<'_>| {
         encode_rgba8(&pixels[..], width, height, options).expect("it encodes")
     };
-    for speed in [1, 2] {
+    for speed in [1, 2, 6] {
         let error = for_error(of(speed));
         let file = whole(&error);
-        assert_eq!(file == whole(&of(speed)), speed == 2, "speed {speed}");
+        assert!(file != whole(&of(speed)), "speed {speed}");
         let read = encode_rgba8_rows(width, height, &error, rows);
         assert!(read.expect("it encodes") == file, "speed {speed}, rows");
         let read = encode_rgba8_reread(width, height, &error, rows);
@@ -950,7 +951,7 @@ fn dav1d_decodes_transform_types_that_differ() {
     }
     let alpha = Format::RGBA8.alpha();
     let none = count(&|| {
-        check::<u8>((90, 70), 1, 2, 85, Format::RGBA8);
+        check::<u8>((90, 70), 1, 3, 85, Format::RGBA8);
         check::<u8>((90, 70), 1, 1, 85, alpha);
     });
     assert_eq!(none, 0);

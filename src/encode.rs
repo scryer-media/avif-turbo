@@ -95,17 +95,36 @@ pub struct EncodeOptions<'a> {
     icc: Option<&'a [u8]>,
     exif: Option<&'a [u8]>,
     xmp: Option<&'a [u8]>,
-    /// Set by [`for_error`] alone, which is not in the published crate.
-    for_error: bool,
+    tune: Tune,
+}
+
+/// What the encoder spends the bytes of a colour picture on.
+///
+/// ```
+/// use avif_turbo::{EncodeOptions, Tune};
+///
+/// let options = EncodeOptions::new(1, 85).with_tune(Tune::Psnr);
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Tune {
+    /// How the picture looks: texture and flat areas are kept at the cost of
+    /// exact sample values. Files are smaller at the same SSIMULACRA 2 score.
+    #[default]
+    Perception,
+    /// The least squared error against the source. Files are smaller at the
+    /// same PSNR, and larger at the same SSIMULACRA 2 score.
+    Psnr,
 }
 
 impl<'a> EncodeOptions<'a> {
     /// `speed` runs from 1, the slowest and smallest, to 10; `quality` from
     /// 1 to 100, the best. Values outside those ranges are refused by the
     /// encode, with [`EncodeError::Speed`] and [`EncodeError::Quality`].
-    /// Speeds 1 and 2 weigh every mode. For a colour picture speed 1 also
-    /// weighs every level, predicts luma by filters and counts the texture a
-    /// block loses.
+    /// Speeds 1 and 2 weigh every mode in full, and count the texture a block
+    /// of a colour picture loses. For a colour picture speed 1 also weighs
+    /// every level, predicts luma by filters and divides blocks in every
+    /// shape.
     pub const fn new(speed: u8, quality: u8) -> Self {
         Self {
             speed,
@@ -114,7 +133,7 @@ impl<'a> EncodeOptions<'a> {
             icc: None,
             exif: None,
             xmp: None,
-            for_error: false,
+            tune: Tune::Perception,
         }
     }
 
@@ -158,10 +177,22 @@ impl<'a> EncodeOptions<'a> {
         self
     }
 
+    /// Chooses what the colour is coded for, at any speed;
+    /// [`Tune::Perception`] is the default. Alpha is coded the same for either.
+    pub const fn with_tune(mut self, tune: Tune) -> Self {
+        self.tune = tune;
+        self
+    }
+
+    /// Whether the colour is coded for squared error.
+    const fn for_error(&self) -> bool {
+        matches!(self.tune, Tune::Psnr)
+    }
+
     /// What the pixels of an RGBA8 picture are coded as.
     fn rgba8(&self) -> Format {
         Format {
-            for_error: self.for_error,
+            for_error: self.for_error(),
             ..Format::RGBA8
         }
     }
@@ -175,15 +206,6 @@ impl<'a> EncodeOptions<'a> {
         }
         Ok(())
     }
-}
-
-/// `options` with the colour coded for the least squared error, and not for how
-/// it looks. Only speed 1 heeds it. For the tools of the repository, which
-/// measure the encoder against others that are tuned so.
-#[cfg(repository)]
-pub const fn for_error(mut options: EncodeOptions<'_>) -> EncodeOptions<'_> {
-    options.for_error = true;
-    options
 }
 
 /// Encodes RGBA8 pixels (row by row, no padding, colour not multiplied by

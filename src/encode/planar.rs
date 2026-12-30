@@ -108,7 +108,7 @@ impl PlanarFormat {
         check_size(self.width, self.height)?;
         options.check()?;
         Ok(Format {
-            for_error: options.for_error,
+            for_error: options.for_error(),
             ..self.color_format()?
         })
     }

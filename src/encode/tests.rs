@@ -518,10 +518,12 @@ fn description_tiff(text: &[u8]) -> Vec<u8> {
 /// Quality 85 is used at speed 4 and quality 60 at speed 10. Their
 /// quantization matrices spend less on such noise: at speed 10 and quality
 /// 60 a card takes half the bytes it takes without them. At equal size it
-/// scores better with them by SSIMULACRA 2 and Butteraugli.
+/// scores better with them by SSIMULACRA 2 and Butteraugli. At speed 4 the
+/// quantizers of chroma and of flat superblocks are for how a card looks too,
+/// and a small card with soft alpha comes to 29.9 dB at quality 85.
 fn least_psnr(quality: u8, few_opaque_pixels: bool) -> f64 {
     match (quality, few_opaque_pixels) {
-        (85, _) => 30.0,
+        (85, _) => 29.5,
         (75, _) => 28.0,
         (60, false) => 26.0,
         (60, true) => 23.0,

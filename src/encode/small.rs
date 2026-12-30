@@ -48,10 +48,10 @@ pub(super) fn for_size(
     settings.ac_bias = slow::ac_bias(speed, format);
     settings.transform.noise_norm = slow::noise_norm(speed, format);
     settings.deblock_sharpness = slow::deblock_sharpness(speed, format);
-    settings.chroma_offsets = slow::chroma_offsets(speed, format);
+    settings.chroma_offsets = slow::chroma_offsets(format);
     settings.variance_boost = slow::variance_boost(speed, format);
     settings.segment_slack = segment_slack(speed, format);
-    if slow::for_error(speed, format) {
+    if slow::for_error(format) {
         // Segments would have quantizers of their own by the activity in them.
         settings.segmentation = SegmentationLevel::Disabled;
         // The searches compare samples. The tuning for looks always does.
@@ -118,21 +118,23 @@ mod tests {
     }
 
     #[test]
-    fn only_speed_1_decides_by_how_a_picture_looks() {
+    fn each_speed_decides_by_how_a_picture_looks_as_far_as_it_has_time() {
         for speed in 0..=10 {
             for role in [Format::RGBA8, Format::RGBA8.alpha()] {
                 let (settings, _) = speed_settings(speed, quality_to_quantizer(85.));
                 let settings = for_size(settings, speed, 250, 375, role);
-                let on = speed <= 1 && matches!(role.role, StillRole::ColorPicture);
-                assert_eq!(settings.cdef_search, on, "speed {speed}");
-                assert_eq!(settings.loop_restoration, on, "speed {speed}");
-                assert_eq!(settings.partition.extended, on, "speed {speed}");
-                assert_eq!(settings.transform.tx_type_per_block, on, "speed {speed}");
-                assert_eq!(settings.ac_bias > 0., on, "speed {speed}");
-                assert_eq!(settings.transform.noise_norm > 0, on, "speed {speed}");
-                assert_eq!(settings.deblock_sharpness > 0, on, "speed {speed}");
-                assert_eq!(settings.chroma_offsets, on, "speed {speed}");
-                assert_eq!(settings.variance_boost > 0, on, "speed {speed}");
+                let colour = matches!(role.role, StillRole::ColorPicture);
+                let (slowest, full) = (colour && speed <= 1, colour && speed <= 2);
+                assert_eq!(settings.cdef_search, slowest, "speed {speed}");
+                assert_eq!(settings.loop_restoration, slowest, "speed {speed}");
+                assert_eq!(settings.partition.extended, slowest, "speed {speed}");
+                assert_eq!(settings.transform.tx_type_per_block, full, "speed {speed}");
+                assert_eq!(settings.ac_bias > 0., full, "speed {speed}");
+                assert_eq!(settings.transform.noise_norm > 0, full, "speed {speed}");
+                assert_eq!(settings.deblock_sharpness > 0, full, "speed {speed}");
+                assert_eq!(settings.chroma_offsets, colour, "speed {speed}");
+                let boosted = colour && speed <= 5;
+                assert_eq!(settings.variance_boost > 0, boosted, "speed {speed}");
                 assert!(!settings.transform.sharp_levels, "speed {speed}");
                 assert!(!settings.still_lambda, "speed {speed}");
             }
@@ -140,7 +142,7 @@ mod tests {
     }
 
     #[test]
-    fn coding_for_squared_error_keeps_the_searches_of_speed_1() {
+    fn coding_for_squared_error_keeps_the_searches_of_each_speed() {
         for speed in 0..=10 {
             for looks in [Format::RGBA8, Format::RGBA8.alpha()] {
                 // A quality that has CDEF, and one that has none for looks.
@@ -151,7 +153,7 @@ mod tests {
                         for_size(preset, speed, 250, 375, format)
                     };
                     let mut expected = of(false);
-                    if speed <= 1 && matches!(looks.role, StillRole::ColorPicture) {
+                    if matches!(looks.role, StillRole::ColorPicture) {
                         expected.ac_bias = 0.;
                         expected.transform.noise_norm = 0;
                         expected.deblock_sharpness = 0;
@@ -169,12 +171,12 @@ mod tests {
     }
 
     #[test]
-    fn only_speed_1_prunes_the_full_search() {
+    fn speeds_1_and_2_prune_the_full_search() {
         for speed in 0..=10 {
             for role in [Format::RGBA8, Format::RGBA8.alpha()] {
                 let (preset, _) = speed_settings(speed, quality_to_quantizer(85.));
                 let sized = for_size(preset, speed, 250, 375, role);
-                let on = speed <= 1 && matches!(role.role, StillRole::ColorPicture);
+                let on = speed <= 2 && matches!(role.role, StillRole::ColorPicture);
                 for (settings, on) in [(preset, false), (sized, on)] {
                     let (prediction, transform) = (settings.prediction, settings.transform);
                     let found = [
@@ -192,7 +194,7 @@ mod tests {
     }
 
     #[test]
-    fn speed_1_leaves_blocks_of_8x8_whole_in_very_large_colour_pictures() {
+    fn speeds_1_and_2_leave_blocks_of_8x8_whole_in_very_large_colour_pictures() {
         let least = |speed, width, height, format| {
             let (preset, _) = speed_settings(speed, quality_to_quantizer(85.));
             let sized = for_size(preset, speed, width, height, format);
@@ -209,7 +211,7 @@ mod tests {
         ] {
             for speed in 0..=10 {
                 let (min, preset) = least(speed, width, height, Format::RGBA8);
-                let expected = if whole && speed <= 1 {
+                let expected = if whole && speed <= 2 {
                     BlockSize::BLOCK_8X8
                 } else {
                     preset
@@ -222,12 +224,12 @@ mod tests {
     }
 
     #[test]
-    fn only_speed_1_searches_every_mode_and_weighs_as_libaom() {
+    fn speeds_1_and_2_search_every_mode_and_weigh_as_libaom() {
         for speed in 0..=10 {
             for role in [Format::RGBA8, Format::RGBA8.alpha()] {
                 let (preset, _) = speed_settings(speed, quality_to_quantizer(85.));
                 let sized = for_size(preset, speed, 250, 375, role);
-                let on = speed <= 1 && matches!(role.role, StillRole::ColorPicture);
+                let on = speed <= 2 && matches!(role.role, StillRole::ColorPicture);
                 assert!(!preset.prediction.wide_mode_search, "speed {speed}");
                 assert_eq!(sized.prediction.wide_mode_search, on, "speed {speed}");
                 for (settings, on) in [(preset, false), (sized, on)] {
@@ -243,30 +245,31 @@ mod tests {
     }
 
     #[test]
-    fn only_speed_1_ranks_before_it_weighs() {
+    fn the_slow_speeds_rank_before_they_weigh() {
         for speed in 0..=10 {
             for role in [Format::RGBA8, Format::RGBA8.alpha()] {
                 let (preset, _) = speed_settings(speed, quality_to_quantizer(85.));
                 let sized = for_size(preset, speed, 250, 375, role);
-                let on = speed <= 1 && matches!(role.role, StillRole::ColorPicture);
-                for (settings, on) in [(preset, false), (sized, on)] {
+                let colour = matches!(role.role, StillRole::ColorPicture);
+                let on = [colour && speed <= 2, colour && speed <= 1];
+                for (settings, on) in [(preset, [false; 2]), (sized, on)] {
                     let found = [
                         settings.prediction.rank_chroma_modes,
                         settings.restoration_by_stats,
                     ];
-                    assert_eq!(found, [on; 2], "speed {speed}");
+                    assert_eq!(found, on, "speed {speed}");
                 }
             }
         }
     }
 
     #[test]
-    fn only_speed_1_bounds_and_prunes_partitions() {
+    fn speeds_1_and_2_bound_and_prune_partitions() {
         for speed in 0..=10 {
             for role in [Format::RGBA8, Format::RGBA8.alpha()] {
                 let (preset, _) = speed_settings(speed, quality_to_quantizer(85.));
                 let sized = for_size(preset, speed, 250, 375, role);
-                let on = speed <= 1 && matches!(role.role, StillRole::ColorPicture);
+                let on = speed <= 2 && matches!(role.role, StillRole::ColorPicture);
                 for (settings, on) in [(preset, false), (sized, on)] {
                     let found = [
                         settings.partition.bounded_blocks,

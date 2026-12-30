@@ -361,13 +361,14 @@ pub fn run(
 }
 
 fn options(settings: &Settings) -> EncodeOptions<'static> {
-    let options =
-        EncodeOptions::new(settings.speed, settings.quality).with_threads(settings.threads);
-    if settings.for_error {
-        avif_turbo::for_error(options)
+    let tune = if settings.for_error {
+        avif_turbo::Tune::Psnr
     } else {
-        options
-    }
+        avif_turbo::Tune::Perception
+    };
+    EncodeOptions::new(settings.speed, settings.quality)
+        .with_threads(settings.threads)
+        .with_tune(tune)
 }
 
 /// Encodes a picture whose rows `fill` writes, given their numbers.

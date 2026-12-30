@@ -125,12 +125,6 @@ mod testing;
 #[doc(hidden)]
 pub use av1::{dec, enc};
 
-/// How the tools have a picture coded for the least squared error. This is not
-/// there in the published crate either.
-#[cfg(repository)]
-#[doc(hidden)]
-pub use encode::for_error;
-
 /// Whether this target can start threads. Where it cannot, any number that is
 /// asked for is one.
 const HAS_THREADS: bool = cfg!(any(not(target_family = "wasm"), target_feature = "atomics"));
@@ -147,8 +141,8 @@ pub use decode::{
 };
 pub use encode::{
     EncodeOptions, InputPlane, InputPlaneRows, InputRows, MAX_DIMENSION, MAX_PIXELS, PlanarFormat,
-    PlanarImage, RowEncoder, encode_planes, encode_planes_reread, encode_planes_rows, encode_rgba8,
-    encode_rgba8_reread, encode_rgba8_rows,
+    PlanarImage, RowEncoder, Tune, encode_planes, encode_planes_reread, encode_planes_rows,
+    encode_rgba8, encode_rgba8_reread, encode_rgba8_rows,
 };
 pub use error::{Av1Error, DecodeError, EncodeError, FourCc, Limit, Malformed, Unsupported};
 pub use plane::{Channel, Layout, Samples, SamplesMut};

@@ -103,7 +103,7 @@ pub(super) fn screening(speed: u8, pixels: usize, format: Format) -> Option<Scre
 /// plane is not looked at, so it keeps an even step, and so does a picture that
 /// is coded for squared error.
 pub(super) fn weighted_quantizer(speed: u8, format: Format) -> bool {
-    speed >= 1 && matches!(format.role, StillRole::ColorPicture) && !slow::for_error(speed, format)
+    speed >= 1 && matches!(format.role, StillRole::ColorPicture) && !slow::for_error(format)
 }
 
 /// How much finer the quantizer of a weighted still is, by the quantizer its
@@ -168,10 +168,19 @@ const FINER_AT: [[f32; 3]; 9] = [
     [0., 0., 0.],
 ];
 
-/// How much coarser the quantizer is at speed 1 than at speed 2, by the
-/// quantizer the quality number stands for.
+/// What speeds 1 to 5 add to that again: from quality 85 up, and from quality
+/// 70 down, with a slope between. They give the superblocks that vary little
+/// a finer quantizer, which moves the score of a quality number up at 85 and
+/// down at 70. This takes it back, on four pictures of 6 to 8 megapixels.
+const FINER_BOOSTED: [f32; 2] = [-2., 2.];
+
+/// The quantizers that qualities 85 and 70 stand for.
+const BOOSTED_BETWEEN: [f32; 2] = [99., 134.];
+
+/// How much coarser the quantizer is at speeds 1 and 2 than it would be, by
+/// the quantizer the quality number stands for.
 ///
-/// A bit counts for less at speed 1 (`SpeedSettings::key_frame_lambda`), so the
+/// A bit counts for less at those speeds (`SpeedSettings::key_frame_lambda`), so the
 /// same quantizer keeps more detail in a larger file. These steps keep the
 /// size a quality number gives within a few percent of what it was on four
 /// pictures of 6 to 8 megapixels.
@@ -208,12 +217,20 @@ fn fitted_quantizer(quantizer: u8, texture: Texture, speed: u8) -> u8 {
     let ((from, a), (to, b)) = (between[0], between[1]);
     let at = |i: usize| a[i] + (b[i] - a[i]) * (q - from) / (to - from);
     let [low, middle, high] = FINER_AT[usize::from(speed.clamp(2, 10) - 2)];
+    let boosted = if speed <= 5 {
+        let [fine, coarse] = BOOSTED_BETWEEN;
+        let [high, low] = FINER_BOOSTED;
+        high + (low - high) * ((q - fine) / (coarse - fine)).clamp(0., 1.)
+    } else {
+        0.
+    };
     let more = high
         + (middle - high) * ((q - 121.) / 7.).clamp(0., 1.)
-        + (low - middle) * ((q - 128.) / 31.).clamp(0., 1.);
+        + (low - middle) * ((q - 128.) / 31.).clamp(0., 1.)
+        + boosted;
     let grain = texture.grain / (texture.grain + HALF_GRAIN);
     let finer = at(0) + at(1) * texture.smooth + at(2) * grain + more.clamp(-q / 10., q / 10.);
-    let coarser = if speed <= 1 { coarser(q) } else { 0. };
+    let coarser = if speed <= 2 { coarser(q) } else { 0. };
     // Zero would be lossless.
     (q - finer + coarser).round().clamp(q.min(1.), 255.) as u8
 }
@@ -248,7 +265,7 @@ pub(super) fn base_quantizer(quantizer: u8, speed: u8, role: StillRole) -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use super::{StillRole, base_quantizer, fitted_quantizer};
+    use super::{StillRole, base_quantizer, coarser, fitted_quantizer};
     use crate::av1::enc::prelude::Texture;
 
     #[test]
@@ -266,19 +283,28 @@ mod tests {
     }
 
     #[test]
-    fn speed_1_has_a_coarser_quantizer_than_speed_2() {
+    fn speeds_1_and_2_have_a_coarser_quantizer() {
+        for q in 0..=255 {
+            let by = coarser(f32::from(q as u8));
+            assert!((0. ..=6.).contains(&by), "{q}: {by}");
+        }
+        // That of quality 75.
+        assert_eq!(coarser(128.), 4.);
+    }
+
+    #[test]
+    fn speeds_1_to_5_move_the_quantizer_for_the_boost() {
         let texture = Texture {
             grain: 0.2,
             smooth: 0.3,
         };
-        for q in 0..=255 {
-            let of = |speed| fitted_quantizer(q, texture, speed);
-            let coarser = of(1).checked_sub(of(2));
-            assert!(coarser.is_some_and(|by| by <= 6), "{q}: {coarser:?}");
+        let of = |speed, q| i16::from(fitted_quantizer(q, texture, speed));
+        // Speeds 1 and 2 have one fit. Speed 6 has that of speed 5 without it,
+        // but for what `FINER_AT` has between them.
+        for q in [60, 99, 134, 200] {
+            assert_eq!(of(2, q), of(1, q), "{q}");
         }
-        // That of quality 75.
-        let of = |speed| fitted_quantizer(128, texture, speed);
-        assert_eq!(of(1) - of(2), 4);
+        assert_eq!(of(6, 99) - of(5, 99), -3);
     }
 
     #[test]

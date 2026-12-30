@@ -117,7 +117,7 @@ pub(super) fn encoder<T: Pixel>(
     // No `with_threads`: rav1e would build a pool for each still. With none,
     // the work it is not told to do serially runs on the current Rayon pool.
     let weighted = weighted_quantizer(speed, format);
-    let for_error = slow::for_error(speed, format);
+    let for_error = slow::for_error(format);
     let config = Config::new().with_encoder_config(EncoderConfig {
         width,
         height,

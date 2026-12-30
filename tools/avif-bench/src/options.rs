@@ -29,8 +29,8 @@ encode:
   --feed NAME  how this repository's encoder gets the picture: owned (default),
                borrowed, rows (a few at a time, once) or reread (a few at a
                time, more than once)
-  --for-error  at speed 1, code for the least squared error and not for looks,
-               as libaom does with --tune psnr; other speeds do not change
+  --for-error  code for the least squared error and not for looks
+               (Tune::Psnr), as libaom does with --tune psnr
   --save DIR   also write each AVIF file of this repository's encoder to DIR,
                which has to exist and be outside this repository; a file that
                exists is an error
