@@ -248,7 +248,7 @@ changes that lower its memory use on still pictures), under `src/av1/enc/`, and
   and the two models of libaom at `ff56526e`. Speeds 1 and 2 use both for
   colour.
 
-## 0.1.2 (unreleased)
+## 0.1.2
 
 Writing:
 
